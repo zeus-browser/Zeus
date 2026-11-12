@@ -4,6 +4,12 @@
 > README and images below are retained for provenance; the native executable
 > is **not yet rebranded** and this is not an official Zephium release.
 
+> **Zeus canonical design (locked):**
+> [Owner-provided UI reference and design rules](docs/zeus/DESIGN_CANONICAL_V1.md).
+> **Product compatibility target:**
+> [Rust/Zephium + Chromium-family WebView2 + Chrome-like behavior/MV3](docs/zeus/PRODUCT_NORTH_STAR_V1.md).
+> No Chrome engine rewrite or unapproved visual redesign.
+
 <div align="center">
   <img src=".github/assets/logo.png" width="112" height="112" alt="Zephium" />
   <h1>Zephium</h1>

@@ -1,5 +1,28 @@
 # Engineering instructions
 
+## Zeus project-level non-negotiable contract (2026-11-13)
+
+**BEFORE any Zeus UX, UI, theme or browser chrome implementation:** read
+`docs/zeus/DESIGN_CANONICAL_V1.md` and inspect the owner-provided original
+reference image at `docs/zeus/assets/zeus-ui-reference-original.png`.
+The geometric soft-futurist pastel/glass/thin-font aesthetic and ten anchor
+features are **locked**. Any material visual deviation requires the owner's
+explicit approval, versioned design amendment and screenshot comparison.
+No quiet fallback to Chrome, Edge or upstream Zephium's default appearance.
+
+**BEFORE any feature, compatibility or native-core change:** read
+`docs/zeus/PRODUCT_NORTH_STAR_V1.md`. Zeus is a Rust-led Zephium fork
+running Chromium-family WebView2 on Windows; Chrome **behavior and extension
+compatibility** are targets, not a Rust reimplementation of Blink/V8 or a
+pixel-perfect Chrome clone. Keep Zephium's full native YouTube adblock stack
+as initial baseline, and integrate Liminal site-by-site without duplicating
+incompatible hooks. Report unsupported extension APIs rather than claiming
+unmeasured parity. Preserve DRM/A-V correctness and upstream security.
+
+These Zeus decisions take priority for the Zeus product's intended design,
+while this file's upstream build, safety and engineering instructions remain
+in effect. The current work is **specification only**, not browser implementation.
+
 Zephium is a native Rust browser with a Tauri + Svelte interface. Treat Windows
 and macOS as equally supported. Linux is not supported. This is the only
 contributor-agent instruction file; do not create tool-specific copies.

@@ -1,0 +1,117 @@
+# Zeus Browser — Product North Star and Compatibility Contract v1.0
+
+**Status:** Technical interpretation for owner review; no implementation approved.
+**Date:** 2026-11-13 JST.
+
+## Product mission
+
+**Zeus is a Rust-led browser built on Zephium, aiming for practical Chrome
+compatibility through a Chromium-family engine on Windows, strengthened by
+Liminal Shield's site-specific ad protections, with an original crystalline
+soft-futurist user interface.**
+
+日本語：**「ZephiumとLiminalの資産を継承し、Chrome級の実用互換性、
+真正な動画再生、強力な広告対策、独自の近未来UIを両立するRust主体のブラウザ」**
+
+This is not a ground-up Rust rewrite of Google's Chrome or Chromium engines.
+Reinventing Blink/V8 would squander our existing browser foundation.
+
+## Three independent meanings of "Chrome compatibility"
+
+| Area | Zeus goal | Boundary |
+| --- | --- | --- |
+| Web rendering | Chromium-like standards behavior by reusing Edge WebView2 on Windows | A Chromium-family engine is not the Google Chrome binary |
+| Extensions | Prefer Zephium's existing Chrome MV3 installer/runtime; implement only missing high-value APIs safely | Not all Chrome APIs/extensions are provided by WebView2 |
+| Daily browser functionality | Familiar tabs, search/URL, history, bookmarks, downloads, profiles, private windows, permissions, shortcuts and DevTools | Similar behaviors, **not Chrome-looking UI** |
+
+Edge and Chrome are both Chromium-family browsers. WebView2 uses Microsoft
+Edge's rendering technology, but is an embedded runtime rather than a
+complete Chrome browser. Chromium parity does not automatically include
+Google account sync, Chrome-proprietary services or its update system.
+
+**Rust = trusted browser core, policies and native adapters.**
+**WebView2 = site rendering/JavaScript engine on Windows.**
+**Svelte/Tauri = the protected Zeus UI and interaction layer.**
+Zephium's macOS implementation uses WebKit; Windows is first target.
+
+## Ownership and reuse
+
+### Zephium: inherit the complete browser foundation
+
+Reuse its Rust/Tauri/WebView2 shell, tabs, profiles, history, downloads,
+extension runtime, security boundaries, native blocker and original
+scriptlet/filter integration. Keep upstream attribution, licenses and
+updatable lineage. Do not fork Chromium unless a *measured* requirement
+cannot be solved with WebView2/native adapters.
+
+**YouTube**: for the first Zeus browser baseline use **the complete original
+Zephium native YouTube/adblock chain** (native network blocker, filters,
+scriptlets and its browser-engine integration), without Liminal's YouTube
+forceResume/retry/diagnostics enabled. The Liminal Chrome extension v90
+Zephium-JS-only trial had two ads and Slow, so it cannot stand in for this
+native browser baseline. No claim of full Zephium success without testing.
+
+### Liminal: preserve and adapt proven work site by site
+
+Retain code, failure analyses and learned strategies for Prime Video,
+Twitch, Zeta, Abema, TVer, Spotify and YouTube. Historical owner reports
+are valuable evidence, but current behavior and DRM must be revalidated.
+First test existing MV3 in Zephium's Windows extension QA. Where an API
+fails or overlaps native behavior, use a minimal Rust/native adapter with
+per-site isolation and reversible toggles. No blanket copy of old hooks.
+
+## Priorities (highest to lowest)
+
+1. Correctness, account security, privacy, genuine A/V and safe DRM.
+2. Chrome-compatible browsing and meaningful Chrome extension support.
+3. Site-specific blocking without ads, warnings, freezes or video regression.
+4. Startup, latency, resource use and upstream upgradeability.
+5. Zeus's locked design canonical (required throughout, not optional).
+
+## Definition of done, by gate
+
+**G0 upstream baseline:** Zephium builds on Windows with a separate
+profile; document versions, native blocker baseline, media and toolchain.
+
+**G1 browser UX:** navigation, tabs, windowing, URL/search, history,
+bookmarks, downloads, private profiles, shortcuts, permissions and
+DevTools. Preserve Chrome-style *interaction expectations*.
+
+**G2 extensions:** version-pinned MV3 API/permission matrix and curated
+real Chrome Web Store extension cohort. Each case must be PASS, FAIL,
+UNSUPPORTED or NOT_TESTED. No blanket "100%" claim; no unsafe IPC bridge.
+
+**G3 site parity:** initial Zephium YouTube baseline; then individual
+Liminal site adapters with A/V, ad, speed, popup, quality, DRM and
+SPA selected-video identity acceptance. Avoid simultaneous confounds.
+
+**G4 design:** compare actual screenshots with DESIGN_CANONICAL_V1.md
+at reference and compact sizes for tab bar, omnibox, side rail, NTP,
+history, bookmarks, downloads, extensions and settings.
+
+**G5 safe release:** independent Zeus product identity, copyright/OSS
+notices, trademark/license clearance, signed updates, profile isolation,
+regression coverage and security update policy.
+
+## Explicit non-goals
+
+- Rewrite Blink/V8, Chromium or WebView2 from scratch in Rust.
+- Pixel-for-pixel clone of Chrome, Edge or Zephium's original UI.
+- Google account sync/service cloning or unsupported DRM circumvention.
+- Claim universal Chrome extension compatibility without evidence.
+- Promote Liminal's failed YouTube v90 script-only mode as a success.
+- Dilute the owner's geometric pastel UI for implementation convenience.
+- Modify the existing Liminal runtime during Zeus specification work.
+
+## Product-versus-technology decision
+
+**Target:** daily practical substitutability with Chrome on defined
+browser features and site/extension cohorts. **Aspiration:** close
+high-value compatibility gaps over time.
+
+**Not target:** literal full Chrome implementation in Rust, which would
+require a different, high-cost Chromium/browser-services project.
+Changing this boundary requires an explicit owner decision; it is not
+silently authorized by the word "complete".
+
+This is a design contract, not proof of a working or shippable Zeus build.

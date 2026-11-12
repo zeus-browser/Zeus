@@ -1,5 +1,10 @@
 # Zeus Browser
 
+**正本（必読）:** [UIデザイン・画像](docs/zeus/DESIGN_CANONICAL_V1.md)
+／[製品目標・Chrome互換の定義](docs/zeus/PRODUCT_NORTH_STAR_V1.md)
+
+![Zeus UI正本](docs/zeus/assets/zeus-ui-reference-original.png)
+
 **Zeus** は [Zephium](https://github.com/zephium-browser/Zephium) をforkし、既存の **Liminal Shield** のサイト別対策を組み込む独立ブラウザプロジェクトです。新たなWebエンジンは作りません。
 
 ZephiumのRust/Tauri、Windows WebView2、ネイティブblocker、タブ、プロファイル、拡張機能ランタイムを再利用します。

@@ -1,5 +1,11 @@
 # Zeus 開発契約
 
+**製品仕様の正本：**
+[UI](../docs/zeus/DESIGN_CANONICAL_V1.md) と
+[製品・互換性](../docs/zeus/PRODUCT_NORTH_STAR_V1.md)。
+Chromeの実用互換を目指すが、RustでBlink/V8から再開発するのではない。
+見た目はユーザー提示の幾何学・淡色・細線のZeus独自UIから逸脱禁止。
+
 Zephiumのブラウザ資産とLiminalのサイト固有対策を組み合わせ、**最小の追加実装で最大限の実測性能と互換性**を目指す。
 
 | 資産 | 正本 | Zeusの方針 |

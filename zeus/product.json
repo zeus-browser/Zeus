@@ -7,5 +7,21 @@
   "stage": "fork-initialized-not-yet-built-or-rebranded",
   "targetPlatform": "windows-x64",
   "releaseEnabled": false,
+  "design": {
+    "canonical": "docs/zeus/DESIGN_CANONICAL_V1.md",
+    "referenceImage": "docs/zeus/assets/zeus-ui-reference-original.png",
+    "referenceImageSha256": "7ad685e40e4b62553cf6f2c3b8e26b5339fdb186cbe520e742cb532b52fcbbf9",
+    "visualDirection": "Geometric Soft Futurism",
+    "ownerApprovalRequiredToChange": true
+  },
+  "productNorthStar": {
+    "canonical": "docs/zeus/PRODUCT_NORTH_STAR_V1.md",
+    "coreLanguage": "rust",
+    "windowsRenderer": "edge-webview2-chromium-family",
+    "browsingCompatibilityTarget": "chrome-like-behavior",
+    "extensionCompatibilityTarget": "mv3-evidence-gated",
+    "youtubeBaseline": "unmodified-zephium-native-stack",
+    "groundUpChromiumRewrite": false
+  },
   "gates": ["upstream-build", "extension-compatibility", "liminal-site-regression", "prime-drm", "zeus-brand-identity", "license-security"]
 }
