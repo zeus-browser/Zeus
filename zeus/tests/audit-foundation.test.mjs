@@ -1,0 +1,30 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import path from "node:path";
+import {checkFoundation,zeusRoot,liminalRoot} from "../scripts/audit-foundation.mjs";
+
+test("Zeus is its own Git repository, grounded on real Zephium and MIT Liminal sources",()=>{
+ const r=checkFoundation();
+ assert.equal(r.project,"Zeus");
+ assert.equal(r.summary.siteGroups,8);
+ assert.ok(r.summary.sourceFiles>=25);
+ assert.ok(r.files.every(f=>/^[a-f0-9]{64}$/.test(f.sha256)));
+ assert.equal(path.dirname(zeusRoot),liminalRoot);
+});
+
+test("Zeus source inventory never reads private FULL gzip, sessions or external credentials",()=>{
+ const r=checkFoundation();
+ for(const file of r.files){
+  assert.match(file.path,/^extension\//);
+  assert.doesNotMatch(file.path,/JSON|research|\.json\.gz|\.env|\.git/);
+ }
+ assert.equal(new Set(r.files.map(f=>f.path)).size,r.files.length);
+});
+
+test("Zeus product is named but not falsely declared tested or ready to distribute",()=>{
+ const product=JSON.parse(readFileSync(path.join(zeusRoot,"zeus/product.json"),"utf8"));
+ assert.equal(product.name,"Zeus");
+ assert.equal(product.releaseEnabled,false);
+ assert.equal(product.stage,"fork-initialized-not-yet-built-or-rebranded");
+});

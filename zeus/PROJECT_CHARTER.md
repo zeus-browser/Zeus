@@ -1,0 +1,22 @@
+# Zeus 開発契約
+
+Zephiumのブラウザ資産とLiminalのサイト固有対策を組み合わせ、**最小の追加実装で最大限の実測性能と互換性**を目指す。
+
+| 資産 | 正本 | Zeusの方針 |
+|---|---|---|
+| Rust/Tauri/WebView2、タブ、履歴、拡張実行 | Zephium | forkで継承 |
+| Prime/Twitch/Zeta/Abema/TVer | Liminal | 互換試験 → 必要箇所だけnative adapter |
+| YouTube・失敗履歴 | Liminal | v90 NO-GOから継続 |
+| blocker・サイト別例外 | Zephium + Zeus | Rust保護境界を守る |
+| UI・ブランド・更新/配布 | Zeus | 独立実装 |
+
+Liminalは独立研究repoとして継続。Zeusは開発時にコードをread-only参照できるが、配布物は親のローカルパスへ依存しない。
+
+**P0 ベースライン**：先に未変更ZephiumをビルドしWindows QAを行う。
+**P1 拡張優先**：既存Liminal MV3を専用プロファイルで検証。MAIN/ISOLATED、DNR、proxy、debugger、offscreen、storage、scriptingを個別に判定。
+**P2 native適応**：拡張APIで動かないコードだけRust側へ移植し、重複処理・競合処理を作らない。
+**P3 独自UI**：テーマ、アイコン、bundle ID、署名、更新をZeusへ移行。
+**P4 比較試験**：本物の映像/音声、DRM、広告、Slow、画質、CPU/RAMをcold/warm/SPA別に検証。
+
+**停止条件**：誤映像・音声、DRM再生不能、画質劣化、警告、認証漏洩、他サイト退行、ライセンス違反。
+Chromium自作、Chrome全APIの無根拠な完全互換宣言、無断実機試験、Zephiumの商標資産の流用はスコープ外。

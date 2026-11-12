@@ -1,0 +1,114 @@
+{
+  "schemaVersion": 1,
+  "sourceRepository": "adjacent-parent-liminal",
+  "sourceLicenseForOwnCode": "MIT",
+  "mode": "read-only-inventory-no-source-copy",
+  "sites": [
+    {
+      "id": "prime-video",
+      "priority": 1,
+      "evidence": "owner-reported-existing-success-retest-required",
+      "route": "extension-first-then-native-when-required",
+      "target": "crates/zephium-blocker; crates/zephium-engine; zephium-webext-windows",
+      "risk": ["DRM", "DNR", "player-selection"],
+      "sources": [
+        "extension/content/prime.js",
+        "extension/content/prime-main.js",
+        "extension/lib/prime-dnr.js",
+        "extension/lib/prime-player.js",
+        "extension/lib/prime-sanitize-core.js"
+      ]
+    },
+    {
+      "id": "twitch",
+      "priority": 1,
+      "evidence": "owner-reported-existing-success-retest-quality-required",
+      "route": "extension-first-with-proxy-native-fallback",
+      "target": "crates/zephium-webext-windows; crates/zephium-engine",
+      "risk": ["proxy-PAC", "HLS", "quality", "third-party-license"],
+      "sources": [
+        "extension/content/twitch.js",
+        "extension/lib/twitch-diag.js",
+        "extension/lib/twitch-hls.js",
+        "extension/lib/twitch-player.js",
+        "extension/lib/twitch-proxy.js",
+        "extension/vendor/twitchadsolutions-vaft-37-v051.user.js"
+      ]
+    },
+    {
+      "id": "zeta",
+      "priority": 2,
+      "evidence": "owner-reported-success-current-compatibility-recheck-required",
+      "route": "extension-first",
+      "target": "crates/zephium-webext-windows",
+      "risk": ["site-script-evolution"],
+      "sources": ["extension/content/zeta.js"]
+    },
+    {
+      "id": "abema",
+      "priority": 2,
+      "evidence": "owner-reported-success-current-compatibility-recheck-required",
+      "route": "extension-first",
+      "target": "crates/zephium-webext-windows",
+      "risk": ["DRM", "SPA", "site-script-evolution"],
+      "sources": [
+        "extension/content/abema-vod.js",
+        "extension/content/route-watcher-main.js"
+      ]
+    },
+    {
+      "id": "tver",
+      "priority": 2,
+      "evidence": "owner-reported-success-current-compatibility-recheck-required",
+      "route": "extension-first",
+      "target": "crates/zephium-webext-windows",
+      "risk": ["DRM", "SPA", "site-script-evolution"],
+      "sources": [
+        "extension/content/tver.js",
+        "extension/content/tver-main.js",
+        "extension/lib/tver-player.js"
+      ]
+    },
+    {
+      "id": "youtube",
+      "priority": 3,
+      "evidence": "chrome-zephium-scriptlet-only-v90-two-ads-and-slow-no-go",
+      "route": "native-blocker-research-first-not-auto-migrate-v90",
+      "target": "crates/zephium-blocker; crates/zephium-engine",
+      "risk": ["ad-transitions", "stale-video-A-B", "slow-start", "third-party-license"],
+      "sources": [
+        "extension/content/youtube-main.js",
+        "extension/content/youtube-zephium-v89-reload-origin-main.js",
+        "extension/content/youtube-zephium-v90-clean-main.js",
+        "extension/lib/youtube-player.js",
+        "extension/lib/youtube-sanitize-core.js"
+      ]
+    },
+    {
+      "id": "spotify",
+      "priority": 4,
+      "evidence": "source-present-owner-performance-unverified",
+      "route": "extension-first",
+      "target": "crates/zephium-webext-windows",
+      "risk": ["DRM", "site-script-evolution"],
+      "sources": [
+        "extension/content/spotify.js",
+        "extension/content/spotify-main.js",
+        "extension/lib/spotify-player.js"
+      ]
+    },
+    {
+      "id": "shared-infrastructure",
+      "priority": 0,
+      "evidence": "architecture-only-not-direct-site-port",
+      "route": "extract-interfaces-do-not-copy-extension-service-worker",
+      "target": "crates/zephium-blocker; crates/zephium-webext-windows",
+      "risk": ["permissions", "chrome-service-worker", "DNR-rule-order"],
+      "sources": [
+        "extension/manifest.json",
+        "extension/background.js",
+        "extension/rules/generic.json"
+      ]
+    }
+  ]
+}

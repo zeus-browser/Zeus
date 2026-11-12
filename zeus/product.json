@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "name": "Zeus",
+  "project": "Zeus Browser",
+  "base": "zephium-browser/Zephium",
+  "upstreamBaseCommit": "1c4846cec9a9a0ab40ed45113d69a3f3c244d279",
+  "stage": "fork-initialized-not-yet-built-or-rebranded",
+  "targetPlatform": "windows-x64",
+  "releaseEnabled": false,
+  "gates": ["upstream-build", "extension-compatibility", "liminal-site-regression", "prime-drm", "zeus-brand-identity", "license-security"]
+}
