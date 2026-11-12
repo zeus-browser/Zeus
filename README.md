@@ -1,3 +1,9 @@
+> **Zeus project:** This repository is an independent Zeus browser fork
+> based on Zephium. Read [ZEUS.md](ZEUS.md) for the Zeus product direction,
+> Liminal migration plan and current build status. The original upstream
+> README and images below are retained for provenance; the native executable
+> is **not yet rebranded** and this is not an official Zephium release.
+
 <div align="center">
   <img src=".github/assets/logo.png" width="112" height="112" alt="Zephium" />
   <h1>Zephium</h1>

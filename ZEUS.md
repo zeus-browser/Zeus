@@ -1,0 +1,37 @@
+# Zeus Browser
+
+**Zeus** は [Zephium](https://github.com/zephium-browser/Zephium) をforkし、既存の **Liminal Shield** のサイト別対策を組み込む独立ブラウザプロジェクトです。新たなWebエンジンは作りません。
+
+ZephiumのRust/Tauri、Windows WebView2、ネイティブblocker、タブ、プロファイル、拡張機能ランタイムを再利用します。
+
+## 独立Git
+
+- 開発ブランチ：zeus/main。本家remote：upstream（fetch専用）。
+- 親Liminal repoでは Zeusproject/ をGit対象外にする。
+- upstreamのMPL-2.0履歴・第三者NOTICEは保存。
+- **Zephiumの名前・ロゴをZeusに再利用しない。**
+
+## 方針
+
+1. **extension-first**：ZephiumのWindows拡張QAで既存Liminal MV3を動かし、APIの不足箇所だけネイティブ移植。
+2. **サイト別資産**：Prime Video・Twitch・Zeta・Abema・TVerを優先。YouTubeのv90単独移植は2広告＋SlowでNO-GO。
+3. **Zeus独自UI**：アイコン・Tauri identifier・プロファイル・アップデータを段階的に新ブランドへ分離。
+4. **DRMと安全**：Prime本編の正常再生、A/V一致、画質、YouTube広告・Slow・警告を別々に検収。
+
+## 開発文書
+
+- [開発契約](zeus/PROJECT_CHARTER.md)
+- [Liminal移植資産](zeus/liminal-assets.json)
+- [拡張/DRM検収](zeus/COMPATIBILITY_GATES.md)
+- [Zeus UI・商標](zeus/BRANDING.md)
+- [上流追跡とライセンス](zeus/UPSTREAM_LICENSE.md)
+
+ローカル資産監査（ファイルをコピーせず、コードハッシュのみ計算）：
+
+    node zeus/scripts/audit-foundation.mjs --check
+    node zeus/scripts/audit-foundation.mjs --snapshot
+    node --test zeus/tests/audit-foundation.test.mjs
+
+snapshotはGit追跡外のzeus/reportsに保存します。ログ、gzip、ユーザー情報は対象外。
+
+**現段階ではGit forkと移植設計のみ。** Zeus名の実行バイナリ、全UIブランド変更、Liminalコード移植、Windowsビルドと実機試験は未完了です。上流UIにはZephiumブランドが残るため、配布不可です。
