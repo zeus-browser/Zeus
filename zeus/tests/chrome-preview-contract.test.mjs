@@ -55,9 +55,11 @@ test("Frost Light / Mystic Night are user-controlled and locally persisted", () 
     "docs/zeus/DESIGN_AMENDMENT_V1_2.md",
     "docs/zeus/DESIGN_AMENDMENT_V1_3.md",
     "docs/zeus/DESIGN_AMENDMENT_V1_4.md",
+    "docs/zeus/DESIGN_AMENDMENT_V1_5.md",
   ]);
   assert.equal(product.design.approvedMotionExperiment, "docs/zeus/DESIGN_AMENDMENT_V1_3.md");
-  assert.equal(product.design.inReview, "docs/zeus/DESIGN_AMENDMENT_V1_5.md");
+  assert.equal(product.design.defaultMajesty, true);
+  assert.equal(product.design.status, "owner-approved-visual-v1.5-preview-only");
   assert.deepEqual(tokens.appearance.themes, ["light", "dark"]);
   assert.equal(tokens.appearance.defaultTheme, "light");
   assert.ok(preview.includes('data-theme={theme}'));
@@ -166,7 +168,7 @@ test("v1.5 Olympian poise is optional, locally saved, and ring remains stationar
   assert.deepEqual(tokens.appearance.majesticDetails, {
     defaultEnabledInPreview: true,
     storageKey: "zeus.preview.majesticDetails",
-    ownerApproval: "pending-v1.5",
+    ownerApproval: "approved-default-v1.5",
   });
   assert.ok(preview.includes('data-majesty={majesticDetails ? "on" : "off"}'));
   assert.ok(preview.includes("zeus.preview.majesticDetails"));
@@ -174,7 +176,7 @@ test("v1.5 Olympian poise is optional, locally saved, and ring remains stationar
   assert.ok(preview.includes('class="zeus-majestic-crest"'));
   assert.ok(css.includes('.zeus-chrome[data-majesty="on"] .zeus-majestic-crest'));
   assert.ok(!css.includes('.zeus-chrome[data-motion="on"] .zeus-majestic-crest'));
-  assert.ok(read("docs/zeus/DESIGN_AMENDMENT_V1_5.md").includes("owner visual verdict"));
+  assert.ok(read("docs/zeus/DESIGN_AMENDMENT_V1_5.md").includes("Owner-approved"));
 });
 
 test("Work inheritance and generic Native Developer Agent have bounded future gates", () => {

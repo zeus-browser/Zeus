@@ -23,9 +23,11 @@ animates mathematical SVG glyphs. Pending final visual acceptance.
 control-size parameter (80–125%) and a silent typed interaction-cue seam
 for later optional tab sound effects. The v1.3 motion direction is accepted.
 
-**Owner-requested v1.5 visual experiment:**
+**Owner-approved v1.5 default (2026-11-13):**
 [DESIGN_AMENDMENT_V1_5.md](DESIGN_AMENDMENT_V1_5.md) adds a restrained
 Olympian architectural/metallic depth, with an independent ON/OFF comparison.
+This is the default treatment for all future Zeus-owned panels, including Work
+and password/settings UI.
 The original Frost Light PNG remains the authoritative starting point.
 
 This document is the single source of truth for Zeus's visual design. The

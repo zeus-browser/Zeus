@@ -42,7 +42,11 @@ Its phased, Liminal-independent general diagnostic goal is now in
 NATIVE_DEVELOPER_AGENT_TARGET.md, PRODUCT_NORTH_STAR_V1.md and
 zeus/product.json. **No native Developer Agent has been implemented.**
 
-**Known remaining gates:** owner UI acceptance, native-shell migration,
+**Owner decision (2026-11-13): v1.5 approved as the default visual system.**
+There is no remaining visual redesign approval gate before starting native
+integration; new Zeus-owned screens inherit these same components/tokens.
+
+**Known remaining gates:** native-shell migration,
 existing Stylelint debt, actual Google/YouTube authentication and credential
 storage feasibility, baseline Work verification and later developer
 observability proof. All current screenshots show only the Svelte preview.

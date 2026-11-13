@@ -66,6 +66,18 @@ for candidate APIs, source inventory, Phase 0–4 gates, privacy and
 stop conditions. **Not implemented or native verified.** Plan early, but
 execute after baseline browsing, identity/password feasibility and UI review.
 
+## AI-led maintenance and upstream tracking
+
+The owner-approved [maintenance contract](MAINTENANCE_STRATEGY_V1.md)
+delegates the Windows WebView2 Evergreen engine and runtime security updates
+to Microsoft. **Zeus still owns compatibility, SDK/binding updates,
+credentials, extensions, Work, DRM and the release pipeline.**
+The external Zeus Maintenance Agent (ZMA) will eventually prepare isolated
+upstream/dependency updates and impact-based Windows QA; it is not the
+user-facing Developer Agent. Start with local read-only Git/lockfile/CI
+audits. High-risk changes and publication require independent approval;
+automatic merging and releases are currently disabled.
+
 ## Ownership and reuse
 
 ### Zephium: inherit the complete browser foundation

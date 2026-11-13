@@ -16,11 +16,11 @@ review experiment, not final visual acceptance or native integration.
 preserve the owner's accepted v1.3 motion, provide a persisted adjustable
 80–125% control-size slider, and keep the typed interaction-cues bus silent
 until an opt-in future sound adapter is authorized.
-**v1.5 visual review:** Read docs/zeus/DESIGN_AMENDMENT_V1_5.md before
-changing Zeus color/decorative CSS. Owner requested modest gravitas and
-Olympian poise; retain the Frost Light anchors, geometric motion, UI size
-slider and stationary crest rings. The new visual treatment is still a
-preview experiment, not owner-accepted native UI.
+**v1.5 visual identity APPROVED:** Read docs/zeus/DESIGN_AMENDMENT_V1_5.md
+before changing Zeus color/decorative CSS. The owner approved Olympian
+Poise as the default; retain Frost Light anchors, geometric motion, UI size
+slider and stationary crest rings. Apply this treatment to all new Zeus-owned
+UI screens. The *visual direction* is approved, not the native integration.
 
 **Google and password target:** Before changing native account/session or
 credentials handling read docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md.
@@ -34,6 +34,13 @@ admission/leases/semantic observation; do not expose raw CDP or arbitrary JS
 to models, enable isolated-world probes without native proof or make the
 Developer Agent depend on Liminal. Do not displace UI approval or native
 browser/authentication baseline work.
+**Owner-approved AI maintenance:** Read docs/zeus/MAINTENANCE_STRATEGY_V1.md
+and zeus/maintenance-policy.json before upstream sync, runtime/SDK upgrades
+or release automation. Microsoft handles Evergreen engine updates, while
+Zeus handles compatibility, safety, Work, extensions and release decisions.
+ZMA is external to Zeus and the user-facing Developer Agent; no auto-merge,
+release, signing-key use or real user profile tests without independent
+permission. This clone is shallow; verify history/merge-base before sync.
 Keep the denser celestial geometry, Frost Light / Mystic Night mode switch,
 and optional gentle floating animation (OFF by default, user switchable,
 persisted locally, disabled by OS reduced-motion preference). Do not

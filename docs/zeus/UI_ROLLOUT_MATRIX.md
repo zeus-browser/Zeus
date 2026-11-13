@@ -35,7 +35,7 @@ browser-owned and never touches website/DRM pixels.
 1920x1080 is the primary review viewport, while 1672x941 and 1366x768 remain
 mandatory regression sizes. See DESIGN_AMENDMENT_V1_2.md.
 
-**v1.3 trial pending owner review:** smaller tab/chrome controls, emblem-only
+**v1.3 motion direction approved:** smaller tab/chrome controls, emblem-only
 movement and individually animated mathematical SVG shapes while original
 wallpaper stays fixed. See DESIGN_AMENDMENT_V1_3.md.
 
@@ -49,6 +49,11 @@ deeper static layered surfaces and stronger edge treatment. Owner can
 compare v1.4 vs v1.5 via the independent persisted Settings toggle.
 Neither CSS design experiment changes normal websites, core tabs, or
 Google/YouTube/Work functionality. See DESIGN_AMENDMENT_V1_5.md.
+
+**2026-11-13 owner decision:** v1.5 Olympian Poise is the **approved default
+design**. New Zeus-owned screens (Work, passwords, extensions, history,
+downloads, native dialogs) must apply v1.5 styling; third-party sites must
+not be restyled. Visual approval does not qualify the native integration.
 
 ### Implementation dependencies
 

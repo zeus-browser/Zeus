@@ -16,10 +16,12 @@
       "docs/zeus/DESIGN_AMENDMENT_V1_1.md",
       "docs/zeus/DESIGN_AMENDMENT_V1_2.md",
       "docs/zeus/DESIGN_AMENDMENT_V1_3.md",
-      "docs/zeus/DESIGN_AMENDMENT_V1_4.md"
+      "docs/zeus/DESIGN_AMENDMENT_V1_4.md",
+      "docs/zeus/DESIGN_AMENDMENT_V1_5.md"
     ],
     "approvedMotionExperiment": "docs/zeus/DESIGN_AMENDMENT_V1_3.md",
-    "inReview": "docs/zeus/DESIGN_AMENDMENT_V1_5.md",
+    "defaultMajesty": true,
+    "status": "owner-approved-visual-v1.5-preview-only",
     "ownerApprovalRequiredToChange": true
   },
   "productNorthStar": {
@@ -42,6 +44,15 @@
     "liminalRequired": false,
     "mvp": "one-consented-tab-read-only-observation",
     "status": "planned-not-implemented"
+  },
+  "maintenanceGoal": {
+    "contract": "docs/zeus/MAINTENANCE_STRATEGY_V1.md",
+    "policy": "zeus/maintenance-policy.json",
+    "engineUpdates": "microsoft-webview2-evergreen",
+    "upstreamTracking": "ai-assisted-isolated-review",
+    "status": "phase-a-local-audit-only",
+    "automaticMergeEnabled": false,
+    "automaticReleaseEnabled": false
   },
   "gates": ["upstream-build", "site-identity-login", "local-credentials", "extension-compatibility", "liminal-site-regression", "prime-drm", "zeus-brand-identity", "license-security"]
 }

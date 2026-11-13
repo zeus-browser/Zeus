@@ -30,3 +30,6 @@ __pycache__/
 .env
 .env.*
 *.local
+.stackmarshal/runs/
+!.stackmarshal/runs/*/checkpoint.md
+!.stackmarshal/runs/*/checkpoint.json

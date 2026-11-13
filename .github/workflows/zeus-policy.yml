@@ -1,0 +1,25 @@
+name: Zeus Phase A policy
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  policy:
+    name: Zeus policy, identity and UI contracts
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Static Zeus/maintenance contracts
+        run: node --test zeus/tests/*.test.mjs scripts/zeus/*.test.mjs
+      - name: Read-only local provenance snapshot (not a native PASS)
+        run: node scripts/zeus/maintenance-audit.mjs --json

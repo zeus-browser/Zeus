@@ -9,11 +9,18 @@
 **検討中の試作:** [v1.3 小型UIと数式的な個別モーション](docs/zeus/DESIGN_AMENDMENT_V1_3.md)。
 
 **UI調整:** [v1.4 操作UIサイズスライダー・将来の効果音](docs/zeus/DESIGN_AMENDMENT_V1_4.md)。
-**UI比較試作:** [v1.5 荘厳な意匠（Olympian Poise）](docs/zeus/DESIGN_AMENDMENT_V1_5.md)。
+**承認済み標準UI:** [v1.5 荘厳な意匠（Olympian Poise）](docs/zeus/DESIGN_AMENDMENT_V1_5.md)
+（デフォルトON。今後の全Zeus所有画面にも適用。ネイティブ組込は未完了）。
 **製品目標:** [Google/YouTubeログインとZeus内パスワード保存](docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md)。
 
 **将来の差別化:** [Work継承 + 汎用Native Developer Agent](docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md)
 （Liminal非依存、1タブread-only観測から段階導入、未実装）。
+
+**長期保守の正本:** [AI主体のZephium上流追従・長期保守](docs/zeus/MAINTENANCE_STRATEGY_V1.md)。
+StackMarshalを導入しPhase Aローカル監査から開始。自動マージ・公開は無効。
+
+**Windows初回ビルド記録:** [Rust/Cargo導入とnative検証の現状](docs/zeus/WINDOWS_NATIVE_BOOTSTRAP_20261113.md)
+（MSVC/CFG維持、aws-lc-sys/NASMでビルドBLOCKED、実ブラウザ起動は未実施）。
 
 **UIライブラリとデザイントークン：**
 [UI OSS運用](docs/zeus/UI_STACK_AND_REFERENCES.md) ／

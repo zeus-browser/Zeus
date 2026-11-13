@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "status": "phase-a-local-audit-only",
+  "source": "docs/zeus/MAINTENANCE_STRATEGY_V1.md",
+  "engine": {
+    "windowsRuntime": "webview2-evergreen",
+    "engineMaintainer": "microsoft",
+    "maintainChromiumFork": false,
+    "fixedVersionDefault": false,
+    "runtimeAndSdkVersionSeparate": true
+  },
+  "upstream": {
+    "remote": "upstream",
+    "expectedFetchUrl": "https://github.com/zephium-browser/Zephium.git",
+    "baselineCommit": "1c4846cec9a9a0ab40ed45113d69a3f3c244d279",
+    "requireCommonAncestor": true,
+    "requireHistoryBeforeMergingShallowClone": true,
+    "writeToUpstreamAllowed": false
+  },
+  "automation": {
+    "dailyWatchEnabled": false,
+    "autonomousPullRequestsEnabled": false,
+    "automaticMergeEnabled": false,
+    "automaticReleaseEnabled": false,
+    "mayAccessSigningKeys": false,
+    "mayUseRealUserProfiles": false,
+    "noChangeNotify": false
+  },
+  "acceptanceStatuses": ["PASS", "FAIL", "BLOCKED", "NOT_TESTED"],
+  "manualApprovalRequired": [
+    "identity-credentials-profiles",
+    "native-ipc-cdp-ai-permissions",
+    "installer-updater-signing-publication",
+    "extensions-network-hooks-drm",
+    "wide-upstream-merges"
+  ],
+  "testLanes": {
+    "T0": "all-candidates-static-and-unit",
+    "T1": "affected-windows-native-integration",
+    "T2": "release-candidate-and-high-risk-native-acceptance"
+  }
+}

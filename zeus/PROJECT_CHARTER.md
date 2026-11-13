@@ -23,6 +23,13 @@ Liminalは独立研究repoとして継続。Zeusは開発時にコードをread-
 をWork内の専門診断ツールとして追加する。Liminal専用化・raw CDPの無制限開放は禁止。
 Zeus実機のブラウザ基礎機能・認証を先に検証する。
 
+**AI主体の長期保守（承認済み）:**
+[MAINTENANCE_STRATEGY_V1.md](../docs/zeus/MAINTENANCE_STRATEGY_V1.md)。
+エンジン更新はMicrosoft WebView2 Evergreenへ委任し、Zeusは
+Zephium上流追従・独自機能・Windows実機互換を維持する。
+ZMAはユーザー向けWork/Developer Agentとは独立し、重要権限・配布の
+無審査マージは禁止する。ブラウザ実機の検証を優先する。
+
 **P0 ベースライン**：先に未変更ZephiumをビルドしWindows QAを行う。
 **P1 拡張優先**：既存Liminal MV3を専用プロファイルで検証。MAIN/ISOLATED、DNR、proxy、debugger、offscreen、storage、scriptingを個別に判定。
 **P2 native適応**：拡張APIで動かないコードだけRust側へ移植し、重複処理・競合処理を作らない。
