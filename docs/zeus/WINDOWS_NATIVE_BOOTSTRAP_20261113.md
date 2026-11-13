@@ -1,6 +1,51 @@
 # Zeus Windows native baseline: first toolchain qualification
 
-**2026-11-13 | Windows x64 | Native browser NOT YET BUILT**
+**2026-11-13 | Windows x64 | Rust desktop binary BUILT; GUI navigation NOT YET QUALIFIED**
+
+## Recovery update — after conversation delivery timeout
+
+- The prior Phase A Git commit is `36d4e6e` on
+  `feat/zeus-ui-first-fullframe`. No uncommitted code edits were found at
+  recovery.
+- `cargo check -p zephium-desktop --locked` **PASS** (exit 0) and
+  `cargo build -p zephium-desktop --locked` **PASS** (exit 0) in the MSVC
+  developer prompt with an **ASCII-only target directory**:
+  `set "CARGO_TARGET_DIR=%TEMP%\zeus-cargo-ascii-target"`. The exe is
+  `%TEMP%\zeus-cargo-ascii-target\debug\zephium-desktop.exe`.
+  Upstream Control Flow Guard remained enabled.
+- The interrupted `corepack pnpm -C frame run build` process could not be
+  reattached after the conversation timeout. Its exit code is **UNKNOWN**,
+  but `frame/dist/browser.html`, `panel.html`, `onboarding.html` and
+  bundled assets were directly verified on disk.
+- Windows Evergreen WebView2 Runtime **157.0.4341.46** was selected and
+  initialized in a real executable process, with a native window handle
+  and a `work: event=session_started` diagnostic. The process survived
+  the nine-second smoke check, **not proof of a rendered or interactive UI**.
+- The first isolated smoke had exit **78** because the tester set
+  `WEBVIEW2_USER_DATA_FOLDER`. Zephium deliberately **rejects** this
+  untrusted WebView2 override; this is correct security behavior, not a
+  browser failure. Do not use that env var in future tests.
+- Without that forbidden override, startup progressed further but later
+  logged `trusted application document did not finish and initialize before
+  the deadline`. The debug executable built directly with `cargo build`
+  expects a dev frontend at `http://localhost:1420`. It was not running.
+  A Vite dev-server attempt consumed CPU without opening the port, and was
+  stopped; do not claim the GUI itself passed.
+- New native test: `cargo build -p zephium-desktop --features
+  tauri/custom-protocol --locked` using the same ASCII target path. This
+  embeds the already-generated static frontend rather than requiring the
+  Vite server. **Build result pending** at this checkpoint.
+- The isolated experiment used temporary `APPDATA` and `LOCALAPPDATA`
+  folders under `%TEMP%\ZeusNativeSmoke20261113`; the ordinary production
+  Zephium application data directory was checked absent. No account login,
+  passwords or personal website content were accessed. A forced shutdown
+  left an earlier empty privileged WebView2 generation; the next launch
+  reported and cleared that generation without browsing data.
+
+**Next gate:** finish the `custom-protocol` build, run a new isolated
+native smoke and examine actual visible main-window rendering. Until then,
+tabs, navigation, Google/YouTube authentication, saved credentials, Work
+actions and A/V/DRM remain **NOT_TESTED**.
 
 ## Reproducible facts
 
