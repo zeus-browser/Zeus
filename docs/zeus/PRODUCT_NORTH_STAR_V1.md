@@ -1,6 +1,7 @@
 # Zeus Browser — Product North Star and Compatibility Contract v1.0
 
-**Status:** Technical interpretation for owner review; no implementation approved.
+**Status:** Product goal and boundaries confirmed by owner on 2026-11-13.
+Native browser integration is not thereby claimed complete or tested.
 **Date:** 2026-11-13 JST.
 
 ## Product mission

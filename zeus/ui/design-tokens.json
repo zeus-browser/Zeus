@@ -35,7 +35,10 @@
     "defaultTheme": "light",
     "themes": ["light", "dark"],
     "defaultAmbientMotion": false,
-    "ambientMotionCyclesSeconds": [19, 27, 33],
+    "ambientMotionCyclesSeconds": [7.5, 9, 12],
+    "primaryReviewViewport": [1920, 1080],
+    "referenceReviewViewport": [1672, 941],
+    "compactReviewViewport": [1366, 768],
     "honorPrefersReducedMotion": true,
     "motionProperties": ["transform", "opacity"]
   },

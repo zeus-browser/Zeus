@@ -31,6 +31,10 @@ palette, denser celestial geometry, and independently controllable ambient
 motion specified in DESIGN_AMENDMENT_V1_1.md. Decorative motion remains
 browser-owned and never touches website/DRM pixels.
 
+**Approved v1.2 correction:** the float should be visibly moving when ON;
+1920x1080 is the primary review viewport, while 1672x941 and 1366x768 remain
+mandatory regression sizes. See DESIGN_AMENDMENT_V1_2.md.
+
 ### Implementation dependencies
 
 - zeus/ui/design-tokens.json

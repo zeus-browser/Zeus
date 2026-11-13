@@ -12,7 +12,10 @@
     "referenceImage": "docs/zeus/assets/zeus-ui-reference-original.png",
     "referenceImageSha256": "7ad685e40e4b62553cf6f2c3b8e26b5339fdb186cbe520e742cb532b52fcbbf9",
     "visualDirection": "Geometric Soft Futurism",
-    "approvedAmendments": ["docs/zeus/DESIGN_AMENDMENT_V1_1.md"],
+    "approvedAmendments": [
+      "docs/zeus/DESIGN_AMENDMENT_V1_1.md",
+      "docs/zeus/DESIGN_AMENDMENT_V1_2.md"
+    ],
     "ownerApprovalRequiredToChange": true
   },
   "productNorthStar": {

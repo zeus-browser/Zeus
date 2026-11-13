@@ -4,6 +4,10 @@
 
 **Approved visual extension v1.1:** Read
 docs/zeus/DESIGN_AMENDMENT_V1_1.md alongside the original canonical PNG.
+**Approved v1.2 adjustment:** Also read
+docs/zeus/DESIGN_AMENDMENT_V1_2.md: perceptibly floating ON-state
+geometry/lightning and primary 1920x1080 review capture. V1.2 supersedes
+v1.1 animation amplitude/timing, not the original visual identity.
 Keep the denser celestial geometry, Frost Light / Mystic Night mode switch,
 and optional gentle floating animation (OFF by default, user switchable,
 persisted locally, disabled by OS reduced-motion preference). Do not
@@ -47,7 +51,8 @@ unmeasured parity. Preserve DRM/A-V correctness and upstream security.
 
 These Zeus decisions take priority for the Zeus product's intended design,
 while this file's upstream build, safety and engineering instructions remain
-in effect. The current work is **specification only**, not browser implementation.
+in effect. An **isolated Svelte visual preview** exists; it is not a tested
+native Zeus browser implementation.
 
 Zephium is a native Rust browser with a Tauri + Svelte interface. Treat Windows
 and macOS as equally supported. Linux is not supported. This is the only

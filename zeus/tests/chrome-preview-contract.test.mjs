@@ -52,6 +52,7 @@ test("Frost Light / Mystic Night are user-controlled and locally persisted", () 
   const tokens = JSON.parse(read("zeus/ui/design-tokens.json"));
   assert.deepEqual(product.design.approvedAmendments, [
     "docs/zeus/DESIGN_AMENDMENT_V1_1.md",
+    "docs/zeus/DESIGN_AMENDMENT_V1_2.md",
   ]);
   assert.deepEqual(tokens.appearance.themes, ["light", "dark"]);
   assert.equal(tokens.appearance.defaultTheme, "light");
@@ -69,6 +70,12 @@ test("celestial SVG and floating animation are independently optional and respec
   assert.equal(tokens.appearance.defaultAmbientMotion, false);
   assert.equal(tokens.appearance.honorPrefersReducedMotion, true);
   assert.deepEqual(tokens.appearance.motionProperties, ["transform", "opacity"]);
+  assert.deepEqual(tokens.appearance.ambientMotionCyclesSeconds, [7.5, 9, 12]);
+  assert.deepEqual(tokens.appearance.primaryReviewViewport, [1920, 1080]);
+  assert.ok(css.includes("zeus-float-lightning 7.5s"));
+  assert.ok(css.includes("zeus-float-geometry 12s"));
+  assert.ok(css.includes("zeus-float-starmap 9s"));
+  assert.ok(css.includes("translate3d(4px, -19px, 0)"));
   assert.ok(constellations.includes('viewBox="0 0 1672 850"'));
   assert.ok(constellations.includes("<circle"));
   assert.ok(constellations.includes("<path"));
@@ -80,4 +87,5 @@ test("celestial SVG and floating animation are independently optional and respec
   assert.ok(preview.includes("prefers-reduced-motion: reduce"));
   assert.ok(preview.includes("motionEnabled && !reducedMotion"));
   assert.ok(read("AGENTS.md").includes("DESIGN_AMENDMENT_V1_1.md"));
+  assert.ok(read("AGENTS.md").includes("DESIGN_AMENDMENT_V1_2.md"));
 });

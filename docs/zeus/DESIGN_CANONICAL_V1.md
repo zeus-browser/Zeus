@@ -8,6 +8,11 @@ adds celestial fine geometry, the separately switchable Mystic Night theme
 and optional slow floating animation. The original PNG remains the
 canonical **Frost Light** reference.
 
+**Owner-approved motion/review correction:**
+[DESIGN_AMENDMENT_V1_2.md](DESIGN_AMENDMENT_V1_2.md) increases ON-state
+floating motion and makes 1920×1080 the primary review viewport, while
+retaining the original visual reference at 1672×941.
+
 This document is the single source of truth for Zeus's visual design. The
 owner-provided Zeus Browser new-tab screenshot is the visual North Star.
 Implementations must preserve this language rather than copy Zephium, Chrome,

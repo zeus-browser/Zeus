@@ -1,5 +1,8 @@
 # Zeus UI design amendment v1.1 — Mystic geometry, night mode, quiet motion
 
+**Superseded for motion amplitude, speed and screenshot priority by**
+[DESIGN_AMENDMENT_V1_2.md](DESIGN_AMENDMENT_V1_2.md).
+
 **Owner-approved on 2026-11-13:** increase fine-line geometric density,
 introduce celestial/mystical atmosphere, support optional slow floating
 animation for geometry and lightning emblem, and offer a dark-mode switch.

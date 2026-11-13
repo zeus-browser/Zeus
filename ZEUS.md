@@ -3,6 +3,9 @@
 **正本（必読）:** [UIデザイン・画像](docs/zeus/DESIGN_CANONICAL_V1.md)
 ／[製品目標・Chrome互換の定義](docs/zeus/PRODUCT_NORTH_STAR_V1.md)
 
+**最新のUI変更:** [v1.2 浮遊モーション／Full HD検収](docs/zeus/DESIGN_AMENDMENT_V1_2.md)
+（1920×1080を主画面、元の1672×941を参照画像として維持）。
+
 **UIライブラリとデザイントークン：**
 [UI OSS運用](docs/zeus/UI_STACK_AND_REFERENCES.md) ／
 [Figmaデザインシステム](docs/zeus/FIGMA_DESIGN_SYSTEM.md)。
@@ -43,4 +46,8 @@ ZephiumのRust/Tauri、Windows WebView2、ネイティブblocker、タブ、プ�
 
 snapshotはGit追跡外のzeus/reportsに保存します。ログ、gzip、ユーザー情報は対象外。
 
-**現段階ではGit forkと移植設計のみ。** Zeus名の実行バイナリ、全UIブランド変更、Liminalコード移植、Windowsビルドと実機試験は未完了です。上流UIにはZephiumブランドが残るため、配布不可です。
+**現段階ではGit fork、移植設計、独立Svelte UIプレビューまで。**
+プレビューは `corepack pnpm -C frame run zeus:preview` で起動できます。
+Zeus名の実行バイナリ、全UIブランド変更、Liminalコード移植、Windows
+ネイティブビルドと実機試験は未完了です。上流UIにはZephiumブランドが
+残るため、配布不可です。

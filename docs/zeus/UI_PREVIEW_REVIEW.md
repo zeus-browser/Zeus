@@ -1,5 +1,20 @@
 # Zeus Browser first full-frame visual review
 
+## v1.2 — stronger optional motion, Full HD primary (2026-11-13)
+
+After owner review of the HTML preview, the v1.1 animations were judged too
+slow to perceive. The updated CSS now floats the emblem (7.5 s), the
+constellations (9 s), and the outer geometry (12 s) along larger multi-axis
+paths. No page content moves; OFF and OS reduced-motion still suppress the
+decorative animation. The v1.2 changes and the primary 1920x1080 review
+requirement are specified in DESIGN_AMENDMENT_V1_2.md.
+
+The 1672x941 original reference remains authoritative for the visual language.
+Keep its captures and 1366x768 compact captures as regression baselines.
+**New v1.2 Full HD live capture and browser motion verification are pending**:
+the local build and source tests do not themselves prove the rendered motion.
+Do not call the native browser integrated or owner-approved on this evidence.
+
 ## v1.1 — owner-requested mystic theme and ambient motion (2026-11-13)
 
 New screenshots from the **actual Svelte preview** (not concept art and
