@@ -20,6 +20,25 @@
     "active-glow": "lavender"
   },
   "space": { "2": 8, "3": 12, "4": 16, "6": 24, "8": 32 },
+  "night": {
+    "background-start": "#141B36",
+    "background-mid": "#1B2750",
+    "background-end": "#29224B",
+    "surface-chrome": "#1B2447",
+    "surface-glass": "#303C66",
+    "surface-raised": "#455783",
+    "text-primary": "#EBEFFF",
+    "text-muted": "#B9C4EC",
+    "active-glow": "#A7A9FF"
+  },
+  "appearance": {
+    "defaultTheme": "light",
+    "themes": ["light", "dark"],
+    "defaultAmbientMotion": false,
+    "ambientMotionCyclesSeconds": [19, 27, 33],
+    "honorPrefersReducedMotion": true,
+    "motionProperties": ["transform", "opacity"]
+  },
   "radius": { "sm": 8, "lg": 16, "xl": 24 },
   "motion": { "instantMs": 90, "fastMs": 160, "regularMs": 220 },
   "font": { "display": "Inter", "japanese": "Noto Sans JP", "uiWeight": 400 },

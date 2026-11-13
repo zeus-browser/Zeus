@@ -1,5 +1,42 @@
 # Zeus Browser first full-frame visual review
 
+## v1.1 — owner-requested mystic theme and ambient motion (2026-11-13)
+
+New screenshots from the **actual Svelte preview** (not concept art and
+not native Rust browser output):
+
+| Theme / viewport | Review screenshot |
+| --- | --- |
+| Frost Light, 1672x941 | [Light full frame](reviews/v1.1/zeus-light-1672x941.png) |
+| Mystic Night, 1672x941 | [Dark full frame](reviews/v1.1/zeus-dark-1672x941.png) |
+| Frost Light, 1366x768 | [Light compact](reviews/v1.1/zeus-light-1366x768.png) |
+| Mystic Night, 1366x768 | [Dark compact](reviews/v1.1/zeus-dark-1366x768.png) |
+| Mystic Night appearance settings | [Theme / motion switches](reviews/v1.1/zeus-dark-settings-1672x941.png) |
+
+Visual changes: stronger celestial geometry at the sides; small
+constellation points, circular astrolabe marks around the lightning
+symbol, and translucent glass panels keeping news legible. The original
+owner PNG remains the immutable reference for Frost Light.
+
+Interactive controls: toolbar has a theme button and an ambient-motion
+button; settings exposes two accessible switches. Theme and motion
+choices persist with optional localStorage. Motion starts **OFF**,
+animates only CSS transforms/opacity on two SVG layers and the
+lightning emblem (19, 27 and 33 seconds), stops immediately when
+disabled, and is suppressed by reduced-motion OS preferences.
+
+**Browser-tested on both sizes:** LIGHT default + motion OFF; theme ON;
+motion ON with 3 expected animations; saved preferences retained after
+reload; OFF stops animations; OS reduced-motion suppresses them;
+no page errors and no horizontal document overflow.
+
+**Not yet integrated into the native Zephium/Tauri shell** and not
+evidence of site-adblocking or genuine browser navigation.
+
+Figma Mystic Night variables: separate nine-color token collection
+because the current Figma account does not permit a second mode in the
+existing semantic collection; see FIGMA_DESIGN_SYSTEM.md.
+
 The owner requested a screenshot checkpoint before applying the
 approved aesthetics to the native browser. This is that checkpoint.
 

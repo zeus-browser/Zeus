@@ -3,6 +3,11 @@
 **Status:** Owner-approved visual direction. LOCKED.
 **Date:** 2026-11-13 JST.
 
+**Owner-approved extension:** [DESIGN_AMENDMENT_V1_1.md](DESIGN_AMENDMENT_V1_1.md)
+adds celestial fine geometry, the separately switchable Mystic Night theme
+and optional slow floating animation. The original PNG remains the
+canonical **Frost Light** reference.
+
 This document is the single source of truth for Zeus's visual design. The
 owner-provided Zeus Browser new-tab screenshot is the visual North Star.
 Implementations must preserve this language rather than copy Zephium, Chrome,

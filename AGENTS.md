@@ -2,6 +2,14 @@
 
 ## Zeus project-level non-negotiable contract (2026-11-13)
 
+**Approved visual extension v1.1:** Read
+docs/zeus/DESIGN_AMENDMENT_V1_1.md alongside the original canonical PNG.
+Keep the denser celestial geometry, Frost Light / Mystic Night mode switch,
+and optional gentle floating animation (OFF by default, user switchable,
+persisted locally, disabled by OS reduced-motion preference). Do not
+replace static SVG with per-frame JS/WebGL or overlay site/DRM content.
+Further aesthetic changes still require the owner's explicit approval.
+
 **UI implementation stack:** Read
 docs/zeus/UI_STACK_AND_REFERENCES.md and zeus/ui/design-tokens.json.
 **Owner visual checkpoint:** An isolated full-frame, non-native concept

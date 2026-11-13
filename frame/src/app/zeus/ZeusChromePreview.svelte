@@ -14,6 +14,7 @@
     Layers,
     LayoutGrid,
     Menu,
+    Moon,
     Plus,
     RotateCw,
     Rss,
@@ -21,7 +22,9 @@
     Search,
     Settings2,
     Shield,
+    Sparkles,
     Star,
+    Sun,
     X,
   } from "@lucide/svelte";
   import "./zeus-chrome.css";
@@ -56,6 +59,10 @@
   let searchText = $state("");
   let notice = $state("");
   let currentDate = $state(new Date());
+  let theme = $state<"light" | "dark">("light");
+  let motionEnabled = $state(false);
+  let reducedMotion = $state(false);
+  const effectiveMotion = $derived(motionEnabled && !reducedMotion);
   let nextTabId = 2;
   const clock = $derived(
     new Intl.DateTimeFormat("ja-JP", { hour: "2-digit", minute: "2-digit", hour12: false }).format(
@@ -74,8 +81,31 @@
 
   onMount(() => {
     const interval = window.setInterval(() => (currentDate = new Date()), 60_000);
-    return () => window.clearInterval(interval);
+    const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const syncPreference = () => { reducedMotion = media.matches; };
+    syncPreference();
+    media.addEventListener("change", syncPreference);
+    try {
+      theme = window.localStorage.getItem("zeus.preview.theme") === "dark" ? "dark" : "light";
+      motionEnabled = window.localStorage.getItem("zeus.preview.motion") === "on";
+    } catch {
+      // Browser privacy settings may deny storage; controls still work in memory.
+    }
+    return () => {
+      window.clearInterval(interval);
+      media.removeEventListener("change", syncPreference);
+    };
   });
+
+  function setTheme(next: "light" | "dark") {
+    theme = next;
+    try { window.localStorage.setItem("zeus.preview.theme", next); } catch { /* optional */ }
+  }
+
+  function setMotion(next: boolean) {
+    motionEnabled = next;
+    try { window.localStorage.setItem("zeus.preview.motion", next ? "on" : "off"); } catch { /* optional */ }
+  }
 
   function newTab() {
     const id = nextTabId++;
@@ -114,7 +144,7 @@
   <meta name="description" content="Zeus Browser geometric soft futurism user interface preview." />
 </svelte:head>
 
-<div class="zeus-chrome" data-zeus-ui>
+<div class="zeus-chrome" data-zeus-ui data-theme={theme} data-motion={effectiveMotion ? "on" : "off"}>
   <div class="zeus-backdrop" aria-hidden="true"></div>
   <header class="zeus-windowbar" aria-label="ブラウザ上部">
     <div class="zeus-app-id">
@@ -223,6 +253,24 @@
     <div class="zeus-navtools">
       <button
         type="button"
+        class="zeus-theme-toggle"
+        aria-label={theme === "light" ? "ダークモードに切り替え" : "ライトモードに切り替え"}
+        title={theme === "light" ? "ダークモード" : "ライトモード"}
+        aria-pressed={theme === "dark"}
+        onclick={() => setTheme(theme === "light" ? "dark" : "light")}
+      >
+        {#if theme === "light"}<Moon size={22} strokeWidth={1.45}/>{:else}<Sun size={22} strokeWidth={1.45}/>{/if}
+      </button>
+      <button
+        type="button"
+        class="zeus-motion-toggle"
+        aria-label="背景アニメーション"
+        title={reducedMotion ? "OSの視差効果を減らす設定で停止中" : "背景アニメーション"}
+        aria-pressed={motionEnabled}
+        onclick={() => setMotion(!motionEnabled)}
+      ><Sparkles size={21} strokeWidth={1.4}/></button>
+      <button
+        type="button"
         aria-label="プライバシー保護"
         title="保護状態は未接続"
         onclick={() => (notice = "保護機能の表示はRust統合後に接続します。")}
@@ -278,6 +326,8 @@
                 ></defs
               >
               <circle cx="115" cy="94" r="78" stroke="white" stroke-width="1.1" opacity=".67" />
+              <circle cx="115" cy="94" r="89" stroke="white" stroke-width=".6" opacity=".32" stroke-dasharray="12 9 1 13"/>
+              <path d="M115 4v10m0 161v12M25 94h12m154 0h12M52 31l9 9m105 105 9 9M179 31l-9 9M62 145l-9 9" stroke="white" stroke-opacity=".52" stroke-width=".7"/>
               <path
                 d="M116 4C64 8 29 44 27 97c-3 46 25 77 72 89"
                 stroke="white"
@@ -442,8 +492,39 @@
               />{/if}{/each}
         </div>
         <h2>{railLabel}</h2>
-        <p>ガラス・細線・幾何学の共通デザインを適用する予定の画面です。</p>
-        <p class="zeus-secondary-explainer">この画面の機能はZephiumへの統合後に接続します。</p>
+        {#if selectedRail === "settings"}
+          <p>Zeusの外観を調整できます。変更はこのブラウザのプレビュー内に保存されます。</p>
+          <div class="zeus-appearance-controls" aria-label="外観の設定">
+            <div class="zeus-setting-row">
+              <div><strong>ダークモード</strong><small>深い藍と紫の夜空、柔らかな光の幾何学</small></div>
+              <button
+                type="button"
+                class="zeus-switch"
+                role="switch"
+                aria-label="ダークモード"
+                aria-checked={theme === "dark"}
+                onclick={() => setTheme(theme === "light" ? "dark" : "light")}
+              ><span></span></button>
+            </div>
+            <div class="zeus-setting-row">
+              <div><strong>浮遊アニメーション</strong><small>稲妻と星図をゆっくり浮遊させます</small></div>
+              <button
+                type="button"
+                class="zeus-switch"
+                role="switch"
+                aria-label="浮遊アニメーション"
+                aria-checked={motionEnabled}
+                onclick={() => setMotion(!motionEnabled)}
+              ><span></span></button>
+            </div>
+            {#if reducedMotion && motionEnabled}
+              <p class="zeus-motion-note" role="status">OSの動きを減らす設定を優先し、アニメーションは停止しています。</p>
+            {/if}
+          </div>
+        {:else}
+          <p>ガラス・細線・幾何学の共通デザインを適用する予定の画面です。</p>
+          <p class="zeus-secondary-explainer">この画面の機能はZephiumへの統合後に接続します。</p>
+        {/if}
         <button type="button" class="zeus-secondary-return" onclick={() => selectRail("home")}
           ><ArrowLeft size={17} strokeWidth={1.5} /> 新しいタブへ戻る</button
         >

@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1672 850" fill="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="aurora" x1="0" y1="0" x2="1672" y2="850" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#F1F8FF" stop-opacity=".85"/>
+      <stop offset=".48" stop-color="#D8ECFF" stop-opacity=".4"/>
+      <stop offset="1" stop-color="#F9DFFF" stop-opacity=".85"/>
+    </linearGradient>
+    <radialGradient id="spark">
+      <stop stop-color="#FFFFFF" stop-opacity=".9"/>
+      <stop offset=".26" stop-color="#D8F2FF" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#B9BEFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- More detail at the edges; a clear reading corridor remains in the center. -->
+  <g stroke="url(#aurora)" stroke-width="1" opacity=".73">
+    <path d="M6 93 143 25 279 107 279 249 143 329 6 250Z"/>
+    <path d="M143 25 279 107 405 48 511 118 511 251 396 319 279 249"/>
+    <path d="M6 250 143 329 143 471 6 554"/>
+    <path d="M143 329 279 249 406 319 406 460 275 539 143 471Z"/>
+    <path d="M406 319 511 251 598 309 598 429 493 491 406 460Z"/>
+    <path d="M143 471 275 539 275 681 143 759 6 684"/>
+    <path d="M275 539 407 460 533 535 533 675 407 745 275 681Z"/>
+    <path d="M406 460 511 251 M143 329 406 460 M275 249 275 539"/>
+    <path d="M62 181 143 25 279 249 406 319 598 429"/>
+    <path d="M6 554 275 539 407 745 598 646" stroke-dasharray="6 13"/>
+  </g>
+  <g stroke="url(#aurora)" stroke-width=".84" opacity=".64">
+    <path d="M1228 81 1345 20 1462 88 1462 222 1345 285 1228 216Z"/>
+    <path d="M1462 88 1567 27 1671 87 1671 208 1567 268 1462 222"/>
+    <path d="M1228 216 1345 285 1345 416 1228 488 1112 420Z"/>
+    <path d="M1345 285 1462 222 1576 289 1576 420 1462 491 1345 416Z"/>
+    <path d="M1576 289 1671 208 1671 487 1576 420"/>
+    <path d="M1462 491 1576 420 1671 487 1671 620 1557 694 1462 624Z"/>
+    <path d="M1228 488 1345 416 1462 491 1462 624 1345 697 1228 624Z"/>
+    <path d="M1345 697 1462 624 1557 694 1557 813 1462 849 1345 813Z"/>
+    <path d="M1112 420 1228 488 1228 624 1112 693"/>
+    <path d="M1345 20 1345 285 1462 491 1671 620" stroke-dasharray="3 9"/>
+    <path d="M1112 693 1345 697 1557 813" stroke-dasharray="5 13"/>
+  </g>
+  <!-- Subtle orbit / celestial instrument around the lightning emblem. -->
+  <g stroke="#F7FBFF" stroke-width=".72" opacity=".3">
+    <circle cx="862" cy="123" r="130" stroke-dasharray="20 8 3 10"/>
+    <circle cx="862" cy="123" r="148" stroke-dasharray="2 14"/>
+    <circle cx="862" cy="123" r="168" stroke-dasharray="45 23"/>
+    <path d="M862 -44v37M862 253v39M693 123h38M992 123h38"/>
+    <path d="M764 25l-16-16M961 221l18 18M763 220l-18 18M963 24l18-18"/>
+  </g>
+  <!-- Sparse constellation nets / guide lines, intentionally away from UI text. -->
+  <g stroke="#EAF7FF" stroke-width=".8" stroke-opacity=".66">
+    <path d="M92 63 160 113 230 88 320 151 371 100"/>
+    <path d="M90 604 182 574 245 639 338 613 436 675 535 622"/>
+    <path d="M1268 92 1336 135 1421 97 1539 161 1611 112"/>
+    <path d="M1136 633 1201 589 1280 637 1385 585 1467 663 1606 607"/>
+    <path d="M1226 730 1320 758 1398 731 1486 796 1605 748"/>
+  </g>
+  <g fill="#FFFFFF" opacity=".85">
+    <circle cx="92" cy="63" r="1.9"/><circle cx="160" cy="113" r="2.5"/>
+    <circle cx="230" cy="88" r="1.5"/><circle cx="320" cy="151" r="2.4"/>
+    <circle cx="371" cy="100" r="1.6"/><circle cx="90" cy="604" r="2"/>
+    <circle cx="182" cy="574" r="2.6"/><circle cx="245" cy="639" r="1.8"/>
+    <circle cx="338" cy="613" r="2.5"/><circle cx="436" cy="675" r="2.1"/>
+    <circle cx="535" cy="622" r="1.6"/><circle cx="1268" cy="92" r="1.9"/>
+    <circle cx="1336" cy="135" r="2.2"/><circle cx="1421" cy="97" r="1.8"/>
+    <circle cx="1539" cy="161" r="2.5"/><circle cx="1611" cy="112" r="1.8"/>
+    <circle cx="1136" cy="633" r="1.5"/><circle cx="1201" cy="589" r="2.4"/>
+    <circle cx="1280" cy="637" r="1.9"/><circle cx="1385" cy="585" r="2.6"/>
+    <circle cx="1467" cy="663" r="2.4"/><circle cx="1606" cy="607" r="1.7"/>
+    <circle cx="1226" cy="730" r="1.4"/><circle cx="1320" cy="758" r="2.5"/>
+    <circle cx="1398" cy="731" r="2"/><circle cx="1486" cy="796" r="2.2"/>
+    <circle cx="1605" cy="748" r="1.8"/>
+  </g>
+  <g opacity=".54">
+    <circle cx="160" cy="113" r="19" fill="url(#spark)"/>
+    <circle cx="338" cy="613" r="24" fill="url(#spark)"/>
+    <circle cx="1336" cy="135" r="24" fill="url(#spark)"/>
+    <circle cx="1385" cy="585" r="23" fill="url(#spark)"/>
+    <circle cx="1486" cy="796" r="27" fill="url(#spark)"/>
+  </g>
+</svg>

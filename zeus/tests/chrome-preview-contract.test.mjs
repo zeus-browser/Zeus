@@ -46,3 +46,38 @@ test("review preview is isolated from trusted native browser and accurately labe
   assert.ok(!preview.includes("commands.runCommand"));
   assert.ok(!preview.includes("window.location.href"));
 });
+
+test("Frost Light / Mystic Night are user-controlled and locally persisted", () => {
+  const product = JSON.parse(read("zeus/product.json"));
+  const tokens = JSON.parse(read("zeus/ui/design-tokens.json"));
+  assert.deepEqual(product.design.approvedAmendments, [
+    "docs/zeus/DESIGN_AMENDMENT_V1_1.md",
+  ]);
+  assert.deepEqual(tokens.appearance.themes, ["light", "dark"]);
+  assert.equal(tokens.appearance.defaultTheme, "light");
+  assert.ok(preview.includes('data-theme={theme}'));
+  assert.ok(preview.includes("zeus.preview.theme"));
+  assert.ok(preview.includes("zeus-theme-toggle"));
+  assert.ok(preview.includes('role="switch"'));
+  assert.ok(css.includes('.zeus-chrome[data-theme="dark"]'));
+  assert.ok(css.includes("color-scheme: dark"));
+});
+
+test("celestial SVG and floating animation are independently optional and respect reduced motion", () => {
+  const tokens = JSON.parse(read("zeus/ui/design-tokens.json"));
+  const constellations = read("frame/public/zeus/constellations.svg");
+  assert.equal(tokens.appearance.defaultAmbientMotion, false);
+  assert.equal(tokens.appearance.honorPrefersReducedMotion, true);
+  assert.deepEqual(tokens.appearance.motionProperties, ["transform", "opacity"]);
+  assert.ok(constellations.includes('viewBox="0 0 1672 850"'));
+  assert.ok(constellations.includes("<circle"));
+  assert.ok(constellations.includes("<path"));
+  assert.ok(!constellations.includes("<script"));
+  assert.ok(css.includes('url("/zeus/constellations.svg")'));
+  assert.ok(css.includes('.zeus-chrome[data-motion="on"]'));
+  assert.ok(css.includes("@keyframes zeus-float-lightning"));
+  assert.ok(preview.includes("zeus.preview.motion"));
+  assert.ok(preview.includes("prefers-reduced-motion: reduce"));
+  assert.ok(preview.includes("motionEnabled && !reducedMotion"));
+  assert.ok(read("AGENTS.md").includes("DESIGN_AMENDMENT_V1_1.md"));
+});

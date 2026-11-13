@@ -26,6 +26,11 @@ The entire migration must pass the ten locked anchor requirements in
 DESIGN_CANONICAL_V1.md. No separate Material 3 or Chrome theme may be
 introduced for settings/history merely because it is convenient.
 
+**Approved v1.1 extension:** all migrated screens inherit the Mystic Night
+palette, denser celestial geometry, and independently controllable ambient
+motion specified in DESIGN_AMENDMENT_V1_1.md. Decorative motion remains
+browser-owned and never touches website/DRM pixels.
+
 ### Implementation dependencies
 
 - zeus/ui/design-tokens.json

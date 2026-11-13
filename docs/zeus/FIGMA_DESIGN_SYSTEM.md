@@ -1,5 +1,25 @@
 # Zeus editable Figma design system v1
 
+## 2026-11-13 — Mystic Night v1.1 extension
+
+The user approved denser celestial ornament, a deep indigo Mystic Night
+theme and optional floating SVG animation. See
+[DESIGN_AMENDMENT_V1_1.md](DESIGN_AMENDMENT_V1_1.md).
+
+**Figma tokens:** Added nine editable dark palette variables under the
+collection **Zeus / Mystic Night** (single mode: Mystic Night), matching
+zeus/ui/design-tokens.json. The connected Figma account/API would not
+allow adding a second mode to the existing semantic collection
+(error: "Limited to 1 modes only"). This is a separate one-mode
+collection, **not** a native Figma light/dark mode switch or a claim that
+the existing components automatically switch appearance there.
+
+In the Svelte preview, the real light/dark switch and motion toggle work.
+Keep the original Frost Light palette unchanged and use the separate dark
+token collection when drawing night-mode components in Figma. A future
+Figma plan/mode upgrade can consolidate the two modes without revising the
+approved visual target.
+
 ## Figma destination
 
 - File: [Zeus Browser — Geometric Soft Futurism Design System v1](https://www.figma.com/design/6dpxohrSfd8i8a97SP0Wvj)
