@@ -28,6 +28,7 @@
     X,
   } from "@lucide/svelte";
   import ZeusKineticField from "./ZeusKineticField.svelte";
+  import { createZeusInteractionCueBus } from "./interaction-cues";
   import "./zeus-chrome.css";
 
   type Tab = { id: number; title: string };
@@ -62,7 +63,9 @@
   let currentDate = $state(new Date());
   let theme = $state<"light" | "dark">("light");
   let motionEnabled = $state(false);
+  let controlScale = $state(1);
   let reducedMotion = $state(false);
+  const interactionCues = createZeusInteractionCueBus();
   const effectiveMotion = $derived(motionEnabled && !reducedMotion);
   let nextTabId = 2;
   const clock = $derived(
@@ -89,6 +92,13 @@
     try {
       theme = window.localStorage.getItem("zeus.preview.theme") === "dark" ? "dark" : "light";
       motionEnabled = window.localStorage.getItem("zeus.preview.motion") === "on";
+      const storedScale = window.localStorage.getItem("zeus.preview.controlScale");
+      if (storedScale !== null) {
+        const parsed = Number(storedScale);
+        if (Number.isFinite(parsed)) {
+          controlScale = Math.round(Math.max(0.8, Math.min(1.25, parsed)) * 100) / 100;
+        }
+      }
     } catch {
       // Browser privacy settings may deny storage; controls still work in memory.
     }
@@ -108,9 +118,20 @@
     try { window.localStorage.setItem("zeus.preview.motion", next ? "on" : "off"); } catch { /* optional */ }
   }
 
+  function setControlScale(next: number) {
+    if (!Number.isFinite(next)) return;
+    controlScale = Math.round(Math.max(0.8, Math.min(1.25, next)) * 100) / 100;
+    try {
+      window.localStorage.setItem("zeus.preview.controlScale", String(controlScale));
+    } catch {
+      // Private profiles can reject local storage; controls remain functional.
+    }
+  }
+
   function newTab() {
     const id = nextTabId++;
     openTabs = [...openTabs, { id, title: "新しいタブ" }];
+    interactionCues.emit("tab.open");
     selectedTabId = id;
     selectedRail = "home";
     address = "";
@@ -119,6 +140,7 @@
   }
   function closeTab(id: number) {
     if (openTabs.length === 1) return;
+    interactionCues.emit("tab.close");
     const remaining = openTabs.filter((tab) => tab.id !== id);
     openTabs = remaining;
     if (selectedTabId === id) selectedTabId = remaining[remaining.length - 1]?.id ?? 1;
@@ -145,7 +167,7 @@
   <meta name="description" content="Zeus Browser geometric soft futurism user interface preview." />
 </svelte:head>
 
-<div class="zeus-chrome" data-zeus-ui data-theme={theme} data-motion={effectiveMotion ? "on" : "off"}>
+<div class="zeus-chrome" data-zeus-ui data-theme={theme} data-motion={effectiveMotion ? "on" : "off"} style:--zeus-ui-scale={controlScale}>
   <div class="zeus-backdrop" aria-hidden="true"></div>
   <ZeusKineticField />
   <header class="zeus-windowbar" aria-label="ブラウザ上部">
@@ -170,6 +192,7 @@
             aria-selected={selectedTabId === tab.id}
             onclick={() => {
               selectedTabId = tab.id;
+              interactionCues.emit("tab.select");
               selectedRail = "home";
               notice = "";
             }}>{tab.title}</button
@@ -525,6 +548,26 @@
             {#if reducedMotion && motionEnabled}
               <p class="zeus-motion-note" role="status">OSの動きを減らす設定を優先し、アニメーションは停止しています。</p>
             {/if}
+            <div class="zeus-setting-row zeus-control-scale-row">
+              <div class="zeus-control-scale-header">
+                <label for="zeus-control-scale"><strong>操作UIの大きさ</strong><small>タブ・ボタン・サイドバー・ショートカット</small></label>
+                <output for="zeus-control-scale">{Math.round(controlScale * 100)}%</output>
+              </div>
+              <input
+                id="zeus-control-scale"
+                type="range"
+                min="0.8"
+                max="1.25"
+                step="0.01"
+                value={controlScale}
+                oninput={(event) => setControlScale(Number(event.currentTarget.value))}
+              />
+              <div class="zeus-control-scale-footer">
+                <span>小さく 80%</span>
+                <button type="button" class="zeus-scale-reset" onclick={() => setControlScale(1)}>標準に戻す</button>
+                <span>大きく 125%</span>
+              </div>
+            </div>
           </div>
         {:else}
           <p>ガラス・細線・幾何学の共通デザインを適用する予定の画面です。</p>

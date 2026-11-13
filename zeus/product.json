@@ -16,7 +16,8 @@
       "docs/zeus/DESIGN_AMENDMENT_V1_1.md",
       "docs/zeus/DESIGN_AMENDMENT_V1_2.md"
     ],
-    "inReview": "docs/zeus/DESIGN_AMENDMENT_V1_3.md",
+    "approvedMotionExperiment": "docs/zeus/DESIGN_AMENDMENT_V1_3.md",
+    "inReview": "docs/zeus/DESIGN_AMENDMENT_V1_4.md",
     "ownerApprovalRequiredToChange": true
   },
   "productNorthStar": {
@@ -26,7 +27,11 @@
     "browsingCompatibilityTarget": "chrome-like-behavior",
     "extensionCompatibilityTarget": "mv3-evidence-gated",
     "youtubeBaseline": "unmodified-zephium-native-stack",
-    "groundUpChromiumRewrite": false
+    "groundUpChromiumRewrite": false,
+    "accountLoginGoal": "google-youtube-web-sign-in-feasibility-gated",
+    "localPasswordGoal": "secure-save-edit-delete-autofill",
+    "googleChromeSyncRequired": false,
+    "identityContract": "docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md"
   },
-  "gates": ["upstream-build", "extension-compatibility", "liminal-site-regression", "prime-drm", "zeus-brand-identity", "license-security"]
+  "gates": ["upstream-build", "site-identity-login", "local-credentials", "extension-compatibility", "liminal-site-regression", "prime-drm", "zeus-brand-identity", "license-security"]
 }

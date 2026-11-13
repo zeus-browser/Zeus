@@ -54,7 +54,8 @@ test("Frost Light / Mystic Night are user-controlled and locally persisted", () 
     "docs/zeus/DESIGN_AMENDMENT_V1_1.md",
     "docs/zeus/DESIGN_AMENDMENT_V1_2.md",
   ]);
-  assert.equal(product.design.inReview, "docs/zeus/DESIGN_AMENDMENT_V1_3.md");
+  assert.equal(product.design.approvedMotionExperiment, "docs/zeus/DESIGN_AMENDMENT_V1_3.md");
+  assert.equal(product.design.inReview, "docs/zeus/DESIGN_AMENDMENT_V1_4.md");
   assert.deepEqual(tokens.appearance.themes, ["light", "dark"]);
   assert.equal(tokens.appearance.defaultTheme, "light");
   assert.ok(preview.includes('data-theme={theme}'));
@@ -110,4 +111,50 @@ test("compact browser density and ring-versus-bolt motion boundaries", () => {
   assert.ok(css.includes('.zeus-chrome[data-motion="on"] .zeus-brand-bolt'));
   assert.ok(!css.includes('.zeus-chrome[data-motion="on"] .zeus-brandmark svg'));
   assert.ok(css.includes('.zeus-chrome .zeus-parametric-orbit,'));
+});
+
+test("owner controls browser chrome size and locally persists a bounded slider", () => {
+  const tokens = JSON.parse(read("zeus/ui/design-tokens.json"));
+  assert.deepEqual(tokens.appearance.controlSizeScale, {
+    min: 0.8, default: 1, max: 1.25, step: 0.01,
+    storageKey: "zeus.preview.controlScale",
+  });
+  for (const marker of [
+    'id="zeus-control-scale"',
+    'type="range"',
+    'min="0.8"',
+    'max="1.25"',
+    'step="0.01"',
+    "zeus.preview.controlScale",
+    "setControlScale(1)",
+    "Math.max(0.8, Math.min(1.25, next))",
+    "style:--zeus-ui-scale={controlScale}",
+  ]) assert.ok(preview.includes(marker), "missing UI scale contract: " + marker);
+  for (const marker of [
+    "var(--zeus-shell-height)",
+    "var(--zeus-command-width)",
+    "height: calc(32px * var(--zeus-ui-scale))",
+    "width: calc(72px * var(--zeus-ui-scale))",
+  ]) assert.ok(css.includes(marker), "missing scalable CSS: " + marker);
+  assert.ok(read("AGENTS.md").includes("DESIGN_AMENDMENT_V1_4.md"));
+});
+
+test("local password and Google sign-in goals are gated and sound cues are silent", () => {
+  const product = JSON.parse(read("zeus/product.json"));
+  const contract = read("docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md");
+  const cues = read("frame/src/app/zeus/interaction-cues.ts");
+  assert.equal(product.productNorthStar.accountLoginGoal, "google-youtube-web-sign-in-feasibility-gated");
+  assert.equal(product.productNorthStar.localPasswordGoal, "secure-save-edit-delete-autofill");
+  assert.equal(product.productNorthStar.googleChromeSyncRequired, false);
+  assert.ok(contract.includes("WebView2"));
+  assert.ok(contract.includes("OAuth"));
+  assert.ok(contract.includes("origin-bound"));
+  for (const cue of ["tab.open", "tab.close", "tab.select"]) {
+    assert.ok(cues.includes(cue));
+  }
+  assert.ok(!cues.includes("new Audio"));
+  assert.ok(!cues.includes("play()"));
+  assert.ok(preview.includes('interactionCues.emit("tab.open")'));
+  assert.ok(preview.includes('interactionCues.emit("tab.close")'));
+  assert.ok(preview.includes('interactionCues.emit("tab.select")'));
 });

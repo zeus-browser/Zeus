@@ -39,6 +39,11 @@ mandatory regression sizes. See DESIGN_AMENDMENT_V1_2.md.
 movement and individually animated mathematical SVG shapes while original
 wallpaper stays fixed. See DESIGN_AMENDMENT_V1_3.md.
 
+**v1.4 trial:** owner accepted the v1.3 motion direction. Add a single
+80–125% UI control size slider, live/persistent and resettable, plus a typed
+future tab-sound event seam with no actual sound output. Source of truth:
+DESIGN_AMENDMENT_V1_4.md. Native integration remains pending owner approval.
+
 ### Implementation dependencies
 
 - zeus/ui/design-tokens.json

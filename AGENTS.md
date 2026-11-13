@@ -12,6 +12,16 @@ v1.1 animation amplitude/timing, not the original visual identity.
 compact controls, stationary lightning surround, bolt-only movement and
 individually phased parametric SVG decorations. V1.3 is a working owner
 review experiment, not final visual acceptance or native integration.
+**Current v1.4 UI trial:** Read docs/zeus/DESIGN_AMENDMENT_V1_4.md:
+preserve the owner's accepted v1.3 motion, provide a persisted adjustable
+80–125% control-size slider, and keep the typed interaction-cues bus silent
+until an opt-in future sound adapter is authorized.
+
+**Google and password target:** Before changing native account/session or
+credentials handling read docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md.
+WebView2 is not the full Edge browser, and Google's OAuth policy is a known
+blocker. Never spoof agents or transfer cookies/tokens unsafely. Do not claim
+login, password-manager readiness or Chrome Sync without native evidence.
 Keep the denser celestial geometry, Frost Light / Mystic Night mode switch,
 and optional gentle floating animation (OFF by default, user switchable,
 persisted locally, disabled by OS reduced-motion preference). Do not

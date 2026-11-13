@@ -1,5 +1,10 @@
 # Zeus UI experiment v1.3 — compact chrome and parametric ornament
 
+**Motion-direction acceptance (2026-11-13):** the owner accepted the
+independently moving geometric patterns as the current direction.
+The owner may request stronger motion later. Control sizing is now
+owner-adjustable in [v1.4](DESIGN_AMENDMENT_V1_4.md).
+
 **Owner-requested iteration (2026-11-13):**
 shrink oversized tab/toolbar/sidebar/shortcut controls, keep the circular
 instrument behind the lightning emblem *fixed*, and explore mathematical,

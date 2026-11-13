@@ -35,6 +35,19 @@ Google account sync, Chrome-proprietary services or its update system.
 **Svelte/Tauri = the protected Zeus UI and interaction layer.**
 Zephium's macOS implementation uses WebKit; Windows is first target.
 
+## Everyday account sign-in and passwords — owner-confirmed target
+
+The desired daily Chrome replacement includes Google/YouTube account sign-in,
+restart-persistent sessions and Zeus-local password save/autofill. Google
+Chrome Sync is not required. This is a product goal, not a working feature.
+See [IDENTITY_AND_PASSWORD_TARGET.md](IDENTITY_AND_PASSWORD_TARGET.md)
+for security, official OAuth restrictions and the required feasibility gate.
+
+**Edge is not WebView2:** Google authentication in the complete Edge browser
+does not prove it is allowed in a WebView2-embedded browser. Use compliant
+authentication only. If the current engine cannot meet the goal, bring
+architectural choices to the owner rather than quietly skipping login.
+
 ## Ownership and reuse
 
 ### Zephium: inherit the complete browser foundation
@@ -76,7 +89,13 @@ profile; document versions, native blocker baseline, media and toolchain.
 
 **G1 browser UX:** navigation, tabs, windowing, URL/search, history,
 bookmarks, downloads, private profiles, shortcuts, permissions and
-DevTools. Preserve Chrome-style *interaction expectations*.
+DevTools, password save and autofill. Preserve Chrome-style *interaction
+expectations*. Credentials must be OS-protected and origin/profile isolated.
+
+**G1a identity:** Google and YouTube website login, logout, account state
+after restart and profile isolation have separate PASS / FAIL / BLOCKED /
+NOT_TESTED gates. Never confuse system-browser OAuth with a transferred
+Google/YouTube session inside Zeus.
 
 **G2 extensions:** version-pinned MV3 API/permission matrix and curated
 real Chrome Web Store extension cohort. Each case must be PASS, FAIL,

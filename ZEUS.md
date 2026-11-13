@@ -8,6 +8,9 @@
 
 **検討中の試作:** [v1.3 小型UIと数式的な個別モーション](docs/zeus/DESIGN_AMENDMENT_V1_3.md)。
 
+**UI調整:** [v1.4 操作UIサイズスライダー・将来の効果音](docs/zeus/DESIGN_AMENDMENT_V1_4.md)。
+**製品目標:** [Google/YouTubeログインとZeus内パスワード保存](docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md)。
+
 **UIライブラリとデザイントークン：**
 [UI OSS運用](docs/zeus/UI_STACK_AND_REFERENCES.md) ／
 [Figmaデザインシステム](docs/zeus/FIGMA_DESIGN_SYSTEM.md)。

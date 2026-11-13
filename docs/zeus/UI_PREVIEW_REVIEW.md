@@ -1,5 +1,45 @@
 # Zeus Browser first full-frame visual review
 
+## v1.4 — adjustable UI control sizes, sound adapter seam (2026-11-13)
+
+The owner accepted the current v1.3 motion and requested an adjustable
+size parameter for tabs, toolbar buttons, command rail and shortcuts.
+Implemented an appearance slider with 80–125% range (1% increments),
+default 100%, one-click reset, and validated persistent local preference.
+This changes browser-owned controls only and does not zoom websites.
+
+The compact/normal/large scale was tested in real Playwright Chromium at
+1920×1080, 1672×941 and 1366×768. Tab height was measured at **25.59 /
+32 / 40 px** and command rail width at **51.19 / 64 / 80 px**.
+No horizontal overflow was detected, the preference survived reload,
+reset returned to 100%, and the existing dark-mode + geometric motion
+switches still worked. See the reproducible verification:
+
+    corepack pnpm -C frame exec node scripts/zeus-density-qa.mjs
+
+Actual Chromium screenshots (not generated art and not native Zeus):
+
+- [Default 1920x1080](reviews/v1.4/zeus-default-1920x1080.png)
+- [Compact 80% 1920x1080](reviews/v1.4/zeus-compact-1920x1080.png)
+- [Large 125% 1920x1080](reviews/v1.4/zeus-large-1920x1080.png)
+- [Settings 80% 1920x1080](reviews/v1.4/zeus-settings-80-1920x1080.png)
+- [Settings 125% 1920x1080](reviews/v1.4/zeus-settings-125-1920x1080.png)
+- [Settings 80% 1366x768](reviews/v1.4/zeus-settings-80-1366x768.png)
+- [Settings 125% 1366x768](reviews/v1.4/zeus-settings-125-1366x768.png)
+
+The tab actions now publish typed UI-only interaction cues through
+`interaction-cues.ts`. No audio asset or playback engine is installed.
+Future tab sound effects need explicit user preference and native adapter.
+
+**Product scope update:** Google/YouTube login and local saved password
+autofill are targets, subject to the OAuth/WebView2 feasibility and security
+gate documented in IDENTITY_AND_PASSWORD_TARGET.md. They are not active
+features in this preview.
+
+**Still open:** Owner's final visual acceptance, native-shell integration,
+and the previously documented strict upstream Stylelint debt. Do not
+confuse a successful preview/Chromium test with a working Zeus browser.
+
 ## v1.3 — compact browser controls / individual parametric motion (2026-11-13)
 
 The owner observed the actual HTML preview and requested smaller tabs/buttons,

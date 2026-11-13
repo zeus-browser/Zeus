@@ -18,6 +18,10 @@ body,
 }
 
 .zeus-chrome {
+  --zeus-ui-scale: 1;
+  --zeus-shell-height: calc(82px * var(--zeus-ui-scale));
+  --zeus-command-width: calc(64px * var(--zeus-ui-scale));
+
   position: relative;
   isolation: isolate;
   width: 100%;
@@ -36,7 +40,7 @@ body,
   position: absolute;
   pointer-events: none;
   z-index: 0;
-  inset: 82px 0 0;
+  inset: var(--zeus-shell-height) 0 0;
   background:
     radial-gradient(ellipse 37% 24% at 28% 75%, rgb(249 237 255 / 29%), transparent),
     linear-gradient(180deg, rgb(138 153 193 / 13%), transparent 41%);
@@ -45,7 +49,7 @@ body,
   position: absolute;
   z-index: 0;
   pointer-events: none;
-  inset: 82px 0 0;
+  inset: var(--zeus-shell-height) 0 0;
   overflow: hidden;
   opacity: 0.9;
 }
@@ -74,9 +78,9 @@ body,
 .zeus-kinetic-field {
   position: absolute;
   z-index: 0;
-  inset: 82px 0 0;
+  inset: var(--zeus-shell-height) 0 0;
   width: 100%;
-  height: calc(100% - 82px);
+  height: calc(100% - var(--zeus-shell-height));
   overflow: hidden;
   pointer-events: none;
 }
@@ -1038,6 +1042,218 @@ body,
   display: grid;
   place-items: center;
   padding: 0;
+}
+
+/* Owner-adjustable interaction density. 100% reproduces v1.3;
+   125% approaches the original v1.1 sizing, 80% is two steps smaller.
+   Only browser-owned interaction surfaces scale, never page content. */
+.zeus-windowbar { height: calc(36px * var(--zeus-ui-scale)); }
+.zeus-app-id {
+  flex-basis: calc(202px * var(--zeus-ui-scale));
+  font-size: max(11px, calc(13px * var(--zeus-ui-scale)));
+  gap: calc(8px * var(--zeus-ui-scale));
+  padding-inline: calc(15px * var(--zeus-ui-scale));
+}
+.zeus-app-id svg {
+  width: calc(17px * var(--zeus-ui-scale));
+  height: calc(22px * var(--zeus-ui-scale));
+}
+.zeus-tab {
+  min-width: calc(98px * var(--zeus-ui-scale));
+  max-width: calc(230px * var(--zeus-ui-scale));
+  flex-basis: calc(230px * var(--zeus-ui-scale));
+  height: calc(32px * var(--zeus-ui-scale));
+}
+.zeus-tab-title {
+  font-size: max(11px, calc(13px * var(--zeus-ui-scale))) !important;
+  padding-inline: calc(15px * var(--zeus-ui-scale)) calc(9px * var(--zeus-ui-scale));
+}
+.zeus-tab-close,
+.zeus-tab-static-close {
+  flex-basis: calc(27px * var(--zeus-ui-scale));
+  height: calc(27px * var(--zeus-ui-scale));
+  margin-right: calc(7px * var(--zeus-ui-scale));
+}
+.zeus-tab-close svg,
+.zeus-tab-static-close {
+  max-width: calc(16px * var(--zeus-ui-scale));
+}
+.zeus-tab-plus {
+  width: calc(36px * var(--zeus-ui-scale));
+  height: calc(34px * var(--zeus-ui-scale));
+}
+.zeus-tab-plus svg {
+  width: calc(22px * var(--zeus-ui-scale));
+  height: calc(22px * var(--zeus-ui-scale));
+}
+.zeus-window-controls {
+  flex-basis: calc(114px * var(--zeus-ui-scale));
+  height: calc(36px * var(--zeus-ui-scale));
+}
+.zeus-navbar {
+  height: calc(46px * var(--zeus-ui-scale));
+  gap: calc(14px * var(--zeus-ui-scale));
+  padding: calc(4px * var(--zeus-ui-scale)) calc(14px * var(--zeus-ui-scale));
+}
+.zeus-navigation {
+  width: calc(158px * var(--zeus-ui-scale));
+  flex-basis: calc(158px * var(--zeus-ui-scale));
+  gap: calc(13px * var(--zeus-ui-scale));
+}
+.zeus-navtools {
+  width: calc(175px * var(--zeus-ui-scale));
+  flex-basis: calc(175px * var(--zeus-ui-scale));
+  gap: calc(6px * var(--zeus-ui-scale));
+}
+.zeus-navigation button,
+.zeus-navtools button {
+  width: calc(30px * var(--zeus-ui-scale));
+  height: calc(34px * var(--zeus-ui-scale));
+  flex-basis: calc(30px * var(--zeus-ui-scale));
+}
+.zeus-navigation button svg,
+.zeus-navtools button svg {
+  width: calc(20px * var(--zeus-ui-scale));
+  height: calc(20px * var(--zeus-ui-scale));
+}
+.zeus-omnibox {
+  height: calc(34px * var(--zeus-ui-scale));
+  gap: calc(9px * var(--zeus-ui-scale));
+  padding-inline: calc(13px * var(--zeus-ui-scale)) calc(10px * var(--zeus-ui-scale));
+}
+.zeus-omnibox input {
+  font-size: max(12px, calc(13px * var(--zeus-ui-scale)));
+}
+.zeus-side-rail {
+  top: calc(92px * var(--zeus-ui-scale));
+  width: var(--zeus-command-width);
+  clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 0 100%);
+}
+.zeus-rail-links {
+  gap: calc(10px * var(--zeus-ui-scale));
+  padding-top: calc(16px * var(--zeus-ui-scale));
+}
+.zeus-rail-links button {
+  width: calc(36px * var(--zeus-ui-scale));
+  height: calc(38px * var(--zeus-ui-scale));
+}
+.zeus-rail-links button svg {
+  width: calc(21px * var(--zeus-ui-scale));
+  height: calc(21px * var(--zeus-ui-scale));
+}
+.zeus-rail-ornament { left: calc(16px * var(--zeus-ui-scale)); }
+.zeus-workspace {
+  top: var(--zeus-shell-height);
+  left: var(--zeus-command-width);
+}
+.zeus-search-shell {
+  height: calc(56px * var(--zeus-ui-scale));
+  padding-inline: calc(42px * var(--zeus-ui-scale)) calc(32px * var(--zeus-ui-scale));
+}
+.zeus-search-shell input {
+  font-size: max(13px, calc(16px * var(--zeus-ui-scale)));
+}
+.zeus-search-shell button {
+  width: calc(36px * var(--zeus-ui-scale));
+  height: calc(36px * var(--zeus-ui-scale));
+}
+.zeus-shortcuts {
+  gap: clamp(12px, calc(2.5vw * var(--zeus-ui-scale)), 56px);
+}
+.zeus-shortcut {
+  min-width: calc(74px * var(--zeus-ui-scale));
+  width: calc(76px * var(--zeus-ui-scale));
+}
+.zeus-shortcut-plate {
+  width: calc(72px * var(--zeus-ui-scale));
+  height: calc(62px * var(--zeus-ui-scale));
+}
+.zeus-shortcut-plate svg {
+  max-width: calc(32px * var(--zeus-ui-scale));
+  max-height: calc(30px * var(--zeus-ui-scale));
+}
+.zeus-shortcut-caption {
+  font-size: max(11px, calc(12px * var(--zeus-ui-scale)));
+}
+.zeus-shortcut-letter {
+  font-size: calc(32px * var(--zeus-ui-scale));
+}
+.zeus-control-scale-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 13px;
+  min-height: 112px;
+}
+.zeus-control-scale-header,
+.zeus-control-scale-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px;
+}
+.zeus-setting-row > .zeus-control-scale-header,
+.zeus-setting-row > .zeus-control-scale-footer {
+  flex-direction: row;
+}
+.zeus-control-scale-header label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.zeus-control-scale-header output {
+  font-size: 19px;
+  font-variant-numeric: tabular-nums;
+  color: #314c85;
+}
+.zeus-control-scale-row input[type="range"] {
+  display: block;
+  width: 100%;
+  height: 6px;
+  margin: 12px 0;
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #88a5e8, #c3c9f4);
+  cursor: pointer;
+}
+.zeus-control-scale-row input[type="range"]::-webkit-slider-thumb {
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border: 2px solid #f3f8ff;
+  border-radius: 50%;
+  background: #6c83c5;
+  box-shadow: 0 2px 9px rgb(44 68 125 / 28%);
+}
+.zeus-control-scale-row input[type="range"]::-moz-range-thumb {
+  width: 15px;
+  height: 15px;
+  border: 2px solid #f3f8ff;
+  border-radius: 50%;
+  background: #6c83c5;
+  box-shadow: 0 2px 9px rgb(44 68 125 / 28%);
+}
+.zeus-control-scale-row input[type="range"]:focus-visible {
+  outline: 2px solid #536fae;
+  outline-offset: 8px;
+}
+.zeus-control-scale-footer {
+  font-size: 11px;
+  color: #3e5889;
+}
+.zeus-scale-reset {
+  padding: 5px 10px;
+  border: 1px solid rgb(255 255 255 / 75%);
+  border-radius: 8px;
+  color: inherit;
+  background: rgb(245 249 255 / 34%);
+}
+.zeus-chrome[data-theme="dark"] .zeus-control-scale-header output,
+.zeus-chrome[data-theme="dark"] .zeus-control-scale-footer {
+  color: #d4ddff;
+}
+.zeus-chrome[data-theme="dark"] .zeus-control-scale-row input[type="range"] {
+  background: linear-gradient(90deg, #6676b5, #9ba4ec);
 }
 
 @media (max-width: 1250px) {

@@ -18,6 +18,11 @@ retaining the original visual reference at 1672×941.
 density, leaves the central ornament circles fixed, and independently
 animates mathematical SVG glyphs. Pending final visual acceptance.
 
+**Owner-requested v1.4 addition:**
+[DESIGN_AMENDMENT_V1_4.md](DESIGN_AMENDMENT_V1_4.md) adds a live, persisted
+control-size parameter (80–125%) and a silent typed interaction-cue seam
+for later optional tab sound effects. The v1.3 motion direction is accepted.
+
 This document is the single source of truth for Zeus's visual design. The
 owner-provided Zeus Browser new-tab screenshot is the visual North Star.
 Implementations must preserve this language rather than copy Zephium, Chrome,
