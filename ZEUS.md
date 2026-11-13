@@ -3,14 +3,16 @@
 **正本（必読）:** [UIデザイン・画像](docs/zeus/DESIGN_CANONICAL_V1.md)
 ／[製品目標・Chrome互換の定義](docs/zeus/PRODUCT_NORTH_STAR_V1.md)
 
-**最新のUI変更:** [v1.2 浮遊モーション／Full HD検収](docs/zeus/DESIGN_AMENDMENT_V1_2.md)
+**初期のUI変更:** [v1.2 浮遊モーション／Full HD検収](docs/zeus/DESIGN_AMENDMENT_V1_2.md)
 （1920×1080を主画面、元の1672×941を参照画像として維持）。
 
-**検討中の試作:** [v1.3 小型UIと数式的な個別モーション](docs/zeus/DESIGN_AMENDMENT_V1_3.md)。
+**承認済み動きの仕様:** [v1.3 小型UIと数式的な個別モーション](docs/zeus/DESIGN_AMENDMENT_V1_3.md)。
 
 **UI調整:** [v1.4 操作UIサイズスライダー・将来の効果音](docs/zeus/DESIGN_AMENDMENT_V1_4.md)。
 **承認済み標準UI:** [v1.5 荘厳な意匠（Olympian Poise）](docs/zeus/DESIGN_AMENDMENT_V1_5.md)
-（デフォルトON。今後の全Zeus所有画面にも適用。ネイティブ組込は未完了）。
+（デフォルトON。今後の全Zeus所有画面へ適用。現在はネイティブの第一段階まで）。
+**ネイティブ実機の第一段階:** [v1.5 Windows QA統合・画面検証](docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md)
+（新規タブ・ライト／ダーク・検索・Work入口を実機検証。全画面の意匠統一は未完了）。
 **製品目標:** [Google/YouTubeログインとZeus内パスワード保存](docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md)。
 
 **将来の差別化:** [Work継承 + 汎用Native Developer Agent](docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md)
@@ -20,7 +22,7 @@
 StackMarshalを導入しPhase Aローカル監査から開始。自動マージ・公開は無効。
 
 **Windows初回ビルド記録:** [Rust/Cargo導入とnative検証の現状](docs/zeus/WINDOWS_NATIVE_BOOTSTRAP_20261113.md)
-（MSVC/CFG維持、aws-lc-sys/NASMでビルドBLOCKED、実ブラウザ起動は未実施）。
+（MSVC/CFG維持。ASCIIのCargoビルド出力先でWindowsネイティブ起動・閲覧PASS）。
 
 **UIライブラリとデザイントークン：**
 [UI OSS運用](docs/zeus/UI_STACK_AND_REFERENCES.md) ／

@@ -26,5 +26,5 @@ test("Zeus product is named but not falsely declared tested or ready to distribu
  const product=JSON.parse(readFileSync(path.join(zeusRoot,"zeus/product.json"),"utf8"));
  assert.equal(product.name,"Zeus");
  assert.equal(product.releaseEnabled,false);
- assert.equal(product.stage,"fork-initialized-not-yet-built-or-rebranded");
+ assert.equal(product.stage,"windows-native-qa-partial-ui-migration-not-for-distribution");
 });

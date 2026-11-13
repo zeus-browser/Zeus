@@ -79,6 +79,12 @@
 integrate the approved **Olympian Poise v1.5** UI into the real browser
 chrome while preserving the proven Zephium Browse/Work behavior.
 
+**Follow-up 2026-11-13:** The first native v1.5 new-tab/chrome layer and
+isolated `app.zeus.native-qa` are now smoke-qualified; see
+[NATIVE_UI_MIGRATION_V1_5_20261113.md](NATIVE_UI_MIGRATION_V1_5_20261113.md).
+The earlier nonisolated smoke and its failure remain historical evidence,
+not the current QA identity.
+
 ## Historical initial failures (superseded by the recovered PASS above)
 
 - Owner approved toolchain installation and parallel AI development.

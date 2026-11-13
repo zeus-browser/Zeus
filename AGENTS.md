@@ -8,11 +8,11 @@ docs/zeus/DESIGN_AMENDMENT_V1_1.md alongside the original canonical PNG.
 docs/zeus/DESIGN_AMENDMENT_V1_2.md: perceptibly floating ON-state
 geometry/lightning and primary 1920x1080 review capture. V1.2 supersedes
 v1.1 animation amplitude/timing, not the original visual identity.
-**Current v1.3 UI trial:** Also read docs/zeus/DESIGN_AMENDMENT_V1_3.md:
+**Owner-approved v1.3 motion:** Also read docs/zeus/DESIGN_AMENDMENT_V1_3.md:
 compact controls, stationary lightning surround, bolt-only movement and
-individually phased parametric SVG decorations. V1.3 is a working owner
-review experiment, not final visual acceptance or native integration.
-**Current v1.4 UI trial:** Read docs/zeus/DESIGN_AMENDMENT_V1_4.md:
+individually phased parametric SVG decorations. These are retained in the
+approved v1.5 default visual language.
+**Approved v1.4 controls:** Read docs/zeus/DESIGN_AMENDMENT_V1_4.md:
 preserve the owner's accepted v1.3 motion, provide a persisted adjustable
 80–125% control-size slider, and keep the typed interaction-cues bus silent
 until an opt-in future sound adapter is authorized.
@@ -20,7 +20,10 @@ until an opt-in future sound adapter is authorized.
 before changing Zeus color/decorative CSS. The owner approved Olympian
 Poise as the default; retain Frost Light anchors, geometric motion, UI size
 slider and stationary crest rings. Apply this treatment to all new Zeus-owned
-UI screens. The *visual direction* is approved, not the native integration.
+UI screens. The *visual direction* is approved; native screen fidelity must
+still be checked per surface. See
+docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md for the first real
+Windows QA integration and outstanding surfaces.
 
 **Google and password target:** Before changing native account/session or
 credentials handling read docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md.
@@ -42,20 +45,21 @@ ZMA is external to Zeus and the user-facing Developer Agent; no auto-merge,
 release, signing-key use or real user profile tests without independent
 permission. This clone is shallow; verify history/merge-base before sync.
 Keep the denser celestial geometry, Frost Light / Mystic Night mode switch,
-and optional gentle floating animation (OFF by default, user switchable,
+and optional gentle floating animation (ON by default, user switchable,
 persisted locally, disabled by OS reduced-motion preference). Do not
 replace static SVG with per-frame JS/WebGL or overlay site/DRM content.
 Further aesthetic changes still require the owner's explicit approval.
 
 **UI implementation stack:** Read
 docs/zeus/UI_STACK_AND_REFERENCES.md and zeus/ui/design-tokens.json.
-**Owner visual checkpoint:** An isolated full-frame, non-native concept
+**Owner visual checkpoint:** The approved isolated full-frame concept
 is defined at frame/zeus-preview.html and
 frame/src/app/zeus/ZeusChromePreview.svelte. The source geometry is
 static SVG, not the screenshot itself. Review
-docs/zeus/UI_PREVIEW_REVIEW.md and show the actual rendered screenshot
-to the owner BEFORE converting the preview into the real native Shell.
-The demo must not claim native browsing, blocking or live weather/news.
+docs/zeus/UI_PREVIEW_REVIEW.md; the owner already approved the v1.5 style.
+The first trusted native Shell integration is documented in
+docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md. Preview is still a demo,
+and must not claim native browsing, blocking or live weather/news.
 The editable Figma foundation is referenced from docs/zeus/FIGMA_DESIGN_SYSTEM.md.
 Use docs/zeus/UI_ROLLOUT_MATRIX.md to track migration and verify every
 Zeus-owned screen rather than styling only New Tab.
@@ -63,7 +67,9 @@ Do NOT run shadcn-svelte global init over existing Zephium CSS.
 Bits UI is already present; use scoped Zeus components, @lucide/svelte and
 optional Motion. Every browser-owned screen must use the same canonical
 tokens, typography, glass surfaces and geometric language; site pixels
-must never be decorated. The stylesheet is opt-in using data-zeus-ui.
+must never be decorated. Preview is scoped by data-zeus-ui; native-first
+work uses data-zeus-native and lazy-loaded New Tab art. Do not ship a
+Zeus Native QA build or use the ordinary Zephium identity as a test profile.
 
 **BEFORE any Zeus UX, UI, theme or browser chrome implementation:** read
 `docs/zeus/DESIGN_CANONICAL_V1.md` and inspect the owner-provided original

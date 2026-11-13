@@ -1,0 +1,117 @@
+/* stylelint-disable declaration-property-value-disallowed-list -- Approved
+   Zeus v1.5 scope-specific gradient/metallic palette; preserve standard
+   token enforcement for every other native and website stylesheet. */
+
+/*
+ * Zeus v1.5 Olympian Poise — first NATIVE visual migration.
+ * Never reaches website-owned WebView2 pixels. The normal Zephium native
+ * tabs, address field, Work, profiles and permissions remain real components.
+ * Reference: docs/zeus/DESIGN_AMENDMENT_V1_5.md.
+ */
+.shell[data-zeus-native="v1.5"] {
+  --zeus-native-ink: #293f70;
+  --zeus-native-glow: #f4e6cc;
+  --zeus-ui-scale: 1;
+  --color-chrome: #a8b8dc;
+  --color-page: #bfcbed;
+  --color-surface: #d2dcf4;
+  --color-raised: #dae4fb;
+  --color-card: rgb(233 240 255 / 65%);
+  --color-address: rgb(233 240 255 / 64%);
+  --color-border: rgb(255 248 233 / 47%);
+  --color-text: #283b66;
+  --color-muted: #4e6086;
+  --color-faint: #61749a;
+  --color-fill: rgb(232 239 253 / 29%);
+  --row-hover: rgb(250 253 255 / 31%);
+  --row-active: rgb(248 251 255 / 52%);
+  --row-rim: inset 0 1px rgb(255 252 244 / 65%);
+  --control-regular: calc(28px * var(--zeus-ui-scale));
+  --row-sidebar: calc(36px * var(--zeus-ui-scale));
+  --radius-row: calc(10px * var(--zeus-ui-scale));
+  --radius-control: calc(13px * var(--zeus-ui-scale));
+
+  background:
+    radial-gradient(ellipse 42% 45% at 50% 18%, rgb(247 250 255 / 53%), transparent 90%),
+    radial-gradient(ellipse 52% 62% at 0 52%, rgb(104 118 159 / 19%), transparent 88%),
+    radial-gradient(ellipse 56% 58% at 100% 59%, rgb(143 146 200 / 22%), transparent 88%),
+    linear-gradient(117deg, #899aba 0%, #aab9db 33%, #c7d2ec 54%, #a8b7db 100%);
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Noto Sans JP", sans-serif;
+}
+
+/* Establish the same ceremonial metalwork as the approved top/tab/rail UI.
+   Keep dimensions dependent on the existing actual browser layout. */
+.shell[data-zeus-native="v1.5"] .browser-sidebar {
+  background: linear-gradient(160deg, rgb(202 217 243 / 73%), rgb(156 176 215 / 42%));
+  border-inline-end: 1px solid rgb(245 228 198 / 49%);
+  box-shadow:
+    inset -1px 0 rgb(249 247 255 / 25%),
+    5px 0 18px rgb(47 59 108 / 12%);
+}
+
+.shell[data-zeus-native="v1.5"] .sidebar-head {
+  border-block-end: 1px solid rgb(246 227 194 / 38%);
+  background: linear-gradient(180deg, rgb(245 246 255 / 17%), rgb(190 210 239 / 13%));
+}
+
+.shell[data-zeus-native="v1.5"] .browse-tab,
+.shell[data-zeus-native="v1.5"] .settings-nav-item[aria-current="page"] {
+  border: 1px solid rgb(255 246 228 / 29%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 248 233 / 41%),
+    0 3px 10px rgb(54 69 121 / 7%);
+}
+
+.shell[data-zeus-native="v1.5"] .settings-shell,
+.shell[data-zeus-native="v1.5"] .library-shell {
+  background: linear-gradient(130deg, rgb(232 238 255 / 93%), rgb(210 222 247 / 92%));
+  box-shadow: inset 0 1px rgb(253 245 229 / 44%);
+}
+
+.shell[data-zeus-native="v1.5"] .content-pane {
+  border-radius: 13px;
+}
+
+/* Dark mode uses the existing Zephium preference and native theme update,
+   never a competing browser-window theme setting. */
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] {
+  --zeus-native-ink: #e8ebff;
+  --zeus-native-glow: #eddfbe;
+  --color-chrome: #20284d;
+  --color-page: #222b52;
+  --color-surface: #28345e;
+  --color-raised: #35416b;
+  --color-card: rgb(65 75 124 / 71%);
+  --color-address: rgb(87 96 148 / 47%);
+  --color-border: rgb(223 201 163 / 27%);
+  --color-text: #ebefff;
+  --color-muted: #c7d2f1;
+  --color-faint: #a0b2d7;
+  --color-fill: rgb(158 178 232 / 10%);
+  --row-hover: rgb(165 182 232 / 17%);
+  --row-active: rgb(170 190 247 / 23%);
+  --row-rim: inset 0 1px rgb(244 224 183 / 22%);
+
+  background:
+    radial-gradient(ellipse 46% 47% at 49% 20%, rgb(76 89 148 / 27%), transparent 90%),
+    radial-gradient(ellipse 50% 80% at 0 52%, rgb(10 17 40 / 82%), transparent 88%),
+    radial-gradient(ellipse 51% 80% at 100% 48%, rgb(22 16 45 / 74%), transparent 88%),
+    linear-gradient(120deg, #111a30 0%, #1b2951 38%, #24294e 65%, #241e40 100%);
+}
+
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .browser-sidebar {
+  background: linear-gradient(160deg, rgb(29 39 73 / 91%), rgb(50 53 93 / 85%));
+  border-inline-end-color: rgb(231 207 161 / 32%);
+  box-shadow:
+    inset -1px 0 rgb(221 210 180 / 11%),
+    5px 0 20px rgb(4 8 27 / 36%);
+}
+
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .sidebar-head {
+  border-block-end-color: rgb(221 205 170 / 23%);
+}
+
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .settings-shell,
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .library-shell {
+  background: linear-gradient(145deg, #1e2a50, #2e3159);
+}

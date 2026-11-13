@@ -40,6 +40,7 @@ impl WindowsWorkStorage {
             "app.zephium.work-integration" => NativeApplication::WorkIntegration,
             "app.zephium.work-navigation-probe" => NativeApplication::WorkNavigationProbe,
             "app.zephium.work-rendering-probe" => NativeApplication::WorkRenderingProbe,
+            "app.zeus.native-qa" => NativeApplication::ZeusNativeQa,
             _ => return Err(PrivateFsError::Unsafe),
         };
         if qa_session.is_some() && application != NativeApplication::ExtensionQa {

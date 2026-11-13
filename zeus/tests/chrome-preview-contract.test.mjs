@@ -59,7 +59,10 @@ test("Frost Light / Mystic Night are user-controlled and locally persisted", () 
   ]);
   assert.equal(product.design.approvedMotionExperiment, "docs/zeus/DESIGN_AMENDMENT_V1_3.md");
   assert.equal(product.design.defaultMajesty, true);
-  assert.equal(product.design.status, "owner-approved-visual-v1.5-preview-only");
+  assert.equal(product.design.status, "owner-approved-visual-v1.5-native-qa-first-stage");
+  assert.equal(product.nativeUiMigration.qaIdentity, "app.zeus.native-qa");
+  assert.equal(product.nativeUiMigration.googleYoutubeLoginValidated, false);
+  assert.equal(product.nativeUiMigration.stableDistributionEnabled, false);
   assert.deepEqual(tokens.appearance.themes, ["light", "dark"]);
   assert.equal(tokens.appearance.defaultTheme, "light");
   assert.ok(preview.includes('data-theme={theme}'));

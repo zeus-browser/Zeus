@@ -18,6 +18,7 @@
   import SettingsRow from "$shared/ui/SettingsRow";
   import { onDestroy, onMount } from "svelte";
   import { IS_WINDOWS } from "$shared/platform";
+  import { zeusNativeAppearance as zeusNative } from "$app/zeus/native-appearance.svelte";
 
   const editor = createThemeEditor();
   onDestroy(() => editor.dispose());
@@ -174,6 +175,46 @@
   </SettingsRow>
 </SettingsGroup>
 
+<SettingsGroup
+  title="Zeus — Olympian Poise"
+  description="承認済みの荘厳な意匠。Zeusの画面にだけ適用され、閲覧中のWebサイトは変更しません。"
+>
+  <SettingsRow
+    settingId="appearance.zeus-motion"
+    title="幾何学模様の浮遊アニメーション"
+    description={zeusNative.reduced
+      ? "OSの視差・アニメーション削減設定により、装飾の動きを停止しています。"
+      : "背景の図形と稲妻だけをゆっくり動かします。円環は固定です。"}
+  >
+    <Switch
+      label="幾何学模様の浮遊アニメーション"
+      labelHidden
+      checked={zeusNative.motion}
+      onchange={(value) => zeusNative.setMotion(value)}
+    />
+  </SettingsRow>
+  <SettingsRow
+    settingId="appearance.zeus-scale"
+    title="操作UIの大きさ"
+    description="80〜125%。閲覧ページの拡大率は変更しません。"
+  >
+    <div class="zeus-native-scale">
+      <label for="zeus-native-scale-control">{Math.round(zeusNative.scale * 100)}%</label>
+      <input
+        id="zeus-native-scale-control"
+        aria-label="Zeus操作UIの大きさ"
+        type="range"
+        min="0.8"
+        max="1.25"
+        step="0.01"
+        value={zeusNative.scale}
+        oninput={(event) => zeusNative.setScale(Number(event.currentTarget.value))}
+      />
+      <button type="button" onclick={() => zeusNative.setScale(1)}>100%へ戻す</button>
+    </div>
+  </SettingsRow>
+</SettingsGroup>
+
 <SettingsGroup title={m.look_typography()}>
   <FontPicker />
   <SettingsRow
@@ -234,5 +275,23 @@
 <style>
   .slider {
     width: 240px;
+  }
+  .zeus-native-scale {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .zeus-native-scale input {
+    width: 125px;
+    accent-color: var(--color-accent);
+  }
+  .zeus-native-scale button {
+    cursor: pointer;
+    color: var(--color-text);
+    background: var(--color-raised);
+    border: 1px solid var(--color-border);
+    border-radius: 9px;
+    padding: 5px 9px;
   }
 </style>

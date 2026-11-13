@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Zeus Native QA",
+  "identifier": "app.zeus.native-qa",
+  "build": { "devUrl": null },
+  "app": {
+    "windows": [{
+      "label": "main",
+      "create": false,
+      "title": "Zeus Native QA",
+      "width": 1200,
+      "height": 800,
+      "minWidth": 680,
+      "minHeight": 480,
+      "hiddenTitle": true,
+      "titleBarStyle": "Overlay",
+      "transparent": true,
+      "trafficLightPosition": { "x": 7, "y": 22 },
+      "url": "browser.html"
+    }]
+  },
+  "plugins": { "updater": { "endpoints": [] } }
+}

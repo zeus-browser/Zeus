@@ -4,7 +4,7 @@
   "project": "Zeus Browser",
   "base": "zephium-browser/Zephium",
   "upstreamBaseCommit": "1c4846cec9a9a0ab40ed45113d69a3f3c244d279",
-  "stage": "fork-initialized-not-yet-built-or-rebranded",
+  "stage": "windows-native-qa-partial-ui-migration-not-for-distribution",
   "targetPlatform": "windows-x64",
   "releaseEnabled": false,
   "design": {
@@ -21,8 +21,18 @@
     ],
     "approvedMotionExperiment": "docs/zeus/DESIGN_AMENDMENT_V1_3.md",
     "defaultMajesty": true,
-    "status": "owner-approved-visual-v1.5-preview-only",
+    "status": "owner-approved-visual-v1.5-native-qa-first-stage",
     "ownerApprovalRequiredToChange": true
+  },
+  "nativeUiMigration": {
+    "evidence": "docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md",
+    "qaIdentity": "app.zeus.native-qa",
+    "status": "functional-newtab-smoke-pass-other-surfaces-pending",
+    "workUiPreserved": true,
+    "privateTabVisualMigration": false,
+    "googleYoutubeLoginValidated": false,
+    "passwordManagerValidated": false,
+    "stableDistributionEnabled": false
   },
   "productNorthStar": {
     "canonical": "docs/zeus/PRODUCT_NORTH_STAR_V1.md",

@@ -13,6 +13,8 @@
   import { commands, type TabView } from "$shared/ipc/bindings";
   import { newTabImage } from "$session/newtab-background.svelte";
   import SkyLight from "./SkyLight.svelte";
+  const loadZeusNativeHome = () => import("../zeus/ZeusNativeHome.svelte");
+  import { zeusNativeAppearance } from "../zeus/native-appearance.svelte";
   import RenderBoundary from "$shared/ui/RenderBoundary";
   import { loadClearSiteData, loadSettings } from "$features/settings";
   import { EssentialTile } from "$features/essentials";
@@ -71,6 +73,7 @@
   import { installChromeMenu } from "$shared/lib/chrome-menu";
   import { tabs } from "$domain/tabs";
   import { preferences } from "$domain/preferences";
+  onMount(() => zeusNativeAppearance.init());
   /** The new tab field's menu, kept out of the graph the launcher shares. */
   const loadMenu = () => import("$shared/ui/Menu");
   /** New Note, from the menu or its shortcut: a note starts where notes are open. */
@@ -357,6 +360,9 @@
      the gutter itself, which stays a place to drag the window by. -->
 <div
   class="shell flex h-screen w-screen p-2"
+  data-zeus-native="v1.5"
+  data-zeus-motion={zeusNativeAppearance.effectiveMotion ? "on" : "off"}
+  style:--zeus-ui-scale={zeusNativeAppearance.scale}
   data-tauri-drag-region
   class:pb-0={inWork}
   data-caption={IS_WINDOWS || undefined}
@@ -577,29 +583,55 @@
       <main class="min-w-0 flex-1 ps-2" data-zephium-new-tab>
         <!-- New Tab paints its own ground, so its dock can open onto the frame. -->
         <div class="content-pane h-full w-full overflow-hidden" data-ground="own">
-          <LazyView
-            loader={loadNewTab}
-            loadingLabel={m.surface_loading()}
-            failureLabel={m.surface_render_failed()}
-            retryLabel={m.surface_retry()}
-            >{#snippet children(NewTab)}<NewTab
-                oncustomize={openSettings}
-                onaccount={openAccount}
-                ontasks={() => void browserPage.open("tasks")}
-                ontime={() => void browserPage.open("time")}
-                >{#snippet search()}{#key tabs.activeId()}<LazyView
-                      loader={loadNewTabSearch}
-                      loadingLabel={m.surface_loading()}
-                      failureLabel={m.surface_render_failed()}
-                      retryLabel={m.surface_retry()}
-                      >{#snippet children(Search)}<Search
-                          tabId={tabs.activeId()}
-                          {loadMenu}
-                          onsettings={openSearchSettings}
-                        />{/snippet}</LazyView
-                    >{/key}{/snippet}</NewTab
-              >{/snippet}</LazyView
-          >
+          {#if !incognito}
+            <LazyView
+              loader={loadZeusNativeHome}
+              loadingLabel={m.surface_loading()}
+              failureLabel={m.surface_render_failed()}
+              retryLabel={m.surface_retry()}
+              >{#snippet children(ZeusNativeHome)}<ZeusNativeHome oncustomize={openSettings}>
+                  {#snippet search()}
+                    {#key tabs.activeId()}
+                      <LazyView
+                        loader={loadNewTabSearch}
+                        loadingLabel={m.surface_loading()}
+                        failureLabel={m.surface_render_failed()}
+                        retryLabel={m.surface_retry()}
+                        >{#snippet children(Search)}<Search
+                            tabId={tabs.activeId()}
+                            {loadMenu}
+                            onsettings={openSearchSettings}
+                          />{/snippet}</LazyView
+                      >
+                    {/key}
+                  {/snippet}
+                </ZeusNativeHome>{/snippet}</LazyView
+            >
+          {:else}
+            <LazyView
+              loader={loadNewTab}
+              loadingLabel={m.surface_loading()}
+              failureLabel={m.surface_render_failed()}
+              retryLabel={m.surface_retry()}
+              >{#snippet children(NewTab)}<NewTab
+                  oncustomize={openSettings}
+                  onaccount={openAccount}
+                  ontasks={() => void browserPage.open("tasks")}
+                  ontime={() => void browserPage.open("time")}
+                  >{#snippet search()}{#key tabs.activeId()}<LazyView
+                        loader={loadNewTabSearch}
+                        loadingLabel={m.surface_loading()}
+                        failureLabel={m.surface_render_failed()}
+                        retryLabel={m.surface_retry()}
+                        >{#snippet children(Search)}<Search
+                            tabId={tabs.activeId()}
+                            {loadMenu}
+                            onsettings={openSearchSettings}
+                          />{/snippet}</LazyView
+                      >{/key}{/snippet}</NewTab
+                >{/snippet}</LazyView
+            >
+          {/if}
         </div>
       </main>
     {/if}

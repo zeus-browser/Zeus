@@ -10,6 +10,8 @@ mod navigation_probe_config;
 const MAIN_LABEL: &str = "main";
 const LINUX_APP_ID: &str = "app.zephium";
 const DEVELOPMENT_IDENTIFIER: &str = "app.zephium.dev";
+const ZEUS_NATIVE_QA_IDENTIFIER: &str = "app.zeus.native-qa";
+const ZEUS_NATIVE_QA_NAME: &str = "Zeus Native QA";
 const PROTECTION_QA_PROFILE: &str = "protection-qa";
 const LINUX_DESKTOP_TEMPLATE: &str = "linux/zephium.desktop.hbs";
 const PACKAGE_LICENSE: &str = "MPL-2.0 AND CC-BY-SA-3.0 AND GPL-3.0-only";
@@ -125,6 +127,32 @@ fn validate_privileged_window_ownership() -> Result<(), Box<dyn Error>> {
         Err(env::VarError::NotPresent) => None,
         Err(error) => return Err(Box::new(error)),
     };
+    let zeus_native_qa = env::var_os("CARGO_FEATURE_ZEUS_NATIVE_QA").is_some();
+    let is_zeus_identity = config_override
+        .as_ref()
+        .and_then(|config| config.get("identifier"))
+        .and_then(Value::as_str)
+        == Some(ZEUS_NATIVE_QA_IDENTIFIER);
+    if zeus_native_qa {
+        let config = config_override
+            .as_ref()
+            .ok_or("Zeus native QA requires the isolated Tauri config override")?;
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+            || env::var("PROFILE").as_deref() != Ok("debug")
+            || config.get("identifier").and_then(Value::as_str) != Some(ZEUS_NATIVE_QA_IDENTIFIER)
+            || config.get("productName").and_then(Value::as_str) != Some(ZEUS_NATIVE_QA_NAME)
+            || config
+                .pointer("/app/windows/0/title")
+                .and_then(Value::as_str)
+                != Some(ZEUS_NATIVE_QA_NAME)
+            || config.pointer("/build/devUrl") != Some(&Value::Null)
+            || config.pointer("/plugins/updater/endpoints") != Some(&serde_json::json!([]))
+        {
+            return Err("Zeus native QA requires its exact debug Windows identity, bundled frontend and disabled updater".into());
+        }
+    } else if is_zeus_identity {
+        return Err("Zeus native QA identity requires the zeus-native-qa feature".into());
+    }
     let adblock_qa = env::var_os("CARGO_FEATURE_ADBLOCK_QA").is_some();
     if adblock_qa && env::var("OPT_LEVEL").as_deref() == Ok("0") {
         return Err("protection QA must be optimized: set CARGO_PROFILE_DEV_OPT_LEVEL=2".into());
@@ -174,6 +202,13 @@ fn validate_privileged_window_ownership() -> Result<(), Box<dyn Error>> {
         return Err("the development identity is for debug builds only".into());
     }
     let webext_qa = env::var_os("CARGO_FEATURE_WEBEXT_QA").is_some();
+    if zeus_native_qa
+        && (webext_qa || resource_ui_qa || work_integration_qa || file_workflows_qa || adblock_qa)
+    {
+        return Err(
+            "Zeus native QA cannot be combined with other specialized QA identities".into(),
+        );
+    }
     if webext_qa {
         let config = config_override
             .as_ref()

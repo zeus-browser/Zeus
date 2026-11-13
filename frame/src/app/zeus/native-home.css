@@ -1,0 +1,423 @@
+/* stylelint-disable declaration-property-value-disallowed-list -- This is the
+   owner-approved, isolated Zeus v1.5 artwork palette and small geometric
+   control sizes, not a generic reusable Zephium component. Do not relax the
+   shared design-token enforcement. */
+
+/* Deferred, new-tab-only artwork. Loaded with ZeusNativeHome, not with the
+   privileged browser's initial CSS or with first-run onboarding. */
+.zeus-native-home {
+  position: relative;
+  isolation: isolate;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  color: #f9fbff;
+  background:
+    radial-gradient(ellipse 40% 46% at 50% 21%, rgb(240 245 255 / 56%), transparent 90%),
+    radial-gradient(ellipse 40% 66% at 1% 53%, rgb(108 122 161 / 23%), transparent 87%),
+    radial-gradient(ellipse 43% 65% at 99% 53%, rgb(120 120 175 / 22%), transparent 88%),
+    linear-gradient(117deg, #899aba 0%, #aab9db 33%, #c7d2ec 54%, #a8b7db 100%);
+}
+
+:root[data-theme="dark"] .zeus-native-home {
+  color: #f6f1e9;
+  background:
+    radial-gradient(ellipse 46% 47% at 49% 20%, rgb(76 89 148 / 27%), transparent 90%),
+    radial-gradient(ellipse 50% 80% at 0 52%, rgb(10 17 40 / 82%), transparent 88%),
+    radial-gradient(ellipse 51% 80% at 100% 48%, rgb(22 16 45 / 74%), transparent 88%),
+    linear-gradient(120deg, #111a30 0%, #1b2951 38%, #24294e 65%, #241e40 100%);
+}
+
+.zeus-native-static-geometry {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  background:
+    url("/zeus/geometry.svg") center / cover no-repeat,
+    url("/zeus/constellations.svg") center / cover no-repeat;
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.zeus-native-home .zeus-kinetic-field {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.zeus-native-home :is(.zeus-parametric-turn, .zeus-brand-bolt) {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.shell[data-zeus-native="v1.5"][data-zeus-motion="on"] .zeus-parametric-orbit {
+  animation: zeus-native-orbit var(--orbit-period) linear var(--orbit-phase) infinite;
+}
+
+.shell[data-zeus-native="v1.5"][data-zeus-motion="on"] .zeus-parametric-turn {
+  animation: zeus-native-spin var(--spin-period) linear infinite;
+}
+
+.shell[data-zeus-native="v1.5"][data-zeus-motion="on"] .zeus-brand-bolt {
+  animation: zeus-native-bolt 7.5s ease-in-out infinite;
+}
+
+@keyframes zeus-native-orbit {
+  0%,
+  100% {
+    transform: translate3d(var(--orbit-x), 0, 0);
+  }
+
+  12.5% {
+    transform: translate3d(calc(var(--orbit-x) * 0.7071), calc(var(--orbit-y) * 0.7071), 0);
+  }
+
+  25% {
+    transform: translate3d(0, var(--orbit-y), 0);
+  }
+
+  37.5% {
+    transform: translate3d(calc(var(--orbit-x) * -0.7071), calc(var(--orbit-y) * 0.7071), 0);
+  }
+
+  50% {
+    transform: translate3d(calc(var(--orbit-x) * -1), 0, 0);
+  }
+
+  62.5% {
+    transform: translate3d(calc(var(--orbit-x) * -0.7071), calc(var(--orbit-y) * -0.7071), 0);
+  }
+
+  75% {
+    transform: translate3d(0, calc(var(--orbit-y) * -1), 0);
+  }
+
+  87.5% {
+    transform: translate3d(calc(var(--orbit-x) * 0.7071), calc(var(--orbit-y) * -0.7071), 0);
+  }
+}
+
+@keyframes zeus-native-spin {
+  from {
+    transform: rotate(0deg);
+  }
+
+  to {
+    transform: rotate(calc(360deg * var(--spin-sign)));
+  }
+}
+
+@keyframes zeus-native-bolt {
+  0%,
+  100% {
+    transform: translate3d(0, 5px, 0) rotate(-1.2deg);
+  }
+
+  25% {
+    transform: translate3d(-6px, -6px, 0) rotate(0.5deg);
+  }
+
+  50% {
+    transform: translate3d(3px, -13px, 0) rotate(1.25deg);
+  }
+
+  75% {
+    transform: translate3d(6px, 0, 0) rotate(-0.3deg);
+  }
+}
+
+.zeus-native-home-toolbar {
+  position: absolute;
+  z-index: 6;
+  top: 13px;
+  inset-inline-end: 15px;
+  display: flex;
+  gap: calc(5px * var(--zeus-ui-scale, 1));
+}
+
+.zeus-native-home-toolbar button {
+  display: grid;
+  place-items: center;
+  width: calc(34px * var(--zeus-ui-scale, 1));
+  height: calc(34px * var(--zeus-ui-scale, 1));
+  border: 1px solid rgb(255 249 237 / 49%);
+  border-radius: 10px;
+  background: rgb(216 229 255 / 26%);
+  color: inherit;
+  cursor: pointer;
+}
+
+.zeus-native-hero {
+  position: absolute;
+  inset: 8% 5% 17%;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  min-height: 0;
+  text-align: center;
+}
+
+.zeus-native-crest {
+  flex: none;
+  width: clamp(105px, 21vh, 195px);
+  aspect-ratio: 230 / 193;
+  filter: drop-shadow(0 0 16px rgb(250 247 237 / 37%)) drop-shadow(0 9px 12px rgb(42 62 110 / 21%));
+}
+
+.zeus-native-crest svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.zeus-native-hero h1 {
+  margin: 7px 0 8px;
+  font-size: clamp(28px, 4vw, 57px);
+  font-weight: 250;
+  line-height: 1.1;
+  letter-spacing: 0.17em;
+  text-shadow:
+    0 1px 0 rgb(255 249 234 / 45%),
+    0 4px 24px rgb(49 64 112 / 36%);
+  white-space: nowrap;
+}
+
+.zeus-native-tagline {
+  margin: 0 0 23px;
+  font-size: 11px;
+  font-weight: 350;
+  letter-spacing: 0.41em;
+  text-shadow: 0 1px 10px rgb(58 71 117 / 32%);
+}
+
+.zeus-native-tagline span {
+  margin-inline: 12px;
+  color: #f4e6cc;
+}
+
+.zeus-native-tagline::after {
+  content: "";
+  display: block;
+  width: min(240px, 60%);
+  height: 1px;
+  margin: 10px auto -15px;
+  background: linear-gradient(90deg, transparent, #ffe9c6, #fff, #ffe9c6, transparent);
+}
+
+.zeus-native-search {
+  position: relative;
+  z-index: 8;
+  width: clamp(250px, 74%, 700px);
+  min-height: 48px;
+  padding: 5px 10px;
+  border: 1px solid rgb(255 249 233 / 82%);
+  border-radius: 17px;
+  background: linear-gradient(
+    97deg,
+    rgb(222 229 250 / 89%),
+    rgb(226 237 255 / 62%) 52%,
+    rgb(215 222 251 / 83%)
+  );
+  box-shadow:
+    inset 0 2px rgb(255 248 229 / 44%),
+    0 9px 24px rgb(55 70 121 / 15%);
+  color: #2c4571;
+  text-align: start;
+}
+
+.zeus-native-search .dock {
+  width: 100%;
+  height: 100%;
+}
+
+.zeus-native-search .bar {
+  min-height: 36px;
+  width: 100%;
+  background: transparent;
+  box-shadow: none;
+}
+
+.zeus-native-shortcuts {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: clamp(8px, 1.7vw, 22px);
+  margin-block-start: 22px;
+}
+
+.zeus-native-shortcuts button {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  align-items: center;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  font-size: 11px;
+  cursor: pointer;
+  text-shadow: 0 2px 7px rgb(43 61 108 / 22%);
+}
+
+.zeus-native-home-toolbar button:hover,
+.zeus-native-home-toolbar button[aria-pressed="true"] {
+  background: rgb(251 253 255 / 42%);
+}
+
+.zeus-native-shortcut-icon {
+  display: grid;
+  place-items: center;
+  width: calc(46px * var(--zeus-ui-scale, 1));
+  height: calc(46px * var(--zeus-ui-scale, 1));
+  border: 1px solid rgb(255 247 233 / 82%);
+  border-radius: 14px;
+  color: #536c9f;
+  background: linear-gradient(
+    145deg,
+    rgb(255 244 223 / 83%),
+    rgb(196 211 240 / 72%) 65%,
+    rgb(249 244 239 / 75%)
+  );
+  box-shadow:
+    inset 0 1px rgb(255 255 255 / 75%),
+    0 7px 8px rgb(58 75 124 / 20%);
+}
+
+.zeus-native-bottom {
+  position: absolute;
+  z-index: 2;
+  inset-inline: 27px;
+  bottom: 21px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 14px;
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  text-shadow: 0 1px 6px rgb(64 80 119 / 27%);
+}
+
+.zeus-native-title {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.zeus-native-bottom time {
+  font-size: 24px;
+  font-weight: 250;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.zeus-native-bottom small {
+  display: block;
+  font-size: 10px;
+  letter-spacing: 0.07em;
+}
+
+:root[data-theme="dark"] .zeus-native-search {
+  background: linear-gradient(95deg, rgb(40 55 98 / 90%), rgb(56 64 118 / 80%));
+  color: #eff3ff;
+}
+
+:root[data-theme="dark"] .zeus-native-shortcut-icon {
+  color: #d7e0ff;
+  background: linear-gradient(145deg, #53587f, #333e72);
+}
+
+:root[data-theme="dark"] .zeus-native-home-toolbar button {
+  background: rgb(31 42 83 / 65%);
+}
+
+:root[data-theme="dark"] .zeus-native-hero h1 {
+  text-shadow:
+    0 2px #0d112d,
+    0 5px 23px rgb(199 185 155 / 20%);
+}
+
+.zeus-native-shortcuts button:hover .zeus-native-shortcut-icon {
+  transform: translateY(-2px);
+}
+
+@media (height <= 650px) {
+  .zeus-native-hero {
+    inset: 6% 3% 14%;
+  }
+
+  .zeus-native-crest {
+    width: 99px;
+  }
+
+  .zeus-native-hero h1 {
+    font-size: 31px;
+  }
+
+  .zeus-native-tagline {
+    margin-block-end: 14px;
+  }
+
+  .zeus-native-shortcuts {
+    margin-block-start: 12px;
+  }
+
+  .zeus-native-bottom {
+    bottom: 10px;
+  }
+}
+
+@media (width <= 610px) {
+  .zeus-native-hero {
+    inset-inline: 12px;
+  }
+
+  .zeus-native-search {
+    width: 94%;
+  }
+
+  .zeus-native-shortcuts {
+    gap: 4px;
+  }
+
+  .zeus-native-tagline {
+    letter-spacing: 0.16em;
+  }
+
+  .zeus-native-tagline span {
+    margin-inline: 4px;
+  }
+
+  .zeus-native-bottom {
+    inset-inline: 14px;
+  }
+
+  .zeus-native-title {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zeus-native-home :is(.zeus-parametric-orbit, .zeus-parametric-turn, .zeus-brand-bolt) {
+    animation: none !important;
+  }
+}
+
+@media (forced-colors: active) {
+  .zeus-native-home {
+    background: Canvas;
+    color: CanvasText;
+  }
+
+  .zeus-native-search,
+  .zeus-native-shortcut-icon {
+    background: Canvas;
+    color: CanvasText;
+    border: 1px solid CanvasText;
+  }
+}

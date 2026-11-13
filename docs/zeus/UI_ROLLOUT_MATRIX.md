@@ -7,16 +7,17 @@ surfaces, line icons, typography, focus states and geometric framing.
 
 | Surface | Required canonical treatment | Implementation state |
 | --- | --- | --- |
-| Tabs and window controls | Floating active tab, pastel chrome, slim icons | PREVIEW_ONLY — native pending |
-| Omnibox/navigation | Long glass search/URL surface, strong keyboard focus | PREVIEW_ONLY — native pending |
-| Left command rail | Thin line icons, selected glow, accessible names | PREVIEW_ONLY — native pending |
-| New Tab | Original reference composition, geometric wallpaper | PREVIEW_ONLY — native pending |
-| Settings | Frosted panels, restrained controls, clear hierarchy | NOT_MIGRATED |
+| Tabs and window controls | Floating active tab, pastel chrome, slim icons | NATIVE_PARTIAL — base layout still Zephium, Zeus palette/metrics started |
+| Omnibox/navigation | Long glass search/URL surface, strong keyboard focus | NATIVE_PARTIAL — real native search works, original layout retained |
+| Left command rail | Thin line icons, selected glow, accessible names | NATIVE_PARTIAL — Zeus colors/rail, upstream control arrangement |
+| New Tab | Original reference composition, geometric wallpaper | NATIVE_SMOKE_PASS — non-private v1.5 first migration, further owner fidelity review pending |
+| Settings | Frosted panels, restrained controls, clear hierarchy | NATIVE_PARTIAL — Zeus motion and 80–125% slider, other settings inherited |
 | History / Bookmarks | Crisp list density, coherent glass accents | NOT_MIGRATED |
 | Downloads | Progress and safety status readable without color alone | NOT_MIGRATED |
 | Extension manager | Glass cards and readable permissions/failure states | NOT_MIGRATED |
 | Dialogs and context menus | Same tokens, keyboard focus, opaque fallback | NOT_MIGRATED |
 | Private/Error/Empty states | Same brand and geometry with functional priority | NOT_MIGRATED |
+| Work canvas | Native workflow and task interfaces with Zeus visual vocabulary | FUNCTIONAL_UI_PASS, VISUAL_NOT_MIGRATED — upstream canvas retained |
 
 **One screen migrated** does not imply the whole browser has migrated.
 Changing a state requires visual screenshots at 1672×941 and 1366×768,
@@ -39,16 +40,18 @@ mandatory regression sizes. See DESIGN_AMENDMENT_V1_2.md.
 movement and individually animated mathematical SVG shapes while original
 wallpaper stays fixed. See DESIGN_AMENDMENT_V1_3.md.
 
-**v1.4 trial:** owner accepted the v1.3 motion direction. Add a single
+**Approved v1.4:** owner accepted the v1.3 motion direction. Add a single
 80–125% UI control size slider, live/persistent and resettable, plus a typed
 future tab-sound event seam with no actual sound output. Source of truth:
-DESIGN_AMENDMENT_V1_4.md. Native integration remains pending owner approval.
+DESIGN_AMENDMENT_V1_4.md. The initial native scale slider is implemented;
+full component coverage remains under migration.
 
-**v1.5 optional Olympian Poise trial:** restrained ceremonial crest,
+**v1.5 approved Olympian Poise default:** restrained ceremonial crest,
 deeper static layered surfaces and stronger edge treatment. Owner can
 compare v1.4 vs v1.5 via the independent persisted Settings toggle.
-Neither CSS design experiment changes normal websites, core tabs, or
-Google/YouTube/Work functionality. See DESIGN_AMENDMENT_V1_5.md.
+Native integration is scoped to trusted UI, never websites or DRM.
+See DESIGN_AMENDMENT_V1_5.md and
+[NATIVE_UI_MIGRATION_V1_5_20261113.md](NATIVE_UI_MIGRATION_V1_5_20261113.md).
 
 **2026-11-13 owner decision:** v1.5 Olympian Poise is the **approved default
 design**. New Zeus-owned screens (Work, passwords, extensions, history,
@@ -62,11 +65,13 @@ not be restyled. Visual approval does not qualify the native integration.
 - frame/src/shared/ui/zeus/GlassButton.svelte
 - Figma editable foundations: https://www.figma.com/design/6dpxohrSfd8i8a97SP0Wvj
 
-The first connected visual concept is in
+The original isolated visual concept remains in
 frame/src/app/zeus/ZeusChromePreview.svelte. Run the isolated
 frame/zeus-preview.html through frame/vite.zeus-preview.config.ts. It has
 NO Tauri/native navigation, no blocker, no actual live news/weather or
 permissions. Its controls are intentionally non-native and the website
 engine remains untouched. This is a *visual review prototype*, not a
-migrated native browser. Present a screenshot for owner approval before
-integrating the style into Zephium's real Shell.
+fully migrated native browser. The first **real native QA implementation**
+now lives in `ZeusNativeHome.svelte`, scoped Shell CSS, and
+`tauri.zeus-qa.conf.json`. It was visually inspected in Windows, but still
+requires comparison/acceptance of exact fidelity before Stable.
