@@ -1,4 +1,5 @@
 import * as m from "$shared/i18n/messages";
+import { zeusBrandLabel } from "$app/zeus/brand";
 import type { PageAssistAvailabilityV1, PageAssistFaultV1 } from "$shared/ipc/bindings";
 
 type FaultFix = { label: string; command: string };
@@ -130,7 +131,7 @@ function pageFault(reason: Exclude<PageAssistFaultV1["reason"], "model">): Fault
       return { message: m.assist_fault_busy(), fix: null, retry: "no" };
     case "no_model":
       return {
-        message: m.assist_refusal_no_model_help(),
+        message: zeusBrandLabel(m.assist_refusal_no_model_help()),
         fix: models(m.assist_fix_open_models()),
         retry: "no",
       };
@@ -179,7 +180,7 @@ export function availabilityView(
     case "no_model":
       return {
         title: m.assist_refusal_no_model(),
-        help: m.assist_refusal_no_model_help(),
+        help: zeusBrandLabel(m.assist_refusal_no_model_help()),
         fix: models(m.assist_fix_open_models()),
         talks: false,
       };

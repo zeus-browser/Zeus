@@ -1,5 +1,6 @@
 import type { ToolKind } from "$shared/ipc/bindings";
 import * as m from "$shared/i18n/messages";
+import { zeusBrandLabel } from "$app/zeus/brand";
 import {
   Note01Icon,
   CheckListIcon,
@@ -25,9 +26,9 @@ export const tools = {
     load: () => import("./previews/TasksView.svelte"),
   },
   ai: {
-    title: m.tool_zephium,
-    description: m.tool_zephium_help,
-    empty: m.tool_zephium,
+    title: () => zeusBrandLabel(m.tool_zephium()),
+    description: () => zeusBrandLabel(m.tool_zephium_help()),
+    empty: () => zeusBrandLabel(m.tool_zephium()),
     icon: BubbleChatIcon,
     load: () => import("./previews/ChatView.svelte"),
   },

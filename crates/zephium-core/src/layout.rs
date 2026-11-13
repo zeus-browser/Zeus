@@ -27,7 +27,15 @@ impl Default for Metrics {
             sidebar_width: 240.0,
             padding: 8.0,
             gap: 8.0,
-            caption: 0.0,
+            // Zeus's permanent 32px tab row and 44px address/navigation
+            // row must be reserved in the *native* page layout. WebView2
+            // content is a sibling view above chrome, so CSS spacing alone
+            // would hide the toolbar behind ordinary websites.
+            caption: if cfg!(target_os = "windows") {
+                76.0
+            } else {
+                0.0
+            },
             sidebar_hidden: false,
         }
     }
@@ -238,14 +246,18 @@ mod tests {
     }
 
     #[test]
-    fn native_overlay_controls_reserve_no_page_space() {
+    fn native_page_layout_reserves_windows_zeus_top_navigation() {
         let l = compute(
             Size::new(1200.0, 800.0),
             Mode::Sidebar,
             Metrics::default(),
             true,
         );
-        assert_eq!(l.content, Some(Rect::new(256.0, 8.0, 936.0, 784.0)));
+        if cfg!(target_os = "windows") {
+            assert_eq!(l.content, Some(Rect::new(256.0, 84.0, 936.0, 708.0)));
+        } else {
+            assert_eq!(l.content, Some(Rect::new(256.0, 8.0, 936.0, 784.0)));
+        }
     }
 
     #[test]

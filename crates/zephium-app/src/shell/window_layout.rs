@@ -86,7 +86,13 @@ impl Shell {
             self.pane_tree()
         };
         let present = tree.as_ref().is_some_and(|t| self.present(t));
-        let mut l = layout::compute(win.size, win.mode, win.metrics, present);
+        let mut metrics = win.metrics;
+        // A site that owns the entire window (for example fullscreen video)
+        // must not inherit Zeus's normal top-tab strip reservation.
+        if filling.is_some() {
+            metrics.caption = 0.0;
+        }
+        let mut l = layout::compute(win.size, win.mode, metrics, present);
         // A browser-owned consent sheet is window-modal. Native page views
         // are sibling views above chrome on every platform, so CSS alone
         // cannot prevent a page from obscuring the sheet or receiving input

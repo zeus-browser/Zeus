@@ -26,6 +26,12 @@
   },
   "nativeUiMigration": {
     "evidence": "docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md",
+    "navigationUx": "docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md",
+    "tabsAlwaysVisible": true,
+    "topBarHeight": 76,
+    "leftRailUse": "auxiliary-tools-not-tab-hover",
+    "shortcutOpensNormalTab": true,
+    "zeusOwnedAskLabel": "Zeusに質問",
     "qaIdentity": "app.zeus.native-qa",
     "status": "functional-newtab-smoke-pass-other-surfaces-pending",
     "workUiPreserved": true,

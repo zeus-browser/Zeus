@@ -10,6 +10,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { IconSvgElement } from "@hugeicons/svelte";
 import type { ToolKind } from "$session/tools.svelte";
+import { zeusBrandLabel } from "$app/zeus/brand";
 
 /**
  * How a tool is drawn. The art matches the tool panel's own header, so a
@@ -19,7 +20,7 @@ const PRESENTATION: Record<ToolKind, { icon: IconSvgElement; label: () => string
   notes: { icon: Note01Icon, label: m.panel_notes },
   tasks: { icon: CheckListIcon, label: m.panel_tasks },
   time: { icon: HourglassIcon, label: m.panel_time },
-  ai: { icon: BubbleChatIcon, label: m.panel_ask_zephium },
+  ai: { icon: BubbleChatIcon, label: () => zeusBrandLabel(m.panel_ask_zephium()) },
   history: { icon: HistoryIcon, label: m.menu_history },
   downloads: { icon: Download01Icon, label: m.menu_downloads },
   bookmarks: { icon: Bookmark02Icon, label: m.tool_bookmarks },

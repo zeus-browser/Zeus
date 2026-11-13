@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import * as m from "$shared/i18n/messages";
+  import { zeusBrandLabel } from "$app/zeus/brand";
   import { tabs } from "$domain/tabs";
   import { favicons } from "$domain/favicons";
   import { loadModelPicker, loadVoice } from "$features/work";
@@ -217,8 +218,8 @@
   {:else}
     <textarea
       bind:this={field}
-      aria-label={m.assist_placeholder()}
-      placeholder={m.assist_placeholder()}
+      aria-label={zeusBrandLabel(m.assist_placeholder())}
+      placeholder={zeusBrandLabel(m.assist_placeholder())}
       rows="1"
       maxlength={MESSAGE_LIMIT}
       disabled={off}

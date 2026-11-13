@@ -24,6 +24,14 @@ UI screens. The *visual direction* is approved; native screen fidelity must
 still be checked per surface. See
 docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md for the first real
 Windows QA integration and outstanding surfaces.
+**Owner-required navigation UX:** Read
+docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md before changing the native Shell,
+tab projection or new-tab shortcuts. Tabs/omnibox/back-forward-reload must
+remain *permanently visible* above normal webpages. Do not depend on a
+hidden left-edge sidebar to find tabs. Preserve the unique projected tab
+row and authoritative address field required by Rust's chrome presentation
+barrier. The 76px bar has an equally sized Windows native content offset;
+fullscreen site video retains full-window behavior.
 
 **Google and password target:** Before changing native account/session or
 credentials handling read docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md.

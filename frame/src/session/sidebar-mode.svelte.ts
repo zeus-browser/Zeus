@@ -26,6 +26,17 @@ const WIDTH_SETTING = "sidebar.width";
 
 let mode = $state.raw<SidebarMode>("default");
 let desiredMode: SidebarMode = "default";
+// Zeus has a permanent top tab/address bar. The left rail is for auxiliary
+// tools, not hidden tab navigation requiring an edge-hover gesture.
+let zeusPersistentRail = false;
+export function enableZeusPersistentRail() {
+  if (zeusPersistentRail) return;
+  zeusPersistentRail = true;
+  cancelSidebarResize();
+  mode = "compact";
+  desiredMode = "compact";
+  publish();
+}
 let expandedWidth = $state.raw(240);
 let drag = $state.raw<{ mode: SidebarMode; expanded: number } | null>(null);
 let resizeSettlement = $state(0);
@@ -42,7 +53,7 @@ export const sidebarResizeSettlement = () => resizeSettlement;
 
 export const sidebarMode = () => mode;
 export const isCompact = () => mode === "compact";
-export const isHidden = () => mode === "hidden" && !held;
+export const isHidden = () => !zeusPersistentRail && mode === "hidden" && !held;
 
 /** A destination that wants the column in view, the rail of Work or a tool,
  *  holds a hidden sidebar out for as long as it is shown. */
@@ -131,6 +142,7 @@ function publish(travel = false) {
 }
 
 export function applyDragWidth(value: number) {
+  if (zeusPersistentRail) return;
   if (!Number.isFinite(value)) return;
   if (isHidden()) {
     const width = clampExpanded(value);
@@ -177,6 +189,7 @@ export function cancelSidebarResize() {
 
 /** Native has admitted one final width; adopt its display shape without another layout command. */
 export function adoptResizeWidth(value: number, revision = resizeRevision) {
+  if (zeusPersistentRail) return;
   if (revision !== resizeRevision) return;
   if (!Number.isFinite(value)) return;
   if (isHidden()) {
@@ -237,7 +250,8 @@ function save(next: SidebarMode) {
 }
 
 /** The rail was once a shape a person picked; it is the hidden one now. */
-const chosen = (stored: SidebarMode): SidebarMode => (stored === "compact" ? PUT_AWAY : stored);
+const chosen = (stored: SidebarMode): SidebarMode =>
+  zeusPersistentRail ? "compact" : stored === "compact" ? PUT_AWAY : stored;
 
 /** A stored preference reached this column: from here, or from elsewhere. */
 export function adoptMode(stored: SidebarMode) {
@@ -257,6 +271,7 @@ export function adoptMode(stored: SidebarMode) {
 }
 
 export function setMode(next: SidebarMode) {
+  if (zeusPersistentRail) next = "compact";
   cancelSidebarResize();
   if (next === mode) return;
   mode = next;
@@ -270,6 +285,7 @@ export function setMode(next: SidebarMode) {
  * returned function puts the rail back, unless a shape was chosen meanwhile.
  */
 export function expandBriefly(): () => void {
+  if (zeusPersistentRail) return () => {};
   cancelSidebarResize();
   const away = mode;
   if (away === "default") return () => {};
@@ -284,6 +300,7 @@ export function expandBriefly(): () => void {
 }
 
 export function toggleMode() {
+  if (zeusPersistentRail) return;
   cancelSidebarResize();
   desiredMode = desiredMode === "default" ? PUT_AWAY : "default";
   setMode(desiredMode);

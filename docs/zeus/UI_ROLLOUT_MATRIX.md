@@ -7,9 +7,9 @@ surfaces, line icons, typography, focus states and geometric framing.
 
 | Surface | Required canonical treatment | Implementation state |
 | --- | --- | --- |
-| Tabs and window controls | Floating active tab, pastel chrome, slim icons | NATIVE_PARTIAL — base layout still Zephium, Zeus palette/metrics started |
-| Omnibox/navigation | Long glass search/URL surface, strong keyboard focus | NATIVE_PARTIAL — real native search works, original layout retained |
-| Left command rail | Thin line icons, selected glow, accessible names | NATIVE_PARTIAL — Zeus colors/rail, upstream control arrangement |
+| Tabs and window controls | Compact, permanently visible upper tab strip; no hover required | NATIVE_SMOKE_PASS — visible on New Tab and real GitHub page, not all tab workflows |
+| Omnibox/navigation | Permanent top URL/search field, real back/forward/reload | NATIVE_SMOKE_PASS — one authoritative AddressField, GitHub URL verified; back/forward pending |
+| Left command rail | Auxiliary Work/history/settings only; no essential hidden tab list | NATIVE_SMOKE_PASS — persistent compact rail, auxiliary panel opens |
 | New Tab | Original reference composition, geometric wallpaper | NATIVE_SMOKE_PASS — non-private v1.5 first migration, further owner fidelity review pending |
 | Settings | Frosted panels, restrained controls, clear hierarchy | NATIVE_PARTIAL — Zeus motion and 80–125% slider, other settings inherited |
 | History / Bookmarks | Crisp list density, coherent glass accents | NOT_MIGRATED |
@@ -22,6 +22,12 @@ surfaces, line icons, typography, focus states and geometric framing.
 **One screen migrated** does not imply the whole browser has migrated.
 Changing a state requires visual screenshots at 1672×941 and 1366×768,
 keyboard/accessibility validation, and a relative performance measurement.
+
+**2026-11-14 owner-requested UX correction:** The inherited left-edge
+hidden-tab navigation is rejected. Tabs and omnibox now belong above the
+site viewport; native Windows page geometry reserves 76px, and a site in
+true fullscreen may fill the window. Shortcuts must preserve this bar
+through standard new-tab navigation. See UX_ALWAYS_VISIBLE_TABS_V1.md.
 
 The entire migration must pass the ten locked anchor requirements in
 DESIGN_CANONICAL_V1.md. No separate Material 3 or Chrome theme may be

@@ -13,6 +13,8 @@
 （デフォルトON。今後の全Zeus所有画面へ適用。現在はネイティブの第一段階まで）。
 **ネイティブ実機の第一段階:** [v1.5 Windows QA統合・画面検証](docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md)
 （新規タブ・ライト／ダーク・検索・Work入口を実機検証。全画面の意匠統一は未完了）。
+**タブ操作のUX方針:** [上部タブ/アドレス欄の常時表示とZeusブランド統一](docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md)。
+左端ホバーをタブ操作の必須条件にしない。GitHub等のショートカット遷移後も上部UIを残す。
 **製品目標:** [Google/YouTubeログインとZeus内パスワード保存](docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md)。
 
 **将来の差別化:** [Work継承 + 汎用Native Developer Agent](docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md)
