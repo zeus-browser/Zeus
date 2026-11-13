@@ -8,10 +8,10 @@ surfaces, line icons, typography, focus states and geometric framing.
 | Surface | Required canonical treatment | Implementation state |
 | --- | --- | --- |
 | Tabs and window controls | Compact, permanently visible upper tab strip; no hover required | NATIVE_SMOKE_PASS — visible on New Tab and real GitHub page, not all tab workflows |
-| Omnibox/navigation | Permanent top URL/search field, real back/forward/reload | NATIVE_SMOKE_PASS — one authoritative AddressField, GitHub URL verified; back/forward pending |
+| Omnibox/navigation | Permanent top URL/search field, real back/forward/reload | NATIVE_SMOKE_PASS — manual address input and GitHub ↔ Example Domain Back/Forward passed |
 | Left command rail | Auxiliary Work/history/settings only; no essential hidden tab list | NATIVE_SMOKE_PASS — persistent compact rail, auxiliary panel opens |
-| New Tab | Original reference composition, geometric wallpaper | NATIVE_SMOKE_PASS — non-private v1.5 first migration, further owner fidelity review pending |
-| Settings | Frosted panels, restrained controls, clear hierarchy | NATIVE_PARTIAL — Zeus motion and 80–125% slider, other settings inherited |
+| New Tab | Original reference composition, geometric wallpaper | NATIVE_SMOKE_PASS — Mystic Night and legible Frost Light tested at 1200×800; 1920×1080 fidelity review pending |
+| Settings | Frosted panels, restrained controls, clear hierarchy | NATIVE_PARTIAL — Settings rail expands/readable, returns to compact on close, dark/light work; visual migration incomplete |
 | History / Bookmarks | Crisp list density, coherent glass accents | NOT_MIGRATED |
 | Downloads | Progress and safety status readable without color alone | NOT_MIGRATED |
 | Extension manager | Glass cards and readable permissions/failure states | NOT_MIGRATED |

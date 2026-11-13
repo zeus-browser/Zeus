@@ -14,6 +14,7 @@
   import Button from "$shared/ui/Button";
   import Icon from "$shared/ui/Icon";
   import { Tick02Icon } from "@hugeicons/core-free-icons";
+  import { Zap } from "@lucide/svelte";
   import { onMount } from "svelte";
   import { defaultBrowser } from "$domain/default-browser";
 
@@ -31,7 +32,7 @@
 
 <div class="settings-callout" data-setting="general.default">
   <span class="settings-callout-icon" data-brand
-    ><img src="/zephium-icon.png" alt="" />{#if status?.is_default}<span
+    ><Zap size={30} strokeWidth={1.5} aria-hidden="true" />{#if status?.is_default}<span
         class="settings-callout-badge"><Icon icon={Tick02Icon} size={12} /></span
       >{/if}</span
   >

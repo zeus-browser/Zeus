@@ -36,7 +36,11 @@
   import { selectionGlide } from "$features/tabs";
   import * as tabDrag from "$session/tab-drag.svelte";
   import { requestTab } from "$session/work-tab.svelte";
-  import { expanded as sidebarWidth, enableZeusPersistentRail } from "$session/sidebar-mode.svelte";
+  import {
+    expanded as sidebarWidth,
+    enableZeusPersistentRail,
+    setZeusSettingsExpanded,
+  } from "$session/sidebar-mode.svelte";
   import { uiCommands as ui } from "$domain/ui-commands";
   import { untrack, type Component } from "svelte";
   import { clearRequest } from "$domain/site-data";
@@ -74,7 +78,11 @@
   import { preferences } from "$domain/preferences";
   onMount(() => {
     enableZeusPersistentRail();
+    setZeusSettingsExpanded(browserPage.currentPage() === "settings");
     return zeusNativeAppearance.init();
+  });
+  $effect(() => {
+    setZeusSettingsExpanded(browserPage.currentPage() === "settings");
   });
   /** The new tab field's menu, kept out of the graph the launcher shares. */
   const loadMenu = () => import("$shared/ui/Menu");

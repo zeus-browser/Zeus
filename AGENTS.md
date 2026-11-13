@@ -32,6 +32,11 @@ hidden left-edge sidebar to find tabs. Preserve the unique projected tab
 row and authoritative address field required by Rust's chrome presentation
 barrier. The 76px bar has an equally sized Windows native content offset;
 fullscreen site video retains full-window behavior.
+For Zeus, the 56px left command rail expands *only while Settings is open*
+so its navigation labels and search remain usable, then shrinks automatically.
+Product-owned UI translations are rebranded by
+`scripts/zeus/rebrand-product-i18n.mjs`; NEVER rename upstream Zephium
+account, billing, hosted-provider or source-credit identities as Zeus.
 
 **Google and password target:** Before changing native account/session or
 credentials handling read docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md.

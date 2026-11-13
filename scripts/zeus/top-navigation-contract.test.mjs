@@ -51,6 +51,15 @@ test("No left-edge hover required for normal tabs and shortcut opens a native ta
   assert.ok(!shell.includes("<TabRail"));
 });
 
+test("Settings alone widens the auxiliary rail so navigation labels and search are readable", () => {
+  const mode = read("frame/src/session/sidebar-mode.svelte.ts");
+  const shell = read("frame/src/app/browser/Shell.svelte");
+  assert.ok(mode.includes("export function setZeusSettingsExpanded(expanded: boolean)"));
+  assert.ok(mode.includes('mode = expanded ? "default" : "compact"'));
+  assert.ok(shell.includes('setZeusSettingsExpanded(browserPage.currentPage() === "settings")'));
+  assert.ok(shell.includes("<ZeusTopChrome onSelect={selectTab} />"));
+});
+
 test("Zeus-owned ask labels do not display upstream brand", () => {
   const brand = read("frame/src/app/zeus/brand.ts");
   const tools = read("frame/src/features/dock/lib/dock-tools.ts");

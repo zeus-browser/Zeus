@@ -12,7 +12,10 @@
   min-width: 0;
   height: 100%;
   overflow: hidden;
-  color: #f9fbff;
+
+  /* The pale Frost Light sky needs dark text. White lettering belongs
+     exclusively to Mystic Night; otherwise the title and footer disappear. */
+  color: #23375e;
   background:
     radial-gradient(ellipse 40% 46% at 50% 21%, rgb(240 245 255 / 56%), transparent 90%),
     radial-gradient(ellipse 40% 66% at 1% 53%, rgb(108 122 161 / 23%), transparent 87%),
@@ -177,15 +180,23 @@
   overflow: visible;
 }
 
+/* Keep the ceremonial circles fixed and readable against the pale sky.
+   Only the inner lightning bolt is animated; it keeps its pearly fill. */
+:root:not([data-theme="dark"]) .zeus-native-crest svg > :is(circle, path)[stroke="white"] {
+  stroke: #56678e;
+}
+
+:root:not([data-theme="dark"]) .zeus-brand-bolt path:first-child {
+  stroke: #354d7b;
+}
+
 .zeus-native-hero h1 {
   margin: 7px 0 8px;
   font-size: clamp(28px, 4vw, 57px);
   font-weight: 250;
   line-height: 1.1;
   letter-spacing: 0.17em;
-  text-shadow:
-    0 1px 0 rgb(255 249 234 / 45%),
-    0 4px 24px rgb(49 64 112 / 36%);
+  text-shadow: 0 1px 0 rgb(255 255 255 / 56%);
   white-space: nowrap;
 }
 
@@ -199,7 +210,7 @@
 
 .zeus-native-tagline span {
   margin-inline: 12px;
-  color: #f4e6cc;
+  color: #715f46;
 }
 
 .zeus-native-tagline::after {
@@ -325,6 +336,10 @@
 :root[data-theme="dark"] .zeus-native-search {
   background: linear-gradient(95deg, rgb(40 55 98 / 90%), rgb(56 64 118 / 80%));
   color: #eff3ff;
+}
+
+:root[data-theme="dark"] .zeus-native-tagline span {
+  color: #f4e6cc;
 }
 
 :root[data-theme="dark"] .zeus-native-shortcut-icon {

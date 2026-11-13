@@ -11,7 +11,7 @@
   import SettingsGroup from "$shared/ui/SettingsGroup";
   import SettingsRow from "$shared/ui/SettingsRow";
   import Button from "$shared/ui/Button";
-  import ZephiumTile from "$shared/ui/ZephiumTile";
+  import { Zap } from "@lucide/svelte";
   import AboutLinks from "../about/AboutLinks.svelte";
   import { WEBSITE } from "../../lib/links";
   import { fields } from "../../lib/catalog";
@@ -147,9 +147,11 @@
 </script>
 
 <header class="settings-about hero">
-  <ZephiumTile size={88} />
+  <div class="zeus-identity-crest" role="img" aria-label="Zeus Browser">
+    <Zap size={58} strokeWidth={1.35} aria-hidden="true" />
+  </div>
   <div class="identity">
-    <span class="zephium-wordmark" role="img" aria-label="Zephium"></span>
+    <span class="zeus-wordmark">Zeus Browser</span>
     <p class="meta">
       <span class="version">{about ? m.about_version({ version: about.version }) : ""}</span>
       {#if updatable && about}<Button
@@ -161,6 +163,7 @@
         >{/if}
     </p>
     <p class="platform">{platform}</p>
+    <p class="zeus-upstream-credit">Built on the open-source Zephium browser</p>
   </div>
   <AboutLinks />
 </header>
@@ -325,9 +328,27 @@
     gap: 6px;
   }
 
-  .zephium-wordmark {
-    inline-size: 150px;
-    block-size: 22px;
+  .zeus-identity-crest {
+    display: grid;
+    place-items: center;
+    inline-size: 88px;
+    block-size: 88px;
+    border: 1px solid rgb(232 208 164 / 52%);
+    border-radius: 22px;
+    background: linear-gradient(135deg, rgb(239 234 217 / 23%), rgb(68 95 157 / 25%));
+    color: #d8bd89;
+  }
+
+  .zeus-wordmark {
+    color: var(--color-text);
+    font-size: 23px;
+    font-weight: 500;
+    letter-spacing: 0.16em;
+  }
+
+  .zeus-upstream-credit {
+    font-size: 11px;
+    opacity: 0.7;
   }
 
   .meta,

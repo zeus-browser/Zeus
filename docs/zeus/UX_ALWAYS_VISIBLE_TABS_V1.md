@@ -92,7 +92,64 @@ absent.
   heading together with the `Zeusに質問…` composer. The no-model help line
   was rebranded in source and covered by contract tests; that conditional
   message was not visible in the final running QA screen. Upstream account
-  APIs and translation keys are unchanged.
+  APIs and hosted provider identities are unchanged.
+
+## Recovery follow-up — 2026-11-14
+
+The earlier result survived the interrupted chat at clean commit `6643912`.
+Additional isolated native UI checks:
+
+- **PASS:** switching Browse ↔ Work retains the top navigation; clicking a
+  browsing tab from Work opens a browser pane over the Work canvas instead
+  of discarding the Work session.
+- **PASS:** using the visible top tab controls to activate, close, and
+  create normal tabs; after closing an active page, the next site renders
+  and the upper strip stays visible.
+- **PASS:** directly editing the top address to navigate
+  `github.com → example.com`, then using the visible Back and Forward
+  buttons to traverse both sites. The native page continues to begin
+  below the chrome.
+- **OBSERVED DEFECT:** opening Settings with a permanently 56px-wide rail
+  clipped the navigation labels and Settings search input.
+- **CODE FIX:** automatic *unpersisted* sidebar expansion while Settings
+  is visible; all ordinary Browse/Work modes retain the compact auxiliary
+  rail. The top tab strip is unaffected. **Native recheck required** before
+  classifying this as a native PASS.
+- **CODE FIX:** product-owned browser labels rebranded from Zephium to
+  Zeus across all 13 locales via
+  `scripts/zeus/rebrand-product-i18n.mjs`, with explicit keys and
+  `--check` idempotency validation. Hosted Zephium AI, its real
+  account, server, billing and plan identity remain Zephium.
+  General Settings replaces the inherited Zephium icon with Zeus's
+  lightning bolt. About Settings shows the Zeus Browser name and
+  clearly credits the underlying open-source Zephium project.
+- **PASS — isolated Windows native QA after rebuild:** Settings navigation
+  expands from the usual icon rail into a readable label/search sidebar,
+  without removing the permanent top tab bar. Settings closes back to
+  the compact 56px rail; both dark and light Settings modes render.
+- **OBSERVED DEFECT / CODE FIX:** Frost Light New Tab rendered white text
+  over a pale sky, weakening title, shortcut and clock readability. The
+  light composition now uses deep navy ink, clearer fixed ceremonial-ring
+  strokes and a darker bolt outline; Mystic Night keeps light typography.
+  Existing independent orbit and bolt motion and reduced-motion fallback
+  are unchanged. See `frame/src/app/zeus/native-home.css`.
+- **PASS — final Windows QA recheck:** freshly rebuilt debug native QA
+  rendered Frost Light with readable navy `Zeus Browser` wordmark,
+  dark shortcut captions, clock, and independently outlined lightning,
+  without losing the upper tab/address controls. The final dark
+  screenshot also retained pale text and the expected indigo gradient.
+  Visual inspection used 1200×800, not a claim of 1920×1080 QA.
+- **CODE FIX:** the inherited default-theme preset keeps its stored
+  `zephium` compatibility ID, but appears as `Zeus` in the settings
+  theme chooser. This does not rewrite previously saved themes.
+- **PASS — final native Settings review:** the default theme was labeled
+  `Zeus` in the appearance radio group and visible thumbnail caption
+  while the separate upstream Zephium AI account remains honestly named.
+
+**Regression evidence:** the Zeus Node contract suite passes 37 tests.
+`AboutPage` and `AboutLook` Chromium component suites pass 22 tests,
+including narrow-width and light/dark behavior. The updated production
+frontend Vite build passed the original bundle size budget.
 
 The UI checks above used a **1200×800** QA window, not a
 pixel-perfect 1920×1080 release review. The older collapsed/hover

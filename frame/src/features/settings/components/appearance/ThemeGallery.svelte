@@ -9,7 +9,9 @@
   let cards = $derived.by((): Card[] => {
     const list: Card[] = palette.presets.map((entry) => ({
       id: entry.id,
-      name: entry.name,
+      // The stored preset ID remains 'zephium' for binary/API compatibility.
+      // The owner-facing default browser theme belongs to Zeus.
+      name: entry.id === "zephium" ? "Zeus" : entry.name,
       seeds: entry[mode],
     }));
     const custom = editor.custom;
@@ -18,7 +20,11 @@
         id: palette.CUSTOM_THEME,
         name: m.look_custom(),
         seeds: custom[mode],
-        from: custom.from ? palette.preset(custom.from)?.name : undefined,
+        from: custom.from
+          ? custom.from === "zephium"
+            ? "Zeus"
+            : palette.preset(custom.from)?.name
+          : undefined,
       });
     return list;
   });

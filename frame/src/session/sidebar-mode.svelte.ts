@@ -29,6 +29,7 @@ let desiredMode: SidebarMode = "default";
 // Zeus has a permanent top tab/address bar. The left rail is for auxiliary
 // tools, not hidden tab navigation requiring an edge-hover gesture.
 let zeusPersistentRail = false;
+let zeusSettingsExpanded = false;
 export function enableZeusPersistentRail() {
   if (zeusPersistentRail) return;
   zeusPersistentRail = true;
@@ -36,6 +37,18 @@ export function enableZeusPersistentRail() {
   mode = "compact";
   desiredMode = "compact";
   publish();
+}
+
+/** Settings has real labels and a search field, unlike the icon-only
+ * auxiliary rail. Widen it only while Settings is open; don't persist
+ * this automatic shape or replace the always-visible top tab bar. */
+export function setZeusSettingsExpanded(expanded: boolean) {
+  if (!zeusPersistentRail || zeusSettingsExpanded === expanded) return;
+  zeusSettingsExpanded = expanded;
+  cancelSidebarResize();
+  mode = expanded ? "default" : "compact";
+  desiredMode = mode;
+  publish(true);
 }
 let expandedWidth = $state.raw(240);
 let drag = $state.raw<{ mode: SidebarMode; expanded: number } | null>(null);
@@ -251,7 +264,13 @@ function save(next: SidebarMode) {
 
 /** The rail was once a shape a person picked; it is the hidden one now. */
 const chosen = (stored: SidebarMode): SidebarMode =>
-  zeusPersistentRail ? "compact" : stored === "compact" ? PUT_AWAY : stored;
+  zeusPersistentRail
+    ? zeusSettingsExpanded
+      ? "default"
+      : "compact"
+    : stored === "compact"
+      ? PUT_AWAY
+      : stored;
 
 /** A stored preference reached this column: from here, or from elsewhere. */
 export function adoptMode(stored: SidebarMode) {
@@ -271,7 +290,7 @@ export function adoptMode(stored: SidebarMode) {
 }
 
 export function setMode(next: SidebarMode) {
-  if (zeusPersistentRail) next = "compact";
+  if (zeusPersistentRail) next = zeusSettingsExpanded ? "default" : "compact";
   cancelSidebarResize();
   if (next === mode) return;
   mode = next;
