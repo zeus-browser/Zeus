@@ -35,12 +35,20 @@
     "defaultTheme": "light",
     "themes": ["light", "dark"],
     "defaultAmbientMotion": false,
-    "ambientMotionCyclesSeconds": [7.5, 9, 12],
+    "ambientMotionCyclesSeconds": [7.5, 9, 10, 11, 12, 13, 14, 15, 16],
+    "motionModel": "independent-parametric-ellipses",
+    "kineticGlyphCount": 18,
     "primaryReviewViewport": [1920, 1080],
     "referenceReviewViewport": [1672, 941],
     "compactReviewViewport": [1366, 768],
     "honorPrefersReducedMotion": true,
-    "motionProperties": ["transform", "opacity"]
+    "motionProperties": ["transform"]
+  },
+  "chromeDensity": {
+    "tabHeightPx": 32,
+    "navbarHeightPx": 46,
+    "railWidthPx": 64,
+    "shortcutPlateWidthPx": 72
   },
   "radius": { "sm": 8, "lg": 16, "xl": 24 },
   "motion": { "instantMs": 90, "fastMs": 160, "regularMs": 220 },

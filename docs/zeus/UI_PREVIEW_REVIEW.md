@@ -1,5 +1,43 @@
 # Zeus Browser first full-frame visual review
 
+## v1.3 — compact browser controls / individual parametric motion (2026-11-13)
+
+The owner observed the actual HTML preview and requested smaller tabs/buttons,
+a stationary circular instrument with **only the lightning bolt** floating,
+and independently moving geometric decorations. See DESIGN_AMENDMENT_V1_3.md.
+
+An additional Svelte SVG layer renders twelve phased nested hexagon glyphs
+and six independent orbit points. Each follows an eight-sample sinusoidal
+ellipse with its own speed/phase. The original architectural SVG and circular
+logo instruments remain stationary. The chrome/tab/rail/shortcut sizes were
+reduced, while both light/dark and user-selectable motion remain supported.
+
+**Actual Chromium v1.3 screenshots** in
+[reviews/v1.3](reviews/v1.3):
+
+- [Frost Light 1920x1080](reviews/v1.3/zeus-light-1920x1080.png)
+- [Frost Light motion ON 1920x1080](reviews/v1.3/zeus-light-motion-on-1920x1080.png)
+- [Mystic Night motion ON 1920x1080](reviews/v1.3/zeus-dark-motion-on-1920x1080.png)
+- [Mystic Night motion OFF 1920x1080](reviews/v1.3/zeus-dark-1920x1080.png)
+- [Light/Dark 1672x941](reviews/v1.3/zeus-light-1672x941.png)
+- [Light/Dark 1366x768](reviews/v1.3/zeus-light-1366x768.png)
+
+Reproducible live-preview QA: start `corepack pnpm -C frame run zeus:preview`
+and run `corepack pnpm -C frame exec node scripts/zeus-visual-qa.mjs`.
+The QA asserts measured 32px tab, 46px toolbar, 64px rail,
+72px shortcut plates, 18 active orbit groups, stationary logo ring with
+moving bolt, saved preferences after reload, actual animation OFF and
+OS reduced-motion support. The compact viewport has no horizontal
+document overflow. This is still **not** a native browser screenshot or
+production integration acceptance.
+
+**Known merge debt:** The isolated preview stylesheet still fails the
+upstream workspace's strict Stylelint rules (402 diagnostics when targeting
+`src/app/zeus/zeus-chrome.css` at this review checkpoint, largely
+whitespace/declaration-token rules affecting the pre-existing preview).
+Do not waive this gate or claim native-shell merge readiness. The preview
+experiment is evaluated independently while lint cleanup remains pending.
+
 ## v1.2 — stronger optional motion, Full HD primary (2026-11-13)
 
 After owner review of the HTML preview, the v1.1 animations were judged too

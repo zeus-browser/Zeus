@@ -6,6 +6,8 @@
 **最新のUI変更:** [v1.2 浮遊モーション／Full HD検収](docs/zeus/DESIGN_AMENDMENT_V1_2.md)
 （1920×1080を主画面、元の1672×941を参照画像として維持）。
 
+**検討中の試作:** [v1.3 小型UIと数式的な個別モーション](docs/zeus/DESIGN_AMENDMENT_V1_3.md)。
+
 **UIライブラリとデザイントークン：**
 [UI OSS運用](docs/zeus/UI_STACK_AND_REFERENCES.md) ／
 [Figmaデザインシステム](docs/zeus/FIGMA_DESIGN_SYSTEM.md)。

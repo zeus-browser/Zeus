@@ -13,6 +13,11 @@ canonical **Frost Light** reference.
 floating motion and makes 1920×1080 the primary review viewport, while
 retaining the original visual reference at 1672×941.
 
+**Owner-requested v1.3 experiment:**
+[DESIGN_AMENDMENT_V1_3.md](DESIGN_AMENDMENT_V1_3.md) refines chrome
+density, leaves the central ornament circles fixed, and independently
+animates mathematical SVG glyphs. Pending final visual acceptance.
+
 This document is the single source of truth for Zeus's visual design. The
 owner-provided Zeus Browser new-tab screenshot is the visual North Star.
 Implementations must preserve this language rather than copy Zephium, Chrome,

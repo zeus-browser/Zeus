@@ -36,7 +36,7 @@ body,
   position: absolute;
   pointer-events: none;
   z-index: 0;
-  inset: 100px 0 0;
+  inset: 82px 0 0;
   background:
     radial-gradient(ellipse 37% 24% at 28% 75%, rgb(249 237 255 / 29%), transparent),
     linear-gradient(180deg, rgb(138 153 193 / 13%), transparent 41%);
@@ -45,7 +45,7 @@ body,
   position: absolute;
   z-index: 0;
   pointer-events: none;
-  inset: 99px 0 0;
+  inset: 82px 0 0;
   overflow: hidden;
   opacity: 0.9;
 }
@@ -69,39 +69,52 @@ body,
   opacity: .66;
 }
 
-/* V1.2: readable slow floating movement, not nearly-static drift.
-   Only enable composited layers when the user opts in; no JS/WebGL loop. */
-.zeus-chrome[data-motion="on"] .zeus-backdrop::before,
-.zeus-chrome[data-motion="on"] .zeus-backdrop::after,
-.zeus-chrome[data-motion="on"] .zeus-brandmark svg {
-  will-change: transform, opacity;
+/* Static architectural background; only individual mathematical glyphs move.
+   Distinct phase offsets trace x = rx cos(t), y = ry sin(t) over eight samples. */
+.zeus-kinetic-field {
+  position: absolute;
+  z-index: 0;
+  inset: 82px 0 0;
+  width: 100%;
+  height: calc(100% - 82px);
+  overflow: hidden;
+  pointer-events: none;
 }
-.zeus-chrome[data-motion="on"] .zeus-backdrop::before {
-  animation: zeus-float-geometry 12s ease-in-out infinite;
+
+.zeus-parametric-turn,
+.zeus-brand-bolt {
+  transform-box: fill-box;
+  transform-origin: center;
 }
-.zeus-chrome[data-motion="on"] .zeus-backdrop::after {
-  animation: zeus-float-starmap 9s ease-in-out infinite;
+
+.zeus-chrome[data-motion="on"] .zeus-parametric-orbit {
+  animation: zeus-parametric-orbit var(--orbit-period) linear var(--orbit-phase) infinite;
 }
-.zeus-chrome[data-motion="on"] .zeus-brandmark svg {
+.zeus-chrome[data-motion="on"] .zeus-parametric-turn {
+  animation: zeus-parametric-spin var(--spin-period) linear infinite;
+}
+.zeus-chrome[data-motion="on"] .zeus-brand-bolt {
   animation: zeus-float-lightning 7.5s ease-in-out infinite;
 }
-@keyframes zeus-float-geometry {
-  0%, 100% { transform: translate3d(-20px, 8px, 0) rotate(-.3deg) scale(1.04); }
-  25% { transform: translate3d(-6px, -14px, 0) rotate(.2deg) scale(1.05); }
-  50% { transform: translate3d(19px, -4px, 0) rotate(.38deg) scale(1.04); }
-  75% { transform: translate3d(6px, 17px, 0) rotate(-.14deg) scale(1.05); }
+@keyframes zeus-parametric-orbit {
+  0%, 100% { transform: translate3d(var(--orbit-x), 0, 0); }
+  12.5% { transform: translate3d(calc(var(--orbit-x) * .7071), calc(var(--orbit-y) * .7071), 0); }
+  25% { transform: translate3d(0, var(--orbit-y), 0); }
+  37.5% { transform: translate3d(calc(var(--orbit-x) * -.7071), calc(var(--orbit-y) * .7071), 0); }
+  50% { transform: translate3d(calc(var(--orbit-x) * -1), 0, 0); }
+  62.5% { transform: translate3d(calc(var(--orbit-x) * -.7071), calc(var(--orbit-y) * -.7071), 0); }
+  75% { transform: translate3d(0, calc(var(--orbit-y) * -1), 0); }
+  87.5% { transform: translate3d(calc(var(--orbit-x) * .7071), calc(var(--orbit-y) * -.7071), 0); }
 }
-@keyframes zeus-float-starmap {
-  0%, 100% { transform: translate3d(21px, -13px, 0) scale(1.04); opacity: .62; }
-  25% { transform: translate3d(0, 14px, 0) scale(1.055); opacity: .84; }
-  50% { transform: translate3d(-24px, 5px, 0) scale(1.04); opacity: .68; }
-  75% { transform: translate3d(4px, -18px, 0) scale(1.055); opacity: .82; }
+@keyframes zeus-parametric-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(calc(360deg * var(--spin-sign))); }
 }
 @keyframes zeus-float-lightning {
-  0%, 100% { transform: translate3d(0, 10px, 0) rotate(-1.5deg); }
-  25% { transform: translate3d(-8px, -8px, 0) rotate(.7deg); }
-  50% { transform: translate3d(4px, -19px, 0) rotate(1.6deg); }
-  75% { transform: translate3d(9px, 0, 0) rotate(-.4deg); }
+  0%, 100% { transform: translate3d(0, 5px, 0) rotate(-1.2deg); }
+  25% { transform: translate3d(-6px, -6px, 0) rotate(.5deg); }
+  50% { transform: translate3d(3px, -13px, 0) rotate(1.25deg); }
+  75% { transform: translate3d(6px, 0, 0) rotate(-.3deg); }
 }
 .zeus-chrome button,
 .zeus-chrome input {
@@ -123,7 +136,7 @@ body,
 .zeus-windowbar {
   position: relative;
   z-index: 5;
-  height: 45px;
+  height: 36px;
   display: flex;
   align-items: stretch;
   color: rgb(250 251 255 / 96%);
@@ -134,17 +147,17 @@ body,
 .zeus-app-id {
   display: flex;
   align-items: center;
-  flex: 0 0 240px;
+  flex: 0 0 202px;
   min-width: 0;
-  gap: 11px;
-  padding: 0 20px;
-  font-size: 16px;
+  gap: 8px;
+  padding: 0 15px;
+  font-size: 13px;
   font-weight: 400;
   text-shadow: 0 1px 7px rgb(52 70 117 / 20%);
 }
 .zeus-app-id svg {
-  width: 22px;
-  height: 28px;
+  width: 17px;
+  height: 22px;
   filter: drop-shadow(0 0 3px #eefaff);
 }
 .zeus-tabs {
@@ -157,17 +170,17 @@ body,
 .zeus-tab {
   display: flex;
   align-items: center;
-  min-width: 105px;
-  max-width: 286px;
-  flex: 0 1 286px;
-  height: 40px;
-  margin-right: 4px;
+  min-width: 98px;
+  max-width: 230px;
+  flex: 0 1 230px;
+  height: 32px;
+  margin-right: 3px;
   color: #2d4373;
   background: linear-gradient(150deg, rgb(222 233 255 / 71%), rgb(207 221 251 / 48%));
   border: 1px solid rgb(255 255 255 / 77%);
   border-bottom: none;
-  border-radius: 9px 11px 0 0;
-  clip-path: polygon(8px 0, calc(100% - 18px) 0, 100% 100%, 0 100%);
+  border-radius: 7px 9px 0 0;
+  clip-path: polygon(7px 0, calc(100% - 14px) 0, 100% 100%, 0 100%);
   box-shadow: inset 0 1px 1px rgb(255 255 255 / 32%);
 }
 .zeus-tab:not(.current) {
@@ -179,12 +192,12 @@ body,
   border: 0;
   background: transparent;
   color: inherit;
-  font-size: 16px !important;
+  font-size: 13px !important;
   text-align: left;
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
-  padding: 0 16px 0 19px;
+  padding: 0 9px 0 15px;
   flex: 1;
   min-width: 0;
   height: 100%;
@@ -194,9 +207,9 @@ body,
   display: flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 30px;
-  height: 30px;
-  margin-right: 12px;
+  flex: 0 0 27px;
+  height: 27px;
+  margin-right: 7px;
   color: #50638a;
   border: 0;
   border-radius: 9px;
@@ -209,8 +222,8 @@ body,
   display: grid;
   place-items: center;
   border: 0;
-  width: 44px;
-  height: 42px;
+  width: 36px;
+  height: 34px;
   background: transparent;
   color: #f5f7ff;
 }
@@ -222,8 +235,8 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-evenly;
-  flex: 0 0 151px;
-  height: 45px;
+  flex: 0 0 114px;
+  height: 36px;
   color: #f5f8ff;
 }
 .zeus-minimize {
@@ -241,11 +254,11 @@ body,
 .zeus-navbar {
   position: relative;
   z-index: 4;
-  height: 55px;
+  height: 46px;
   display: flex;
-  gap: 28px;
+  gap: 14px;
   align-items: center;
-  padding: 5px 20px 8px 18px;
+  padding: 4px 14px 5px 14px;
   background: linear-gradient(180deg, rgb(161 180 222 / 15%), rgb(219 234 254 / 11%));
   border-bottom: 1px solid rgb(255 255 255 / 40%);
   box-shadow: 0 2px 8px rgb(107 123 172 / 8%);
@@ -256,29 +269,34 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 22px;
+  gap: 13px;
 }
 .zeus-navigation {
-  width: 207px;
-  flex: 0 0 207px;
+  width: 158px;
+  flex: 0 0 158px;
 }
 .zeus-navtools {
-  width: 211px;
-  flex: 0 0 211px;
-  gap: 13px;
+  width: 175px;
+  flex: 0 0 175px;
+  gap: 6px;
 }
 .zeus-navigation button,
 .zeus-navtools button {
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 36px;
-  flex: 0 0 32px;
+  width: 30px;
+  height: 34px;
+  flex: 0 0 30px;
   padding: 0;
   border: none;
   background: transparent;
   color: #f8f9ff;
   filter: drop-shadow(0 1px 1px rgb(75 89 125 / 13%));
+}
+.zeus-navigation button svg,
+.zeus-navtools button svg {
+  width: 20px;
+  height: 20px;
 }
 .zeus-navigation button:hover,
 .zeus-navtools button:hover {
@@ -296,12 +314,12 @@ body,
 }
 .zeus-omnibox {
   min-width: 0;
-  height: 41px;
+  height: 34px;
   flex: 1;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 0 12px 0 17px;
+  gap: 9px;
+  padding: 0 10px 0 13px;
   color: #6278ad;
   background: linear-gradient(
     94deg,
@@ -313,7 +331,7 @@ body,
   box-shadow:
     inset 0 1px 0 rgb(255 255 255 / 49%),
     0 0 20px rgb(231 238 255 / 13%);
-  border-radius: 10px;
+  border-radius: 8px;
 }
 .zeus-omnibox:focus-within {
   box-shadow:
@@ -323,7 +341,7 @@ body,
 .zeus-omnibox input {
   flex: 1;
   min-width: 0;
-  font-size: 15px;
+  font-size: 13px;
   color: #324774;
   background: none;
   border: 0;
@@ -352,32 +370,36 @@ body,
 .zeus-side-rail {
   position: absolute;
   z-index: 3;
-  top: 110px;
+  top: 92px;
   bottom: 0;
   left: 0;
-  width: 79px;
+  width: 64px;
   color: #eaf3ff;
   background: linear-gradient(110deg, rgb(113 132 180 / 23%), rgb(172 195 231 / 10%));
   border-right: 1px solid rgb(255 255 255 / 60%);
   box-shadow: inset -1px 0 rgb(233 245 255 / 22%);
-  clip-path: polygon(0 0, 68px 0, 79px 11px, 79px 100%, 0 100%);
+  clip-path: polygon(0 0, 54px 0, 64px 10px, 64px 100%, 0 100%);
 }
 .zeus-rail-links {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 16px;
-  padding-top: 20px;
+  gap: 10px;
+  padding-top: 16px;
 }
 .zeus-rail-links button {
-  width: 46px;
-  height: 48px;
+  width: 36px;
+  height: 38px;
   display: grid;
   place-items: center;
   color: #f0f5ff;
   border: 0;
   background: transparent;
-  border-radius: 11px;
+  border-radius: 9px;
+}
+.zeus-rail-links button svg {
+  width: 21px;
+  height: 21px;
 }
 .zeus-rail-links button:hover {
   background: rgb(220 234 255 / 24%);
@@ -390,14 +412,14 @@ body,
     0 0 19px rgb(191 210 255 / 60%);
 }
 .zeus-rail-separator {
-  width: 28px;
+  width: 24px;
   height: 1px;
   margin: 7px 0 2px;
   background: rgb(255 255 255 / 70%);
 }
 .zeus-rail-ornament {
   position: absolute;
-  left: 23px;
+  left: 16px;
   bottom: 20px;
   font:
     600 38px/1 "Segoe UI",
@@ -410,9 +432,9 @@ body,
 .zeus-workspace {
   position: absolute;
   z-index: 1;
-  top: 100px;
+  top: 82px;
   bottom: 0;
-  left: 79px;
+  left: 64px;
   right: 0;
   min-width: 0;
   overflow: hidden;
@@ -433,8 +455,8 @@ body,
   text-align: center;
 }
 .zeus-brandmark {
-  width: 230px;
-  height: 186px;
+  width: 210px;
+  height: 171px;
   margin: 0 auto;
   filter: drop-shadow(0 0 12px rgb(235 246 255 / 28%));
 }
@@ -442,13 +464,14 @@ body,
   display: block;
   width: 100%;
   height: 100%;
+  overflow: visible;
 }
 .zeus-hero h1 {
   margin: -2px 0 0;
   padding-left: 0.2em;
   color: rgb(248 249 255 / 94%);
   font:
-    200 clamp(36px, 3.28vw, 56px)/1.14 "Segoe UI Variable Display",
+    200 clamp(34px, 3.04vw, 50px)/1.14 "Segoe UI Variable Display",
     "Segoe UI Light",
     "Segoe UI",
     sans-serif;
@@ -456,10 +479,10 @@ body,
   text-shadow: 0 2px 19px rgb(249 252 255 / 25%);
 }
 .zeus-tagline {
-  margin: 15px 0 0;
+  margin: 11px 0 0;
   padding-left: 0.35em;
   color: rgb(250 252 255 / 90%);
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 300;
   letter-spacing: 0.37em;
   line-height: 1.4;
@@ -471,13 +494,13 @@ body,
 }
 .zeus-search-shell {
   position: relative;
-  width: min(920px, calc(100% - 180px));
-  height: 68px;
-  margin-top: 36px;
-  padding: 0 40px 0 52px;
+  width: min(850px, calc(100% - 165px));
+  height: 56px;
+  margin-top: 28px;
+  padding: 0 32px 0 42px;
   display: flex;
   align-items: center;
-  gap: 24px;
+  gap: 18px;
   color: #5b72a3;
   background: linear-gradient(
     96deg,
@@ -512,7 +535,7 @@ body,
   background: transparent;
   border: 0;
   outline: 0;
-  font-size: 18px;
+  font-size: 16px;
   font-weight: 400;
   color: #334a7a;
 }
@@ -530,23 +553,23 @@ body,
   display: grid;
   place-items: center;
   color: #6479a9;
-  width: 42px;
-  height: 42px;
+  width: 36px;
+  height: 36px;
 }
 .zeus-shortcuts {
   display: flex;
   justify-content: center;
   align-items: flex-start;
   flex-wrap: nowrap;
-  gap: clamp(18px, 3vw, 55px);
-  margin-top: 54px;
+  gap: clamp(15px, 2.5vw, 42px);
+  margin-top: 36px;
 }
 .zeus-shortcut {
   display: flex;
   flex-direction: column;
   align-items: center;
-  min-width: 91px;
-  width: 92px;
+  min-width: 74px;
+  width: 76px;
   padding: 0;
   border: 0;
   color: #2c3f66;
@@ -556,8 +579,8 @@ body,
   position: relative;
   display: grid;
   place-items: center;
-  width: 88px;
-  height: 75px;
+  width: 72px;
+  height: 62px;
   color: #53688f;
   filter: drop-shadow(0 4px 8px rgb(124 142 201 / 15%));
   transition:
@@ -587,14 +610,18 @@ body,
   position: relative;
   z-index: 1;
 }
+.zeus-shortcut-plate svg {
+  max-width: 32px;
+  max-height: 30px;
+}
 .zeus-shortcut:hover .zeus-shortcut-plate {
   filter: drop-shadow(0 0 14px rgb(249 253 255 / 72%));
   transform: translateY(-2px);
 }
 .zeus-shortcut-caption {
   display: block;
-  margin-top: 11px;
-  font-size: 14px;
+  margin-top: 8px;
+  font-size: 12px;
   font-weight: 400;
   line-height: 1.25;
   color: #273c69;
@@ -605,17 +632,17 @@ body,
 }
 .x-letter {
   font:
-    36px/1 "Segoe UI Symbol",
+    30px/1 "Segoe UI Symbol",
     sans-serif;
 }
 .wiki-letter {
   font:
-    38px/1 Georgia,
+    32px/1 Georgia,
     serif;
 }
 .google-letter {
   font:
-    600 40px/1 "Segoe UI",
+    600 33px/1 "Segoe UI",
     sans-serif;
 }
 
@@ -977,9 +1004,9 @@ body,
   color: #f0f4ff;
 }
 @media (prefers-reduced-motion: reduce) {
-  .zeus-chrome .zeus-backdrop::before,
-  .zeus-chrome .zeus-backdrop::after,
-  .zeus-chrome .zeus-brandmark svg {
+  .zeus-chrome .zeus-parametric-orbit,
+  .zeus-chrome .zeus-parametric-turn,
+  .zeus-chrome .zeus-brand-bolt {
     animation: none !important;
   }
   .zeus-chrome .zeus-switch,
@@ -1015,29 +1042,29 @@ body,
 
 @media (max-width: 1250px) {
   .zeus-app-id {
-    flex-basis: 194px;
-    font-size: 14px;
+    flex-basis: 175px;
+    font-size: 13px;
   }
   .zeus-navbar {
-    gap: 16px;
-  }
-  .zeus-navigation {
-    width: 172px;
-    flex-basis: 172px;
     gap: 12px;
   }
+  .zeus-navigation {
+    width: 142px;
+    flex-basis: 142px;
+    gap: 8px;
+  }
   .zeus-navtools {
-    width: 184px;
-    flex-basis: 184px;
-    gap: 5px;
+    width: 160px;
+    flex-basis: 160px;
+    gap: 3px;
   }
   .zeus-brandmark {
     width: 195px;
     height: 159px;
   }
   .zeus-shortcuts {
-    gap: 24px;
-    margin-top: 38px;
+    gap: 22px;
+    margin-top: 32px;
   }
   .zeus-bottom-widgets {
     left: 7%;
@@ -1086,10 +1113,11 @@ body,
     display: none;
   }
   .zeus-side-rail {
-    width: 61px;
+    width: 56px;
+    clip-path: polygon(0 0, 46px 0, 56px 10px, 56px 100%, 0 100%);
   }
   .zeus-workspace {
-    left: 61px;
+    left: 56px;
   }
   .zeus-search-shell {
     width: calc(100% - 70px);

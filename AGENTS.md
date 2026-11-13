@@ -8,6 +8,10 @@ docs/zeus/DESIGN_AMENDMENT_V1_1.md alongside the original canonical PNG.
 docs/zeus/DESIGN_AMENDMENT_V1_2.md: perceptibly floating ON-state
 geometry/lightning and primary 1920x1080 review capture. V1.2 supersedes
 v1.1 animation amplitude/timing, not the original visual identity.
+**Current v1.3 UI trial:** Also read docs/zeus/DESIGN_AMENDMENT_V1_3.md:
+compact controls, stationary lightning surround, bolt-only movement and
+individually phased parametric SVG decorations. V1.3 is a working owner
+review experiment, not final visual acceptance or native integration.
 Keep the denser celestial geometry, Frost Light / Mystic Night mode switch,
 and optional gentle floating animation (OFF by default, user switchable,
 persisted locally, disabled by OS reduced-motion preference). Do not

@@ -1,5 +1,9 @@
 # Zeus UI amendment v1.2 — visible float and Full HD review
 
+**Motion model superseded by experimental v1.3:**
+[DESIGN_AMENDMENT_V1_3.md](DESIGN_AMENDMENT_V1_3.md). Full HD review
+priority from v1.2 remains in force.
+
 **Owner feedback on 2026-11-13:** the v1.1 movement was almost imperceptible.
 Increase the apparent floating motion of the lightning emblem and geometric
 wallpaper. Use **1920 × 1080 (16:9)** as the primary screenshot/review viewport

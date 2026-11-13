@@ -35,6 +35,10 @@ browser-owned and never touches website/DRM pixels.
 1920x1080 is the primary review viewport, while 1672x941 and 1366x768 remain
 mandatory regression sizes. See DESIGN_AMENDMENT_V1_2.md.
 
+**v1.3 trial pending owner review:** smaller tab/chrome controls, emblem-only
+movement and individually animated mathematical SVG shapes while original
+wallpaper stays fixed. See DESIGN_AMENDMENT_V1_3.md.
+
 ### Implementation dependencies
 
 - zeus/ui/design-tokens.json

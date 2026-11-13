@@ -54,6 +54,7 @@ test("Frost Light / Mystic Night are user-controlled and locally persisted", () 
     "docs/zeus/DESIGN_AMENDMENT_V1_1.md",
     "docs/zeus/DESIGN_AMENDMENT_V1_2.md",
   ]);
+  assert.equal(product.design.inReview, "docs/zeus/DESIGN_AMENDMENT_V1_3.md");
   assert.deepEqual(tokens.appearance.themes, ["light", "dark"]);
   assert.equal(tokens.appearance.defaultTheme, "light");
   assert.ok(preview.includes('data-theme={theme}'));
@@ -67,15 +68,22 @@ test("Frost Light / Mystic Night are user-controlled and locally persisted", () 
 test("celestial SVG and floating animation are independently optional and respect reduced motion", () => {
   const tokens = JSON.parse(read("zeus/ui/design-tokens.json"));
   const constellations = read("frame/public/zeus/constellations.svg");
+  const kinetic = read("frame/src/app/zeus/ZeusKineticField.svelte");
   assert.equal(tokens.appearance.defaultAmbientMotion, false);
   assert.equal(tokens.appearance.honorPrefersReducedMotion, true);
-  assert.deepEqual(tokens.appearance.motionProperties, ["transform", "opacity"]);
-  assert.deepEqual(tokens.appearance.ambientMotionCyclesSeconds, [7.5, 9, 12]);
+  assert.deepEqual(tokens.appearance.motionProperties, ["transform"]);
+  assert.equal(tokens.appearance.motionModel, "independent-parametric-ellipses");
   assert.deepEqual(tokens.appearance.primaryReviewViewport, [1920, 1080]);
   assert.ok(css.includes("zeus-float-lightning 7.5s"));
-  assert.ok(css.includes("zeus-float-geometry 12s"));
-  assert.ok(css.includes("zeus-float-starmap 9s"));
-  assert.ok(css.includes("translate3d(4px, -19px, 0)"));
+  assert.ok(css.includes("@keyframes zeus-parametric-orbit"));
+  assert.ok(css.includes("calc(var(--orbit-x) * .7071)"));
+  assert.ok(kinetic.includes('class="zeus-parametric-orbit"'));
+  assert.ok(kinetic.includes('class="zeus-parametric-turn"'));
+  assert.ok(preview.includes('import ZeusKineticField'));
+  assert.ok(preview.includes('<ZeusKineticField />'));
+  assert.ok(preview.includes('class="zeus-brand-bolt"'));
+  assert.ok(!css.includes("zeus-float-geometry"));
+  assert.ok(!css.includes("zeus-float-starmap"));
   assert.ok(constellations.includes('viewBox="0 0 1672 850"'));
   assert.ok(constellations.includes("<circle"));
   assert.ok(constellations.includes("<path"));
@@ -88,4 +96,18 @@ test("celestial SVG and floating animation are independently optional and respec
   assert.ok(preview.includes("motionEnabled && !reducedMotion"));
   assert.ok(read("AGENTS.md").includes("DESIGN_AMENDMENT_V1_1.md"));
   assert.ok(read("AGENTS.md").includes("DESIGN_AMENDMENT_V1_2.md"));
+  assert.ok(read("AGENTS.md").includes("DESIGN_AMENDMENT_V1_3.md"));
+});
+
+test("compact browser density and ring-versus-bolt motion boundaries", () => {
+  const tokens = JSON.parse(read("zeus/ui/design-tokens.json"));
+  assert.equal(tokens.chromeDensity.tabHeightPx, 32);
+  assert.equal(tokens.chromeDensity.navbarHeightPx, 46);
+  assert.equal(tokens.chromeDensity.railWidthPx, 64);
+  assert.equal(tokens.chromeDensity.shortcutPlateWidthPx, 72);
+  assert.ok(css.includes('height: 32px;'));
+  assert.ok(css.includes('left: 64px;'));
+  assert.ok(css.includes('.zeus-chrome[data-motion="on"] .zeus-brand-bolt'));
+  assert.ok(!css.includes('.zeus-chrome[data-motion="on"] .zeus-brandmark svg'));
+  assert.ok(css.includes('.zeus-chrome .zeus-parametric-orbit,'));
 });

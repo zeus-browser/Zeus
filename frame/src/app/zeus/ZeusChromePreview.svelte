@@ -27,6 +27,7 @@
     Sun,
     X,
   } from "@lucide/svelte";
+  import ZeusKineticField from "./ZeusKineticField.svelte";
   import "./zeus-chrome.css";
 
   type Tab = { id: number; title: string };
@@ -146,6 +147,7 @@
 
 <div class="zeus-chrome" data-zeus-ui data-theme={theme} data-motion={effectiveMotion ? "on" : "off"}>
   <div class="zeus-backdrop" aria-hidden="true"></div>
+  <ZeusKineticField />
   <header class="zeus-windowbar" aria-label="ブラウザ上部">
     <div class="zeus-app-id">
       <svg viewBox="0 0 28 32" fill="none" aria-hidden="true"
@@ -342,19 +344,22 @@
                 opacity=".54"
                 stroke-dasharray="2 5"
               />
-              <path
-                d="M135 11 71 105h45l-24 78 74-102h-48l17-70Z"
-                fill="url(#zeusBolt)"
-                fill-opacity=".54"
-                stroke="white"
-                stroke-width="2.25"
-              />
-              <path
-                d="m134 12-63 93h45l-24 77"
-                stroke="#f9ffff"
-                stroke-opacity=".75"
-                stroke-width=".85"
-              />
+              <!-- The astronomical circles stay fixed; only the bolt floats. -->
+              <g class="zeus-brand-bolt">
+                <path
+                  d="M135 11 71 105h45l-24 78 74-102h-48l17-70Z"
+                  fill="url(#zeusBolt)"
+                  fill-opacity=".54"
+                  stroke="white"
+                  stroke-width="2.25"
+                />
+                <path
+                  d="m134 12-63 93h45l-24 77"
+                  stroke="#f9ffff"
+                  stroke-opacity=".75"
+                  stroke-width=".85"
+                />
+              </g>
               <circle cx="116" cy="4" r="1.8" fill="white" /><circle
                 cx="191"
                 cy="62"
