@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1672" height="850" viewBox="0 0 1672 850" fill="none" role="presentation">
+  <defs>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#fff" stop-opacity=".87"/>
+      <stop offset=".5" stop-color="#c4f2ff" stop-opacity=".69"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".77"/>
+    </linearGradient>
+    <linearGradient id="soft" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity=".5"/>
+      <stop offset="1" stop-color="#fff" stop-opacity=".08"/>
+    </linearGradient>
+    <linearGradient id="facet" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#d0f8ff" stop-opacity=".53"/>
+      <stop offset=".55" stop-color="#e8e3ff" stop-opacity=".17"/>
+      <stop offset="1" stop-color="#f5dbff" stop-opacity=".5"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#fff" stop-opacity=".68"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- Left architectural hexagons. Their outlines continue behind the rail. -->
+  <g stroke="url(#edge)" stroke-width="1.15" opacity=".73">
+    <path d="M-56 164 172 -63 357 64 357 264 271 314 78 206Z" />
+    <path d="M79 204 222 61 356 61 356 263 272 312Z"/>
+    <path d="M221 61 356 61 484 139 484 263 356 336 221 259Z"/>
+    <path d="M357 62 421 0 485 63 485 139 421 178 356 138Z"/>
+    <path d="M357 138 421 177 485 138M357 263 421 301 485 263"/>
+    <path d="M-15 220 78 206 271 313 221 444 80 411Z"/>
+  </g>
+  <path d="M0 601 78 524 187 509 269 578 373 532 480 603 612 587" stroke="#fff" stroke-opacity=".61" stroke-width="1.1"/>
+  <!-- Bottom-left crystalline sheets. -->
+  <g stroke="url(#edge)" stroke-width="1.1">
+    <path d="M-64 616 83 512 161 533 271 576 389 531 519 611 389 623 267 572 158 622 0 692Z" fill="#d3ebff" fill-opacity=".13"/>
+    <path d="M-45 745 0 643 159 619 266 573 387 625 519 612 625 694" />
+    <path d="M0 643 160 533 159 619 268 575 387 626 390 534 519 610" />
+    <path d="M0 735 158 621 267 575 393 626 547 665" />
+    <path d="M0 601 77 513 158 531 268 576 389 534 518 612" fill="#d9e8ff" fill-opacity=".12"/>
+    <path d="M-24 558 158 620 269 574 389 625 517 612" fill="#fae6ff" fill-opacity=".08"/>
+  </g>
+  <path d="M0 602 159 619 268 575 389 626 519 612" stroke="#fff" stroke-opacity=".65"/>
+  <!-- Right side: overlapping triangulated polygons. -->
+  <g stroke="url(#edge)" stroke-width=".95" fill="url(#facet)">
+    <path d="M1018 416 1128 348 1224 282 1353 153 1481 85 1578 116 1672 35 1713 233 1672 374 1519 302 1380 304 1226 315 1079 417Z"/>
+    <path d="M1129 348 1250 226 1354 153 1348 239 1226 315Z"/>
+    <path d="M1354 153 1478 86 1483 235 1348 239Z"/>
+    <path d="M1483 235 1578 116 1672 36 1672 221 1570 221Z"/>
+    <path d="M1380 304 1483 235 1570 221 1672 373 1519 302Z"/>
+    <path d="M1225 282 1354 153 1483 235 1380 304 1226 315Z"/>
+    <path d="M1483 235 1570 221 1672 221 1672 373Z"/>
+    <path d="M1078 416 1225 282 1226 315 1380 304 1519 302 1672 373Z"/>
+    <path d="M1480 85 1519 0 1672 36 1578 116Z"/>
+    <path d="M1129 348 1224 281 1354 153 1269 146Z"/>
+  </g>
+  <g stroke="#f2fbff" stroke-width=".9" opacity=".68">
+    <path d="M1480 85 1354 153 1269 146 1129 348 1079 416"/>
+    <path d="M1354 153 1348 239 1225 282 1380 304 1483 235 1480 85"/>
+    <path d="M1578 116 1483 235 1570 221 1672 221"/>
+    <path d="M1570 221 1672 373 1519 302 1380 304 1226 315"/>
+    <path d="M1483 235 1672 36 M1578 116 1672 36"/>
+  </g>
+  <g fill="#fff" opacity=".8">
+    <circle cx="1129" cy="348" r="2.1"/><circle cx="1225" cy="282" r="2.1"/>
+    <circle cx="1354" cy="153" r="2.1"/><circle cx="1480" cy="85" r="2.1"/>
+    <circle cx="1483" cy="235" r="2.1"/><circle cx="1578" cy="116" r="2.1"/>
+    <circle cx="1380" cy="304" r="2.1"/><circle cx="1079" cy="416" r="2.1"/>
+    <circle cx="1672" cy="221" r="2.1"/><circle cx="389" cy="625" r="2.1"/>
+    <circle cx="268" cy="575" r="2.1"/><circle cx="159" cy="620" r="2.1"/>
+  </g>
+  <!-- Lower-right hexagonal linework and floor horizon. -->
+  <g stroke="#fff" stroke-opacity=".66" stroke-width="1.3">
+    <path d="M1380 493 1466 441 1550 491 1550 598 1467 648 1380 599Z"/>
+    <path d="M1470 441 1470 547 1550 598"/>
+    <path d="M1467 648 1380 599"/>
+    <path d="M1305 814 1439 814 1520 748 1547 748 1647 652 1719 652"/>
+  </g>
+  <g opacity=".5">
+    <circle cx="1364" cy="234" r="96" fill="url(#glow)"/>
+    <circle cx="198" cy="583" r="85" fill="url(#glow)"/>
+    <circle cx="1481" cy="236" r="119" fill="url(#glow)" opacity=".25"/>
+  </g>
+</svg>

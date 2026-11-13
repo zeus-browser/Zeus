@@ -4,6 +4,13 @@
 
 **UI implementation stack:** Read
 docs/zeus/UI_STACK_AND_REFERENCES.md and zeus/ui/design-tokens.json.
+**Owner visual checkpoint:** An isolated full-frame, non-native concept
+is defined at frame/zeus-preview.html and
+frame/src/app/zeus/ZeusChromePreview.svelte. The source geometry is
+static SVG, not the screenshot itself. Review
+docs/zeus/UI_PREVIEW_REVIEW.md and show the actual rendered screenshot
+to the owner BEFORE converting the preview into the real native Shell.
+The demo must not claim native browsing, blocking or live weather/news.
 The editable Figma foundation is referenced from docs/zeus/FIGMA_DESIGN_SYSTEM.md.
 Use docs/zeus/UI_ROLLOUT_MATRIX.md to track migration and verify every
 Zeus-owned screen rather than styling only New Tab.

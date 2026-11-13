@@ -19,9 +19,11 @@ __pycache__/
 /frame/.vitest-attachments/
 
 /frame/dist-work-preview/
+/frame/dist-zeus-preview/
 /frame/reports/
 
 # Local tooling and secrets
+.tools/
 .claude/
 .vscode/*
 !.vscode/extensions.json

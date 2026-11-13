@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "zeus:preview": "vite --config vite.zeus-preview.config.ts --host 127.0.0.1",
+    "zeus:preview:build": "vite build --config vite.zeus-preview.config.ts",
     "dev": "vite",
     "build": "vite build && vite build --config vite.onboarding.config.ts",
     "budgets": "vite build --mode budgets && vite build --config vite.onboarding.config.ts --mode budgets",

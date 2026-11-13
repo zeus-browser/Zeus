@@ -7,10 +7,10 @@ surfaces, line icons, typography, focus states and geometric framing.
 
 | Surface | Required canonical treatment | Implementation state |
 | --- | --- | --- |
-| Tabs and window controls | Floating active tab, pastel chrome, slim icons | NOT_MIGRATED |
-| Omnibox/navigation | Long glass search/URL surface, strong keyboard focus | NOT_MIGRATED |
-| Left command rail | Thin line icons, selected glow, accessible names | NOT_MIGRATED |
-| New Tab | Original reference composition, geometric wallpaper | NOT_MIGRATED |
+| Tabs and window controls | Floating active tab, pastel chrome, slim icons | PREVIEW_ONLY — native pending |
+| Omnibox/navigation | Long glass search/URL surface, strong keyboard focus | PREVIEW_ONLY — native pending |
+| Left command rail | Thin line icons, selected glow, accessible names | PREVIEW_ONLY — native pending |
+| New Tab | Original reference composition, geometric wallpaper | PREVIEW_ONLY — native pending |
 | Settings | Frosted panels, restrained controls, clear hierarchy | NOT_MIGRATED |
 | History / Bookmarks | Crisp list density, coherent glass accents | NOT_MIGRATED |
 | Downloads | Progress and safety status readable without color alone | NOT_MIGRATED |
@@ -33,6 +33,11 @@ introduced for settings/history merely because it is convenient.
 - frame/src/shared/ui/zeus/GlassButton.svelte
 - Figma editable foundations: https://www.figma.com/design/6dpxohrSfd8i8a97SP0Wvj
 
-At the current stage the style tokens and first **example** UI part exist,
-but the browser chrome still uses upstream styling. This matrix records
-that honestly rather than claiming an integrated Zeus UI release.
+The first connected visual concept is in
+frame/src/app/zeus/ZeusChromePreview.svelte. Run the isolated
+frame/zeus-preview.html through frame/vite.zeus-preview.config.ts. It has
+NO Tauri/native navigation, no blocker, no actual live news/weather or
+permissions. Its controls are intentionally non-native and the website
+engine remains untouched. This is a *visual review prototype*, not a
+migrated native browser. Present a screenshot for owner approval before
+integrating the style into Zephium's real Shell.

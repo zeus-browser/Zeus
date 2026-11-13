@@ -42,8 +42,9 @@ export function checkFoundation(){
   normalize(realpathSync(zeusRoot)),"Zeus must have independent .git");
  assert.equal(normalize(git(liminalRoot,"rev-parse","--show-toplevel")),
   normalize(realpathSync(liminalRoot)),"Liminal must remain independent");
- assert.ok(["zeus/main","feat/zeus-foundation"].includes(git(zeusRoot,"branch","--show-current")),
-  "only Zeus development branches qualify");
+ const branch=git(zeusRoot,"branch","--show-current");
+ assert.match(branch,/^(?:zeus\/main|feat\/zeus-[a-z0-9-]+)$/,
+  "only Zeus main and scoped Zeus feature branches qualify");
  assert.equal(git(zeusRoot,"remote","get-url","upstream"),
   "https://github.com/zephium-browser/Zephium.git");
  assert.equal(git(zeusRoot,"remote","get-url","--push","upstream"),
