@@ -48,6 +48,24 @@ does not prove it is allowed in a WebView2-embedded browser. Use compliant
 authentication only. If the current engine cannot meet the goal, bring
 architectural choices to the owner rather than quietly skipping login.
 
+## Work and Native Developer Agent — future differentiation
+
+Preserve the upstream Zephium Work workspace, task execution, conversation,
+retained browser pages and trusted permission/approval infrastructure.
+Zeus should offer an optional **general-purpose Native Developer Agent**
+*inside Work*: browser-owned observations of DOM, Console, Network,
+performance and available media state, correlation and safe diagnostics,
+with distinctly authorized control/replay where appropriate.
+
+This is for ordinary Web app and browser investigation **independently of
+Liminal Shield or YouTube**. Site-specific event adapters are optional.
+Reuse Rust security boundaries and existing Work mechanisms, rather than
+rebuilding an AI runtime or granting models unrestricted CDP/JavaScript.
+See [NATIVE_DEVELOPER_AGENT_TARGET.md](NATIVE_DEVELOPER_AGENT_TARGET.md)
+for candidate APIs, source inventory, Phase 0–4 gates, privacy and
+stop conditions. **Not implemented or native verified.** Plan early, but
+execute after baseline browsing, identity/password feasibility and UI review.
+
 ## Ownership and reuse
 
 ### Zephium: inherit the complete browser foundation

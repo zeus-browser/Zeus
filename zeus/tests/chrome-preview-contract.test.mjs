@@ -53,9 +53,11 @@ test("Frost Light / Mystic Night are user-controlled and locally persisted", () 
   assert.deepEqual(product.design.approvedAmendments, [
     "docs/zeus/DESIGN_AMENDMENT_V1_1.md",
     "docs/zeus/DESIGN_AMENDMENT_V1_2.md",
+    "docs/zeus/DESIGN_AMENDMENT_V1_3.md",
+    "docs/zeus/DESIGN_AMENDMENT_V1_4.md",
   ]);
   assert.equal(product.design.approvedMotionExperiment, "docs/zeus/DESIGN_AMENDMENT_V1_3.md");
-  assert.equal(product.design.inReview, "docs/zeus/DESIGN_AMENDMENT_V1_4.md");
+  assert.equal(product.design.inReview, "docs/zeus/DESIGN_AMENDMENT_V1_5.md");
   assert.deepEqual(tokens.appearance.themes, ["light", "dark"]);
   assert.equal(tokens.appearance.defaultTheme, "light");
   assert.ok(preview.includes('data-theme={theme}'));
@@ -157,4 +159,36 @@ test("local password and Google sign-in goals are gated and sound cues are silen
   assert.ok(preview.includes('interactionCues.emit("tab.open")'));
   assert.ok(preview.includes('interactionCues.emit("tab.close")'));
   assert.ok(preview.includes('interactionCues.emit("tab.select")'));
+});
+
+test("v1.5 Olympian poise is optional, locally saved, and ring remains stationary", () => {
+  const tokens = JSON.parse(read("zeus/ui/design-tokens.json"));
+  assert.deepEqual(tokens.appearance.majesticDetails, {
+    defaultEnabledInPreview: true,
+    storageKey: "zeus.preview.majesticDetails",
+    ownerApproval: "pending-v1.5",
+  });
+  assert.ok(preview.includes('data-majesty={majesticDetails ? "on" : "off"}'));
+  assert.ok(preview.includes("zeus.preview.majesticDetails"));
+  assert.ok(preview.includes('aria-label="荘厳な意匠"'));
+  assert.ok(preview.includes('class="zeus-majestic-crest"'));
+  assert.ok(css.includes('.zeus-chrome[data-majesty="on"] .zeus-majestic-crest'));
+  assert.ok(!css.includes('.zeus-chrome[data-motion="on"] .zeus-majestic-crest'));
+  assert.ok(read("docs/zeus/DESIGN_AMENDMENT_V1_5.md").includes("owner visual verdict"));
+});
+
+test("Work inheritance and generic Native Developer Agent have bounded future gates", () => {
+  const product = JSON.parse(read("zeus/product.json"));
+  const target = read("docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md");
+  assert.equal(product.developerAgentGoal.base, "reuse-upstream-work");
+  assert.equal(product.developerAgentGoal.focus, "general-native-browser-diagnostics");
+  assert.equal(product.developerAgentGoal.liminalRequired, false);
+  assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
+  for (const term of [
+    "Phase 0", "Phase 1", "Phase 2", "Phase 3", "Phase 4",
+    "DOM", "Console", "Network", "redact", "Work",
+    "read-only", "one-tab", "Liminal", "CDP", "lease",
+  ]) assert.ok(target.toLowerCase().includes(term.toLowerCase()), "missing agent target: " + term);
+  assert.ok(read("docs/zeus/PRODUCT_NORTH_STAR_V1.md").includes("NATIVE_DEVELOPER_AGENT_TARGET.md"));
+  assert.ok(read("AGENTS.md").includes("NATIVE_DEVELOPER_AGENT_TARGET.md"));
 });

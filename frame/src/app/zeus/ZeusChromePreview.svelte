@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import {
     ArrowDownToLine,
     ArrowLeft,
@@ -63,6 +63,7 @@
   let currentDate = $state(new Date());
   let theme = $state<"light" | "dark">("light");
   let motionEnabled = $state(false);
+  let majesticDetails = $state(true);
   let controlScale = $state(1);
   let reducedMotion = $state(false);
   const interactionCues = createZeusInteractionCueBus();
@@ -92,6 +93,7 @@
     try {
       theme = window.localStorage.getItem("zeus.preview.theme") === "dark" ? "dark" : "light";
       motionEnabled = window.localStorage.getItem("zeus.preview.motion") === "on";
+      majesticDetails = window.localStorage.getItem("zeus.preview.majesticDetails") !== "off";
       const storedScale = window.localStorage.getItem("zeus.preview.controlScale");
       if (storedScale !== null) {
         const parsed = Number(storedScale);
@@ -116,6 +118,15 @@
   function setMotion(next: boolean) {
     motionEnabled = next;
     try { window.localStorage.setItem("zeus.preview.motion", next ? "on" : "off"); } catch { /* optional */ }
+  }
+
+  function setMajesticDetails(next: boolean) {
+    majesticDetails = next;
+    try {
+      window.localStorage.setItem("zeus.preview.majesticDetails", next ? "on" : "off");
+    } catch {
+      // Preview still works when storage is unavailable.
+    }
   }
 
   function setControlScale(next: number) {
@@ -145,9 +156,14 @@
     openTabs = remaining;
     if (selectedTabId === id) selectedTabId = remaining[remaining.length - 1]?.id ?? 1;
   }
-  function selectRail(id: RailId) {
+  async function selectRail(id: RailId) {
     selectedRail = id;
     notice = "";
+    // Compact-height workspace panels scroll independently; returning Home
+    // must not inherit a Settings-panel scroll offset.
+    await tick();
+    const workspace = document.querySelector(".zeus-workspace");
+    if (workspace instanceof HTMLElement) workspace.scrollTop = 0;
   }
   function submitSearch(value: string) {
     const term = value.trim();
@@ -167,7 +183,7 @@
   <meta name="description" content="Zeus Browser geometric soft futurism user interface preview." />
 </svelte:head>
 
-<div class="zeus-chrome" data-zeus-ui data-theme={theme} data-motion={effectiveMotion ? "on" : "off"} style:--zeus-ui-scale={controlScale}>
+<div class="zeus-chrome" data-zeus-ui data-theme={theme} data-motion={effectiveMotion ? "on" : "off"} data-majesty={majesticDetails ? "on" : "off"} style:--zeus-ui-scale={controlScale}>
   <div class="zeus-backdrop" aria-hidden="true"></div>
   <ZeusKineticField />
   <header class="zeus-windowbar" aria-label="ブラウザ上部">
@@ -367,6 +383,30 @@
                 opacity=".54"
                 stroke-dasharray="2 5"
               />
+              <!-- Ceremonial, stationary etched orbit. Never animate the ring. -->
+              <g class="zeus-majestic-crest">
+                <path
+                  d="M34 79 A84 84 0 0 1 82 17 M148 17 A84 84 0 0 1 196 79 M196 109 A84 84 0 0 1 148 171 M82 171 A84 84 0 0 1 34 109"
+                  stroke="#f8dfb8"
+                  stroke-width="1.15"
+                  stroke-linecap="round"
+                  stroke-opacity=".77"
+                />
+                <path
+                  d="M115 0 V10 M115 178 V190 M20 94 H33 M197 94 H210"
+                  stroke="#f8dfb8"
+                  stroke-width="1.1"
+                  stroke-opacity=".75"
+                />
+                <path
+                  d="M108 11 L115 5 L122 11 M108 177 L115 184 L122 177"
+                  stroke="#f8dfb8"
+                  stroke-width=".9"
+                  stroke-opacity=".68"
+                />
+                <circle cx="115" cy="5" r="2.5" fill="#f8dfb8" fill-opacity=".8" />
+                <circle cx="115" cy="184" r="2" fill="#f8dfb8" fill-opacity=".65" />
+              </g>
               <!-- The astronomical circles stay fixed; only the bolt floats. -->
               <g class="zeus-brand-bolt">
                 <path
@@ -543,6 +583,17 @@
                 aria-label="浮遊アニメーション"
                 aria-checked={motionEnabled}
                 onclick={() => setMotion(!motionEnabled)}
+              ><span></span></button>
+            </div>
+            <div class="zeus-setting-row">
+              <div><strong>荘厳な意匠</strong><small>神殿を思わせる金属光沢と静かな儀式的ディテール</small></div>
+              <button
+                type="button"
+                class="zeus-switch"
+                role="switch"
+                aria-label="荘厳な意匠"
+                aria-checked={majesticDetails}
+                onclick={() => setMajesticDetails(!majesticDetails)}
               ><span></span></button>
             </div>
             {#if reducedMotion && motionEnabled}

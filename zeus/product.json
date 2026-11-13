@@ -14,10 +14,12 @@
     "visualDirection": "Geometric Soft Futurism",
     "approvedAmendments": [
       "docs/zeus/DESIGN_AMENDMENT_V1_1.md",
-      "docs/zeus/DESIGN_AMENDMENT_V1_2.md"
+      "docs/zeus/DESIGN_AMENDMENT_V1_2.md",
+      "docs/zeus/DESIGN_AMENDMENT_V1_3.md",
+      "docs/zeus/DESIGN_AMENDMENT_V1_4.md"
     ],
     "approvedMotionExperiment": "docs/zeus/DESIGN_AMENDMENT_V1_3.md",
-    "inReview": "docs/zeus/DESIGN_AMENDMENT_V1_4.md",
+    "inReview": "docs/zeus/DESIGN_AMENDMENT_V1_5.md",
     "ownerApprovalRequiredToChange": true
   },
   "productNorthStar": {
@@ -32,6 +34,14 @@
     "localPasswordGoal": "secure-save-edit-delete-autofill",
     "googleChromeSyncRequired": false,
     "identityContract": "docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md"
+  },
+  "developerAgentGoal": {
+    "contract": "docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md",
+    "base": "reuse-upstream-work",
+    "focus": "general-native-browser-diagnostics",
+    "liminalRequired": false,
+    "mvp": "one-consented-tab-read-only-observation",
+    "status": "planned-not-implemented"
   },
   "gates": ["upstream-build", "site-identity-login", "local-credentials", "extension-compatibility", "liminal-site-regression", "prime-drm", "zeus-brand-identity", "license-security"]
 }

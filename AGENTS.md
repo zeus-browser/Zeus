@@ -16,12 +16,24 @@ review experiment, not final visual acceptance or native integration.
 preserve the owner's accepted v1.3 motion, provide a persisted adjustable
 80–125% control-size slider, and keep the typed interaction-cues bus silent
 until an opt-in future sound adapter is authorized.
+**v1.5 visual review:** Read docs/zeus/DESIGN_AMENDMENT_V1_5.md before
+changing Zeus color/decorative CSS. Owner requested modest gravitas and
+Olympian poise; retain the Frost Light anchors, geometric motion, UI size
+slider and stationary crest rings. The new visual treatment is still a
+preview experiment, not owner-accepted native UI.
 
 **Google and password target:** Before changing native account/session or
 credentials handling read docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md.
 WebView2 is not the full Edge browser, and Google's OAuth policy is a known
 blocker. Never spoof agents or transfer cookies/tokens unsafely. Do not claim
 login, password-manager readiness or Chrome Sync without native evidence.
+**General diagnostic agent goal:** Read
+docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md before modifying Work, browser
+observability or native diagnostics for Zeus. Reuse existing Zephium Work
+admission/leases/semantic observation; do not expose raw CDP or arbitrary JS
+to models, enable isolated-world probes without native proof or make the
+Developer Agent depend on Liminal. Do not displace UI approval or native
+browser/authentication baseline work.
 Keep the denser celestial geometry, Frost Light / Mystic Night mode switch,
 and optional gentle floating animation (OFF by default, user switchable,
 persisted locally, disabled by OS reduced-motion preference). Do not

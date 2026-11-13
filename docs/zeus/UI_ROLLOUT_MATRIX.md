@@ -44,6 +44,12 @@ wallpaper stays fixed. See DESIGN_AMENDMENT_V1_3.md.
 future tab-sound event seam with no actual sound output. Source of truth:
 DESIGN_AMENDMENT_V1_4.md. Native integration remains pending owner approval.
 
+**v1.5 optional Olympian Poise trial:** restrained ceremonial crest,
+deeper static layered surfaces and stronger edge treatment. Owner can
+compare v1.4 vs v1.5 via the independent persisted Settings toggle.
+Neither CSS design experiment changes normal websites, core tabs, or
+Google/YouTube/Work functionality. See DESIGN_AMENDMENT_V1_5.md.
+
 ### Implementation dependencies
 
 - zeus/ui/design-tokens.json

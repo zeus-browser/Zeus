@@ -1007,6 +1007,187 @@ body,
   background: rgb(39 49 100 / 96%);
   color: #f0f4ff;
 }
+
+/* v1.5 experimental Olympian poise.
+   Frost Light stays pastel. Added depth comes from static metal edges,
+   beveled glass and an etched ceremonial crest, not louder animation. */
+.zeus-majestic-crest {
+  display: none;
+}
+
+.zeus-chrome[data-majesty="on"] {
+  background:
+    radial-gradient(ellipse 40% 46% at 50% 21%, rgb(240 245 255 / 56%), transparent 90%),
+    radial-gradient(ellipse 40% 66% at 1% 53%, rgb(108 122 161 / 23%), transparent 87%),
+    radial-gradient(ellipse 43% 65% at 99% 53%, rgb(120 120 175 / 22%), transparent 88%),
+    radial-gradient(ellipse 49% 44% at 79% 73%, rgb(213 219 251 / 29%), transparent 87%),
+    linear-gradient(117deg, #899aba 0%, #aab9db 33%, #c7d2ec 54%, #a8b7db 100%);
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-windowbar {
+  background:
+    linear-gradient(180deg, rgb(77 90 125 / 37%), rgb(160 178 219 / 25%) 65%, rgb(207 222 249 / 12%));
+  box-shadow:
+    inset 0 1px rgb(253 247 227 / 47%),
+    inset 0 -1px rgb(241 224 192 / 34%),
+    0 3px 14px rgb(46 61 114 / 11%);
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-navbar {
+  border-bottom-color: rgb(245 229 199 / 54%);
+  box-shadow:
+    inset 0 -1px rgb(255 255 255 / 21%),
+    0 6px 21px rgb(68 75 117 / 13%);
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-tab.current {
+  border-top-color: rgb(255 236 202 / 79%);
+  box-shadow: inset 0 2px 0 rgb(255 246 224 / 33%);
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-side-rail {
+  border-right-color: rgb(244 226 200 / 50%);
+  box-shadow:
+    inset -1px 0 rgb(249 247 255 / 24%),
+    5px 0 18px rgb(47 59 108 / 12%);
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-brandmark {
+  position: relative;
+  filter:
+    drop-shadow(0 0 16px rgb(250 247 237 / 37%))
+    drop-shadow(0 9px 12px rgb(42 62 110 / 21%));
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-brandmark::before {
+  content: "";
+  position: absolute;
+  inset: 8% 14%;
+  border-radius: 50%;
+  background: radial-gradient(circle at 50% 44%, rgb(253 244 223 / 22%), rgb(170 191 227 / 12%) 51%, transparent 73%);
+  box-shadow:
+    0 0 0 1px rgb(255 236 205 / 18%),
+    0 0 30px rgb(250 242 225 / 13%);
+  pointer-events: none;
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-majestic-crest {
+  display: block;
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-hero h1 {
+  font-weight: 260;
+  letter-spacing: .18em;
+  text-shadow:
+    0 1px 0 rgb(255 249 234 / 48%),
+    0 4px 24px rgb(49 64 112 / 36%);
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-tagline {
+  position: relative;
+  text-shadow: 0 1px 10px rgb(58 71 117 / 32%);
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-tagline::after {
+  content: "";
+  display: block;
+  width: min(280px, 65vw);
+  height: 1px;
+  margin: 12px auto -12px;
+  background: linear-gradient(90deg, transparent 0%, rgb(247 231 201 / 72%) 37%, rgb(255 251 239 / 91%) 50%, rgb(247 231 201 / 72%) 63%, transparent 100%);
+  box-shadow: 0 0 8px rgb(249 233 202 / 26%);
+  pointer-events: none;
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-search-shell {
+  background: linear-gradient(97deg, rgb(222 229 250 / 79%), rgb(226 237 255 / 51%) 52%, rgb(215 222 251 / 76%));
+  box-shadow:
+    inset 0 2px 0 rgb(255 248 229 / 44%),
+    inset 0 -3px 8px rgb(89 104 159 / 12%),
+    0 9px 24px rgb(55 70 121 / 15%);
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-shortcut-plate {
+  filter: drop-shadow(0 7px 8px rgb(58 75 124 / 20%));
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-shortcut-plate::before {
+  background: linear-gradient(145deg, rgb(255 244 223 / 82%), rgb(180 190 223 / 52%) 65%, rgb(249 244 239 / 64%));
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-shortcut-plate::after {
+  background: linear-gradient(150deg, rgb(241 245 255 / 75%), rgb(190 211 245 / 38%), rgb(216 214 244 / 61%));
+}
+
+.zeus-chrome[data-majesty="on"] .zeus-secondary-panel {
+  border-color: rgb(248 236 212 / 64%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 249 233 / 38%),
+    0 25px 76px rgb(57 69 114 / 22%);
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] {
+  background:
+    radial-gradient(ellipse 46% 47% at 49% 20%, rgb(76 89 148 / 27%), transparent 90%),
+    radial-gradient(ellipse 50% 80% at 0% 52%, rgb(10 17 40 / 82%), transparent 88%),
+    radial-gradient(ellipse 51% 80% at 100% 48%, rgb(22 16 45 / 74%), transparent 88%),
+    radial-gradient(ellipse 55% 62% at 75% 72%, rgb(73 58 105 / 23%), transparent 89%),
+    linear-gradient(120deg, #111a30 0%, #1b2951 38%, #24294e 65%, #241e40 100%);
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] .zeus-windowbar {
+  background: linear-gradient(180deg, rgb(12 18 37 / 94%), rgb(38 42 80 / 70%));
+  box-shadow:
+    inset 0 1px rgb(224 199 149 / 24%),
+    inset 0 -1px rgb(220 198 158 / 28%),
+    0 4px 18px rgb(4 8 25 / 36%);
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] .zeus-navbar {
+  background: linear-gradient(180deg, rgb(31 41 76 / 91%), rgb(44 51 96 / 72%));
+  border-bottom-color: rgb(230 205 160 / 38%);
+  box-shadow: 0 8px 25px rgb(7 12 31 / 35%);
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] .zeus-brandmark {
+  filter:
+    drop-shadow(0 0 15px rgb(246 221 173 / 19%))
+    drop-shadow(0 10px 19px rgb(7 10 30 / 48%));
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] .zeus-brandmark::before {
+  background: radial-gradient(circle, rgb(223 205 162 / 18%), rgb(92 97 151 / 12%) 49%, transparent 76%);
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] .zeus-hero h1 {
+  color: #f6f1e9;
+  text-shadow: 0 2px 1px rgb(4 8 28 / 42%), 0 5px 23px rgb(199 185 155 / 20%);
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] .zeus-search-shell {
+  background: linear-gradient(96deg, rgb(42 54 102 / 89%), rgb(54 68 123 / 65%) 49%, rgb(71 61 113 / 85%));
+  box-shadow:
+    inset 0 2px 0 rgb(227 211 185 / 25%),
+    inset 0 -3px 10px rgb(4 8 29 / 21%),
+    0 10px 28px rgb(3 8 24 / 30%);
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] .zeus-shortcut-plate::before {
+  background: linear-gradient(142deg, rgb(229 206 169 / 55%), rgb(92 100 163 / 36%) 64%, rgb(197 176 140 / 35%));
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] .zeus-shortcut-plate::after {
+  background: linear-gradient(150deg, rgb(66 78 139 / 87%), rgb(67 69 134 / 52%), rgb(48 53 106 / 91%));
+}
+
+.zeus-chrome[data-theme="dark"][data-majesty="on"] .zeus-secondary-panel {
+  background: linear-gradient(155deg, rgb(47 60 112 / 92%), rgb(32 33 73 / 88%));
+  border-color: rgb(228 206 170 / 45%);
+  box-shadow:
+    inset 0 1px rgb(253 233 194 / 16%),
+    0 29px 82px rgb(3 8 25 / 56%);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .zeus-chrome .zeus-parametric-orbit,
   .zeus-chrome .zeus-parametric-turn,

@@ -1,5 +1,52 @@
 # Zeus Browser first full-frame visual review
 
+## v1.5 — Olympian Poise and Developer Agent future target (2026-11-13)
+
+The owner requested a modest increase in solemnity/weight befitting the Zeus
+name while preserving the established crystalline geometry. The preview now
+has an independent **荘厳な意匠** toggle, default ON; turning it OFF restores
+the v1.4 styling without modifying motion, tabs, geometry or control size.
+
+The ON state adds static stone-blue/midnight gradients, champagne-colored
+etched orbit strokes around the **fixed** circular emblem, a slight
+ceremonial rule, firmer beveled surfaces and restrained deeper shadows.
+The lightning bolt and eighteen individually phased ornaments keep their
+previous animation behavior. No new media or animation processes exist.
+
+Actual Chromium comparison captures (no generated artwork):
+
+| Viewport | Light / ON | Light / OFF | Dark / ON | Dark / OFF |
+| --- | --- | --- | --- | --- |
+| 1920×1080 | [Olympian light](reviews/v1.5/light-ceremonial-1920x1080.png) | [Baseline light](reviews/v1.5/light-baseline-1920x1080.png) | [Olympian dark](reviews/v1.5/dark-ceremonial-1920x1080.png) | [Baseline dark](reviews/v1.5/dark-baseline-1920x1080.png) |
+| 1366×768 | [Olympian light](reviews/v1.5/light-ceremonial-1366x768.png) | [Baseline light](reviews/v1.5/light-baseline-1366x768.png) | [Olympian dark](reviews/v1.5/dark-ceremonial-1366x768.png) | [Baseline dark](reviews/v1.5/dark-baseline-1366x768.png) |
+
+QA script: `corepack pnpm -C frame exec node scripts/zeus-majesty-qa.mjs`.
+Chromium checks confirmed light/dark × ON/OFF, setting persistence,
+identical tab dimensions / ring placement, no document horizontal overflow,
+the 18 motion groups, a stationary decorative crest and the existing 125%
+size control. At compact heights, returning from Settings now resets the
+preview workspace scroll offset instead of carrying it into New Tab.
+
+**Ten design anchors (owner review pending):** 1 pastel palette PASS
+(restrained added metallic highlights), 2 fine-lined geometry PASS,
+3 airy typography PASS (small weight increase), 4 frosted chrome PASS,
+5 fixed ring / mobile bolt PASS, 6 horizontal+left chrome PASS,
+7 centered new-tab composition PASS, 8 restrained glows PASS,
+9 background-content separation PASS, 10 cross-screen consistency
+PREVIEW_ONLY (native screens still pending). All verdicts here are
+developer inspection, not final owner approval.
+
+**Product direction update:** User-provided Native Developer Agent v2
+proposal evaluated against existing upstream Work and Windows/CDP source.
+Its phased, Liminal-independent general diagnostic goal is now in
+NATIVE_DEVELOPER_AGENT_TARGET.md, PRODUCT_NORTH_STAR_V1.md and
+zeus/product.json. **No native Developer Agent has been implemented.**
+
+**Known remaining gates:** owner UI acceptance, native-shell migration,
+existing Stylelint debt, actual Google/YouTube authentication and credential
+storage feasibility, baseline Work verification and later developer
+observability proof. All current screenshots show only the Svelte preview.
+
 ## v1.4 — adjustable UI control sizes, sound adapter seam (2026-11-13)
 
 The owner accepted the current v1.3 motion and requested an adjustable

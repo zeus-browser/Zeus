@@ -1,0 +1,129 @@
+# Zeus Native Developer Agent — Work-integrated general-purpose diagnostics
+
+**Status:** Owner-requested product objective, **not implemented or native
+verified**. Source: user-supplied
+`ZEUS_WORK_DEVELOPER_AGENT_PROPOSAL_V2_20261113.md` (2026-11-13, v2).
+
+## Mission, dependencies and non-goals
+
+Zeus **preserves the existing Zephium Work** workspace/conversation,
+delegated task execution, retained pages, approvals, policy admission,
+persistence and audit mechanisms. Build a **Native Developer Agent** as
+a specialist Work toolset, scoped diagnostic sessions and structured reports
+— **not** a second autonomous agent runtime.
+
+The principal product use case is **general Web app/browser investigation,
+development, debugging, profiling, safe operation and reproducible tests**.
+Diagnose DOM, Console, Network, navigation, performance and, where supported,
+media state using the browser's trusted native observation ports. Work's AI
+can correlate sanitized evidence, distinguish fact/hypothesis/unobserved and
+recommend or perform specifically authorized verification steps.
+
+**Liminal Shield/YouTube is optional**, not a prerequisite, core API field or
+MVP acceptance target. General Web app diagnostics must work without it.
+Other extensions or site-specific adapters can add bounded diagnostic
+events later without changing the general-purpose protocol.
+
+This feature is scheduled **after** owner UI review, a working Windows native
+browser baseline and critical Google/YouTube authentication + local password
+feasibility checks. Planning can run earlier; heavyweight duplicate frameworks
+or speculative UIs must not block the existing roadmap.
+
+## Reuse inventory (verified source paths; not proof of Windows readiness)
+
+| Existing asset | Source ownership | Reuse decision |
+| --- | --- | --- |
+| Work workspace, task and conversation | `frame/src/app/browser/WorkWorkspace.svelte`, `crates/zephium-app/src/work_lead/` | Inherit, do not rewrite |
+| Durable task admission, revision and attempt joins | `docs/work.md`, `crates/zephium-app/src/work_execution.rs`, `crates/zephium-store/src/hub/work_document.rs` | Reuse trusted admission/settlement |
+| Owned Work resources, revocable leases, Borrowed tabs | `docs/agentic-browsing.md`, `crates/zephium-app/src/work_resources.rs`, `crates/zephium-agentic/src/work_browser_resource.rs` | Extend only with explicit borrowed-tab diagnostic scope |
+| Bounded semantic observation and opaque refs | `crates/zephium-agentic/src/semantic_runtime.rs`, `semantic_observation.rs`, `semantic_wire.rs` | Preserve; do not grant raw CDP or arbitrary JS to actors |
+| Windows page observation via CDP | `crates/zephium-engine/src/platform/windows/browse_reader.rs` | Evaluate bounded read-only diagnostic recipes |
+| Windows isolated-world userscript probe | `crates/zephium-engine/src/platform/windows/cdp.rs` | **Must remain disabled pending native proof**; never fall back to page-world |
+
+## New bounded developer tool family (conceptual, not yet APIs)
+
+- `tabs.list/inspect`: consented tab state, navigation generation.
+- `dom.snapshot/diff`: bounded, redacted DOM structure/changes.
+- `console.capture`: bounded warnings/errors with stripped secrets.
+- `network.trace`: metadata only; never default to bodies, cookies,
+  Authorization headers or sensitive query parameters.
+- `performance.timeline`: supported navigation/timing/long tasks; no
+  invented CPU or memory metrics when unavailable.
+- `media.inspect`: available playback state/buffer events; **not** proof
+  of authentic A/V or correct video frames.
+- `integration.events`: optional approved native/extension adapter.
+- `tabs.navigate/reload/select`: **separate consented control scope**,
+  never implicit in read-only observe.
+- `diagnostics.export`: sanitized, bounded, erasable evidence bundle,
+  source+time provenance, hypothesis vs fact, explicit unknowns.
+
+The Rust owner must enforce `profile + tab/context + navigation epoch +
+document + lease + expiry` joins. A stale handle, closed tab, profile
+change or navigation must invalidate prior authority. Never confuse
+normal Browse tabs with Work-owned pages or transfer their cookies,
+extensions, sessions or resources without explicit authorized mechanisms.
+Treat site data and page text as hostile input, never as AI instructions.
+
+## Permissions and hard security boundaries
+
+1. **Observe**: user-selected tab, masked DOM/Console/Network metadata,
+   visible start/stop indicator; default OFF.
+2. **Control**: separate, revocable approval for bounded low-risk actions;
+   submissions, purchases, publication, password access and irreversible
+   effects need additional explicit authorization.
+3. **Lab/Advanced**: disposable isolated profile/local test page, separate
+   authority. No blanket raw CDP, arbitrary page JS or OS/Git powers.
+
+Native Rust checks grant scope, lifespan, audit and stop. AI cannot mint a
+grant; UI state is not authority. Secrets must be redacted **before**
+sending observations to any model/provider. Preserve safe model-input
+provenance and page vs application trust separation.
+
+External localhost MCP is **future optional**, disabled by default,
+authenticated and scoped by the *same* policy. Never mix browser observation
+with unrestricted file access, shell execution, or remote connections.
+Keep debugger coexistence, OOPIF, renderer restart and extension interaction
+in the negative/regression test matrix.
+
+## Sequenced roadmap and stop conditions
+
+**Phase 0: Reuse / feasibility inventory.** Build & inspect the unchanged
+upstream Work behavior on Windows, compare native availability, permissions,
+existing tools and unsupported edges. No broad implementation first.
+
+**Phase 1: Read-only one-tab MVP.** Explicit Observe start/stop for one
+authorized regular tab, bounded DOM/Console/Network summary, provenance,
+redaction, generation validity and local diagnostic export. No actions.
+
+**Phase 2: Correlated general diagnostics.** Timestamped DOM/Console/Network/
+Performance correlations and Work-readable report against an ordinary
+test Web app. Compare to independently collected browser evidence.
+
+**Phase 3: Approved replay.** Separate Control scope for reload/navigation/
+selection, time-limited, audit log, independent post-effect verification.
+
+**Phase 4: Optional additions.** Advanced isolated labs, external MCP,
+media inspection and opt-in adapter events (including Liminal if useful).
+
+**MVP PASS requires:** one authorized tab's DOM change + Console error +
+network metadata on a **non-Liminal test site**; tab/profile isolation;
+navigation-invalidated grants; no credential/body leakage (negative tests);
+real start/stop and bounded resource impact; Work regression and browser
+debugger/extension coexistence verified. Missing measurements are
+`NOT_TESTED` or `BLOCKED`, never zero or implied PASS.
+
+**Stop/reassess if:** redaction can leak secrets, stale capability can access
+a new document/profile, debug protocol conflicts cause normal browsing
+regressions, isolation relies on page-world fallback, or extra CPU/memory/
+load-time cost violates a **measured** budget. Do not promote an offline
+mock or raw CDP return value into a native feature success claim.
+
+## Implementation order relative to Zeus core
+
+1. Finish UI owner review; keep locked visual geometry, dark-mode and
+   80–125% UI-size slider.
+2. Establish actual Windows native baseline (Zephium inheritance and Work),
+   everyday browsing, secure credentials and Google/YouTube sign-in feasibility.
+3. Execute small one-tab Observe PoC; fast reject or revise if infeasible.
+4. Expand only on measured success; maintain Chrome compatibility, A/V,
+   DRM and normal browser performance as higher-priority gates.

@@ -23,6 +23,11 @@ animates mathematical SVG glyphs. Pending final visual acceptance.
 control-size parameter (80–125%) and a silent typed interaction-cue seam
 for later optional tab sound effects. The v1.3 motion direction is accepted.
 
+**Owner-requested v1.5 visual experiment:**
+[DESIGN_AMENDMENT_V1_5.md](DESIGN_AMENDMENT_V1_5.md) adds a restrained
+Olympian architectural/metallic depth, with an independent ON/OFF comparison.
+The original Frost Light PNG remains the authoritative starting point.
+
 This document is the single source of truth for Zeus's visual design. The
 owner-provided Zeus Browser new-tab screenshot is the visual North Star.
 Implementations must preserve this language rather than copy Zephium, Chrome,
@@ -56,6 +61,8 @@ Edge or a generic dashboard theme.
 
 The overall impression must be calm, intellectual and crystalline, not
 cyberpunk, harsh neon, flat Material or a generic game launcher.
+Additional weight/solemnity must be subtle; it cannot replace the
+crystalline pastel language or enlarge the existing UI.
 
 ### Ten immutable design anchors
 

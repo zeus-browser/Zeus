@@ -18,6 +18,11 @@ Zephiumのブラウザ資産とLiminalのサイト固有対策を組み合わせ
 
 Liminalは独立研究repoとして継続。Zeusは開発時にコードをread-only参照できるが、配布物は親のローカルパスへ依存しない。
 
+**将来の独自機能:** Zephium Workを捨てずに継承し、汎用の
+[Native Developer Agent](../docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md)
+をWork内の専門診断ツールとして追加する。Liminal専用化・raw CDPの無制限開放は禁止。
+Zeus実機のブラウザ基礎機能・認証を先に検証する。
+
 **P0 ベースライン**：先に未変更ZephiumをビルドしWindows QAを行う。
 **P1 拡張優先**：既存Liminal MV3を専用プロファイルで検証。MAIN/ISOLATED、DNR、proxy、debugger、offscreen、storage、scriptingを個別に判定。
 **P2 native適応**：拡張APIで動かないコードだけRust側へ移植し、重複処理・競合処理を作らない。

@@ -35,6 +35,11 @@
     "defaultTheme": "light",
     "themes": ["light", "dark"],
     "defaultAmbientMotion": false,
+    "majesticDetails": {
+      "defaultEnabledInPreview": true,
+      "storageKey": "zeus.preview.majesticDetails",
+      "ownerApproval": "pending-v1.5"
+    },
     "controlSizeScale": {
       "min": 0.8,
       "default": 1,
