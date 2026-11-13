@@ -1,0 +1,38 @@
+{
+  "name": "Zeus Geometric Soft Futurism",
+  "source": "docs/zeus/DESIGN_CANONICAL_V1.md",
+  "colors": {
+    "sky-deep": "#899CC2",
+    "mist-blue": "#A7B2D9",
+    "ice-blue": "#B3C3E6",
+    "crystal": "#C6D1ED",
+    "lavender": "#D1D6FD",
+    "frost": "#D6DCF4",
+    "ink": "#24365E",
+    "ink-muted": "#485E89"
+  },
+  "semantic": {
+    "surface-chrome": "mist-blue",
+    "surface-glass": "frost",
+    "surface-raised": "crystal",
+    "text-primary": "ink",
+    "text-muted": "ink-muted",
+    "active-glow": "lavender"
+  },
+  "space": { "2": 8, "3": 12, "4": 16, "6": 24, "8": 32 },
+  "radius": { "sm": 8, "lg": 16, "xl": 24 },
+  "motion": { "instantMs": 90, "fastMs": 160, "regularMs": 220 },
+  "font": { "display": "Inter", "japanese": "Noto Sans JP", "uiWeight": 400 },
+  "lockedVisualAnchors": [
+    "pastel-blue-lavender",
+    "fine-geometric-lines",
+    "thin-display-legible-body",
+    "frosted-glass-tabs-omnibox",
+    "zeus-lightning-identity",
+    "top-browser-chrome-left-rail",
+    "centered-hero-search-quicklinks",
+    "restrained-soft-glow",
+    "visual-hierarchy-content-first",
+    "all-application-surfaces-consistent"
+  ]
+}

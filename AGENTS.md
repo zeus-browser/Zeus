@@ -2,6 +2,17 @@
 
 ## Zeus project-level non-negotiable contract (2026-11-13)
 
+**UI implementation stack:** Read
+docs/zeus/UI_STACK_AND_REFERENCES.md and zeus/ui/design-tokens.json.
+The editable Figma foundation is referenced from docs/zeus/FIGMA_DESIGN_SYSTEM.md.
+Use docs/zeus/UI_ROLLOUT_MATRIX.md to track migration and verify every
+Zeus-owned screen rather than styling only New Tab.
+Do NOT run shadcn-svelte global init over existing Zephium CSS.
+Bits UI is already present; use scoped Zeus components, @lucide/svelte and
+optional Motion. Every browser-owned screen must use the same canonical
+tokens, typography, glass surfaces and geometric language; site pixels
+must never be decorated. The stylesheet is opt-in using data-zeus-ui.
+
 **BEFORE any Zeus UX, UI, theme or browser chrome implementation:** read
 `docs/zeus/DESIGN_CANONICAL_V1.md` and inspect the owner-provided original
 reference image at `docs/zeus/assets/zeus-ui-reference-original.png`.

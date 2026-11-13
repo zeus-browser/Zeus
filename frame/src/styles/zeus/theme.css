@@ -1,0 +1,67 @@
+/* Opt-in canonical Zeus style system. It is intentionally not global until
+   each view migrates. */
+:root {
+  --zeus-sky-deep: #899cc2;
+  --zeus-mist-blue: #a7b2d9;
+  --zeus-ice-blue: #b3c3e6;
+  --zeus-crystal: #c6d1ed;
+  --zeus-lavender: #d1d6fd;
+  --zeus-frost: #d6dcf4;
+  --zeus-ink: #24365e;
+  --zeus-ink-muted: #485e89;
+  --zeus-surface-chrome: var(--zeus-mist-blue);
+  --zeus-surface-glass: var(--zeus-frost);
+  --zeus-surface-raised: var(--zeus-crystal);
+  --zeus-text-primary: var(--zeus-ink);
+  --zeus-text-muted: var(--zeus-ink-muted);
+  --zeus-active-glow: var(--zeus-lavender);
+  --zeus-space-2: 8px;
+  --zeus-space-3: 12px;
+  --zeus-space-4: 16px;
+  --zeus-space-6: 24px;
+  --zeus-space-8: 32px;
+  --zeus-radius-sm: 8px;
+  --zeus-radius-lg: 16px;
+  --zeus-radius-xl: 24px;
+  --zeus-motion-instant: 90ms;
+  --zeus-motion-fast: 160ms;
+  --zeus-motion-regular: 220ms;
+  --zeus-font-display: "Inter", "Noto Sans JP", system-ui, sans-serif;
+  --zeus-font-ui: "Inter", "Noto Sans JP", system-ui, sans-serif;
+}
+:where([data-zeus-ui]) {
+  color: var(--zeus-text-primary);
+  font-family: var(--zeus-font-ui);
+  background-color: var(--zeus-surface-chrome);
+  font-weight: 400;
+}
+:where([data-zeus-ui]) :where(.zeus-glass) {
+  border: 1px solid rgb(255 255 255 / 56%);
+  border-radius: var(--zeus-radius-lg);
+  background: color-mix(in srgb, var(--zeus-surface-glass) 72%, transparent);
+  box-shadow: 0 1px 0 rgb(255 255 255 / 44%), 0 12px 36px rgb(65 82 128 / 12%);
+  backdrop-filter: blur(10px);
+}
+:where([data-zeus-ui]) :where(.zeus-geo-decor) {
+  pointer-events: none;
+  user-select: none;
+}
+:where([data-zeus-ui]) :where(:focus-visible) {
+  outline: 2px solid var(--zeus-text-primary);
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --zeus-motion-instant: 0ms;
+    --zeus-motion-fast: 0ms;
+    --zeus-motion-regular: 0ms;
+  }
+}
+@media (forced-colors: active) {
+  :where([data-zeus-ui]) :where(.zeus-glass) {
+    background: Canvas;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+    backdrop-filter: none;
+  }
+}

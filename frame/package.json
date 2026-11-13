@@ -43,6 +43,8 @@
     "@tiptap/pm": "3.31.3",
     "@xyflow/svelte": "1.6.6",
     "bits-ui": "2.18.1",
+    "@lucide/svelte": "1.72.0",
+    "motion": "14.12.0",
     "elkjs": "0.12.0",
     "marked": "18.0.14",
     "svelte": "5.56.8"
