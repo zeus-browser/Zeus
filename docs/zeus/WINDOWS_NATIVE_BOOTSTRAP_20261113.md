@@ -1,6 +1,6 @@
 # Zeus Windows native baseline: first toolchain qualification
 
-**2026-11-13 | Windows x64 | Rust desktop binary BUILT; GUI navigation NOT YET QUALIFIED**
+**2026-11-13 | Windows x64 | Native Zephium browser baseline QUALIFIED (limited); Zeus v1.5 native migration pending**
 
 ## Recovery update — after conversation delivery timeout
 
@@ -31,23 +31,55 @@
   expects a dev frontend at `http://localhost:1420`. It was not running.
   A Vite dev-server attempt consumed CPU without opening the port, and was
   stopped; do not claim the GUI itself passed.
-- New native test: `cargo build -p zephium-desktop --features
-  tauri/custom-protocol --locked` using the same ASCII target path. This
-  embeds the already-generated static frontend rather than requiring the
-  Vite server. **Build result pending** at this checkpoint.
-- The isolated experiment used temporary `APPDATA` and `LOCALAPPDATA`
-  folders under `%TEMP%\ZeusNativeSmoke20261113`; the ordinary production
-  Zephium application data directory was checked absent. No account login,
-  passwords or personal website content were accessed. A forced shutdown
-  left an earlier empty privileged WebView2 generation; the next launch
-  reported and cleared that generation without browsing data.
+- `cargo build -p zephium-desktop --features
+  tauri/custom-protocol --locked` with the ASCII target directory **PASS**
+  (exit 0). This embeds the already-generated static frontend rather than
+  requiring the slow Vite dev server.
+- Actual Windows GUI observed with the Desktop companion: the onboarding
+  page appeared; clicking **はじめる** and **セットアップをスキップ**
+  loaded the normal Zephium Browse/new-tab UI. Native logs contain
+  `startup: main document initialized and window shown after 2442 ms`
+  on Evergreen `157.0.4341.46`.
+- **Functional smoke PASS:** clicked the native New Tab command and
+  observed two tab entries, entered `https://example.com` into the
+  omnibox and observed the external Example Domain page and tab title.
+  Switched Browse → Work, where the developer workflow choices,
+  editable prompt and Work canvas were visible. **No agent execution
+  or authenticated browsing was attempted.**
+- Native application closed cleanly via **Alt+F4** and the own test
+  process exited. No public installer/release was created and no
+  user-requested data was imported.
+- **Important isolation correction:** setting process `APPDATA` and
+  `LOCALAPPDATA` to disposable paths **did not change** the app's native
+  Tauri data directory. The usual
+  `%APPDATA%\app.zephium` folder was absent before the tests but was
+  newly created by our smoke. Do not claim these GUI tests used a fully
+  isolated profile. A stale private-runtime cleanup warning appeared after
+  the earlier forced shutdown; preserve diagnostic evidence.
+  **Before future identity/password tests, require a verified separate
+  QA app identifier/profile boundary**, not environment overrides.
 
-**Next gate:** finish the `custom-protocol` build, run a new isolated
-native smoke and examine actual visible main-window rendering. Until then,
-tabs, navigation, Google/YouTube authentication, saved credentials, Work
-actions and A/V/DRM remain **NOT_TESTED**.
+**Acceptance matrix (build/runtime specific):**
 
-## Reproducible facts
+| Gate | Verdict | Evidence and limits |
+| --- | --- | --- |
+| Native Rust check | PASS | `cargo check --locked` exit 0, ASCII target |
+| Native Windows build | PASS | `cargo build --features tauri/custom-protocol --locked` exit 0 |
+| Startup and embedded UI | PASS | Tauri window rendered, onboarding and new tab UI |
+| New tab / public-site load | PASS | 2 tabs and actual `example.com` page in WebView2 |
+| Work UI visibility | PASS | Work canvas + workflow choices, no model task run |
+| Graceful close | PASS | Alt+F4 and native process exited |
+| Fully isolated QA profile | FAIL | `APPDATA` override not honored; standard new app root used |
+| Owner-approved Zeus UI on native | NOT_TESTED | This binary still renders upstream Zephium |
+| Google/YouTube sign-in | NOT_TESTED | Google WebView2 restrictions remain a feasibility gate |
+| Password save/autofill | NOT_TESTED | Needs separate secure native QA profile |
+| Extensions / blocker / A/V / DRM | NOT_TESTED | No claim from public-site smoke |
+
+**Next gate:** establish a genuinely separate QA app data identity and
+integrate the approved **Olympian Poise v1.5** UI into the real browser
+chrome while preserving the proven Zephium Browse/Work behavior.
+
+## Historical initial failures (superseded by the recovered PASS above)
 
 - Owner approved toolchain installation and parallel AI development.
 - Official `Rustlang.Rustup` installed via verified `winget` package
@@ -74,10 +106,11 @@ actions and A/V/DRM remain **NOT_TESTED**.
   **Do not remove CFG or silently relax security flags to make compilation
   pass.** C test warnings also appear under Japanese code page 932, but
   they are not proof of the fatal assembler cause.
-- No native executable was launched; Google/YouTube sign-in, passwords,
-  MV3/Work/DRM and native UI behavior remain **NOT_TESTED**.
+- At that **initial** checkpoint no native executable had launched. The
+  later custom-protocol build and basic Browse/Work UI were qualified above;
+  deeper Work actions, credentials and MV3/DRM remain untested.
 
-## Next shortest validation
+## Initial recovery procedure (completed; preserved for reproducibility)
 
 1. Validate an authoritative NASM binary and build a minimal `win64`
    `.asm` sample, recording its version, exit code and actual output path.
@@ -89,8 +122,9 @@ actions and A/V/DRM remain **NOT_TESTED**.
    with `CARGO_TARGET_DIR` before moving the repository or changing
    source files.
 4. Once the native build succeeds, run the **unchanged Zephium Windows
-   baseline** in a throwaway profile and qualify normal browsing/Work.
-   Only then integrate the owner-approved Zeus v1.5 preview.
+   baseline** and qualify normal browsing/Work. For future QA, require
+   a true app-data isolation boundary (ordinary environment overrides
+   do not suffice) before touching identity/password paths.
 5. Google/YouTube login, restart persistence and password autofill are
    separate native acceptance gates; WebView2 OAuth restrictions remain
    a product feasibility risk.
