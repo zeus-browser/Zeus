@@ -31,8 +31,8 @@ ZMAはユーザー向けWork/Developer Agentとは独立し、重要権限・配
 無審査マージは禁止する。ブラウザ実機の検証を優先する。
 
 **P0 ベースライン**：先に未変更ZephiumをビルドしWindows QAを行う。
-**P1 拡張優先**：既存Liminal MV3を専用プロファイルで検証。MAIN/ISOLATED、DNR、proxy、debugger、offscreen、storage、scriptingを個別に判定。
-**P2 native適応**：拡張APIで動かないコードだけRust側へ移植し、重複処理・競合処理を作らない。
+**P1 内蔵Nativeサイト別保護（オーナー更新2026-11-14）**：Liminal資産をZeus標準のRust/WebView2 blockerへ最小移植。Chrome拡張機能の追加導入を製品利用の前提にしない。サイトとプロファイルを限定し、現行の保護ON/OFF・サイト停止・ネットワーク/動画整合性を守る。
+**P2 拡張互換QAは補助**：既存Liminal MV3は構造検証・差分評価・比較用に保管。MAIN/ISOLATED、DNR、proxy、debugger、offscreen、storage、scriptingの未確認APIを本体動作の前提にしない。WebView2で未検証の挙動を成功宣言しない。
 **P3 独自UI**：テーマ、アイコン、bundle ID、署名、更新をZeusへ移行。
 **P4 比較試験**：本物の映像/音声、DRM、広告、Slow、画質、CPU/RAMをcold/warm/SPA別に検証。
 

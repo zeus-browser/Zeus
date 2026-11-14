@@ -1,5 +1,11 @@
 # Zeus + Liminal native extension integration — 2026-11-14
 
+> **Historical QA branch, not the production delivery mechanism.** The owner
+> explicitly selected Zeus-native built-in protection on 2026-11-14. No end
+> user should need to install this unpacked extension for ordinary ad blocking.
+> This remains a controlled comparison artifact. See
+> [NATIVE_SITE_ADBLOCK_MIGRATION_20261114.md](NATIVE_SITE_ADBLOCK_MIGRATION_20261114.md).
+
 **Status: source-integrated, owner Windows site QA pending.** This is a
 reversible, self-contained, local **MV3 unpacked extension** under
 [`zeus/liminal-qa-extension/`](../../zeus/liminal-qa-extension/). It uses the

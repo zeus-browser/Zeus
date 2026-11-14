@@ -100,9 +100,14 @@ native browser baseline. No claim of full Zephium success without testing.
 Retain code, failure analyses and learned strategies for Prime Video,
 Twitch, Zeta, Abema, TVer, Spotify and YouTube. Historical owner reports
 are valuable evidence, but current behavior and DRM must be revalidated.
-First test existing MV3 in Zephium's Windows extension QA. Where an API
-fails or overlaps native behavior, use a minimal Rust/native adapter with
-per-site isolation and reversible toggles. No blanket copy of old hooks.
+The owner clarified on 2026-11-14 that Zeus's **shipped advertising protections
+must be native browser functionality**, requiring no extension installation.
+Existing MV3 remains an optional isolated comparison/compatibility fixture,
+not the production delivery path. Install only the necessary site-scoped,
+builtin Rust/WebView2 adapters with policy-aware disable/rollback. Where
+extension APIs fail or overlap native behavior, never duplicate hooks. Do not
+claim a JS-free implementation: page APIs may require browser-owned, guarded
+document-start JavaScript. No blanket copy of old hooks.
 
 ## Priorities (highest to lowest)
 

@@ -50,7 +50,7 @@ ZephiumのRust/Tauri、Windows WebView2、ネイティブblocker、タブ、プ�
 
 ## 方針
 
-1. **extension-first**：ZephiumのWindows拡張QAで既存Liminal MV3を動かし、APIの不足箇所だけネイティブ移植。
+1. **native product first（2026-11-14更新）**：Liminalの検証済みサイト別対策はZeus内蔵のRust/WebView2 blocker adapterとして提供し、通常利用者に拡張機能の追加インストールを要求しない。既存MV3は互換QA・比較用のみに残す。実行境界・サイト別停止・画質/DRMはネイティブ側で管理する。
 2. **サイト別資産**：Prime Video・Twitch・Zeta・Abema・TVerを優先。YouTubeのv90単独移植は2広告＋SlowでNO-GO。
 3. **Zeus独自UI**：アイコン・Tauri identifier・プロファイル・アップデータを段階的に新ブランドへ分離。
 4. **DRMと安全**：Prime本編の正常再生、A/V一致、画質、YouTube広告・Slow・警告を別々に検収。
@@ -60,6 +60,7 @@ ZephiumのRust/Tauri、Windows WebView2、ネイティブblocker、タブ、プ�
 - [開発契約](zeus/PROJECT_CHARTER.md)
 - [Liminal移植資産](zeus/liminal-assets.json)
 - [拡張/DRM検収](zeus/COMPATIBILITY_GATES.md)
+- [内蔵広告対策への移行・実機検収](docs/zeus/NATIVE_SITE_ADBLOCK_MIGRATION_20261114.md)
 - [Zeus UI・商標](zeus/BRANDING.md)
 - [上流追跡とライセンス](zeus/UPSTREAM_LICENSE.md)
 

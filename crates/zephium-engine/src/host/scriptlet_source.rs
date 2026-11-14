@@ -1,25 +1,105 @@
 use zephium_core::blocker::scriptlet_program_with_pauses;
+#[cfg(all(target_os = "windows", feature = "zeus-native-site-adblock"))]
+use zephium_core::blocker::BlockerSite;
 use zephium_core::ids::ProfileId;
 
 use super::EngineHost;
 
 impl EngineHost {
-    /// The program a profile's pages run: its policy's scriptlets with its
-    /// paused sites in them. None without scriptlets, or without site
-    /// preferences, when every view counts as paused.
+    /// The profile's applied cosmetic policy and its paused-site preferences
+    /// govern document-start scripts, including bundled Windows site adapters.
+    /// None without an applied cosmetic policy or site preferences.
     pub(super) fn scriptlet_source(&self, profile: ProfileId) -> Option<String> {
         let sites = self.blocker_sites.get(&profile)?.borrow().clone()?;
-        let program = self
+        let cosmetics = self
             .content_policies
             .get(&profile)?
             .applied
             .as_ref()?
             .cosmetics
-            .as_ref()?
-            .scriptlet_program()?;
-        Some(scriptlet_program_with_pauses(
-            &program,
-            sites.paused_sites(),
-        ))
+            .as_ref()?;
+        #[cfg(all(target_os = "windows", feature = "zeus-native-site-adblock"))]
+        {
+            let scriptlets = cosmetics.scriptlet_program();
+            return bundled_scriptlet_source(
+                Some(scriptlets.as_deref().unwrap_or("")),
+                sites.paused_sites(),
+            );
+        }
+        #[cfg(not(all(target_os = "windows", feature = "zeus-native-site-adblock")))]
+        {
+            Some(scriptlet_program_with_pauses(
+                &cosmetics.scriptlet_program()?,
+                sites.paused_sites(),
+            ))
+        }
+    }
+}
+
+/// Built-in adapters share the existing scriptlet owner and the same
+/// top-document paused-site gate. A profile with no cosmetic policy never
+/// calls this function. None means disabled; Some("") permits the adapters
+/// when a cosmetic policy contains no upstream filter scriptlet calls.
+#[cfg(all(target_os = "windows", feature = "zeus-native-site-adblock"))]
+fn bundled_scriptlet_source<'a>(
+    filter_scriptlets: Option<&str>,
+    paused_sites: impl IntoIterator<Item = &'a BlockerSite>,
+) -> Option<String> {
+    let filter_scriptlets = filter_scriptlets?;
+    let program = {
+        // Embedded in the engine crate so installed Zeus needs neither an
+        // unpacked MV3 extension nor a mutable external source directory.
+        const PRIME: &str = include_str!("native_site_adapters/prime.js");
+        const ZETA: &str = include_str!("native_site_adapters/zeta.js");
+        // WebView2 installs this on every document, including frames. Run the
+        // adapters only in top-level HTTPS documents on the exact reviewed
+        // hosts; Amazon also requires its /gp/video route.
+        format!(
+            "{}
+(()=>{{
+  'use strict';
+  if (window.top !== window || location.protocol !== 'https:') return;
+  const host = location.hostname.toLowerCase().replace(/\\.$/, '');
+  const path = location.pathname;
+  if (host === 'www.primevideo.com' ||
+      ((host === 'www.amazon.co.jp' || host === 'www.amazon.com') &&
+       (path === '/gp/video' || path.startsWith('/gp/video/')))) {{
+{}
+  }} else if (host === 'zeta-ai.io') {{
+{}
+  }}
+}})();
+",
+            filter_scriptlets, PRIME, ZETA
+        )
+    };
+    Some(scriptlet_program_with_pauses(&program, paused_sites))
+}
+
+#[cfg(all(test, target_os = "windows", feature = "zeus-native-site-adblock"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_adapters_are_in_the_existing_pause_wrapper() {
+        let site = BlockerSite::try_from("www.primevideo.com".to_owned()).unwrap();
+        let source = bundled_scriptlet_source(Some("filterScriptlet();"), [&site]).unwrap();
+        assert!(source.contains(r#"new Set(["www.primevideo.com"])"#));
+        assert!(source.find("new Set(").unwrap() < source.find("filterScriptlet();").unwrap());
+        assert!(source.find("new Set(").unwrap() < source.find("const host =").unwrap());
+        assert!(source.contains("host === 'zeta-ai.io'"));
+        assert!(source.contains("path.startsWith('/gp/video/')"));
+        assert!(!source.contains("chrome.runtime"));
+        assert!(!source.contains("chrome.storage"));
+    }
+
+    #[test]
+    fn source_without_filter_scriptlets_still_has_native_adapters() {
+        assert!(bundled_scriptlet_source(None, []).is_none());
+        let source = bundled_scriptlet_source(Some(""), []).unwrap();
+        assert!(source.contains("host === 'www.primevideo.com'"));
+        assert!(source.contains("host === 'zeta-ai.io'"));
+        assert!(source.contains("window.top !== window"));
+        assert!(source.contains("location.protocol !== 'https:'"));
     }
 }

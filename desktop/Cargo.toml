@@ -9,7 +9,7 @@ license.workspace = true
 default = ["work-product", "macos-page-permission-prompts"]
 # Windows-only debug QA identity for native Zeus chrome migration. Prevents
 # ordinary Zephium profiles from being touched during visual/behavior testing.
-zeus-native-qa = ["tauri/custom-protocol"]
+zeus-native-qa = ["tauri/custom-protocol", "zephium-engine/zeus-native-site-adblock"]
 # Dormant until an explicit Work intent. Native adapters are target-specific;
 # durable contracts and orchestration also compile on Windows.
 work-product = [
