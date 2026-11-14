@@ -100,8 +100,12 @@ canary/Stable gates independently.
 - The local read-only reporter is
   `node scripts/zeus/maintenance-audit.mjs --json`.
   Its JSON output is not a performance or native release certificate.
-- **NOT_TESTED:** Windows native Zeus build/startup, Google/YouTube
-  logged-in browsing, password save/autofill, and production updater.
+- **UPDATED 2026-11-14:** Isolated Windows Zeus Native QA was built and
+  process-restarted with startup phase telemetry (see
+  `NATIVE_SITE_ADBLOCK_MIGRATION_20261114.md`). This verifies only the debug QA
+  executable/initialization, not a signed or installed release.
+- **NOT_TESTED:** Google/YouTube logged-in browsing, password save/autofill,
+  production installer/updater, installer rollback, or end-user profiles.
 - **NOT_ENABLED:** background ZMA monitoring, external PR bot, automatic
   merges, canary/Stable publishing, signer access.
 

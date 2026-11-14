@@ -111,6 +111,48 @@ while this file's upstream build, safety and engineering instructions remain
 in effect. An **isolated Svelte visual preview** exists; it is not a tested
 native Zeus browser implementation.
 
+## Documentation versus existing implementation (Zeus)
+
+If a repository document disagrees with existing source, inspect and follow
+the **actual implementation and coding conventions**, corroborated with
+source-level and relevant executed tests. Treat the description as potentially
+stale; correct its factual claims instead of silently rewriting working code
+to match an old document. This is a rule for resolving **what currently
+exists**, not permission to disregard the owner's desired product behavior.
+
+**Higher priority than existing code:** explicit current owner instructions,
+authorization boundaries, the accepted Zeus product/design contracts and
+security/privacy/DRM requirements. When the current implementation differs
+from a desired outcome, record the gap and make an authorized, tested change;
+do not relabel current behavior as the intended feature or treat a historical
+handoff as renewed authorization. Stop and ask only when a material conflict
+cannot be resolved without changing the owner's decision or security boundary.
+
+In the **final response**, enumerate every *documentation-versus-code*
+discrepancy actually discovered in the task, identifying both paths, the
+precise mismatch and whether code was followed or documentation updated.
+Explicitly state when no discrepancy was found. Separate these from proposed
+future work and from unverified or merely suspected behavior. Keep original
+source/test evidence; no unverified success claims.
+
+**2026-11-14 priority gate:** The owner-run Astra search-performance
+investigation is incomplete because the quota has not reset. Defer P0
+search-performance changes until its completed report is reviewed and
+reconciled with source. Do not autonomously launch Astra. While that work is
+blocked, continue independently authorized Chrome-like keyboard/tab UI,
+Zeus v1.5 visual migration, and Windows packaging preparation.
+
+**Windows distribution direction:** End users install Zeus from an
+independently identified, reviewed Windows `.exe` setup package and launch
+it from Windows normally; a PowerShell command and an unpacked debug QA
+binary are not the final product. The existing Tauri/NSIS pipeline still
+contains Zephium brand/identity/updater defaults: never publish or install
+that inherited bundle as Zeus. Read
+`docs/zeus/WINDOWS_INSTALLER_RELEASE_PLAN_20261114.md` before making an
+installer, updater, default-browser registration or signing change. No
+automatic release, reuse of upstream signing credentials or stable claims
+without separate release approval and qualification.
+
 Zephium is a native Rust browser with a Tauri + Svelte interface. Treat Windows
 and macOS as equally supported. Linux is not supported. This is the only
 contributor-agent instruction file; do not create tool-specific copies.

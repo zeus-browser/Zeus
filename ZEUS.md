@@ -18,8 +18,11 @@
 **Windowsタイトルバー・検索体感・内部画面:** [11/14の実装／実機検証](docs/zeus/WINDOW_CHROME_UX_20261114.md)。
 **検索速度Astra再調査:** [前回上限中断からの再実行手順](docs/zeus/ASTRA_SEARCH_PERF_RERUN_20261114.md)
 ／[ネイティブ計測準備と未確定仮説](docs/zeus/SEARCH_PERFORMANCE_RECOVERY_20261114.md)。
+**2026-11-14 現行優先順位:** Astraは利用枠未復活・レポート未完了のため、検索性能に関するP0の原因判断・改修は保留。先にUI・キーボード操作・Windows配布準備を進める。
 **Liminal統合第1段階:** [Prime Video・Zeta専用MV3をZeusの隔離QAに導入する手順](docs/zeus/LIMINAL_BLOCKER_INTEGRATION_20261114.md)
 （YouTubeはZephium純正native blockerのまま。広告除去・Slow・動画品質の実機合格は未確認）。
+**内蔵広告ブロック（現行実装）:** [Prime・Zeta・Twitch・ABEMA VOD・TVer VODのネイティブ統合・検収](docs/zeus/NATIVE_SITE_ADBLOCK_MIGRATION_20261114.md)。MV3は比較検証用であり、利用者による追加インストールは不要。実サイトの合否は未確定。
+**Windows正式配布の目標:** [Zeus専用 `.exe` インストーラーとID・更新・署名分離](docs/zeus/WINDOWS_INSTALLER_RELEASE_PLAN_20261114.md)。現在のRust debug QA実行ファイルはインストーラーではない。
 **製品目標:** [Google/YouTubeログインとZeus内パスワード保存](docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md)。
 
 **将来の差別化:** [Work継承 + 汎用Native Developer Agent](docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md)
@@ -43,7 +46,7 @@ ZephiumのRust/Tauri、Windows WebView2、ネイティブblocker、タブ、プ�
 
 ## 独立Git
 
-- 開発ブランチ：zeus/main。本家remote：upstream（fetch専用）。
+- 現在作業中のブランチとコミットは `git status` / `git log` で確認する。本家remote：upstream（fetch専用）。
 - 親Liminal repoでは Zeusproject/ をGit対象外にする。
 - upstreamのMPL-2.0履歴・第三者NOTICEは保存。
 - **Zephiumの名前・ロゴをZeusに再利用しない。**
@@ -72,8 +75,9 @@ ZephiumのRust/Tauri、Windows WebView2、ネイティブblocker、タブ、プ�
 
 snapshotはGit追跡外のzeus/reportsに保存します。ログ、gzip、ユーザー情報は対象外。
 
-**現段階ではGit fork、移植設計、独立Svelte UIプレビューまで。**
+**現段階ではGit fork・独立Svelteプレビューに加え、Windows Zeus Native QAの
+実行バイナリとLiminal由来のサイト別ネイティブ移植が存在します。**
 プレビューは `corepack pnpm -C frame run zeus:preview` で起動できます。
-Zeus名の実行バイナリ、全UIブランド変更、Liminalコード移植、Windows
-ネイティブビルドと実機試験は未完了です。上流UIにはZephiumブランドが
-残るため、配布不可です。
+Windows QAビルドと起動計測は実施済みですが、各サイトの実広告・A/V/DRMの
+合格、すべてのUIブランド変更、Zeus専用の署名付き `.exe` インストーラー、
+本番アップデータは未完了です。**一般向けリリース可能とは判断しません。**

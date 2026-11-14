@@ -11,7 +11,7 @@ Zephiumのブラウザ資産とLiminalのサイト固有対策を組み合わせ
 | 資産 | 正本 | Zeusの方針 |
 |---|---|---|
 | Rust/Tauri/WebView2、タブ、履歴、拡張実行 | Zephium | forkで継承 |
-| Prime/Twitch/Zeta/Abema/TVer | Liminal | 互換試験 → 必要箇所だけnative adapter |
+| Prime/Twitch/Zeta/Abema/TVer | Liminal | ネイティブ標準機能へ移植済み（実サイトの機能・品質合格は別途検収）。MV3は比較QA用 |
 | YouTube・失敗履歴 | Liminal | v90 NO-GOから継続 |
 | blocker・サイト別例外 | Zephium + Zeus | Rust保護境界を守る |
 | UI・ブランド・更新/配布 | Zeus | 独立実装 |
@@ -33,7 +33,7 @@ ZMAはユーザー向けWork/Developer Agentとは独立し、重要権限・配
 **P0 ベースライン**：先に未変更ZephiumをビルドしWindows QAを行う。
 **P1 内蔵Nativeサイト別保護（オーナー更新2026-11-14）**：Liminal資産をZeus標準のRust/WebView2 blockerへ最小移植。Chrome拡張機能の追加導入を製品利用の前提にしない。サイトとプロファイルを限定し、現行の保護ON/OFF・サイト停止・ネットワーク/動画整合性を守る。
 **P2 拡張互換QAは補助**：既存Liminal MV3は構造検証・差分評価・比較用に保管。MAIN/ISOLATED、DNR、proxy、debugger、offscreen、storage、scriptingの未確認APIを本体動作の前提にしない。WebView2で未検証の挙動を成功宣言しない。
-**P3 独自UI**：テーマ、アイコン、bundle ID、署名、更新をZeusへ移行。
+**P3 独自UI・配布**：テーマ、アイコン、Zeus固有bundle ID、Windows NSIS `.exe` インストーラー、署名、更新をZeusへ移行（[配布計画](../docs/zeus/WINDOWS_INSTALLER_RELEASE_PLAN_20261114.md)）。
 **P4 比較試験**：本物の映像/音声、DRM、広告、Slow、画質、CPU/RAMをcold/warm/SPA別に検証。
 
 **停止条件**：誤映像・音声、DRM再生不能、画質劣化、警告、認証漏洩、他サイト退行、ライセンス違反。
