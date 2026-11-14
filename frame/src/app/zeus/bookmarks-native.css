@@ -1,0 +1,151 @@
+/* stylelint-disable declaration-property-value-disallowed-list -- The
+   already approved Olympian v1.5 Bookmark palette/geometry is preserved as
+   a lazy isolated stylesheet, without increasing any other page CSS budget. */
+
+/* Bookmarks-only Zeus styling: intentionally not imported by other internal pages. */
+
+/* Bookmarks is a narrow, lazy sidebar tool, not an internal full-page view.
+   Keep its 34px native rows and all drag landing geometry untouched. */
+.shell[data-zeus-native="v1.5"] .bookmarks {
+  --zeus-bookmark-line: rgb(168 181 218 / 45%);
+  --zeus-bookmark-pane: rgb(239 245 255 / 34%);
+  --zeus-bookmark-pane-hover: rgb(241 247 255 / 60%);
+  --zeus-bookmark-metal: rgb(178 145 96 / 65%);
+
+  min-width: 0;
+  color: var(--color-text);
+}
+
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .bookmarks {
+  --zeus-bookmark-line: rgb(184 193 239 / 24%);
+  --zeus-bookmark-pane: rgb(71 85 140 / 18%);
+  --zeus-bookmark-pane-hover: rgb(99 116 178 / 28%);
+  --zeus-bookmark-metal: rgb(231 200 153 / 55%);
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .place {
+  min-width: 0;
+  padding-block: 5px 6px;
+  border-bottom: 1px solid var(--zeus-bookmark-line);
+  background: linear-gradient(180deg, var(--zeus-bookmark-pane), transparent);
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .crumb {
+  border-radius: 7px;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .crumb[aria-current="location"] {
+  text-decoration: underline;
+  text-decoration-color: var(--zeus-bookmark-metal);
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .list {
+  min-width: 0;
+  padding-inline: 6px;
+  scrollbar-color: var(--zeus-bookmark-line) transparent;
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .row {
+  box-sizing: border-box;
+  margin-block: 2px;
+  border: 1px solid var(--zeus-bookmark-line);
+  border-radius: 11px;
+  background: var(--zeus-bookmark-pane);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%);
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .row:is(:hover, :focus-within, .lit) {
+  border-color: var(--zeus-bookmark-metal);
+  background: var(--zeus-bookmark-pane-hover);
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .open {
+  border-radius: 10px;
+  gap: 8px;
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks :is(.open, .crumb):focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -2px;
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .detail {
+  max-width: min(100px, 30%);
+  color: var(--color-muted);
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .actions {
+  border-radius: 8px;
+  background: var(--zeus-bookmark-pane-hover);
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .add,
+.shell[data-zeus-native="v1.5"] .bookmarks ~ :is(.undo, .ghost) {
+  border: 1px solid var(--zeus-bookmark-line);
+  border-radius: 12px;
+  background: var(--zeus-bookmark-pane-hover);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks :is(.field, .rename) {
+  border: 1px solid var(--zeus-bookmark-line);
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks :is(.field, .rename):focus-visible {
+  border-color: var(--color-accent);
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.shell[data-zeus-native="v1.5"] .bookmarks .row[data-landing="into"],
+.shell[data-zeus-native="v1.5"] .bookmarks .crumb[data-landing="true"] {
+  border-color: var(--color-accent);
+  background: var(--zeus-bookmark-pane-hover);
+}
+
+@media (hover: none) {
+  .shell[data-zeus-native="v1.5"] .bookmarks .actions {
+    opacity: 1;
+  }
+
+  .shell[data-zeus-native="v1.5"] .bookmarks :is(.detail, .chevron) {
+    visibility: hidden;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell[data-zeus-native="v1.5"] .bookmarks .row {
+    transition: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .shell[data-zeus-native="v1.5"] .bookmarks :is(.row, .add, .field, .rename),
+  .shell[data-zeus-native="v1.5"] .bookmarks ~ :is(.undo, .ghost) {
+    background: Canvas;
+    color: CanvasText;
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .shell[data-zeus-native="v1.5"] .bookmarks :is(.row.lit, .row:focus-within, .row:hover) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .shell[data-zeus-native="v1.5"] .bookmarks :is(.row[data-landing], .crumb[data-landing="true"]) {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .shell[data-zeus-native="v1.5"] .bookmarks :is(.open, .crumb, .field, .rename):focus-visible {
+    outline-color: Highlight;
+  }
+
+  .shell[data-zeus-native="v1.5"] .bookmarks .place {
+    background: Canvas;
+    border-bottom-color: CanvasText;
+  }
+}
