@@ -38,7 +38,9 @@ test("resuming after a pause starts a fresh time-left estimate", async () => {
   time = 1000;
   entry = { ...entry, revision: "00000002", received: "1000" };
   native.listener?.({ payload: { profile } });
-  await expect.poll(() => screen.container.textContent).toContain("9 sec left");
+  // Intl.NumberFormat(unit:second) follows the host locale: en = "sec",
+  // ja = "秒". This test asserts the elapsed calculation, not its locale.
+  await expect.poll(() => screen.container.textContent).toMatch(/9\s*(?:sec|秒) left/u);
   entry = { ...entry, revision: "00000003", state: "paused" };
   native.listener?.({ payload: { profile } });
   await expect.poll(() => screen.container.textContent).not.toContain("left");
@@ -50,7 +52,7 @@ test("resuming after a pause starts a fresh time-left estimate", async () => {
   time = 602_000;
   entry = { ...entry, revision: "00000005", received: "2000" };
   native.listener?.({ payload: { profile } });
-  await expect.poll(() => screen.container.textContent).toContain("8 sec left");
+  await expect.poll(() => screen.container.textContent).toMatch(/8\s*(?:sec|秒) left/u);
   await screen.unmount();
 });
 vi.mock("$shared/ipc/bindings", async () => {

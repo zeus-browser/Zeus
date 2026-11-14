@@ -6,6 +6,8 @@
   import LazyView from "$shared/ui/LazyView";
   import IconButton from "$shared/ui/IconButton";
   import { ArrowLeft02Icon } from "@hugeicons/core-free-icons";
+  import { Zap } from "@lucide/svelte";
+  import "$app/zeus/native-internal.css";
   let { kind }: { kind: "downloads" } = $props();
 </script>
 
@@ -15,10 +17,13 @@
       icon={ArrowLeft02Icon}
       label={m.settings_back()}
       onclick={() => void browser.close()}
-    /><span>{m.browser_downloads_title()}</span>
+    /><span class="zeus-internal-heading"
+      ><Zap size={16} strokeWidth={1.5} />{m.browser_downloads_title()}</span
+    >
   </header>
   <div class="library-content">
     <header class="settings-page-heading">
+      <span class="zeus-internal-kicker">ZEUS / LIBRARY</span>
       <h1>{m.browser_downloads_title()}</h1>
       <p>{m.browser_downloads_description()}</p>
     </header>

@@ -75,7 +75,7 @@
 /* Permanent two-row Zeus chrome: 36px tabs + 40px navigation. Its full
    76px height is reserved by the Windows native layout caption metric.
    Do not hide the tab strip on hover or when a URL commits. */
-.shell[data-zeus-native="v1.5"] .zeus-top-chrome {
+.zeus-top-chrome {
   flex: 0 0 76px;
   min-height: 76px;
   min-width: 0;
@@ -90,24 +90,31 @@
   box-shadow: 0 5px 12px rgb(58 68 109 / 11%);
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tabs {
+.zeus-top-tabs {
   flex: 0 0 36px;
   display: flex;
   gap: 5px;
   align-items: center;
   min-width: 0;
+
+  /* 3 native Windows caption buttons × 44px + 6px native padding.
+     This is a right-hand hit-test reserve, not a movable '+' slot. */
+  padding-inline-end: 138px;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-brand {
+.zeus-top-brand {
   flex: 0 0 27px;
   display: grid;
   place-items: center;
   color: #f6e6c5;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tabstrip {
-  flex: 1;
+.zeus-top-tabstrip {
+  /* Intrinsic width shrinks to available room when tabs overflow. Unlike
+     flex:1, this keeps the '+' adjacent to the final tab, Chrome-style. */
+  flex: 0 1 auto;
   min-width: 0;
+  width: max-content;
   display: flex;
   align-items: flex-end;
   gap: 4px;
@@ -115,11 +122,11 @@
   scrollbar-width: none;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tabstrip::-webkit-scrollbar {
+.zeus-top-tabstrip::-webkit-scrollbar {
   display: none;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tab {
+.zeus-top-tab {
   flex: 0 1 calc(178px * var(--zeus-ui-scale));
   min-width: 84px;
   max-width: calc(228px * var(--zeus-ui-scale));
@@ -133,7 +140,7 @@
   box-shadow: inset 0 1px rgb(255 251 244 / 23%);
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tab[data-active="true"] {
+.zeus-top-tab[data-active="true"] {
   border-top-color: rgb(255 237 199 / 80%);
   background: linear-gradient(165deg, rgb(245 250 255 / 80%), rgb(206 217 251 / 52%));
   box-shadow:
@@ -141,7 +148,7 @@
     0 1px 6px rgb(53 66 109 / 17%);
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tab-target {
+.zeus-top-tab-target {
   min-width: 0;
   flex: 1;
   display: flex;
@@ -156,7 +163,7 @@
   text-align: start;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tab-target span {
+.zeus-top-tab-target span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -164,7 +171,7 @@
   font-size: 11px;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tab-close {
+.zeus-top-tab-close {
   flex: none;
   display: grid;
   place-items: center;
@@ -178,7 +185,7 @@
   cursor: pointer;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-action {
+.zeus-top-action {
   flex: none;
   display: grid;
   place-items: center;
@@ -191,17 +198,17 @@
   cursor: pointer;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tab-close:hover,
-.shell[data-zeus-native="v1.5"] .zeus-top-action:hover {
+.zeus-top-tab-close:hover,
+.zeus-top-action:hover {
   background: rgb(255 255 255 / 30%);
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-action:disabled {
+.zeus-top-action:disabled {
   opacity: 0.38;
   cursor: default;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-navigation {
+.zeus-top-navigation {
   flex: 1;
   display: flex;
   align-items: center;
@@ -209,18 +216,18 @@
   min-width: 0;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-address {
+.zeus-top-address {
   flex: 1;
   min-width: 0;
   height: 36px;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-address form {
+.zeus-top-address form {
   width: 100%;
   padding-bottom: 0;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-address .address-field {
+.zeus-top-address .address-field {
   width: 100%;
   min-height: 34px;
   border: 1px solid rgb(255 248 229 / 63%);
@@ -229,19 +236,19 @@
     0 3px 9px rgb(51 65 112 / 12%);
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-top-tab-target:focus-visible,
-.shell[data-zeus-native="v1.5"] .zeus-top-tab-close:focus-visible,
-.shell[data-zeus-native="v1.5"] .zeus-top-action:focus-visible {
+.zeus-top-tab-target:focus-visible,
+.zeus-top-tab-close:focus-visible,
+.zeus-top-action:focus-visible {
   outline: 2px solid #466aa7;
   outline-offset: -2px;
 }
 
-:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .zeus-top-chrome {
+:root[data-theme="dark"] .zeus-top-chrome {
   border-bottom-color: rgb(230 205 160 / 28%);
   background: linear-gradient(180deg, rgb(16 25 54 / 91%), rgb(42 48 86 / 86%));
 }
 
-:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .zeus-top-tab[data-active="true"] {
+:root[data-theme="dark"] .zeus-top-tab[data-active="true"] {
   background: linear-gradient(165deg, rgb(73 86 140 / 88%), rgb(47 56 103 / 82%));
   border-top-color: rgb(242 221 179 / 58%);
 }

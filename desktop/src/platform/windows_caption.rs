@@ -35,6 +35,11 @@ const TOP_DWELL_MS: u32 = 500;
 // corner the controls stand in waits as long: a page's own menu there is
 // reached for as often as the controls are.
 const REVEAL_DWELL_MS: u32 = 220;
+// Zeus has a permanent tab strip: hiding the *native* window commands behind
+// a 220/500ms top-edge hover is both undiscoverable and slower than Chrome.
+// Keep the original Windows HWND buttons (Snap, accessibility and system
+// commands); only retire the inherited auto-hide presentation policy.
+const ZEUS_PERSISTENT_CAPTION: bool = true;
 // How long the caption takes to come out or go away.
 const FADE_MS: u32 = 220;
 // Without a frame pacer, a step of that motion on every system timer tick.
@@ -491,6 +496,14 @@ unsafe fn layout(p: *mut State) {
         && IsWindowVisible(owner).as_bool()
         && IsWindowEnabled(owner).as_bool()
         && !IsIconic(owner).as_bool();
+    if ZEUS_PERSISTENT_CAPTION && show {
+        (*p).expanded = true;
+        (*p).opacity = 255;
+        cancel_reveal(p);
+        stop_motion(p);
+        let _ = KillTimer(Some((*p).strip), HIDE);
+        announce(p, true, 0);
+    }
     if !show {
         (*p).expanded = false;
         (*p).opacity = 0;
@@ -509,14 +522,21 @@ unsafe fn layout(p: *mut State) {
     }
     let progress = f64::from((*p).opacity) / 255.0;
     let displacement = (height as f64 * progress).round() as i32;
+    // With persistent controls the native buttons share Zeus's 36px tab row;
+    // translating the WebView would create a spurious extra 32px toolbar.
     zephium_engine::set_window_caption_offset(
         owner.0 as isize,
-        if (*p).page_left.is_some() {
+        if ZEUS_PERSISTENT_CAPTION {
+            0.0
+        } else if (*p).page_left.is_some() {
             displacement as f64 / scale
         } else {
             0.0
         },
-        (*p).page_left.is_some() && (*p).opacity > 0 && (*p).opacity < 255,
+        !ZEUS_PERSISTENT_CAPTION
+            && (*p).page_left.is_some()
+            && (*p).opacity > 0
+            && (*p).opacity < 255,
     );
     let geometry = (origin.x, origin.y, rect.right, left, displacement, dpi);
     if (*p).geometry != Some(geometry) {
@@ -532,7 +552,14 @@ unsafe fn layout(p: *mut State) {
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
         );
         let region = CreateRectRgn(0, 0, rect.right.max(1), reveal_height);
-        let band = CreateRectRgn(left, 0, rect.right.max(1), displacement);
+        // Hit-test only the native control corner, not the whole first row:
+        // the surrounding area owns Zeus's clickable tabs and '+' button.
+        let band_left = if ZEUS_PERSISTENT_CAPTION {
+            (rect.right - controls_width).max(0)
+        } else {
+            left
+        };
+        let band = CreateRectRgn(band_left, 0, rect.right.max(1), displacement);
         let _ = CombineRgn(Some(region), Some(region), Some(band), RGN_OR);
         let _ = DeleteObject(band.into());
         // Where the controls stand is theirs while they are out or on their
@@ -729,6 +756,12 @@ unsafe fn transition(p: *mut State, expanded: bool) {
     transition_in(p, expanded, animates());
 }
 unsafe fn transition_in(p: *mut State, expanded: bool, animate: bool) {
+    let expanded = if ZEUS_PERSISTENT_CAPTION && !(*p).suppressed {
+        true
+    } else {
+        expanded
+    };
+    let animate = animate && !ZEUS_PERSISTENT_CAPTION;
     let target = if expanded { 255 } else { 0 };
     if (*p).expanded == expanded {
         if !animate && (*p).opacity != target {
@@ -865,6 +898,9 @@ unsafe fn pointer_moved_on(p: *mut State) -> bool {
 /// pointer where the controls stand, or on Maximize (the shell's Snap flyout
 /// opens from it), hovering holds it without waiting.
 unsafe fn hover_reveal(p: *mut State, hot: HWND) {
+    if ZEUS_PERSISTENT_CAPTION {
+        return;
+    }
     if (*p).suppressed || (*p).changing_state || (*p).sizing || !pointer_moved_on(p) {
         return;
     }
@@ -907,6 +943,9 @@ unsafe fn near_top(p: *mut State) -> bool {
 /// The pointer moved, or the window came to the front or left it: a page's
 /// top asks for the caption after a dwell, and leaving it lets the caption go.
 fn pointer_moved(owner: HWND) {
+    if ZEUS_PERSISTENT_CAPTION {
+        return;
+    }
     // SAFETY: UI-thread lookup and use of this module's own live state.
     unsafe {
         let Some(p) = installed_state(owner) else {

@@ -1,0 +1,98 @@
+# Zeus Windows native UX — 2026-11-14
+
+**Scope:** approved Windows chrome, navigation feedback, regression QA and
+early Olympian Poise v1.5 visual migration of History, Downloads and
+Settings. This is not a Stable installer or public release.
+
+## Native window controls and tab placement
+
+Zephium originally hid its native caption behind a top-edge pointer dwell.
+Zeus now keeps the actual Win32 minimize, maximize/restore and close
+buttons opaque and expanded during ordinary browsing. It preserves their
+accessibility, native window actions and snap behavior. The native
+hit-test band is limited to the right controls corner, so the tab row
+remains clickable, and the old caption transition cannot offset WebView2.
+
+The 36px top tab row reserves 138px for those native controls. The tab
+strip is intrinsically sized instead of growing to the window edge;
+the plus is adjacent to the last tab, and remains operational when
+many tabs scroll horizontally.
+
+**Native QA PASS:** real Windows UIA controls were visible without hover.
+Actual maximize and restore operations worked. Clicking plus added a
+tab and moved plus to the new end. A large tab set demonstrated horizontal
+overflow while keeping the top toolbar present.
+
+## Search-to-page latency
+
+The owner's 1920x1080 capture showed roughly four seconds of blank navy
+content during a search-to-Google-results transition. The capture does
+not isolate network time, native search settlement or presentation wait.
+The existing scoped native search and exact URL-presentation gate are
+security boundaries and remain unchanged.
+
+Zeus now displays a restrained `ページを読み込んでいます` progress
+indicator when a native tab is loading and no ordinary/new-tab/internal
+page is being rendered; it occupies the formerly blank content area
+behind the native WebView. **This improves feedback, not proven
+time-to-first-paint.** Measure Enter, search admission, navigation
+begin, commit and actual first visible pixels before any latency claim.
+Do not log typed queries, credentials or page content to diagnostics.
+
+**11/14 QA follow-up:** A generic Google search entered from native
+New Tab was not yet identifiable as a results document at the first
+UIA observation (about 1.0s after Enter), and was identifiable at
+the next (about 5.3s after Enter). The second Windows accessibility
+snapshot itself was expensive, so this is an *observation bracket*,
+not a reliable 5.3s network or rendering benchmark. On arrival the
+browser still projected `loading=true`. No responsible search-speed
+improvement claim can yet be made; the native timing breakdown remains
+a required follow-up. Do not weaken URL-presentation admission to
+force a quicker apparent response.
+
+## Native regression evidence
+
+| Gate | Status | Evidence/limitations |
+| --- | --- | --- |
+| Native window controls without hover | PASS | UIA controls, maximize and restore |
+| Tab addition adjacent to final tab | PASS | Actual QA button clicks |
+| Multiple tabs / overflow | PASS (basic) | Horizontal overflow; further loaded-site stress outstanding |
+| HTML5 video fullscreen | PASS (basic) | W3Schools sample fills screen; Esc restores normal chrome |
+| Ctrl+T | PASS (Win32 key events) | Synthetic GUI shortcut method did not open a tab; foreground-checked Win32 Ctrl-down/T-down/T-up/Ctrl-up did create a New Tab |
+| Ctrl+L / F11 | NOT QUALIFIED | Desktop modifier injection gave inconsistent results; native Ctrl+L focus/launcher outcome not verified; fullscreen video was tested separately |
+| Speed improvement | NOT QUALIFIED | Loading feedback implemented, no network/paint breakdown |
+| Full DRM, sound sync, GPU load | NOT QUALIFIED | Not inferred from sample video fullscreen |
+
+## History, Downloads and Settings first visual pass
+
+These lazy native pages import `frame/src/app/zeus/native-internal.css`,
+scoped to `data-zeus-native="v1.5"`. The approved dark/light glass,
+ceremonial gold lines, controlled frosted backgrounds, consistent headers,
+selection/hover styles and forced-colors fallback are used. History and
+Downloads headers include a Zeus lightning mark; Downloads and Settings
+add a restrained Zeus overline. The actual HistorySession,
+DownloadsList and Settings data/IPC controls were **not replaced**.
+Nothing is injected into third-party page WebViews. Styles are lazy,
+and the original startup bundle limits remain enforced.
+
+Visual fidelity across nested dialogs and all screen sizes is not yet
+claimed complete. In the rebuilt Windows QA app, **History list and
+search rendered with the Zeus lightning header**, **Settings General
+and Appearance rendered in dark mode**, and the **Appearance light/dark
+switch visibly updated the screen; dark was restored afterward**.
+The Downloads tool opened with its empty state and the rail stayed
+usable, but the standalone Downloads library page and nonempty
+download row styling have not been visually qualified. Upstream
+account-provider identity remains explicitly Zephium as required by
+`AGENTS.md`; it is not product-owned Zeus copy. Keyboard and
+performance qualification remain open.
+
+**Focused test results:** History model (8) and session (7), and
+DownloadsList (14) passed. The broad Settings model file had 12/14
+passing; two pre-existing About localization/install-timing scenarios
+timed out at 20 seconds even on a focused rerun. Since this work
+changes their CSS presentation, not the About timing code, do not
+attribute these timeouts to the UX patch without a separate baseline.
+All four Zeus structural Node contract checks, Svelte diagnostics
+(0 errors/warnings), Prettier, Stylelint, production Vite CSS-budget
+build and Windows QA cargo build passed.

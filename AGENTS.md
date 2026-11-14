@@ -37,6 +37,11 @@ so its navigation labels and search remain usable, then shrinks automatically.
 Product-owned UI translations are rebranded by
 `scripts/zeus/rebrand-product-i18n.mjs`; NEVER rename upstream Zephium
 account, billing, hosted-provider or source-credit identities as Zeus.
+**Windows 2026-11-14 QA:** Read
+`docs/zeus/WINDOW_CHROME_UX_20261114.md`. Normal windows require
+permanent genuine native caption controls; the plus follows the last
+tab, and real video fullscreen is not cropped. Do not equate
+loading feedback with proven latency reduction.
 
 **Google and password target:** Before changing native account/session or
 credentials handling read docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md.

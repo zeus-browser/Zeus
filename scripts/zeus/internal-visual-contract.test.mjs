@@ -1,0 +1,28 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const read = (path) => readFileSync(join(root, path), "utf8");
+
+test("History, Downloads and Settings get lazy Zeus style without replacing their native functionality", () => {
+  const css = read("frame/src/app/zeus/native-internal.css");
+  const files = [
+    "frame/src/features/history/components/HistoryPage.svelte",
+    "frame/src/features/library/components/LibraryPage.svelte",
+    "frame/src/features/settings/components/Settings.svelte",
+  ];
+  for (const path of files) {
+    assert.ok(read(path).includes('import "$app/zeus/native-internal.css"'), path);
+  }
+  assert.ok(css.includes('.shell[data-zeus-native="v1.5"]'));
+  assert.ok(css.includes(':root[data-theme="dark"]'));
+  assert.ok(css.includes("@media (forced-colors: active)"));
+  assert.ok(read(files[0]).includes("historySession(profile, \"page\")"));
+  assert.ok(read(files[0]).includes("void session.clear()"));
+  assert.ok(read(files[1]).includes("loadDownloadsList"));
+  assert.ok(read(files[2]).includes("loaders = {"));
+  assert.ok(!read("frame/src/styles/global.css").includes("native-internal.css"));
+});

@@ -15,6 +15,7 @@
 （新規タブ・ライト／ダーク・検索・Work入口を実機検証。全画面の意匠統一は未完了）。
 **タブ操作のUX方針:** [上部タブ/アドレス欄の常時表示とZeusブランド統一](docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md)。
 左端ホバーをタブ操作の必須条件にしない。GitHub等のショートカット遷移後も上部UIを残す。
+**Windowsタイトルバー・検索体感・内部画面:** [11/14の実装／実機検証](docs/zeus/WINDOW_CHROME_UX_20261114.md)。
 **製品目標:** [Google/YouTubeログインとZeus内パスワード保存](docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md)。
 
 **将来の差別化:** [Work継承 + 汎用Native Developer Agent](docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md)

@@ -13,6 +13,7 @@
   import NewTabPage from "./sections/NewTabPage.svelte";
   import Icon from "$shared/ui/Icon";
   import { ArrowRight01Icon, Search01Icon } from "@hugeicons/core-free-icons";
+  import "$app/zeus/native-internal.css";
   import EmptyState from "$shared/ui/EmptyState";
   import Button from "$shared/ui/Button";
   const loaders = {
@@ -96,6 +97,7 @@
     <div class="settings-page">
       {#key state.query() ? "search" : current.id}<div class="settings-view">
           <header class="settings-page-heading">
+            <span class="zeus-internal-kicker">ZEUS / SETTINGS</span>
             <h1 tabindex="-1">
               {state.query() ? m.settings_search_results() : current.title()}
             </h1>

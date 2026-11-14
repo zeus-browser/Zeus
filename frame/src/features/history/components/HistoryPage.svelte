@@ -13,6 +13,8 @@
   import { tabs } from "$domain/tabs";
   import * as m from "$shared/i18n/messages";
   import { historySession } from "../lib/history-session.svelte";
+  import { Zap } from "@lucide/svelte";
+  import "$app/zeus/native-internal.css";
   import HistoryList from "./HistoryList.svelte";
 
   let profile = $derived(tabs.profile()?.id ?? "unbound");
@@ -76,7 +78,9 @@
       icon={ArrowLeft02Icon}
       label={m.settings_back()}
       onclick={() => void browser.close()}
-    /><span class="toolbar-current">{m.browser_history_title()}</span>
+    /><span class="zeus-internal-heading"
+      ><Zap size={16} strokeWidth={1.5} />{m.browser_history_title()}</span
+    >
   </header>
 
   <div class="content">
