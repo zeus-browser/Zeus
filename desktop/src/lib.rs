@@ -4337,6 +4337,11 @@ fn newtab_search(
         query: query.clone(),
         context: Box::new(context.clone()),
     });
+    zeus_search_perf_trace(if accepted {
+        "newtab-search-accepted"
+    } else {
+        "newtab-search-rejected"
+    });
     if accepted {
         search_providers::schedule(caller, app, shell.inner().clone(), query, context);
     }
@@ -4393,7 +4398,8 @@ fn newtab_run(
     {
         return rejected_operation();
     }
-    dispatch_operation(
+    zeus_search_perf_trace("newtab-run-requested");
+    let admission = dispatch_operation(
         &app,
         &shell,
         Command::RunSearchAction {
@@ -4402,7 +4408,25 @@ fn newtab_run(
             background: false,
             replace: None,
         },
-    )
+    );
+    zeus_search_perf_trace(if admission.accepted {
+        "newtab-run-accepted"
+    } else {
+        "newtab-run-rejected"
+    });
+    admission
+}
+
+/// Opt-in wall-clock markers to correlate the trusted search admission with
+/// Windows WebView2's first-paint cover. Never prints a query, URL or tab ID.
+fn zeus_search_perf_trace(phase: &'static str) {
+    if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() != Ok("1") {
+        return;
+    }
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    diagnostic!("zeus-search-perf: phase={phase} unix_ms={unix_ms}");
 }
 
 #[tauri::command]

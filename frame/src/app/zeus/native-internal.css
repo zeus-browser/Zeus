@@ -139,6 +139,52 @@
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
 }
 
+/* Installed and recommended extension cards preserve the existing native
+   permission, install, retry and remove controls. Only trusted chrome is
+   painted; no site or extension execution surface is touched. */
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .group {
+  overflow: hidden;
+  border-color: var(--zeus-interior-line);
+  border-radius: 15px;
+  background: var(--zeus-interior-pane);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .extension:not(:first-child) {
+  border-block-start-color: var(--zeus-interior-line);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .extension:hover,
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .extension:focus-within {
+  background: var(--zeus-interior-pane);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .card {
+  border-color: var(--zeus-interior-line);
+  border-radius: 13px;
+  background: var(--zeus-interior-pane);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .card:focus-within {
+  border-color: var(--zeus-interior-gold);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .heading,
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .group-title {
+  letter-spacing: 0.035em;
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .internal-toolbar .toolbar-action {
+  border: 1px solid var(--zeus-interior-line);
+  background: var(--zeus-interior-pane);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-webext-library .editor {
+  border: 1px solid var(--zeus-interior-line);
+  background: var(--zeus-interior-pane);
+}
+
 @media (width <= 720px) {
   .shell[data-zeus-native="v1.5"] .library-shell .controls {
     margin-top: 9px;

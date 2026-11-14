@@ -11,10 +11,11 @@ surfaces, line icons, typography, focus states and geometric framing.
 | Omnibox/navigation | Permanent top URL/search field, real back/forward/reload | NATIVE_SMOKE_PASS — manual address input and GitHub ↔ Example Domain Back/Forward passed |
 | Left command rail | Auxiliary Work/history/settings only; no essential hidden tab list | NATIVE_SMOKE_PASS — persistent compact rail, auxiliary panel opens |
 | New Tab | Original reference composition, geometric wallpaper | NATIVE_SMOKE_PASS — Mystic Night and legible Frost Light tested at 1200×800; 1920×1080 fidelity review pending |
-| Settings | Frosted panels, restrained controls, clear hierarchy | NATIVE_PARTIAL — Settings rail expands/readable, returns to compact on close, dark/light work; visual migration incomplete |
-| History / Bookmarks | Crisp list density, coherent glass accents | NOT_MIGRATED |
-| Downloads | Progress and safety status readable without color alone | NOT_MIGRATED |
-| Extension manager | Glass cards and readable permissions/failure states | NOT_MIGRATED |
+| Settings | Frosted panels, restrained controls, clear hierarchy | NATIVE_PARTIAL — native dark/light General/Appearance passed; nested sections incomplete |
+| History | Crisp list density, coherent glass accents | NATIVE_PARTIAL — page/search first v1.5 pass, nested interactions outstanding |
+| Bookmarks | Crisp list density, coherent glass accents | NOT_MIGRATED — upstream panel retained |
+| Downloads | Progress and safety status readable without color alone | NATIVE_PARTIAL — empty full-page v1.5 pass, actual transfer row outstanding |
+| Extension manager | Glass cards and readable permissions/failure states | CODE_AND_TEST_PASS — v1.5 lazy styling, build and component flow passed; native screenshots and a real install/permission review outstanding |
 | Dialogs and context menus | Same tokens, keyboard focus, opaque fallback | NOT_MIGRATED |
 | Private/Error/Empty states | Same brand and geometry with functional priority | NOT_MIGRATED |
 | Work canvas | Native workflow and task interfaces with Zeus visual vocabulary | FUNCTIONAL_UI_PASS, VISUAL_NOT_MIGRATED — upstream canvas retained |
@@ -22,6 +23,10 @@ surfaces, line icons, typography, focus states and geometric framing.
 **One screen migrated** does not imply the whole browser has migrated.
 Changing a state requires visual screenshots at 1672×941 and 1366×768,
 keyboard/accessibility validation, and a relative performance measurement.
+
+11/14 search-performance recovery and opt-in Windows presentation timing:
+[SEARCH_PERFORMANCE_RECOVERY_20261114.md](SEARCH_PERFORMANCE_RECOVERY_20261114.md).
+This is **measurement preparation**, not a Chrome-relative speed win.
 
 **2026-11-14 owner-requested UX correction:** The inherited left-edge
 hidden-tab navigation is rejected. Tabs and omnibox now belong above the

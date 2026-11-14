@@ -36,3 +36,16 @@ test("Downloads offers the same full-page action as History without duplicating 
   assert.ok(downloads.includes("onexpand={expand}"));
   assert.ok(downloads.includes("loadDownloadsList"));
 });
+
+test("Extension manager inherits Zeus internal-page identity without changing its permission actions", () => {
+  const page = read("frame/src/features/webext/components/WebExtensionManager.svelte");
+  const row = read("frame/src/features/webext/components/ExtensionRow.svelte");
+  const css = read("frame/src/app/zeus/native-internal.css");
+  assert.ok(page.includes('import "$app/zeus/native-internal.css"'));
+  assert.ok(page.includes('class="library-shell zeus-webext-library"'));
+  assert.ok(page.includes('class="zeus-internal-heading"'));
+  assert.ok(css.includes('.shell[data-zeus-native="v1.5"] .zeus-webext-library .card'));
+  assert.ok(page.includes('void webext.chooseFile(id === "folder")'));
+  assert.ok(row.includes('void webext.setAccess(extension.id, id)'));
+  assert.ok(row.includes('void webext.uninstall(extension.id)'));
+});

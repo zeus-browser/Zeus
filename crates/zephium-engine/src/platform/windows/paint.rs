@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use webview2_com::ExecuteScriptCompletedHandler;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
@@ -33,12 +33,23 @@ struct State {
     painted: Cell<Option<u8>>,
     timeout: RefCell<Option<ContentPolicyTimeout>>,
     poll: RefCell<Option<ContentPolicyTimeout>>,
+    /// Opt-in, URL-free timing for Windows search/navigation diagnosis.
+    started: Instant,
+    trace: bool,
 }
 
 impl State {
-    fn finish(&self) {
+    fn finish(&self, reason: &'static str) {
         if self.finished.replace(true) {
             return;
+        }
+        if self.trace {
+            eprintln!(
+                "zeus-search-perf: paint-cover token={} reason={reason} elapsed_ms={} fcp_seen={}",
+                self.token,
+                self.started.elapsed().as_millis(),
+                self.painted.get().is_some()
+            );
         }
         self.timeout.borrow_mut().take();
         self.poll.borrow_mut().take();
@@ -74,14 +85,22 @@ impl PaintCover {
             painted: Cell::new(None),
             timeout: RefCell::new(None),
             poll: RefCell::new(None),
+            started: Instant::now(),
+            trace: std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1"),
         });
+        if state.trace {
+            let unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_millis());
+            eprintln!("zeus-search-perf: paint-cover-start token={token} unix_ms={unix_ms}");
+        }
         let expiring = Rc::downgrade(&state);
         let Some(timeout) = schedule_browser_timeout(MAX_COVER_TIME, move || {
             if let Some(state) = expiring.upgrade() {
-                state.finish();
+                state.finish("deadline");
             }
         }) else {
-            state.finish();
+            state.finish("timeout-unavailable");
             return None;
         };
         *state.timeout.borrow_mut() = Some(timeout);
@@ -92,7 +111,7 @@ impl PaintCover {
 
 impl Drop for PaintCover {
     fn drop(&mut self) {
-        self.0.finish();
+        self.0.finish("retired");
     }
 }
 
@@ -105,7 +124,7 @@ fn ask(state: &Rc<State>) {
     }
     if let Some(left) = state.painted.get() {
         if left == 0 {
-            state.finish();
+            state.finish("fcp");
         } else {
             state.painted.set(Some(left - 1));
             schedule_poll(state);
@@ -131,7 +150,7 @@ fn ask(state: &Rc<State>) {
         )
     };
     if sent.is_err() {
-        state.finish();
+        state.finish("script-error");
     }
 }
 
@@ -147,6 +166,6 @@ fn schedule_poll(state: &Rc<State>) {
     });
     match poll {
         Some(poll) => *state.poll.borrow_mut() = Some(poll),
-        None => state.finish(),
+        None => state.finish("poll-unavailable"),
     }
 }

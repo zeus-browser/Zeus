@@ -5,6 +5,8 @@
   import { webext } from "$domain/webext";
   import { commands } from "$shared/ipc/bindings";
   import { IS_WINDOWS } from "$shared/platform";
+  import { Zap } from "@lucide/svelte";
+  import "$app/zeus/native-internal.css";
   import EmptyState from "$shared/ui/EmptyState";
   import Icon from "$shared/ui/Icon";
   import IconButton from "$shared/ui/IconButton";
@@ -23,13 +25,15 @@
   const openInTab = (url: string) => void commands.browserOpenUrl(url, true);
 </script>
 
-<section class="library-shell">
+<section class="library-shell zeus-webext-library">
   <header class="internal-toolbar">
     <IconButton
       icon={ArrowLeft02Icon}
       label={m.settings_back()}
       onclick={() => void browser.close()}
-    /><span class="toolbar-current">{m.webext_page_title()}</span>
+    /><span class="zeus-internal-heading"
+      ><Zap size={16} strokeWidth={1.5} />{m.webext_page_title()}</span
+    >
     <span class="spacer"></span>
     <Menu
       label={m.webext_install_file()}
@@ -52,6 +56,7 @@
   </header>
 
   <div class="content">
+    <span class="zeus-internal-kicker" aria-hidden="true">ZEUS / EXTENSIONS</span>
     {#if failure !== null}
       <p class="failure" role="alert">{failure}</p>
     {/if}
