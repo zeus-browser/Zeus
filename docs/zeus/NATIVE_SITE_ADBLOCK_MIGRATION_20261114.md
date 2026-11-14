@@ -102,3 +102,22 @@ as a fake ad-removal feature, or silently configure a system/global proxy.
 Current status must be updated from actual tool/build output rather than
 claiming a later stage because source files were copied or the MV3 QA worked.
 No Chrome-relative search-speed improvement follows from this integration.
+
+### 2026-11-14 implementation checkpoint
+
+- Source commit: `92bed9b` on `feat/zeus-ui-first-fullframe` (local only).
+- **SOURCE_READY:** Zephium's original Windows document-start scriptlet
+  registration is reused. The new native source is embedded in the engine
+  behind feature `zeus-native-site-adblock`, and only `zeus-native-qa`
+  forwards that feature; ordinary Zephium builds do not select it.
+- `node --test crates/zephium-engine/src/host/native_site_adapters/native-adapters.test.mjs`:
+  **3/3 PASS** (exact origin, Amazon SPA guard, Prime Skip, Zeta observer/gate).
+- Windows MSVC + ASCII-target Rust targeted tests for
+  `zephium-engine --features zeus-native-site-adblock --lib scriptlet_source::tests`:
+  **2/2 PASS**. Native QA `cargo check -p zephium-desktop --features
+  zeus-native-qa --locked`: **PASS**. Rustfmt and staged-diff whitespace PASS.
+- **BUILD_READY / OWNER_QA_PASS: NOT YET.** A pre-change Zeus Native QA process
+  was still using the target executable, so no attempt was made to overwrite,
+  close, or relaunch it. After the owner closes that QA process, run the
+  isolated build wrapper above. Real advertisements, DRM, playback quality,
+  reload after pause and private-profile behavior remain untested.
