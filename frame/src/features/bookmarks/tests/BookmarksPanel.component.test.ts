@@ -44,6 +44,7 @@ function answer(call: BookmarkCall): BookmarkResponse {
 afterEach(() => {
   vi.clearAllMocks();
   reveal.take();
+  delete document.documentElement.dataset.theme;
 });
 
 test("browses folders, opens links, and renames in place", async () => {
@@ -325,6 +326,32 @@ test("folders end in a chevron, not a count, and the top level has no crumb row"
   expect(screen.container.querySelector(".crumbs")).toBeNull();
   expect(screen.container.textContent).not.toMatch(/\d+ items/u);
   expect(screen.container.querySelectorAll(".chevron")).toHaveLength(1);
+});
+
+test("Zeus-owned bookmarks keep compact rows and follow light/dark plate tokens", async () => {
+  native.call.mockImplementation(async (_profile: string, call: BookmarkCall) => answer(call));
+  const screen = await render(BookmarksPanel, { profile: "p", query: "" });
+  const host = screen.container;
+  host.classList.add("shell");
+  host.dataset.zeusNative = "v1.5";
+  await expect.element(screen.getByRole("button", { name: /Zephium/u })).toBeVisible();
+  const row = host.querySelector<HTMLElement>(".bookmarks .row");
+  expect(row).not.toBeNull();
+  if (!row) return;
+
+  // The navigation/drag hit region must not grow with the ceremonial rim.
+  expect(row.getBoundingClientRect().height).toBe(34);
+  expect(getComputedStyle(row).borderTopWidth).toBe("1px");
+  const light = getComputedStyle(row).backgroundColor;
+  document.documentElement.dataset.theme = "dark";
+  // Existing row transitions ease between palettes; wait for the settled color.
+  await vi.waitFor(() => expect(getComputedStyle(row).backgroundColor).not.toBe(light));
+  expect(row.querySelector("button.open")).not.toBeNull();
+
+  // No Zeus selector may decorate an unrelated/non-Zeus host.
+  delete host.dataset.zeusNative;
+  expect(getComputedStyle(row).borderTopWidth).toBe("0px");
+  delete document.documentElement.dataset.theme;
 });
 
 test("dragging a bookmark reorders it, and onto a folder files it there", async () => {

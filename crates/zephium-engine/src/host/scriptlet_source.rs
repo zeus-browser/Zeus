@@ -51,6 +51,9 @@ fn bundled_scriptlet_source<'a>(
         // unpacked MV3 extension nor a mutable external source directory.
         const PRIME: &str = include_str!("native_site_adapters/prime.js");
         const ZETA: &str = include_str!("native_site_adapters/zeta.js");
+        const TWITCH: &str = include_str!("native_site_adapters/twitch.js");
+        const ABEMA: &str = include_str!("native_site_adapters/abema.js");
+        const TVER: &str = include_str!("native_site_adapters/tver.js");
         // WebView2 installs this on every document, including frames. Run the
         // adapters only in top-level HTTPS documents on the exact reviewed
         // hosts; Amazon also requires its /gp/video route.
@@ -67,10 +70,16 @@ fn bundled_scriptlet_source<'a>(
 {}
   }} else if (host === 'zeta-ai.io') {{
 {}
+  }} else if (host === 'www.twitch.tv') {{
+{}
+  }} else if (host === 'abema.tv' || host.endsWith('.abema.tv')) {{
+{}
+  }} else if (host === 'tver.jp') {{
+{}
   }}
 }})();
 ",
-            filter_scriptlets, PRIME, ZETA
+            filter_scriptlets, PRIME, ZETA, TWITCH, ABEMA, TVER
         )
     };
     Some(scriptlet_program_with_pauses(&program, paused_sites))
@@ -88,6 +97,10 @@ mod tests {
         assert!(source.find("new Set(").unwrap() < source.find("filterScriptlet();").unwrap());
         assert!(source.find("new Set(").unwrap() < source.find("const host =").unwrap());
         assert!(source.contains("host === 'zeta-ai.io'"));
+        assert!(source.contains("host === 'www.twitch.tv'"));
+        assert!(source.contains("host === 'abema.tv'"));
+        assert!(source.contains("host.endsWith('.abema.tv')"));
+        assert!(source.contains("host === 'tver.jp'"));
         assert!(source.contains("path.startsWith('/gp/video/')"));
         assert!(!source.contains("chrome.runtime"));
         assert!(!source.contains("chrome.storage"));
@@ -99,6 +112,10 @@ mod tests {
         let source = bundled_scriptlet_source(Some(""), []).unwrap();
         assert!(source.contains("host === 'www.primevideo.com'"));
         assert!(source.contains("host === 'zeta-ai.io'"));
+        assert!(source.contains("host === 'www.twitch.tv'"));
+        assert!(source.contains("host === 'abema.tv'"));
+        assert!(source.contains("host.endsWith('.abema.tv')"));
+        assert!(source.contains("host === 'tver.jp'"));
         assert!(source.contains("window.top !== window"));
         assert!(source.contains("location.protocol !== 'https:'"));
     }

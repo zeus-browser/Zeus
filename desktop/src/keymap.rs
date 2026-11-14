@@ -507,6 +507,26 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    fn page_webview_accelerators_route_location_and_fullscreen_to_native_commands() {
+        let table = Keymap::default().engine_table();
+        for (key, ctrl, id) in [
+            (0x4c, true, "url.focus"),          // Ctrl+L
+            (0x7a, false, "window.fullscreen"), // F11 / VK_F11
+        ] {
+            assert_eq!(
+                Shortcut::match_windows(&table, key, ctrl, false, false)
+                    .map(|shortcut| shortcut.id.as_str()),
+                Some(id)
+            );
+            assert!(
+                Shortcut::match_windows(&table, key, !ctrl, false, false).is_none(),
+                "{id} must not match with the wrong modifiers"
+            );
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
     fn custom_theme_keys_take_precedence_over_zoom_aliases_in_pages() {
         for id in ["theme.system", "theme.light", "theme.dark"] {
             let keymap = Keymap::default();

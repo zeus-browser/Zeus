@@ -149,9 +149,9 @@
       : null,
   );
 
-  /** ⌘L edits a page's address in the launcher, which has room for what a
-   *  sidebar-wide field cannot show; a click edits it here. False where
-   *  there is no page to edit and the field takes the typing. */
+  /** The upstream location command edits a page's address in the launcher.
+   *  A native focus handoff has a separate intent for Zeus's persistent top
+   *  field; the launcher remains the fallback if that handoff fails. */
   function editInLauncher(): boolean {
     const tab = tabs.activeTab();
     const url = failedUrl ?? tab?.url;
@@ -164,7 +164,15 @@
 
   $effect(() => {
     const command = ui.uiCommand();
-    if (command.seq === 0 || command.id !== "url.focus" || input === undefined) return;
+    if (command.seq === 0 || input === undefined) return;
+    if (command.id === "url.focus.native") {
+      // The Windows controller has already transferred keyboard ownership
+      // from the site WebView2 into this privileged chrome WebView2.
+      input.focus();
+      if (document.activeElement === input) input.select();
+      return;
+    }
+    if (command.id !== "url.focus") return;
     if (untrack(editInLauncher)) return;
     input.focus();
     input.select();

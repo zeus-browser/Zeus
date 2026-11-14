@@ -148,6 +148,26 @@ test("the location shortcut on a refused page edits the refused address", async 
   uiCommands.dispose();
 });
 
+test("the native Zeus location handoff focuses and selects the persistent top address", async () => {
+  await uiCommands.init();
+  // Native UI commands are process state. The preceding launcher test leaves
+  // its last command in that projection until a fresh command arrives.
+  emitNativeEvent("uiCommand", "noop");
+  await expect.poll(() => uiCommands.uiCommand().id).toBe("noop");
+  const { input } = await field();
+  input.blur();
+  emitNativeEvent("uiCommand", "url.focus.native");
+  await expect.poll(() => document.activeElement).toBe(input);
+  await expect.poll(() => input.value).toBe("https://www.wikipedia.org/wiki/Premium");
+  expect(input.selectionStart).toBe(0);
+  expect(input.selectionEnd).toBe(input.value.length);
+  expect(native.edit).not.toHaveBeenCalled();
+  emitNativeEvent("uiCommand", "noop");
+  await expect.poll(() => uiCommands.uiCommand().id).toBe("noop");
+  input.blur();
+  uiCommands.dispose();
+});
+
 test("editing shows the whole address and rests on the host", async () => {
   const { input } = await field();
   expect(input.value).toBe("www.wikipedia.org");

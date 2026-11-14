@@ -128,3 +128,25 @@ unqualified. F11 injection (both GUI tool and Win32 foreground
 input) did not produce an observed window-fullscreen state; this
 remains **NOT QUALIFIED / possible defect** and is not conflated
 with the earlier successful HTML5 element fullscreen test.
+
+## Later 11/14 native shortcut continuation
+
+The prior Ctrl+L prototype had been correctly reverted because foreground
+site WebView2 can retain keyboard focus when a Svelte input in the separate
+privileged WebView2 calls `focus()` by itself. Zeus Native QA now requests
+`ICoreWebView2Controller::MoveFocus(PROGRAMMATIC)` on the privileged controller
+**before** emitting a distinct `url.focus.native` UI intent. The real top
+address field then focuses and selects its full URL. If native scheduling or
+the controller rejects the transfer, the inherited `url.focus` launcher path
+is retained. The handoff is feature-gated to `zeus-native-qa`; upstream
+Zephium's existing shortcut behavior is not changed.
+
+Focused `AddressField` component tests **19/19 PASS** and a native keymap
+regression verifies `Ctrl+L` and `F11` route to their intended command IDs.
+These tests do not qualify Windows focus or fullscreen behavior with an
+actually focused content WebView2; live QA is still needed. Existing `F11`
+mapping and native window-fullscreen toggle were preserved rather than
+inventing another handler on top of them.
+
+For startup diagnosis and the correct current app timing breakdown, see
+[NATIVE_SITE_ADBLOCK_MIGRATION_20261114.md](NATIVE_SITE_ADBLOCK_MIGRATION_20261114.md).

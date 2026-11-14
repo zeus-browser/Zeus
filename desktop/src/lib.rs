@@ -213,6 +213,33 @@ macro_rules! diagnostic {
 const SCROLLBAR_CSS: &str = "::-webkit-scrollbar{width:10px;height:10px;background:transparent}::-webkit-scrollbar-thumb{background:rgba(140,140,150,.45);border-radius:8px;border:2px solid transparent;background-clip:padding-box}::-webkit-scrollbar-thumb:hover{background:rgba(140,140,150,.75);background-clip:padding-box}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-button{display:none}::-webkit-scrollbar-corner{background:transparent}";
 
 static APP_STARTED: OnceLock<std::time::Instant> = OnceLock::new();
+
+/// QA-only, opt-in startup critical-path markers. No URL, profile name,
+/// extension details, account content or browsing data is logged.
+#[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+fn zeus_startup_trace(phase: &'static str) {
+    if std::env::var("ZEUS_STARTUP_TRACE").as_deref() != Ok("1") {
+        return;
+    }
+    if let Some(started) = APP_STARTED.get() {
+        let elapsed_ms = started.elapsed().as_millis();
+        diagnostic!(
+            "zeus-startup-trace: phase={phase} elapsed_ms={}",
+            elapsed_ms
+        );
+        // The debug QA binary has a console subsystem. Direct, opt-in stdout
+        // complements native stderr when a Windows diagnostic sink cannot be
+        // created; failed output must never affect browser startup.
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stdout(),
+            "ZEUS_QA_STARTUP phase={phase} elapsed_ms={elapsed_ms}"
+        );
+    }
+}
+
+#[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+fn zeus_startup_trace(_phase: &'static str) {}
 static APP_STORE: OnceLock<Arc<SqliteStore>> = OnceLock::new();
 // Work provider futures (reqwest, rustls) run on these workers; the 2 MiB
 // tokio default overflowed the same handshake on the agent runtime worker.
@@ -480,6 +507,7 @@ impl UiStartupGate {
         }
         #[cfg(feature = "work-development-traces")]
         startup_styles::capture(window, &self.expected(), "document-loaded");
+        zeus_startup_trace("chrome-document-loaded");
         self.document_loaded.store(true, Ordering::Release);
         self.show_if_ready(window);
     }
@@ -493,6 +521,7 @@ impl UiStartupGate {
         }
         #[cfg(feature = "work-development-traces")]
         startup_styles::capture(window, &self.expected(), "frontend-ready");
+        zeus_startup_trace("chrome-frontend-ready");
         self.frontend_ready.store(true, Ordering::Release);
         self.show_if_ready(window);
         true
@@ -527,6 +556,7 @@ impl UiStartupGate {
                 format_args!("could not show initialized main window: {error}"),
             );
         } else {
+            zeus_startup_trace("chrome-window-shown");
             if let Some(started) = APP_STARTED.get() {
                 diagnostic!(
                     "startup: main document initialized and window shown after {} ms",
@@ -6814,8 +6844,9 @@ pub fn run() {
     }
     #[cfg(feature = "adblock-qa")]
     blocker_bench::refuse_bad_arguments();
-    install_async_runtime();
     APP_STARTED.get_or_init(std::time::Instant::now);
+    install_async_runtime();
+    zeus_startup_trace("async-runtime-ready");
     let context = tauri::generate_context!();
     focus_alerts::claim_identity(&context.config().identifier);
     #[cfg(target_os = "windows")]
@@ -6869,6 +6900,7 @@ pub fn run() {
     };
 
     let specta = specta_builder();
+    zeus_startup_trace("runtime-floor-checked");
     #[cfg(target_os = "windows")]
     let attempted_privileged_environments = Arc::new(AtomicU8::new(0));
     #[cfg(target_os = "windows")]
@@ -7054,6 +7086,7 @@ pub fn run() {
                 APP_STORE.set(store.clone()).map_err(|_| {
                     std::io::Error::other("process-global application store is already installed")
                 })?;
+                zeus_startup_trace("storage-opened");
                 for (key, value) in
                     zephium_core::preferences::migrations(|key| store.app_setting(key))
                 {
@@ -7075,6 +7108,7 @@ pub fn run() {
 
                 #[cfg(target_os = "windows")]
                 let privileged_runtime = prepare_privileged_runtime_directories(&data_dir)?;
+                zeus_startup_trace("privileged-runtime-directories-ready");
                 #[cfg(target_os = "windows")]
                 let runtime_security_advisories = runtime_security_advisories
                     .with_optional(privileged_runtime_windows::cleanup_advisory());
@@ -7203,6 +7237,7 @@ pub fn run() {
                     }
                 })
                 .build()?;
+            zeus_startup_trace("privileged-main-window-built");
             // Onboarding composes for one size; the browser takes the window
             // back resizable once it has replaced onboarding.
             if onboarding {
@@ -7273,6 +7308,7 @@ pub fn run() {
                 &privileged_runtime.main,
                 runtime_update_notifier.clone(),
             )?;
+            zeus_startup_trace("privileged-main-hardened");
             #[cfg(target_os = "macos")]
             if !platform::imp::init(&window) {
                 return Err(std::io::Error::other(
@@ -7344,6 +7380,7 @@ pub fn run() {
                     request_unrecoverable_native_failure(&terminal_failure_app, reason);
                 },
             )?);
+            zeus_startup_trace("native-engine-installed");
             let downloads_app = handle.clone();
             if !engine.initialize_downloads(store.clone(), move |profile| {
                 let event = DownloadsChanged { profile: profile.to_string() };
@@ -7554,7 +7591,27 @@ pub fn run() {
                             }
                         }
                     }
-                    emit_ui_command(&emit_handle, &id);
+                    // Zeus Ctrl+L crosses two native WebView2 controllers:
+                    // the content view owns keyboard focus, but the real
+                    // omnibox is inside privileged chrome. Deliver its focus
+                    // event only *after* native MoveFocus finishes. The old
+                    // launcher remains the safe fallback on failure.
+                    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+                    let deferred = id == "url.focus"
+                        && emit_handle.get_webview_window(MAIN_LABEL).is_some_and(|main| {
+                            let app = emit_handle.clone();
+                            platform::imp::focus_privileged_chrome(&main, move |moved| {
+                                emit_ui_command(
+                                    &app,
+                                    if moved { "url.focus.native" } else { "url.focus" },
+                                );
+                            })
+                        });
+                    #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+                    let deferred = false;
+                    if !deferred {
+                        emit_ui_command(&emit_handle, &id);
+                    }
                 }
                 Projection::OpenNote { profile, id } => emit_to_privileged(&emit_handle, MAIN_LABEL, "zephium:note-open-requested", &NoteOpenRequested { profile, id }),
                 Projection::Search(results) => {
@@ -7622,6 +7679,7 @@ pub fn run() {
             });
 
             let chrome: SharedChrome = platform::imp::make_chrome(&window, dispatch.clone());
+            zeus_startup_trace("blocker-service-admission-start");
             // Official source candidates must pass the same native compiler
             // as profile policies before becoming the durable current lists.
             let native_validation:zephium_blocker_service::NativeRuleValidator={
@@ -7634,6 +7692,7 @@ pub fn run() {
                     "failed to start managed content-policy service: {error}"
                 ))
             })?;
+            zeus_startup_trace("blocker-service-started");
             let startup_blocker = app.try_state::<StartupBlocker>().ok_or_else(|| {
                 std::io::Error::other("startup blocker cleanup owner is unavailable")
             })?;
@@ -7708,6 +7767,7 @@ pub fn run() {
                     return Err(failure.into());
                 }
             };
+            zeus_startup_trace("shell-created");
             if !app.manage(shell.clone()) {
                 let error = std::io::Error::other("shell cleanup state is already installed");
                 // The local actor owns the Store, engine, and blocker even
@@ -8178,6 +8238,7 @@ pub fn run() {
                 )
                 .into());
             }
+            zeus_startup_trace("privileged-app-navigation-start");
             window.navigate(app_url)?;
             #[cfg(all(unix, not(target_os = "macos")))]
             if std::env::var("ZEPHIUM_NATIVE_STARTUP_PROBE").as_deref() == Ok("1") {

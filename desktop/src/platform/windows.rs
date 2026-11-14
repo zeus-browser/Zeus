@@ -183,6 +183,35 @@ fn bridge_caption_keys(window: &WebviewWindow) {
     }
 }
 
+/// Moves keyboard focus from an active native site WebView2 into the separate
+/// privileged chrome WebView2. A Tauri window focus request alone does not
+/// select the sibling WebView2 controller: the site can keep the keyboard.
+///
+/// Deliver the chrome's focus UI command only in `complete`, after WebView2
+/// has had its native MoveFocus call. The caller owns the fallback when the
+/// call cannot be scheduled or the controller refuses the focus transfer.
+#[cfg(feature = "zeus-native-qa")]
+pub(crate) fn focus_privileged_chrome(
+    window: &WebviewWindow,
+    complete: impl FnOnce(bool) + Send + 'static,
+) -> bool {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+
+    window
+        .with_webview(move |webview| {
+            // SAFETY: Wry lends its live WebView2 controller on the native
+            // owner thread for the duration of this callback.
+            let moved = unsafe {
+                webview
+                    .controller()
+                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+                    .is_ok()
+            };
+            complete(moved);
+        })
+        .is_ok()
+}
+
 /// Tauri does not expose Wry's permission callback. Install the WebView2
 /// policy directly for privileged chrome so an XSS cannot prompt for ambient
 /// capabilities or persist password/form suggestions in its shared UDF.

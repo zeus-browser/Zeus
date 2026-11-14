@@ -1,0 +1,223 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import vm from 'node:vm';
+
+const twitch = readFileSync(new URL('./twitch.js', import.meta.url), 'utf8');
+
+function fixture({ hostname = 'www.twitch.tv', protocol = 'https:', framed = false } = {}) {
+  const createdBlobs = [];
+  const workerRequests = [];
+  const fetched = [];
+  const events = [];
+
+  class NativeWorker {
+    constructor(url, options) {
+      this.url = url;
+      this.options = options;
+      this.events = [];
+      workerRequests.push(this);
+    }
+    addEventListener(type, listener) { this.events.push({ type, listener }); }
+    postMessage(message) { this.lastMessage = message; }
+  }
+
+  class MockBlob {
+    constructor(parts) { this.parts = parts; createdBlobs.push(this); }
+  }
+
+  class MockURL extends URL {}
+  MockURL.createObjectURL = () => 'blob:https://www.twitch.tv/zeus-native';
+
+  const realFetch = (...args) => {
+    fetched.push(args);
+    return Promise.resolve({ status: 200 });
+  };
+  const context = vm.createContext({
+    location: { hostname, protocol, pathname: '/somechannel' },
+    Worker: NativeWorker,
+    Blob: MockBlob,
+    URL: MockURL,
+    fetch: realFetch,
+    document: { readyState: 'loading', querySelector: () => null },
+    console: { log() {}, error() {} },
+    setTimeout() {},
+    clearTimeout() {},
+  });
+  context.window = context;
+  context.top = framed ? {} : context;
+  context.addEventListener = (...args) => events.push(args);
+  return { context, NativeWorker, realFetch, createdBlobs, workerRequests, fetched, events };
+}
+
+function execute(f) {
+  vm.runInContext(twitch, f.context, { timeout: 1000 });
+}
+
+test('only an HTTPS, top-level, exact Twitch host can activate playback hooks', () => {
+  for (const variant of [
+    { hostname: 'www.twitch.tv.attacker.example' },
+    { hostname: 'player.twitch.tv' },
+    { hostname: 'example.org' },
+    { protocol: 'http:' },
+    { framed: true },
+  ]) {
+    const f = fixture(variant);
+    execute(f);
+    assert.equal(f.context.Worker, f.NativeWorker);
+    assert.equal(f.context.fetch, f.realFetch);
+    assert.equal(f.context.twitchAdSolutionsVersion, undefined);
+    assert.equal(f.events.length, 0);
+  }
+});
+
+test('native Twitch adapter owns the actual Worker/HLS/alternate-player engine', () => {
+  const f = fixture();
+  execute(f);
+  assert.equal(f.context.twitchAdSolutionsVersion, 24);
+  assert.notEqual(f.context.Worker, f.NativeWorker);
+  assert.notEqual(f.context.fetch, f.realFetch);
+  assert.equal(f.context.reloadTwitchPlayer, undefined);
+  assert.equal(f.context.simulateAds, undefined);
+  assert.equal(f.context.allSegmentsAreAdSegments, undefined);
+  assert.equal(f.context.realFetch, undefined);
+
+  const unrelated = new f.context.Worker('https://unrelated.example/worker.js');
+  assert.equal(unrelated.url, 'https://unrelated.example/worker.js');
+  assert.equal(f.createdBlobs.length, 0);
+
+  const twitchWorker = new f.context.Worker('blob:https://www.twitch.tv/original');
+  assert.equal(twitchWorker.url, 'blob:https://www.twitch.tv/zeus-native');
+  assert.equal(f.createdBlobs.length, 1);
+  const injected = f.createdBlobs[0].parts.join('');
+  assert.match(injected, /hookWorkerFetch\(\)/);
+  assert.match(injected, /processM3U8/);
+  assert.match(injected, /stripAdSegments/);
+  assert.match(injected, /BackupPlayerTypes/);
+  assert.match(injected, /'mobile_feed'/);
+  assert.match(injected, /'embed'/);
+  assert.match(injected, /'popout'/);
+  assert.doesNotMatch(injected, /'autoplay',\/\/.*fallback/);
+  assert.equal(f.workerRequests.length, 2);
+
+  const otherTwitchWorker = new f.context.Worker('blob:https://player.twitch.tv/original');
+  assert.equal(otherTwitchWorker.url, 'blob:https://player.twitch.tv/original');
+  assert.equal(f.createdBlobs.length, 1);
+});
+
+test('unrelated fetches stay untouched; header collection requires exact Twitch GQL URL', async () => {
+  const f = fixture();
+  execute(f);
+  const ordinary = { headers: {}, body: 'unmodified' };
+  await f.context.fetch('https://example.org/path/gql', ordinary);
+  assert.equal(ordinary.body, 'unmodified');
+  assert.equal(f.fetched.length, 1);
+  assert.equal(f.fetched[0][1], ordinary);
+  await f.context.fetch('https://gql.twitch.tv/gql', undefined);
+  assert.equal(f.fetched.length, 2);
+  assert.equal(f.workerRequests.length, 0);
+});
+
+test('intercepted Twitch worker marks ad segments and fetches inert media in place of ads', async () => {
+  const page = fixture();
+  execute(page);
+  new page.context.Worker('blob:https://www.twitch.tv/owned-worker');
+  const workerSource = page.createdBlobs[0].parts.join('');
+  const requests = [];
+  const workerContext = vm.createContext({
+    URL,
+    Response,
+    console: { log() {}, error() {} },
+    fetch: async url => {
+      requests.push(url);
+      return { status: 200, blob: async () => new Blob([]) };
+    },
+    XMLHttpRequest: class {
+      open() {}
+      overrideMimeType() {}
+      send() { this.responseText = '// inert synthetic Twitch worker'; }
+    },
+    addEventListener() {},
+    postMessage() {},
+  });
+  workerContext.self = workerContext;
+  vm.runInContext(workerSource, workerContext, { timeout: 1000 });
+
+  const sourceQuality = { Resolution: '1920x1080', FrameRate: '60' };
+  const ladder = `#EXTM3U
+#EXT-X-STREAM-INF:RESOLUTION=640x360,FRAME-RATE=30
+https://video-edge.example/360.m3u8
+#EXT-X-STREAM-INF:RESOLUTION=1920x1080,FRAME-RATE=60.000
+https://video-edge.example/1080.m3u8`;
+  assert.equal(
+    workerContext.getStreamUrlForResolution(ladder, sourceQuality),
+    'https://video-edge.example/1080.m3u8',
+  );
+  assert.equal(
+    workerContext.getStreamUrlForResolution(ladder.split('#EXT-X-STREAM-INF:RESOLUTION=1920x1080')[0], sourceQuality),
+    null,
+    'must not silently downshift to the 360p candidate',
+  );
+
+  const adUrl = 'https://video-edge.example/ad.ts';
+  const cleanUrl = 'https://video-edge.example/live.ts';
+  const playlist = `#EXTM3U
+#EXTINF:5.0,ad
+${adUrl}
+#EXTINF:5.0,live
+${cleanUrl}`;
+  const stream = { NumStrippedAdSegments: 0, IsStrippingAdSegments: false };
+  const result = workerContext.stripAdSegments(playlist, false, stream);
+  assert.equal(result.includes(cleanUrl), true);
+  assert.equal(stream.NumStrippedAdSegments, 1);
+  assert.equal(stream.IsStrippingAdSegments, true);
+  assert.equal(workerContext.AdSegmentCache.has(adUrl), true);
+  assert.equal(workerContext.AdSegmentCache.has(cleanUrl), false);
+
+  await workerContext.fetch(adUrl);
+  assert.match(requests[0], /^data:video\/mp4;base64,/);
+  await workerContext.fetch(cleanUrl);
+  assert.equal(requests[1], cleanUrl);
+
+  // Drive the actual HLS switching function with an ad-containing source and
+  // a clean alternate-player master playlist at the same rendition.
+  const streamUrl = 'https://video-edge.example/1080.m3u8';
+  const alternateMaster = `#EXTM3U
+#EXT-X-STREAM-INF:RESOLUTION=1920x1080,FRAME-RATE=60
+https://video-edge.example/mobile-1080.m3u8`;
+  const cleanManifest = `#EXTM3U
+#EXTINF:5.0,live
+${cleanUrl}`;
+  const streamInfo = {
+    ChannelName: 'synthetic',
+    IsShowingAd: false,
+    IsMidroll: false,
+    LastPlayerReload: 0,
+    Urls: { [streamUrl]: { ...sourceQuality, Codecs: 'avc1' } },
+    ModifiedM3U8: null,
+    RequestedAds: new Set(),
+    BackupEncodingsM3U8Cache: { mobile_feed: alternateMaster },
+    ActiveBackupPlayerType: null,
+    IsStrippingAdSegments: false,
+    NumStrippedAdSegments: 0,
+  };
+  workerContext.StreamInfosByUrl[streamUrl] = streamInfo;
+  const adManifest = playlist.replace('#EXTM3U', '#EXTM3U\n#EXT-X-DATERANGE:ID="ad",CLASS="stitched"');
+  const alternateFetches = [];
+  const rewritten = await workerContext.processM3U8(streamUrl, adManifest, async url => {
+    alternateFetches.push(url);
+    return { status: 200, text: async () => cleanManifest };
+  });
+  assert.equal(rewritten.includes(adUrl), false);
+  assert.equal(rewritten.includes(cleanUrl), true);
+  assert.equal(streamInfo.ActiveBackupPlayerType, 'mobile_feed');
+  assert.deepEqual(alternateFetches, ['https://video-edge.example/mobile-1080.m3u8']);
+});
+
+test('bundle carries local MIT attribution and excludes extension/proxy/runtime downloads', () => {
+  const license = readFileSync(new URL('./TwitchAdSolutions-LICENSE', import.meta.url), 'utf8');
+  assert.match(license, /MIT License/);
+  assert.match(twitch, /c51ef2fe8f667f9dc9216eb550924cf0d732ce27/);
+  assert.match(twitch, /function processM3U8\(/);
+  assert.doesNotMatch(twitch, /chrome\.proxy|chrome\.scripting|chrome\.runtime|importScripts\('https:/);
+});
