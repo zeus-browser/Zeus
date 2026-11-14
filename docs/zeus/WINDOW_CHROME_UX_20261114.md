@@ -96,3 +96,35 @@ attribute these timeouts to the UX patch without a separate baseline.
 All four Zeus structural Node contract checks, Svelte diagnostics
 (0 errors/warnings), Prettier, Stylelint, production Vite CSS-budget
 build and Windows QA cargo build passed.
+
+## 11/14 parallel continuation — native UX versus Astra performance audit
+
+An external GPT-6 Astra read-only audit is assigned the Chrome-relative
+search latency root cause. Its report goes **outside this repo**, so
+this branch must not commit incomplete Astra findings or edit the
+audit's source-of-truth files. Until that report is reviewed, search
+critical-path code and the WebView2 trusted presentation gate are
+unchanged.
+
+Zeus `Ctrl+L` direct omnibox focus was prototyped and passed a
+focused Svelte component test (19/19), but the Windows QA session
+could **not establish correct focus transfer from an active site
+WebView2 into privileged chrome**. Since this would risk making
+the shortcut worse, the unqualified prototype was **reverted**.
+The original upstream launcher path is preserved. A subsequent
+dedicated native-focus fix and owner QA are required before
+claiming Chrome-equivalent `Ctrl+L`.
+
+The Downloads tool panel now exposes the same **Open full page**
+action as History using `ToolFrame.onexpand`, opening the existing
+native `downloads` surface and closing its narrow panel. This
+reuses the existing History-style navigation without changing
+download data, permissions or actions. **Native QA PASS:** the
+Downloads tool's More menu presented `Full mode`; clicking it
+closed the panel and opened a full-width dark Zeus Library page
+with lightning header, gold overline, legible empty state and
+persistently visible tabs. Populated transfer rows remain
+unqualified. F11 injection (both GUI tool and Win32 foreground
+input) did not produce an observed window-fullscreen state; this
+remains **NOT QUALIFIED / possible defect** and is not conflated
+with the earlier successful HTML5 element fullscreen test.

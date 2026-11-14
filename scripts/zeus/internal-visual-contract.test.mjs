@@ -26,3 +26,13 @@ test("History, Downloads and Settings get lazy Zeus style without replacing thei
   assert.ok(read(files[2]).includes("loaders = {"));
   assert.ok(!read("frame/src/styles/global.css").includes("native-internal.css"));
 });
+
+test("Downloads offers the same full-page action as History without duplicating its data path", () => {
+  const downloads = read("frame/src/features/tools/components/previews/DownloadsView.svelte");
+  const history = read("frame/src/features/tools/components/previews/HistoryView.svelte");
+  assert.ok(history.includes('browser.open("history")'));
+  assert.ok(downloads.includes('browser.open("downloads")'));
+  assert.ok(downloads.includes("viewProps.onclose()"));
+  assert.ok(downloads.includes("onexpand={expand}"));
+  assert.ok(downloads.includes("loadDownloadsList"));
+});

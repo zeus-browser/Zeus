@@ -768,6 +768,7 @@
   "tool_time_help": "ブラウズすると、ウェブ上で過ごした時間がここに表示されます。計測はこのデバイス上のみで行われます。",
   "tool_time_week": "今週",
   "tool_close": "ツールを閉じる",
+  "tool_open_full": "専用ページで開く",
   "tool_add_note": "新規メモ",
   "tool_add_task": "新規タスク",
   "ntp_greeting_named": "{greeting}、{name}さん",
