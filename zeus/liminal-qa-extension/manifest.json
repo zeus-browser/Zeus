@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "Zeus Liminal Site Adapters (QA)",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtsEQTf4zkFUUlhqbBrxniNLxFbwy/cZVwduOH+YYpk5CqwW77kYMYTMqXlaaOGHF2ijVAKOVMe5bXGRHwR+iAC9I3oEG9TsBjuNSI1mnaj7mDD10C7aeeGooUuErBDvfjPBOsia9fU95cybefaXVI+S9JCbtNh2l4OXq8xSIa9g404FCwjutOdSJJt+JeCCZr+JKisLJw+HjpbPeftq2liWxVVAfh8WcIz1LMVJojLzTn7d3tYW0k4UIahm7Wu5XZL8x/k0gdJrmNgFy67j3oQQs2AhDU44woq7VGPgjxbyQQ1xPU41m2/6FOXUCwIUbjX2fh5L/dtWgojqd4AFN1QIDAQAB",
+  "description": "Opt-in Liminal Shield Prime Video and Zeta adapters for isolated Zeus native QA.",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://www.primevideo.com/*",
+    "https://www.amazon.co.jp/gp/video/*",
+    "https://www.amazon.com/gp/video/*",
+    "https://zeta-ai.io/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.primevideo.com/*",
+        "https://www.amazon.co.jp/gp/video/*",
+        "https://www.amazon.com/gp/video/*"
+      ],
+      "js": ["lib/prime-sanitize-core.js", "content/prime-main.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.primevideo.com/*",
+        "https://www.amazon.co.jp/gp/video/*",
+        "https://www.amazon.com/gp/video/*"
+      ],
+      "js": ["content/shared.js", "content/prime.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://zeta-ai.io/*"],
+      "js": ["content/shared.js", "content/zeta.js"],
+      "run_at": "document_start"
+    }
+  ]
+}
