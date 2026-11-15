@@ -94,7 +94,19 @@ impl Shell {
             let loaded = if self.incognito_profile(profile) {
                 Vec::new()
             } else {
-                self.store.zoom_levels(profile)
+                // P0 diagnosis: first-view site-zoom hydration can synchronously
+                // block the Shell actor. Measure the actual store round-trip,
+                // never assume its RPC timeout is an observed delay. Do not
+                // print a profile identifier, site, URL or persisted setting.
+                let started = std::time::Instant::now();
+                let loaded = self.store.zoom_levels(profile);
+                if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
+                    crate::diagnostic!(
+                        "zeus-search-perf: zoom-cache-miss-store-read elapsed_ms={}",
+                        started.elapsed().as_millis()
+                    );
+                }
+                loaded
             };
             let levels = loaded
                 .into_iter()

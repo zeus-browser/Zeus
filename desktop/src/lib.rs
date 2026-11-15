@@ -3098,12 +3098,20 @@ fn tabs_navigate(
     if !authorize(&caller, CallerPolicy::Main, "tabs_navigate")
         || !bounded(&input, MAX_NAVIGATION_INPUT_BYTES)
     {
+        zeus_search_perf_trace("omnibox-submit-refused-validation");
         return rejected_operation();
     }
-    dispatch_with_id(caller.app_handle(), &shell, &id, |id| Command::Navigate {
+    zeus_search_perf_trace("omnibox-submit-requested");
+    let admission = dispatch_with_id(caller.app_handle(), &shell, &id, |id| Command::Navigate {
         id,
         input,
-    })
+    });
+    zeus_search_perf_trace(if admission.accepted {
+        "omnibox-submit-accepted"
+    } else {
+        "omnibox-submit-refused"
+    });
+    admission
 }
 
 /// Shows the folder with Zephium's local log and crash report.
@@ -4361,6 +4369,7 @@ fn newtab_search(
         || !bounded(&query, MAX_LAUNCHER_QUERY_BYTES)
         || !newtab_context_valid(&context)
     {
+        zeus_search_perf_trace("newtab-search-refused-validation");
         return false;
     }
     let accepted = shell.dispatch(Command::SearchScoped {
@@ -4426,6 +4435,7 @@ fn newtab_run(
         || !newtab_context_valid(&context)
         || !search_action_in_bounds(&action)
     {
+        zeus_search_perf_trace("newtab-run-refused-validation");
         return rejected_operation();
     }
     zeus_search_perf_trace("newtab-run-requested");
@@ -4447,8 +4457,10 @@ fn newtab_run(
     admission
 }
 
-/// Opt-in wall-clock markers to correlate the trusted search admission with
-/// Windows WebView2's first-paint cover. Never prints a query, URL or tab ID.
+/// Opt-in minimal markers for scoped search submission and navigation admission.
+/// The app-local monotonic clock allows ordering within this process, while
+/// unix_ms provides a coarse cross-layer alignment to the page-cover tracer.
+/// Never log query text, URL, tab ID, profile, account or search-context IDs.
 fn zeus_search_perf_trace(phase: &'static str) {
     if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() != Ok("1") {
         return;
@@ -4456,7 +4468,12 @@ fn zeus_search_perf_trace(phase: &'static str) {
     let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis());
-    diagnostic!("zeus-search-perf: phase={phase} unix_ms={unix_ms}");
+    let app_elapsed_ms = APP_STARTED
+        .get()
+        .map_or(0, |start| start.elapsed().as_millis());
+    diagnostic!(
+        "zeus-search-perf: phase={phase} unix_ms={unix_ms} app_elapsed_ms={app_elapsed_ms}"
+    );
 }
 
 #[tauri::command]
@@ -4471,18 +4488,25 @@ fn launcher_search(
     if !authorize(&caller, CallerPolicy::Panel, "launcher_search")
         || !bounded(&query, MAX_LAUNCHER_QUERY_BYTES)
     {
+        zeus_search_perf_trace("launcher-search-refused-validation");
         return false;
     }
     let Some(context) = app
         .try_state::<overlay::Overlay>()
         .and_then(|overlay| overlay.search_context(&request_id))
     else {
+        zeus_search_perf_trace("launcher-search-refused-session");
         diagnostic!("launcher: search refused outside a presented session");
         return false;
     };
     let accepted = shell.dispatch(Command::SearchScoped {
         query: query.clone(),
         context: Box::new(context.clone()),
+    });
+    zeus_search_perf_trace(if accepted {
+        "launcher-search-accepted"
+    } else {
+        "launcher-search-refused"
     });
     if !accepted {
         diagnostic!("launcher: search refused by a full actor queue");
@@ -4504,8 +4528,10 @@ fn launcher_run(
 ) -> zephium_ipc::OperationAdmission {
     if !authorize(&caller, CallerPolicy::Panel, "launcher_run") || !search_action_in_bounds(&action)
     {
+        zeus_search_perf_trace("launcher-run-refused-validation");
         return rejected_operation();
     }
+    zeus_search_perf_trace("launcher-run-requested");
     let (Some(shell), Some(overlay), Some(ledger)) = (
         app.try_state::<Handle>(),
         app.try_state::<overlay::Overlay>(),
@@ -4877,16 +4903,24 @@ fn browser_open_url(
         || !bounded(&url, MAX_NAVIGATION_INPUT_BYTES)
         || !zephium_core::navigation::is_allowed_str(&url)
     {
+        zeus_search_perf_trace("browser-open-url-refused-validation");
         return rejected_operation();
     }
-    dispatch_operation(
+    zeus_search_perf_trace("browser-open-url-requested");
+    let admission = dispatch_operation(
         caller.app_handle(),
         &shell,
         Command::OpenUrl {
             input: url,
             new_tab,
         },
-    )
+    );
+    zeus_search_perf_trace(if admission.accepted {
+        "browser-open-url-accepted"
+    } else {
+        "browser-open-url-refused"
+    });
+    admission
 }
 
 #[tauri::command]

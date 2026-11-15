@@ -2,7 +2,7 @@
 
 ## 状態・証拠の強さ
 
-- **調査未完了**。Astra の起動ログ `D:\広告ブロッカー\ASTRA_ZEUS_SEARCH_PERF_20261114.log` は利用上限エラーで終了。予定された同名 `.md` レポートは作成されなかった。以下は元ソースで再確認できた事実のみを採用する。
+- **本書は2026-11-14時点の中断記録。** 初回Astra起動ログ `D:\広告ブロッカー\ASTRA_ZEUS_SEARCH_PERF_20261114.log` は利用上限エラーで終了したが、**再実行後のAstra監査は2026-11-14 19:13 JSTに完了した**。最新の判断は [2026-11-15の監査統合](ASTRA_SEARCH_PERF_REVIEW_20261115.md) を参照。本書の「未実施」は作成当時の状態である。
 - オーナー観測: Google 検索で Chrome より遅く、映像では約4秒のブランクが見えた。入力から描画までの段階別計時は**未実施**。合成テスト PASS やローディング表示を速度改善の証拠にしない。
 - 本ファイルは `docs/zeus/PRODUCT_NORTH_STAR_V1.md` および `WINDOW_CHROME_UX_20261114.md` に従う。URL/presentation trust、認証、セッション分離、権限、コンテンツ描画安全境界は維持する。
 
@@ -14,7 +14,7 @@
 4. **補助候補** `desktop/src/search_providers.rs`: notes 130ms、remote 60ms から開始、ネットワーク timeout 2s。補助候補は別系統で、これらの値をそのまま検索確定の直列待ち時間と見なしてはいけない。最初の actor 結果がいつ届くか実測が必要。
 5. **結果の実行** `search-surface.svelte.ts` の `run()` → `commands.newtabRun` → `desktop/src/lib.rs` の `newtab_run` → actor `RunSearchAction`。新規タブと違い、上部アドレスバーは別の送信経路を持つ。同じ検索条件でも経路ごとに測る。
 6. **WebView2 の初画面** `crates/zephium-engine/src/host/navigation.rs`: 認証されたコミットの後、初回プレゼンテーションのネイティブ画面をカバーする。
-7. **視覚的ハンドオフ** `crates/zephium-engine/src/platform/windows/paint.rs`: FCP の有無を32ms間隔で確認し、描画認識後に1 poll の余裕を取りカバー解除。最長1,200msで解除。これは**固定の1.2秒待機ではない**。ページの実際の読み込みが遅い場合はその間に重なる。FCP未検出による過大なカバー待ちがあるかは未測定。
+7. **視覚的ハンドオフ** `crates/zephium-engine/src/platform/windows/paint.rs`: FCP の有無を約32ms間隔で確認し、true 応答後に**二回のタイマー経由**でカバー解除する。1,200msはタイマーの**名目deadline**であり、UIスレッドが混雑する場合まで含めた厳密なwall-clock上限ではない。**固定の1.2秒待機ではない**。ページの実際の読み込みが遅い場合はその間に重なる。FCP未検出による過大なカバー待ちがあるかは未測定。
 
 ## 検証する仮説と停止条件
 

@@ -135,12 +135,17 @@ Explicitly state when no discrepancy was found. Separate these from proposed
 future work and from unverified or merely suspected behavior. Keep original
 source/test evidence; no unverified success claims.
 
-**2026-11-14 priority gate:** The owner-run Astra search-performance
-investigation is incomplete because the quota has not reset. Defer P0
-search-performance changes until its completed report is reviewed and
-reconciled with source. Do not autonomously launch Astra. While that work is
-blocked, continue independently authorized Chrome-like keyboard/tab UI,
-Zeus v1.5 visual migration, and Windows packaging preparation.
+**2026-11-15 P0 reopened:** The owner-run Astra source audit completed and
+was reviewed. Its original report is
+`D:\広告ブロッカー\ASTRA_ZEUS_SEARCH_PERF_RERUN_20261114-190601-9156.md`;
+the tracked synthesis and current test gate are in
+`docs/zeus/ASTRA_SEARCH_PERF_REVIEW_20261115.md`. The source audit did
+**not** identify the dominant cause of the owner's approximately four-second
+Google search delay and did not execute a native benchmark. Continue P0
+**in parallel** with separately owned Windows UI/packaging work, starting
+with privacy-bounded, timing/correlation evidence and falsifiable conditions.
+Do not shorten presentation/cover security waits, replace the engine or
+claim Chrome parity because a model suggested it. No autonomous Astra launch.
 
 **Windows distribution direction:** End users install Zeus from an
 independently identified, reviewed Windows `.exe` setup package and launch

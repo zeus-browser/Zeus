@@ -56,6 +56,16 @@ impl State {
         for stage in &self.stages {
             stage.uncover(self.id, self.token);
         }
+        if self.trace {
+            // Earlier paint-cover completion markers precede native stage
+            // uncover. Keep that historical marker and record the distinct
+            // post-uncover end of the visual handoff, without page content.
+            eprintln!(
+                "zeus-search-perf: paint-cover-uncovered token={} reason={reason} elapsed_ms={}",
+                self.token,
+                self.started.elapsed().as_millis()
+            );
+        }
     }
 }
 

@@ -16,9 +16,10 @@
 **タブ操作のUX方針:** [上部タブ/アドレス欄の常時表示とZeusブランド統一](docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md)。
 左端ホバーをタブ操作の必須条件にしない。GitHub等のショートカット遷移後も上部UIを残す。
 **Windowsタイトルバー・検索体感・内部画面:** [11/14の実装／実機検証](docs/zeus/WINDOW_CHROME_UX_20261114.md)。
-**検索速度Astra再調査:** [前回上限中断からの再実行手順](docs/zeus/ASTRA_SEARCH_PERF_RERUN_20261114.md)
-／[ネイティブ計測準備と未確定仮説](docs/zeus/SEARCH_PERFORMANCE_RECOVERY_20261114.md)。
-**2026-11-14 現行優先順位:** Astraは利用枠未復活・レポート未完了のため、検索性能に関するP0の原因判断・改修は保留。先にUI・キーボード操作・Windows配布準備を進める。
+**検索速度P0（2026-11-15再開）:** [Astra調査の結論・実測の不足・実装順序](docs/zeus/ASTRA_SEARCH_PERF_REVIEW_20261115.md)
+／[旧調査再開用指示書（履歴）](docs/zeus/ASTRA_SEARCH_PERF_RERUN_20261114.md)
+／[既存ネイティブ計測準備](docs/zeus/SEARCH_PERFORMANCE_RECOVERY_20261114.md)。
+Astraのソース調査は完了したが、約4秒遅延の支配的原因・高速化・Chrome同等性は未確定。まず段階別に実測し、UI・起動・Windows配布準備と並行して進める。
 **Liminal統合第1段階:** [Prime Video・Zeta専用MV3をZeusの隔離QAに導入する手順](docs/zeus/LIMINAL_BLOCKER_INTEGRATION_20261114.md)
 （YouTubeはZephium純正native blockerのまま。広告除去・Slow・動画品質の実機合格は未確認）。
 **内蔵広告ブロック（現行実装）:** [Prime・Zeta・Twitch・ABEMA VOD・TVer VODのネイティブ統合・検収](docs/zeus/NATIVE_SITE_ADBLOCK_MIGRATION_20261114.md)。MV3は比較検証用であり、利用者による追加インストールは不要。実サイトの合否は未確定。

@@ -25,7 +25,15 @@ test("Zeus QA identifier is distinct from both production and all upstream QA id
 test("Build refuses misidentified and non-debug Zeus QA binaries", () => {
   const build = read("desktop/build.rs");
   const cargo = read("desktop/Cargo.toml");
-  assert.ok(cargo.includes('zeus-native-qa = ["tauri/custom-protocol"]'));
+  // The original QA identity also owns the built-in Zeus site adapter now.
+  // Validate the complete, explicit feature list rather than a stale
+  // pre-integration substring; never silently accept a broader feature set.
+  const feature = cargo.match(/^zeus-native-qa\s*=\s*\[([^\]]+)\]/m);
+  assert.ok(feature, "Zeus native QA feature must exist");
+  assert.deepEqual([...feature[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]), [
+    "tauri/custom-protocol",
+    "zephium-engine/zeus-native-site-adblock",
+  ]);
   assert.ok(build.includes("CARGO_FEATURE_ZEUS_NATIVE_QA"));
   assert.ok(build.includes('env::var("PROFILE").as_deref() != Ok("debug")'));
   assert.ok(build.includes('config.pointer("/plugins/updater/endpoints")'));

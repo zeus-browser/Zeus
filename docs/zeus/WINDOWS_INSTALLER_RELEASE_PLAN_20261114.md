@@ -7,10 +7,12 @@ chosen), or standard Windows app entry. Running a PowerShell command or
 opening a Cargo `target/debug` executable is **development/QA only**.
 
 **Status: design/engineering admission, NOT an approved release or a built
-Zeus-branded installer.** Search-speed P0 is separately parked pending the
-owner-run, unfinished Astra audit. Installer preparation and independently
-authorized UI work can proceed without that audit. No publication, credential
-use or system-default-browser changes have been authorized.
+Zeus-branded installer.** Search-speed P0 was **reopened 2026-11-15** after
+the owner-run Astra source audit completed, but the dominant root and actual
+speed improvement are still unknown (see
+`ASTRA_SEARCH_PERF_REVIEW_20261115.md`). Continue installer preparation and
+authorized UI work **in parallel** with measured P0 work. No publication,
+credential use or system-default-browser changes have been authorized.
 
 ## Existing machinery versus actual Zeus state
 

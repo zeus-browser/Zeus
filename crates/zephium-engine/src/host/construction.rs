@@ -99,6 +99,8 @@ impl EngineHost {
         bounds: Rect,
         event_token: Arc<AtomicBool>,
     ) {
+        #[cfg(target_os = "windows")]
+        let zeus_perf_started = std::time::Instant::now();
         if !event_token.load(Ordering::Acquire) {
             // This closure may have waited in the reentrant host queue after
             // the outer retirement check. Token state is the actual host-side
@@ -314,6 +316,13 @@ impl EngineHost {
             self.partitions.insert(id, partition);
             self.views.insert(id, spare.view);
             self.finish_new_view_insertion(id, &event_token);
+            #[cfg(target_os = "windows")]
+            if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
+                eprintln!(
+                    "zeus-search-perf: native-view-create branch=spare elapsed_ms={}",
+                    zeus_perf_started.elapsed().as_millis()
+                );
+            }
             return;
         }
         let cell = Rc::new(Cell::new(id));
@@ -335,8 +344,22 @@ impl EngineHost {
             self.partitions.insert(id, partition);
             self.views.insert(id, view);
             self.finish_new_view_insertion(id, &event_token);
+            #[cfg(target_os = "windows")]
+            if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
+                eprintln!(
+                    "zeus-search-perf: native-view-create branch=fresh outcome=admitted elapsed_ms={}",
+                    zeus_perf_started.elapsed().as_millis()
+                );
+            }
         } else {
             eprintln!("view-create: native build returned no view");
+            #[cfg(target_os = "windows")]
+            if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
+                eprintln!(
+                    "zeus-search-perf: native-view-create branch=fresh outcome=failed elapsed_ms={}",
+                    zeus_perf_started.elapsed().as_millis()
+                );
+            }
         }
     }
 

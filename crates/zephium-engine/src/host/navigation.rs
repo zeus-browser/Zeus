@@ -503,6 +503,8 @@ impl EngineHost {
         if !self.navigation_is_attributed(id, source_permit, source_navigation, epoch) {
             return;
         }
+        #[cfg(target_os = "windows")]
+        let zeus_perf_started = std::time::Instant::now();
         // Install every stage's logical readiness while the shared physical
         // permit is still false. A RefCell/COM admission failure can then be
         // retired without any sibling stage briefly revealing the document.
@@ -609,6 +611,14 @@ impl EngineHost {
             // than trusting or replaying an earlier callback payload.
             self.emit_title_observation(id, source_permit, source_navigation, epoch);
             self.refresh_generic_styles(id);
+        }
+        #[cfg(target_os = "windows")]
+        if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
+            eprintln!(
+                "zeus-search-perf: native-presentation-apply outcome={} elapsed_ms={}",
+                if applied { "admitted" } else { "failed" },
+                zeus_perf_started.elapsed().as_millis()
+            );
         }
     }
 
