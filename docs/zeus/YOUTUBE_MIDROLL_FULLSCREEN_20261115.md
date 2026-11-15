@@ -1,0 +1,106 @@
+# Zeus YouTube midroll and video fullscreen transition QA — 2026-11-15
+
+**Owner observations (not yet regression-qualified as fixed):** The native
+Zephium baseline blocked a YouTube preroll, but an ad played later during a
+long video. The owner also uploaded a 1920×1080, ~60fps, 9.14-second
+recording of entering and exiting HTML5 video fullscreen.
+
+## Ground truth from the uploaded recording
+
+Frame analysis of `Desktop 2026.11.15 - 21.59.14.02.mp4` shows two sustained
+near-black content intervals: **1.65–2.25s (37 frames, ~0.60s)** when entering
+fullscreen and **3.40–4.13s (45 frames, ~0.73s)** when leaving it. Desktop
+overlay and pointer remain visible; the video file is recording screen state,
+not proof of a driver or streaming stall.
+
+Current source confirmed the old native fullscreen path **intentionally
+creates an opaque, black, owned top-level popup**:
+`crates/zephium-engine/src/platform/windows/fullscreen_transition.rs`
+`FullscreenTransition::new` creates a `WS_POPUP` with `BLACK_BRUSH`, alpha
+255, and `tick` keeps it until geometry/page sampled stable, including
+`PAGE_SETTLE=200ms` and `FADE=180ms` (or a fallback deadline). Therefore,
+some or all of the captured black screen was an intentional cosmetic cover,
+not evidence that YouTube or the GPU stopped decoding.
+
+### Zeus-only visual remedy
+
+The optional Cargo feature **`zeus-native-fullscreen-seamless`** is forwarded
+by isolated `zeus-native-qa`. In that configuration only,
+`platform/windows/stage.rs::set_fullscreen` no longer creates the opaque
+transition popup. It still updates the exact fullscreen owner, native
+placements, controller visibility and presentation permits; no URL/page
+identity check or WebView2 security layer was bypassed. Ordinary Zephium
+builds keep their original cover. For a regression on a specific driver,
+launch a separate QA process with `ZEUS_FULLSCREEN_COMPAT_COVER=1` set
+**before startup** to restore the old black cover. The process environment
+cannot be changed retroactively for a running QA instance.
+
+**NOT_YET_QUALIFIED:** This source-level change removes the intentionally
+black transition layer, but the native WebView2 compositor may still show a
+temporary empty/white frame on resize. Only repeat screen recording and
+the owner's actual fullscreen experience can prove the goal. Test both entry
+and exit on YouTube, HTML5 sample video, mixed-DPI windows, F11 browser
+fullscreen, maximized/snap windows, Escape, tab switching, DRM and A/V.
+
+## YouTube midroll — source-backed limitation and focused fallback
+
+The existing bundled uBlock quick-fixes do contain request/response
+sanitizers for `adPlacements`, `adSlots` and related player response paths,
+and the native baseline also has YouTube player markers. Preroll success does
+**not** prove these catch later midrolls. In-band ads, a different endpoint,
+renderer updates or current-source acceptance must be identified separately.
+Do **not** claim the native blocker has no YouTube ad hooks, or replace the
+baseline with Liminal v90: its owner test previously had ads and Slow.
+
+Zeus adds `host/native_site_adapters/youtube-midroll.js` as a limited,
+site-scoped **fallback** inside the existing policy-aware document-start
+scriptlet program:
+
+- Top-level exact `https://www.youtube.com` only; paused or disabled site
+  protections bypass the entire injected scriptlet program.
+- Detect main-content time progress **≥10 seconds** outside an active ad;
+  then, only if the player visibly enters `ad-showing`/`ad-interrupting`,
+  activate an actual **visible, enabled native Skip button**. Limit attempts
+  to two per button. Reset on SPA route change and replacement media.
+- No `fetch`, XHR, JSON, DRM, media source, audio, volume, seek, rate,
+  player identity, network proxy or reload modification; no permanent scan
+  of all document nodes once the player is found. Focus on minimizing
+  additional YouTube Slow/warnings/player regressions.
+- This can shorten **skippable** midrolls only. It cannot block unskippable
+  commercials, solve SSAI or prove first-frame ad absence. The root cause
+  and a safe prevention-level response require actual midroll attribution.
+
+QA should distinguish a skippable midroll, an unskippable ad and a
+server-inserted ad; compare pause ON/OFF, A/V, seek/replay, 1080p+, warning
+dialogs and back-to-back videos. A passing Node VM simulation is **not** a
+live YouTube success. Report exact seconds and content continuity; no need
+to capture usernames, full URLs, account state or private session data.
+
+## Parallel P0–P3 constraints
+
+- **P0:** Astra's investigation is complete but root ~4s search delay remains
+  unproven; use existing opt-in `ZEUS_SEARCH_PERF_TRACE` phase markers and
+  controlled real searches. No arbitrary sleeps or presentation bypasses.
+- **P1:** Source removes the opaque fullscreen layer; actual video fullscreen,
+  F11 and Ctrl+L still require live validation.
+- **P2:** `WorkWorkspace.svelte` now imports a small, separate v1.5 style only
+  when Work opens; bookmark styling remains separately lazy. Real visual QA
+  and the rest of Work's canvas/cards are unfinished.
+- **P3:** `scripts/zeus/measure-native-resources.ps1` reads only the exact
+  isolated QA process and its descendant WebView2 processes. One active
+  snapshot read **118.2 MiB** main + **173.9 MiB** across 15 WebView2 children
+  = **292.2 MiB working set**, without an equivalent Chrome control or known
+  tab workload. This is not an optimized idle/peak result or release proof.
+  The separate Zeus `.exe` installer/identity/signing remains outstanding.
+
+## Document/code discrepancies and verification
+
+- The prior `docs/zeus/UI_ROLLOUT_MATRIX.md` still listed Bookmarks as
+  `NOT_MIGRATED` despite commit `246b6ff` adding the approved, scoped,
+  lazy stylesheet. Corrected to CODE_AND_TEST_PASS; native screenshots
+  remain required.
+- A previous plan left Work entirely VISUAL_NOT_MIGRATED; code now has a
+  partial, Work-only v1.5 treatment. Do not claim all Work cards are migrated.
+- Existing fullscreen docs said native fullscreen samples passed but did
+  not account for the actual black transition cover. This file records the
+  exact code owner and measured video evidence without claiming a fix PASS.

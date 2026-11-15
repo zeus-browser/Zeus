@@ -1,0 +1,115 @@
+// Zeus browser-owned YouTube midroll fallback, not a replacement for Zephium's
+// uBO native network/JSON filters. Only activate a real, enabled ad Skip
+// control after content playback was independently observed. Never mute,
+// change playback rate, seek, reload or change the current video identity.
+(() => {
+  "use strict";
+  if (window.top !== window || location.protocol !== "https:" || location.hostname !== "www.youtube.com") return;
+  if (globalThis.__zeusMidrollFallbackV1) return;
+  Object.defineProperty(globalThis, "__zeusMidrollFallbackV1", { value: true, configurable: false });
+
+  const SKIP = "button.ytp-ad-skip-button-modern, button.ytp-ad-skip-button, button.ytp-skip-ad-button, .ytp-ad-skip-button-container button, .ytp-skip-ad-button";
+  let current = null;
+  let media = null;
+  let contentStarted = false;
+  let route = location.pathname + location.search;
+  let playerObserver = null;
+  let parentObserver = null;
+  let scheduled = false;
+  let attempted = new WeakMap();
+
+  function adActive(player) {
+    return player.classList?.contains("ad-showing") === true || player.classList?.contains("ad-interrupting") === true;
+  }
+  function playerVideo(player) {
+    return player.querySelector?.("video.html5-main-video") ?? null;
+  }
+  function observeContent() {
+    if (!current || !media || adActive(current)) return;
+    const time = Number(media.currentTime);
+    if (Number.isFinite(time) && time >= 10 && media.readyState >= 2 && !media.paused) contentStarted = true;
+  }
+  function eligible(button) {
+    if (!button || button.disabled || button.getAttribute?.("aria-disabled") === "true") return false;
+    if (button.isConnected === false || typeof button.click !== "function") return false;
+    const style = globalThis.getComputedStyle?.(button);
+    if (style?.visibility === "hidden" || style?.display === "none") return false;
+    return button.getClientRects?.().length > 0;
+  }
+  function trySkip() {
+    scheduled = false;
+    if (!current || !contentStarted || !adActive(current)) return;
+    const button = current.querySelector?.(SKIP);
+    if (!eligible(button)) return;
+    const previous = attempted.get(button) ?? 0;
+    if (previous >= 2) return;
+    attempted.set(button, previous + 1);
+    try { button.click(); } catch { /* Fail open; never touch the content media */ }
+  }
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(trySkip);
+    else queueMicrotask(trySkip);
+  }
+  function detach() {
+    playerObserver?.disconnect();
+    playerObserver = null;
+    if (media) media.removeEventListener?.("timeupdate", observeContent);
+    media = null;
+    current = null;
+    contentStarted = false;
+    attempted = new WeakMap();
+  }
+  function attach() {
+    const now = location.pathname + location.search;
+    if (now !== route) {
+      route = now;
+      detach();
+    }
+    const player = document.getElementById?.("movie_player");
+    if (!player) return;
+    const video = playerVideo(player);
+    if (player === current && video === media) { schedule(); return; }
+    detach();
+    current = player;
+    media = video;
+    media?.addEventListener?.("timeupdate", observeContent, { passive: true });
+    playerObserver = new MutationObserver(() => {
+      // An SPA route can replace the media element inside the same player.
+      // Never carry a previous video's "content started" fact into it.
+      if (playerVideo(current) !== media) attach();
+      else schedule();
+    });
+    playerObserver.observe(player, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["class", "disabled", "aria-disabled", "style"],
+    });
+    schedule();
+  }
+  function onRoute() { attach(); watchForPlayer(); }
+  document.addEventListener("yt-navigate-start", () => {
+    detach();
+    route = location.pathname + location.search;
+    watchForPlayer();
+  });
+  document.addEventListener("yt-navigate-finish", onRoute);
+  document.addEventListener("DOMContentLoaded", () => {
+    attach();
+    if (!current && document.documentElement && !parentObserver) watchForPlayer();
+  }, { once: true });
+  if (document.readyState !== "loading") attach();
+  // Look for the first player without a permanent document-wide observer.
+  function watchForPlayer() {
+    if (current || !document.documentElement || parentObserver) return;
+    parentObserver = new MutationObserver(() => {
+      if (current) { parentObserver?.disconnect(); parentObserver = null; return; }
+      attach();
+      if (current) { parentObserver?.disconnect(); parentObserver = null; }
+    });
+    parentObserver.observe(document.documentElement, { subtree: true, childList: true });
+  }
+  watchForPlayer();
+})();

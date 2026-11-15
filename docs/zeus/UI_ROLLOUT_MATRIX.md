@@ -13,12 +13,12 @@ surfaces, line icons, typography, focus states and geometric framing.
 | New Tab | Original reference composition, geometric wallpaper | NATIVE_SMOKE_PASS — Mystic Night and legible Frost Light tested at 1200×800; 1920×1080 fidelity review pending |
 | Settings | Frosted panels, restrained controls, clear hierarchy | NATIVE_PARTIAL — native dark/light General/Appearance passed; nested sections incomplete |
 | History | Crisp list density, coherent glass accents | NATIVE_PARTIAL — page/search first v1.5 pass, nested interactions outstanding |
-| Bookmarks | Crisp list density, coherent glass accents | NOT_MIGRATED — upstream panel retained |
+| Bookmarks | Crisp list density, coherent glass accents | CODE_AND_TEST_PASS — v1.5 scoped, separate lazy stylesheet, 16/16 focused component tests; screenshots and drag/drop native QA outstanding |
 | Downloads | Progress and safety status readable without color alone | NATIVE_PARTIAL — empty full-page v1.5 pass, actual transfer row outstanding |
 | Extension manager | Glass cards and readable permissions/failure states | CODE_AND_TEST_PASS — v1.5 lazy styling, build and component flow passed; native screenshots and a real install/permission review outstanding |
 | Dialogs and context menus | Same tokens, keyboard focus, opaque fallback | NOT_MIGRATED |
 | Private/Error/Empty states | Same brand and geometry with functional priority | NOT_MIGRATED |
-| Work canvas | Native workflow and task interfaces with Zeus visual vocabulary | FUNCTIONAL_UI_PASS, VISUAL_NOT_MIGRATED — upstream canvas retained |
+| Work canvas | Native workflow and task interfaces with Zeus visual vocabulary | FUNCTIONAL_UI_PASS, VISUAL_PARTIAL — v1.5 lazy workspace surface/background and navigation error styles; underlying canvas/cards unchanged; native visual QA outstanding |
 
 **One screen migrated** does not imply the whole browser has migrated.
 Changing a state requires visual screenshots at 1672×941 and 1366×768,

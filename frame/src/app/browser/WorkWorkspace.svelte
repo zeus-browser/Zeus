@@ -1,4 +1,7 @@
 <script lang="ts">
+  // Work is lazy: its Zeus-native visual layer never enters the New Tab or
+  // ordinary browsing critical path, nor styles third-party page WebViews.
+  import "$app/zeus/work-native.css";
   import { untrack } from "svelte";
   import { tabs } from "$domain/tabs";
   import { preferences } from "$domain/preferences";
@@ -39,7 +42,7 @@
   }
 </script>
 
-<section class="workspace" aria-label={m.mode_work()}>
+<section class="workspace zeus-work" aria-label={m.mode_work()}>
   {#if session}{@const owner = session}{#key `${owner.profile}:${owner.space}`}
       <LazyView
         loader={loadWorkEnvironmentWorkspace}

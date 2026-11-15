@@ -54,6 +54,7 @@ fn bundled_scriptlet_source<'a>(
         const TWITCH: &str = include_str!("native_site_adapters/twitch.js");
         const ABEMA: &str = include_str!("native_site_adapters/abema.js");
         const TVER: &str = include_str!("native_site_adapters/tver.js");
+        const YOUTUBE_MIDROLL: &str = include_str!("native_site_adapters/youtube-midroll.js");
         // WebView2 installs this on every document, including frames. Run the
         // adapters only in top-level HTTPS documents on the exact reviewed
         // hosts; Amazon also requires its /gp/video route.
@@ -76,10 +77,12 @@ fn bundled_scriptlet_source<'a>(
 {}
   }} else if (host === 'tver.jp') {{
 {}
+  }} else if (host === 'www.youtube.com') {{
+{}
   }}
 }})();
 ",
-            filter_scriptlets, PRIME, ZETA, TWITCH, ABEMA, TVER
+            filter_scriptlets, PRIME, ZETA, TWITCH, ABEMA, TVER, YOUTUBE_MIDROLL
         )
     };
     Some(scriptlet_program_with_pauses(&program, paused_sites))
@@ -101,6 +104,7 @@ mod tests {
         assert!(source.contains("host === 'abema.tv'"));
         assert!(source.contains("host.endsWith('.abema.tv')"));
         assert!(source.contains("host === 'tver.jp'"));
+        assert!(source.contains("host === 'www.youtube.com'"));
         assert!(source.contains("path.startsWith('/gp/video/')"));
         assert!(!source.contains("chrome.runtime"));
         assert!(!source.contains("chrome.storage"));
@@ -116,6 +120,7 @@ mod tests {
         assert!(source.contains("host === 'abema.tv'"));
         assert!(source.contains("host.endsWith('.abema.tv')"));
         assert!(source.contains("host === 'tver.jp'"));
+        assert!(source.contains("host === 'www.youtube.com'"));
         assert!(source.contains("window.top !== window"));
         assert!(source.contains("location.protocol !== 'https:'"));
     }

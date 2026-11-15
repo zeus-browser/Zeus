@@ -125,6 +125,28 @@ fn placement_delta(
     delta
 }
 
+#[cfg(feature = "zeus-native-fullscreen-seamless")]
+fn compat_cover_explicitly_requested(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// The original Zephium fullscreen transition cover is opt-out only in the
+/// explicitly selected Zeus native QA build. Never change upstream binaries.
+fn zeus_fullscreen_compat_cover() -> bool {
+    #[cfg(feature = "zeus-native-fullscreen-seamless")]
+    {
+        return compat_cover_explicitly_requested(
+            std::env::var("ZEUS_FULLSCREEN_COMPAT_COVER")
+                .ok()
+                .as_deref(),
+        );
+    }
+    #[cfg(not(feature = "zeus-native-fullscreen-seamless"))]
+    {
+        true
+    }
+}
+
 struct HostView {
     container: HWND,
     controller: ICoreWebView2Controller,
@@ -574,12 +596,23 @@ impl Stage {
             self.state.borrow_mut().fullscreen_restore =
                 super::fullscreen_transition::client_rect(parent);
         }
-        let transition = super::fullscreen_transition::FullscreenTransition::new(
-            parent,
-            controller,
-            id.is_some(),
-            restore,
-        );
+        // The original FullscreenTransition adds an opaque black top-level
+        // popup for the *whole* transition (up to its page-settle + fade
+        // duration). Zeus QA's first-party UX keeps the already-authorized
+        // video WebView2 visible instead. The normal stage geometry, URL
+        // presentation permit and native fullscreen ownership do not change.
+        // A rollback switch is available before launch if a particular GPU
+        // or protected video driver requires the old compatibility cover.
+        let transition = if zeus_fullscreen_compat_cover() {
+            super::fullscreen_transition::FullscreenTransition::new(
+                parent,
+                controller,
+                id.is_some(),
+                restore,
+            )
+        } else {
+            None
+        };
         let previous_transition = std::mem::replace(
             &mut self.state.borrow_mut().fullscreen_transition,
             transition,
@@ -2268,6 +2301,16 @@ mod focus_tests;
 #[cfg(test)]
 mod tests {
     use super::{placement_delta, AppliedPlacement, PlacementDelta};
+
+    #[cfg(feature = "zeus-native-fullscreen-seamless")]
+    #[test]
+    fn zeus_removes_opaque_black_transition_unless_legacy_cover_is_explicitly_requested() {
+        use super::compat_cover_explicitly_requested;
+        assert!(!compat_cover_explicitly_requested(None));
+        assert!(!compat_cover_explicitly_requested(Some("")));
+        assert!(!compat_cover_explicitly_requested(Some("0")));
+        assert!(compat_cover_explicitly_requested(Some("1")));
+    }
 
     #[test]
     fn only_a_hidden_focused_page_in_the_foreground_returns_focus_to_chrome() {
