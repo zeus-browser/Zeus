@@ -18,6 +18,7 @@
 **Windowsタイトルバー・検索体感・内部画面:** [11/14の実装／実機検証](docs/zeus/WINDOW_CHROME_UX_20261114.md)。
 **11/15 実機不具合対応:** [YouTube途中広告・動画全画面ブラックアウト、修正範囲と未合格項目](docs/zeus/YOUTUBE_MIDROLL_FULLSCREEN_20261115.md)。途中広告のスキップ補助と、Zeus専用全画面黒カバー廃止を実装。実サイトの途中広告完全防止・全画面映像の無瞬断はまだ実機未検証。
 **検索速度P0（2026-11-15再開）:** [Astra調査の結論・実測の不足・実装順序](docs/zeus/ASTRA_SEARCH_PERF_REVIEW_20261115.md)
+／[11/15 P0〜P3並行作業・起動ログ実測・Windows配布監査](docs/zeus/P0_P3_PARALLEL_CHECKPOINT_20261115.md)
 ／[旧調査再開用指示書（履歴）](docs/zeus/ASTRA_SEARCH_PERF_RERUN_20261114.md)
 ／[既存ネイティブ計測準備](docs/zeus/SEARCH_PERFORMANCE_RECOVERY_20261114.md)。
 Astraのソース調査は完了したが、約4秒遅延の支配的原因・高速化・Chrome同等性は未確定。まず段階別に実測し、UI・起動・Windows配布準備と並行して進める。

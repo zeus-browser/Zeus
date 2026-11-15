@@ -7172,6 +7172,7 @@ pub fn run() {
                 if let Some(position) = main_config.traffic_light_position.as_mut() {
                     position.y += platform::imp::window_controls_lift();
                 }
+                zeus_startup_trace("privileged-main-config-ready");
                 let main_builder = tauri::WebviewWindowBuilder::from_config(app, &main_config)?
                 // Do not expose an interactive privileged renderer until the
                 // platform deny handlers below have replaced WebKit/WebView2
@@ -7226,6 +7227,11 @@ pub fn run() {
             #[cfg(target_os = "windows")]
             setup_privileged_environments
                 .fetch_or(PRIVILEGED_MAIN_ENVIRONMENT, Ordering::Release);
+            // Separate builder preparation from the potentially expensive
+            // WebView2 environment/controller allocation. Old QA samples
+            // attributed 430–1459ms to this combined window-build interval;
+            // only a new owner-independent measurement can distinguish them.
+            zeus_startup_trace("privileged-main-window-build-start");
             let window = main_builder
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .on_web_resource_request(|request, response| {

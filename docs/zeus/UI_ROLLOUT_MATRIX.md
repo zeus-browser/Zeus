@@ -17,7 +17,7 @@ surfaces, line icons, typography, focus states and geometric framing.
 | Downloads | Progress and safety status readable without color alone | NATIVE_PARTIAL — empty full-page v1.5 pass, actual transfer row outstanding |
 | Extension manager | Glass cards and readable permissions/failure states | CODE_AND_TEST_PASS — v1.5 lazy styling, build and component flow passed; native screenshots and a real install/permission review outstanding |
 | Dialogs and context menus | Same tokens, keyboard focus, opaque fallback | NOT_MIGRATED |
-| Private/Error/Empty states | Same brand and geometry with functional priority | NOT_MIGRATED |
+| Private/Error/Empty states | Same brand and geometry with functional priority | PARTIAL — native navigation errors use lazy v1.5 CSS with dark/forced-color support; certificate controls unchanged, private/other empty states still upstream, screenshots pending |
 | Work canvas | Native workflow and task interfaces with Zeus visual vocabulary | FUNCTIONAL_UI_PASS, VISUAL_PARTIAL — v1.5 lazy workspace surface/background and navigation error styles; underlying canvas/cards unchanged; native visual QA outstanding |
 
 **One screen migrated** does not imply the whole browser has migrated.

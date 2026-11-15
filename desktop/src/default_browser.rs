@@ -29,7 +29,7 @@ fn status() -> DefaultBrowserStatus {
     #[cfg(target_os = "windows")]
     return DefaultBrowserStatus {
         is_default: windows::is_default(),
-        can_request: true,
+        can_request: windows::can_request(),
     };
     #[cfg(target_os = "linux")]
     return DefaultBrowserStatus {
@@ -71,6 +71,13 @@ pub(crate) async fn default_browser_status(caller: WebviewWindow) -> Option<Defa
 pub(crate) async fn default_browser_request(caller: WebviewWindow) -> Option<DefaultBrowserStatus> {
     if !authorize(&caller, CallerPolicy::Main, "default_browser_request") {
         return None;
+    }
+    #[cfg(target_os = "windows")]
+    if !windows::can_request() {
+        // An unpacked Zeus Native QA binary is not installed. It must never
+        // leave an OS default-browser registration pointing into Cargo's
+        // disposable debug target, even if an old UI invokes this command.
+        return Some(read_status().await);
     }
     static ASKING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let Ok(_permit) = ASKING.try_acquire() else {

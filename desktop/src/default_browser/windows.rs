@@ -72,6 +72,14 @@ pub(crate) fn claim(product: &str) {
     let _ = REGISTRATION.set(Registration::for_product(product));
 }
 
+/// An uninstalled Zeus QA executable is not a Windows browser installation.
+/// Never offer the system Default apps registration flow for it: doing so
+/// would leave a per-user entry pointing at a disposable Cargo debug path.
+/// The normal Zephium/release behavior remains unchanged.
+pub(crate) fn can_request() -> bool {
+    !cfg!(feature = "zeus-native-qa")
+}
+
 fn registration() -> &'static Registration {
     REGISTRATION.get_or_init(|| Registration::for_product("Zephium"))
 }
@@ -263,6 +271,11 @@ fn read_string_in(root: HKEY, key: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_zeus_qa_is_never_offered_os_default_browser_registration() {
+        assert_eq!(can_request(), !cfg!(feature = "zeus-native-qa"));
+    }
 
     #[test]
     fn stable_keeps_its_names_and_every_other_identity_has_its_own() {

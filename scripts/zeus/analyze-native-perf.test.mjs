@@ -1,0 +1,75 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { analyze } from "./analyze-native-perf.mjs";
+
+test("retains only whitelisted startup phases and interval boundaries", () => {
+  const result = analyze(
+    [
+      "ZEUS_QA_STARTUP phase=async-runtime-ready elapsed_ms=100",
+      "ZEUS_QA_STARTUP phase=blocker-service-started elapsed_ms=220",
+      "ZEUS_QA_STARTUP phase=chrome-window-shown elapsed_ms=390",
+    ].join("\n"),
+  );
+  assert.deepEqual(result.startup, [
+    {
+      stage: "async-runtime-ready",
+      elapsedMs: 100,
+      previousStageDeltaMs: null,
+    },
+    {
+      stage: "blocker-service-started",
+      elapsedMs: 220,
+      previousStageDeltaMs: 120,
+    },
+    { stage: "chrome-window-shown", elapsedMs: 390, previousStageDeltaMs: 170 },
+  ]);
+});
+
+test("counts search entrance without leaking private search words or URLs", () => {
+  const secret = "this-is-my-private-search";
+  const result = analyze(
+    [
+      `sensitive-log url=https://www.google.com/search?q=${secret}`,
+      "zeus-search-perf: phase=newtab-run-requested unix_ms=1790000000000 app_elapsed_ms=400",
+      "zeus-search-perf: phase=newtab-run-accepted unix_ms=1790000000030 app_elapsed_ms=430",
+      "zeus-search-perf: zoom-cache-miss-store-read elapsed_ms=25",
+      "zeus-search-perf: native-view-create branch=spare elapsed_ms=12",
+      "zeus-search-perf: native-view-create branch=fresh outcome=admitted elapsed_ms=80",
+      "zeus-search-perf: native-presentation-apply outcome=admitted elapsed_ms=9",
+      "zeus-search-perf: paint-cover-start token=105 unix_ms=1790000000040",
+      "zeus-search-perf: paint-cover-uncovered token=105 reason=fcp elapsed_ms=115",
+    ].join("\n"),
+  );
+  assert.deepEqual(result.searchPhaseCounts, {
+    "newtab-run-accepted": 1,
+    "newtab-run-requested": 1,
+  });
+  assert.deepEqual(result.measuredSpanStatistics["native-view-create:fresh"], {
+    samples: 1,
+    minMs: 80,
+    medianMs: 80,
+    maxMs: 80,
+  });
+  assert.deepEqual(result.paintCoverUncoverElapsed, {
+    samples: 1,
+    minMs: 115,
+    medianMs: 115,
+    maxMs: 115,
+  });
+  assert.ok(!JSON.stringify(result).includes(secret));
+  assert.ok(!JSON.stringify(result).includes("105"));
+});
+
+test("unrecognized events, invalid times and malformed logs cannot be replayed", () => {
+  const result = analyze(
+    [
+      "zeus-search-perf: phase=private-secret-file unix_ms=1 app_elapsed_ms=50",
+      "zeus-search-perf: native-view-create branch=fresh elapsed_ms=9999999999999999",
+      "ZEUS_QA_STARTUP phase=chrome-window-shown elapsed_ms=99<script>",
+    ].join("\n"),
+  );
+  assert.equal(result.acceptedLines, 0);
+  assert.deepEqual(result.startup, []);
+  assert.deepEqual(result.searchPhaseCounts, {});
+  assert.deepEqual(result.measuredSpanStatistics, {});
+});

@@ -32,14 +32,20 @@ pub(crate) fn follow(app: &AppHandle, active: bool) {
                 return;
             }
             let already = window.is_fullscreen().unwrap_or(false);
-            *taken = Some(already);
             #[cfg(target_os = "windows")]
             crate::platform::imp::set_caption_suppressed(&window, true);
             if !already && window.set_fullscreen(true).is_err() {
+                // A failed native window transition must not claim ownership:
+                // otherwise F11 is blocked by held() and the caption stays
+                // suppressed even though the page is not window-fullscreen.
+                #[cfg(target_os = "windows")]
+                crate::platform::imp::set_caption_suppressed(&window, false);
                 crate::write_diagnostic(format_args!(
                     "fullscreen: the window could not follow its page"
                 ));
+                return;
             }
+            *taken = Some(already);
         } else if let Some(already) = taken.take() {
             if !already && window.set_fullscreen(false).is_err() {
                 crate::write_diagnostic(format_args!(

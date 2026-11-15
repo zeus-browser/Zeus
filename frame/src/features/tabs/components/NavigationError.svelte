@@ -1,4 +1,7 @@
 <script lang="ts">
+  // This component is loaded only for failed native navigation. Its Zeus
+  // visual treatment must not add CSS to the normal browsing startup path.
+  import "$app/zeus/navigation-error.css";
   import * as m from "$shared/i18n/messages";
   import { tabs } from "$domain/tabs";
   import type {
