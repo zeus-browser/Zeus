@@ -203,6 +203,17 @@ pub struct TabMetadata {
     pub url: Option<String>,
 }
 
+/// QA-only, content-free Shell actor witness of a focused ordinary Browse
+/// tab. No native document generation, human consent or page-read ability.
+#[cfg(feature = "zeus-observe-shell-witness")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeusSelectedBrowseScope {
+    pub profile: ProfileId,
+    pub space: zephium_core::ids::SpaceId,
+    pub tab: ItemId,
+    pub window: zephium_core::ids::WindowId,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkPaneTarget {
     Tab(ItemId),
@@ -785,6 +796,12 @@ pub enum Command {
     #[cfg(feature = "work-execution")]
     WorkProfileBinding {
         reply: SyncSender<crate::AgentWorkProfileReadiness>,
+    },
+    /// Internal Shell-owned context query. No caller-supplied tab ID and no
+    /// implied permission to read the returned tab or send it to a model.
+    #[cfg(feature = "zeus-observe-shell-witness")]
+    ZeusSelectedBrowseScope {
+        reply: SyncSender<Option<ZeusSelectedBrowseScope>>,
     },
     /// Title and URL of Space tabs owned by `profile`, for context admission.
     /// Never page content; a page read is a separately authorized capability.

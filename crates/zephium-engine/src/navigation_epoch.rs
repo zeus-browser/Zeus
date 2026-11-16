@@ -561,6 +561,31 @@ impl NavigationEpochTracker {
             .then(|| (current.epoch, current.target.clone()))
     }
 
+    /// Content-free exact-document witness for the Zeus Native QA Observe
+    /// preflight. This is NOT a grant and carries no URL. Fail closed while
+    /// a new navigation is provisional, if a failed provisional navigation
+    /// restores the prior document, or if an error page replaced it. Unlike
+    /// a visible resident document, `activity` records every attempted
+    /// navigation and cannot roll back to an old epoch after a failure.
+    #[cfg(feature = "zeus-native-document-witness")]
+    pub(crate) fn zeus_observe_committed_epoch(&self) -> Option<u64> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.revoked {
+            return None;
+        }
+        let current = state.current.as_ref()?;
+        (current.phase == TrackedNavigationPhase::Committed
+            && !current.document_replaced
+            && state.activity == Some(NavigationActivity(current.epoch.0))
+            && url::Url::parse(&current.target)
+                .ok()
+                .is_some_and(|url| matches!(url.scheme(), "http" | "https")))
+        .then_some(current.epoch.0)
+    }
+
     pub(crate) fn matches_committed_snapshot(&self, epoch: NavigationEpoch, target: &str) -> bool {
         let state = self
             .state
@@ -722,6 +747,90 @@ fn same_document_origin(current: &str, observed: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "zeus-native-document-witness")]
+    #[test]
+    fn zeus_witness_requires_a_fresh_committed_http_document() {
+        let tracker = NavigationEpochTracker::new();
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+        let committed = commit(
+            &tracker,
+            101,
+            "https://example.test/a",
+            "https://example.test/a",
+        );
+        assert_eq!(tracker.zeus_observe_committed_epoch(), Some(committed.0));
+        // A same-document hash change retains its native generation.
+        assert!(tracker.observe_source(committed, "https://example.test/a#section"));
+        assert_eq!(tracker.zeus_observe_committed_epoch(), Some(committed.0));
+        tracker.revoke();
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+    }
+
+    #[cfg(feature = "zeus-native-document-witness")]
+    #[test]
+    fn zeus_witness_rejects_pending_and_failed_navigation_that_restores_old_page() {
+        let tracker = NavigationEpochTracker::new();
+        let old = commit(
+            &tracker,
+            102,
+            "https://example.test/old",
+            "https://example.test/old",
+        );
+        assert_eq!(tracker.zeus_observe_committed_epoch(), Some(old.0));
+
+        let pending = tracker.begin("https://example.test/next").unwrap();
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+        assert_eq!(
+            tracker.observe_navigation(&event(
+                103,
+                NavigationEventPhase::Started,
+                "https://example.test/next",
+            )),
+            Some(NavigationTransition::Started(pending))
+        );
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+        assert_eq!(
+            tracker.observe_navigation(&event(
+                103,
+                NavigationEventPhase::Failed,
+                "https://example.test/next",
+            )),
+            Some(NavigationTransition::Failed {
+                failed: pending,
+                restored: Some(old),
+                request: None,
+            })
+        );
+        assert_eq!(tracker.current_committed(), Some(old));
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+
+        let fresh = commit(
+            &tracker,
+            104,
+            "https://example.test/fresh",
+            "https://example.test/fresh",
+        );
+        assert_eq!(tracker.zeus_observe_committed_epoch(), Some(fresh.0));
+    }
+
+    #[cfg(feature = "zeus-native-document-witness")]
+    #[test]
+    fn zeus_witness_refuses_error_documents_and_nonweb_origins() {
+        let tracker = NavigationEpochTracker::new();
+        let blank = commit(&tracker, 105, "about:blank", "about:blank");
+        assert_eq!(tracker.current_committed(), Some(blank));
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+        let ordinary = commit(
+            &tracker,
+            106,
+            "http://localhost:3000/test",
+            "http://localhost:3000/test",
+        );
+        assert_eq!(tracker.zeus_observe_committed_epoch(), Some(ordinary.0));
+        assert!(tracker.mark_document_replaced(ordinary));
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+    }
 
     #[test]
     fn a_failed_navigation_names_its_request_only_while_it_is_the_one_in_flight() {

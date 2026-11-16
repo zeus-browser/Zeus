@@ -1,5 +1,57 @@
 use super::*;
 
+#[cfg(feature = "zeus-observe-shell-witness")]
+#[test]
+fn zeus_shell_witness_requires_focused_regular_committed_browser_tab() {
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let tab = active_id(&screen);
+    assert_eq!(shell.zeus_selected_browse_scope(), None);
+    shell.handle(Command::SetWindowFocused(true));
+    // New Tab has no ordinary HTTP document; a window/tab ID is not enough.
+    assert_eq!(shell.zeus_selected_browse_scope(), None);
+    navigate_and_commit(&mut shell, tab, "https://example.test/ordinary");
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: tab,
+        loading: false,
+    }));
+    let witness = shell
+        .zeus_selected_browse_scope()
+        .expect("real browser tab");
+    assert_eq!(witness.tab, tab);
+    assert_eq!(shell.profile_of_item(tab), Some(witness.profile));
+    assert_eq!(shell.windows.focused().unwrap().space, witness.space);
+    assert_eq!(shell.windows.focused().unwrap().id, witness.window);
+    shell.handle(Command::SetWindowFocused(false));
+    assert_eq!(shell.zeus_selected_browse_scope(), None);
+}
+
+#[cfg(feature = "zeus-observe-shell-witness")]
+#[test]
+fn zeus_shell_witness_denies_navigation_pending_and_non_main_windows() {
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    shell.handle(Command::SetWindowFocused(true));
+    let tab = active_id(&screen);
+    navigate_and_commit(&mut shell, tab, "https://example.test/ordinary");
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: tab,
+        loading: false,
+    }));
+    assert!(shell.zeus_selected_browse_scope().is_some());
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: tab,
+        loading: true,
+    }));
+    assert_eq!(shell.zeus_selected_browse_scope(), None);
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: tab,
+        loading: false,
+    }));
+    shell.windows.focused_mut().unwrap().kind = zephium_core::windows::WindowKind::Little;
+    assert_eq!(shell.zeus_selected_browse_scope(), None);
+}
+
 #[test]
 fn automatic_pip_follows_tab_selection_and_respects_split_visibility_and_preference() {
     let (mut shell, engine, screen) = setup();

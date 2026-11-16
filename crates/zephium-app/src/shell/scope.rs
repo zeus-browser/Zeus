@@ -3,6 +3,53 @@
 use super::*;
 
 impl Shell {
+    /// QA-only authoritative focused ordinary Browse scope, with no page
+    /// bytes, URL, navigation identity, consent or model-visible output.
+    /// An engine native witness must independently prove the exact committed
+    /// document, and a privileged UI action must independently prove consent.
+    #[cfg(feature = "zeus-observe-shell-witness")]
+    pub(super) fn zeus_selected_browse_scope(&self) -> Option<crate::ZeusSelectedBrowseScope> {
+        if !self.window_visible
+            || !self.window_focused
+            || self.work_pane.is_some()
+            || self.active_browser_page().is_some()
+        {
+            return None;
+        }
+        let window = self.windows.focused()?;
+        if !matches!(window.kind, zephium_core::windows::WindowKind::Main)
+            || window.splits.is_some()
+            || self.profile_deletion_quarantines(window.profile)
+            || self.profiles.get(window.profile).is_none_or(|profile| {
+                matches!(profile.kind, zephium_core::profiles::ProfileKind::Incognito)
+            })
+        {
+            return None;
+        }
+        let tab = window.active?;
+        if !self.item_in_scope(tab, window.profile, window.space) {
+            return None;
+        }
+        let state = self.items.tab(tab)?;
+        if state.content != zephium_core::item::TabContent::Web
+            || !state.has_view()
+            || state.loading
+            || state.failure.is_some()
+            || state
+                .url
+                .as_ref()
+                .is_none_or(|url| !matches!(url.scheme(), "http" | "https"))
+        {
+            return None;
+        }
+        Some(crate::ZeusSelectedBrowseScope {
+            profile: window.profile,
+            space: window.space,
+            tab,
+            window: window.id,
+        })
+    }
+
     /// Extensions may address Browse tabs throughout their profile, but never
     /// the tab currently borrowed or owned by the Work pane. Agent contexts
     /// have separate identities and are never members of `items`.

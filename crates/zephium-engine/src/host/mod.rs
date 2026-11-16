@@ -92,6 +92,8 @@ pub(crate) use work_resource::visual_store::{FreshNativeStore, FreshStoreLoss};
 mod work_session_presence;
 #[cfg(all(feature = "agentic-browser", target_os = "windows"))]
 mod work_windows;
+#[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+mod zeus_document_witness;
 #[cfg(all(
     feature = "agentic-browser",
     any(target_os = "macos", target_os = "windows")

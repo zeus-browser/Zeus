@@ -1020,6 +1020,25 @@ impl Handle {
     }
 
     /// The focused window's open tabs of `profile`, for consented context;
+    /// QA-only current ordinary-tab identity, obtained from the actual
+    /// focused Shell actor without accepting caller-supplied IDs or URLs.
+    /// An unprocessed request returns None rather than stale context.
+    #[cfg(feature = "zeus-observe-shell-witness")]
+    pub fn zeus_selected_browse_scope(&self) -> Receiver<Option<crate::ZeusSelectedBrowseScope>> {
+        let (reply, receiver) = sync_channel(1);
+        let command = Command::ZeusSelectedBrowseScope { reply };
+        if let Err(
+            TryPushError::Full(command)
+            | TryPushError::Sealed(command)
+            | TryPushError::Closed(command),
+        ) = self.queue.try_push(command)
+        {
+            finish_unprocessed_command(command, ShutdownOutcome::Unclean);
+        }
+        receiver
+    }
+
+    /// The focused window's open tabs of `profile`, for consented context;
     /// an unprocessed request disconnects the receiver.
     pub fn window_tabs(
         &self,
@@ -1253,6 +1272,10 @@ fn finish_unprocessed_command(command: Command, outcome: ShutdownOutcome) {
         #[cfg(feature = "work-execution")]
         Command::WorkProfileBinding { reply } => {
             let _ = reply.send(crate::AgentWorkProfileReadiness::Unavailable);
+        }
+        #[cfg(feature = "zeus-observe-shell-witness")]
+        Command::ZeusSelectedBrowseScope { reply } => {
+            let _ = reply.try_send(None);
         }
         Command::ResolveWebExtensionTarget { reply, .. } => {
             let _ = reply.try_send(None);

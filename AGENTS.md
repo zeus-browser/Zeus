@@ -70,6 +70,11 @@ text, raw URLs or model/IPC access. Both are dormant QA source contracts.
 ownership and immediate stop on AI/Work disable, Work pane hide and desktop
 shutdown. **Observe issuance is still test-only**: do not wire a model or
 Svelte tab ID as an attested document, and do not claim native MVP PASS.
+`docs/zeus/WORK_DEVELOPER_NATIVE_DOCUMENT_WITNESS_20261116.md` now defines
+independent QA-only Shell scope and native WebView2 committed epoch witnesses.
+Neither is a user-gesture proof; they remain **unjoined** and cannot issue
+grants or read pages. Never treat two separate successful queries as an
+atomic observation without matching and rechecking their actual generations.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials

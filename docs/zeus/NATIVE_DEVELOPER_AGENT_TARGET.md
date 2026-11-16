@@ -20,6 +20,10 @@ live page collection or model disclosure.
 AI/Work disable, pane hide and shutdown now synchronously retire the dormant
 observation state. Real tab attestation, Observe Start and page collection
 remain **NOT_IMPLEMENTED / NOT_TESTED**.
+**Native tab/document witness preflight (2026-11-16):**
+[Shell selected ordinary Browse scope and exact WebView2 commit witness](WORK_DEVELOPER_NATIVE_DOCUMENT_WITNESS_20261116.md).
+Each source is QA-only, content-free and independent. Work has not yet joined
+them under a verified user gesture; Developer Agent remains unimplemented.
 
 ## Mission, dependencies and non-goals
 

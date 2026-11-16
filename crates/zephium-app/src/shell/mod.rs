@@ -1435,6 +1435,10 @@ impl Shell {
             Command::WorkProfileBinding { reply } => {
                 let _ = reply.send(self.work_profile_binding());
             }
+            #[cfg(feature = "zeus-observe-shell-witness")]
+            Command::ZeusSelectedBrowseScope { reply } => {
+                let _ = reply.send(self.zeus_selected_browse_scope());
+            }
             Command::TabMetadata {
                 profile,
                 ids,

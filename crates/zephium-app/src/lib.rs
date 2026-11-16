@@ -94,6 +94,8 @@ pub use lookup::{NoteMatch, TaskMatch};
 pub use onboarding::{finish_onboarding, onboarding_due};
 #[cfg(feature = "work-planning")]
 pub mod work_context;
+#[cfg(feature = "zeus-observe-shell-witness")]
+pub use api::ZeusSelectedBrowseScope;
 pub use shell::{Shell, WebExtensionStatus, WebExtensionTarget};
 
 #[doc(hidden)]

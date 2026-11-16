@@ -69,6 +69,9 @@ not actual browsing or a real human-gesture authorization test.
 **Next admission checkpoint:** obtain an exact trusted Shell/native
 document witness with tab type, profile/space/window, navigation activity,
 committed document generation and provisional-navigation invalidation.
+**Continuation:** The two native **read-only witnesses** now exist, as
+documented in [native document and Shell scope witnesses](WORK_DEVELOPER_NATIVE_DOCUMENT_WITNESS_20261116.md).
+They remain **unjoined**; no start control or data collection is enabled.
 Tie user start/stop to a visible privileged Work control and the same
 Rust actor. Qualify an actual Windows Work task and secure login/password
 feasibility separately. Only after these gates are satisfied connect

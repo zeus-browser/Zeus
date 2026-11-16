@@ -55,6 +55,17 @@ mod work_website_data;
 
 pub use haptics::{haptic, Haptic};
 
+/// Exact, content-free native main-frame identity for a QA diagnostic
+/// preflight. This is not a capability, consent, or a selected-tab proof.
+#[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeusNativeDocumentWitness {
+    pub profile: zephium_core::ids::ProfileId,
+    pub tab: zephium_core::ids::ItemId,
+    pub committed_epoch: u64,
+    pub committed_generation: u64,
+}
+
 #[cfg(all(target_os = "windows", feature = "agentic-browser"))]
 pub use platform::windows::{install_work_rendering_backing, remove_work_rendering_backing};
 
@@ -1816,6 +1827,25 @@ pub fn downloads_in_progress(done: impl FnOnce(bool) + 'static) -> bool {
 }
 
 impl WebviewEngine {
+    /// QA-only one-tab native document witness; caller must separately
+    /// prove selected Shell scope and the direct human consent gesture.
+    /// Returns `None` on host/binding/presentation/refusal. The callback
+    /// returns no page content and neither starts nor renews an Observe grant.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[doc(hidden)]
+    pub fn zeus_native_document_witness(
+        &self,
+        id: zephium_core::ids::ItemId,
+        profile: zephium_core::ids::ProfileId,
+        done: impl FnOnce(Option<ZeusNativeDocumentWitness>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| done(host.zeus_native_document_witness(id, profile)),
+        );
+    }
+
     /// The browser window came back in front.
     #[cfg(target_os = "windows")]
     pub fn window_foreground(&self) {
