@@ -40,6 +40,11 @@ It issues no `ObserveReceipt` and does **not** call `ObserveAuthority::start`.
 The selected tab may still change after this asynchronous preflight returns.
 Therefore **the result MUST NOT be cached or treated as a capability**.
 
+**Continuation:** [native engine/Shell event-driven preflight
+revocation](WORK_DEVELOPER_EVENT_REVOCATION_20261116.md) now cancels a
+candidate on already-admitted lifecycle events. The final authorization
+still lacks **atomic** native navigation-begin and a direct user gesture.
+
 Before enabling Observe Start, Work needs: an authenticated visible direct
 user gesture bound to one selected ordinary tab; native actor-owned issuance
 and immediate terminal invalidation on navigation *begin*, tab/window/space/

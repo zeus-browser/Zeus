@@ -7420,6 +7420,15 @@ pub fn run() {
                     },
                 ),
                 move |event| {
+                    // QA-only Work Observe read-only preflight is cancelled
+                    // before dispatching any browser navigation/crash event.
+                    // This is NOT a navigation-atomic live Observe grant.
+                    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+                    if zeus_work_observe::invalidates_engine_preflight(&event) {
+                        if let Some(work) = sink_app.try_state::<work_product::WorkProductState>() {
+                            work.developer_observe.stop();
+                        }
+                    }
                     #[cfg(feature = "adblock-qa")]
                     blocker_bench::engine_event(&event);
                     #[cfg(all(feature = "macos-work-retained-controller-probe", target_os = "macos"))]
@@ -7553,8 +7562,10 @@ pub fn run() {
 
             app.manage(overlay::ContextCache::default());
             let emit_handle = handle.clone();
+            #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+            let observe_revocation_app = emit_handle.clone();
             let disposition_ledger = operation_ledger.clone();
-            let emit: EmitFn = Box::new(move |projection| match projection {
+            let forward_emit: EmitFn = Box::new(move |projection| match projection {
                 Projection::WorkEnvironmentChanged(change) => emit_to_privileged(
                     &emit_handle, MAIN_LABEL, "zephium:work-environment-changed", &change,
                 ),
@@ -7745,6 +7756,21 @@ pub fn run() {
                 }
 
             });
+            #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+            let emit: EmitFn = Box::new(move |projection| {
+                // Shell focus/tab/profile changes invalidate the read-only
+                // candidate before delivering any UI projection.
+                if zeus_work_observe::invalidates_shell_preflight(&projection) {
+                    if let Some(work) = observe_revocation_app
+                        .try_state::<work_product::WorkProductState>()
+                    {
+                        work.developer_observe.stop();
+                    }
+                }
+                forward_emit(projection);
+            });
+            #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+            let emit = forward_emit;
 
             let chrome: SharedChrome = platform::imp::make_chrome(&window, dispatch.clone());
             zeus_startup_trace("blocker-service-admission-start");

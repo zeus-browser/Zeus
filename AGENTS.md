@@ -77,8 +77,13 @@ independent QA-only Shell scope and native WebView2 committed epoch witnesses.
   Never treat two separate successful queries as atomic authorization.
 `docs/zeus/WORK_DEVELOPER_NATIVE_JOIN_20261116.md` adds a QA-only internal
 Work preflight that rechecks Shell/engine identities and a Work Stop serial;
-it **does not** issue Observe grants and is not wired to UI, native document
-events or model submission. It cannot be used as cached authorization.
+it **does not** issue Observe grants and is not wired to UI, an atomic
+native document authorization or model submission. It cannot be used as
+cached authorization.
+`docs/zeus/WORK_DEVELOPER_EVENT_REVOCATION_20261116.md` now adds QA-only
+engine/Shell event *cancellation* to the dormant Work preflight. Its events
+are NOT native navigation-start-atomic; this is not a user gesture, scoped
+live grant or approval to send page data to a model.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials

@@ -67,6 +67,7 @@
     "evidencePolicyContract": "qa-only-bounded-enums-no-live-page-capture",
     "workOwnerStatus": "qa-native-owner-dormant-stop-wired-no-start-or-page-access",
     "nativeWitnessStatus": "qa-work-read-only-rechecked-no-consent-or-page-collection",
+    "nativeRevocationStatus": "qa-engine-shell-event-preflight-cancellation-not-atomic-grants",
     "implementationSequence": ["phase-0-windows-work-feasibility", "phase-1-consented-one-tab-observe", "phase-2-correlated-diagnostics", "phase-3-separate-approved-control"],
     "prerequisites": ["native-work-windows-qualification", "ui-review", "identity-and-password-feasibility"],
     "status": "planned-not-implemented"

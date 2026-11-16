@@ -10,14 +10,55 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use zephium_app::ZeusSelectedBrowseScope;
+use zephium_core::ports::engine::EngineEvent;
 use zephium_core::zeus_evidence::EvidenceBuffer;
 use zephium_core::zeus_observe::{BrowseDocument, BrowseSource, ObserveAuthority};
 use zephium_engine::ZeusNativeDocumentWitness;
+use zephium_ipc::Projection;
 
 // These are *individual* bounded actor/host requests, not a transaction.
 // Repeating both witnesses does not make a future grant race-free: a
 // privileged native document-change event gate is still mandatory.
 const PROBE_WAIT: Duration = Duration::from_millis(350);
+
+/// A conservative, native-only cancellation fence for the *read-only*
+/// preflight. These are already-admitted engine events, so this does not
+/// establish atomic navigation-start revocation for a future live grant.
+/// Page content and identifiers never enter the Work model or diagnostics.
+pub(crate) fn invalidates_engine_preflight(event: &EngineEvent) -> bool {
+    matches!(
+        event,
+        EngineEvent::LoadingChanged { loading: true, .. }
+            | EngineEvent::UrlChanged { .. }
+            | EngineEvent::PresentationPending { .. }
+            | EngineEvent::PresentationReady { .. }
+            | EngineEvent::NavigationFailed { .. }
+            | EngineEvent::NavigationFailureReported { .. }
+            | EngineEvent::NavigationBlocked { .. }
+            | EngineEvent::Crashed { .. }
+            | EngineEvent::ViewCreationFailed { .. }
+            | EngineEvent::ViewDiscarded { .. }
+            | EngineEvent::ProfileProcessExited { .. }
+            | EngineEvent::ProfileRestartRequired { .. }
+            | EngineEvent::RuntimeRestartRequired
+            | EngineEvent::SplitChanged { .. }
+    )
+}
+
+/// Shell-owned selection, foreground, layout and profile projections can
+/// invalidate a selected-tab witness before UI event delivery. Never use
+/// these projections to attest a new user gesture or issue a grant.
+pub(crate) fn invalidates_shell_preflight(projection: &Projection) -> bool {
+    matches!(
+        projection,
+        Projection::Items(_)
+            | Projection::Tab(_)
+            | Projection::Layout(_)
+            | Projection::Focus(_)
+            | Projection::Profiles(_)
+            | Projection::RuntimeStatus(_)
+    )
+}
 
 #[derive(Default)]
 struct Session {
@@ -164,6 +205,64 @@ mod tests {
     use zephium_core::ids::{ItemId, ProfileId, SpaceId};
     use zephium_core::zeus_evidence::{ConsoleSeverity, EvidenceRefusal, SanitizedFact};
     use zephium_core::zeus_observe::{BrowseSource, DirectUserConsent};
+
+    #[test]
+    fn native_navigation_crash_and_restart_events_cancel_inflight_observation() {
+        let tab = ItemId::from(99);
+        assert!(invalidates_engine_preflight(&EngineEvent::LoadingChanged {
+            id: tab,
+            loading: true,
+        }));
+        assert!(invalidates_engine_preflight(&EngineEvent::UrlChanged {
+            id: tab,
+            url: "https://example.invalid".to_owned(),
+        }));
+        assert!(invalidates_engine_preflight(&EngineEvent::Crashed {
+            id: tab
+        }));
+        assert!(invalidates_engine_preflight(
+            &EngineEvent::RuntimeRestartRequired
+        ));
+        assert!(!invalidates_engine_preflight(
+            &EngineEvent::LoadingChanged {
+                id: tab,
+                loading: false,
+            }
+        ));
+        assert!(!invalidates_engine_preflight(&EngineEvent::TitleChanged {
+            id: tab,
+            title: "test".to_owned(),
+        }));
+    }
+
+    #[test]
+    fn unrelated_browser_ui_projection_does_not_revoke() {
+        assert!(!invalidates_shell_preflight(&Projection::RaiseWindow));
+        assert!(!invalidates_shell_preflight(&Projection::UiCommand(
+            "theme.light".into(),
+        )));
+    }
+
+    #[test]
+    fn native_lifecycle_event_prevents_old_synthetic_grant_resurrection() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let receipt = test_begin(&owner, now);
+        let mut state = owner.0.lock().unwrap();
+        assert!(state.authority.admits(receipt, Some(document()), now));
+        drop(state);
+
+        let event = EngineEvent::LoadingChanged {
+            id: ItemId::from(8),
+            loading: true,
+        };
+        if invalidates_engine_preflight(&event) {
+            owner.stop();
+        }
+        let mut state = owner.0.lock().unwrap();
+        assert!(state.evidence.is_none());
+        assert!(!state.authority.admits(receipt, Some(document()), now));
+    }
 
     fn shell_scope() -> ZeusSelectedBrowseScope {
         ZeusSelectedBrowseScope {

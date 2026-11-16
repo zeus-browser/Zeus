@@ -27,6 +27,10 @@ them under a verified user gesture; Developer Agent remains unimplemented.
 **Work read-only recheck:**
 [Bounded Shell/engine identity join and in-flight Stop invalidation](WORK_DEVELOPER_NATIVE_JOIN_20261116.md)
 are compiled and testable behind QA. This does **not** permit Observe Start.
+**Native candidate event cancellation:**
+[QA engine/Shell lifecycle event revocation before event delivery](WORK_DEVELOPER_EVENT_REVOCATION_20261116.md).
+This is a **conservative, non-atomic** preflight fence, not permission to
+observe or a finished user-facing Developer Agent.
 
 ## Mission, dependencies and non-goals
 
