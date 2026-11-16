@@ -160,6 +160,12 @@ mod work_product;
 mod work_provider;
 mod work_sites;
 mod work_website_data;
+#[cfg(all(
+    target_os = "windows",
+    feature = "zeus-native-qa",
+    feature = "work-product"
+))]
+mod zeus_work_observe;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -1086,6 +1092,8 @@ impl ShutdownCoordinator {
             .map_or(deadline, |system| system.min(deadline));
         #[cfg(feature = "work-product")]
         if let Some(work) = app.try_state::<work_product::WorkProductState>() {
+            #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+            work.developer_observe.stop();
             let operations = work.operations.clone();
             let coordinator = self.clone();
             tauri::async_runtime::spawn(async move {
@@ -3394,6 +3402,17 @@ fn work_pane_hide(
     if !authorize(&caller, CallerPolicy::Main, "work_pane_hide") {
         return rejected_operation();
     }
+    #[cfg(all(
+        target_os = "windows",
+        feature = "zeus-native-qa",
+        feature = "work-product"
+    ))]
+    if let Some(owner) = caller
+        .app_handle()
+        .try_state::<work_product::WorkProductState>()
+    {
+        owner.developer_observe.stop();
+    }
     work_product::release_human_presentations(caller.app_handle());
     dispatch_operation(caller.app_handle(), &shell, Command::WorkPaneHide)
 }
@@ -5366,7 +5385,7 @@ fn setting_set(
             let Some(owner) = app.try_state::<work_product::WorkProductState>() else {
                 return rejected_operation();
             };
-            return owner
+            let result = owner
                 .operations
                 .preference(&key, &value, || {
                     dispatch_operation(
@@ -5379,6 +5398,15 @@ fn setting_set(
                     )
                 })
                 .unwrap_or_else(|_| rejected_operation());
+            // Revocation takes effect as soon as the user's disable request
+            // is admitted, not after an asynchronous Store settlement. If
+            // persistence later fails, a fresh direct Observe consent would
+            // still be required; no receipt silently reactivates.
+            #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+            if result.accepted && value == "false" {
+                owner.developer_observe.stop();
+            }
+            return result;
         }
         return dispatch_operation(&app, &shell, Command::SetAppSetting { key, value });
     }

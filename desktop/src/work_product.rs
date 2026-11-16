@@ -9,6 +9,8 @@ use zephium_ipc::work::{WorkOperationResponseV1, WorkOperationStateV1, WorkOpera
 pub(crate) struct WorkProductState {
     pub(crate) operations: super::work_operations::WorkOperations,
     providers: std::sync::Arc<super::work_provider::WorkProviders>,
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) developer_observe: super::zeus_work_observe::WorkObserveOwner,
 }
 #[cfg(feature = "work-product")]
 impl WorkProductState {
@@ -108,6 +110,8 @@ pub(crate) fn install(
             work_enabled,
         ),
         providers,
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        developer_observe: super::zeus_work_observe::WorkObserveOwner::default(),
     })
 }
 

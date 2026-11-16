@@ -15,6 +15,11 @@ added; the Native Developer Agent remains **not implemented**.
 [Strictly typed, redaction-first DOM/Console/Network summaries](WORK_DEVELOPER_EVIDENCE_CONTRACT_20261116.md)
 with a per-event and pre-delivery authority check. This is not evidence of
 live page collection or model disclosure.
+**Native Work-owner revocation integration (2026-11-16):**
+[QA-only Work-owned Observe authority and native Stop hooks](WORK_DEVELOPER_WORK_OWNER_20261116.md).
+AI/Work disable, pane hide and shutdown now synchronously retire the dormant
+observation state. Real tab attestation, Observe Start and page collection
+remain **NOT_IMPLEMENTED / NOT_TESTED**.
 
 ## Mission, dependencies and non-goals
 

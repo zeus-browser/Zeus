@@ -77,6 +77,10 @@ see [one-tab Observe policy preflight](WORK_DEVELOPER_OBSERVE_CONTRACT_20261116.
 This updates the above *source-only contract* task, **not** any Phase 1
 MVP/Windows authorization/DOM/Console/Network pass status.
 
+**Native Work owner now exists** for the dormant authority; see
+[Work Observe revocation integration](WORK_DEVELOPER_WORK_OWNER_20261116.md).
+The phase-0 source inventory is still not a Windows Work end-to-end PASS.
+
 Source-level gates can be checked with
 `node --test scripts/zeus/work-developer-phase0-contract.test.mjs`.
 The tests assert *wiring and known missing gates*, not native AI behavior.

@@ -89,6 +89,11 @@ time/lease-bound delivery checks](WORK_DEVELOPER_EVIDENCE_CONTRACT_20261116.md)
 have now been added as a second **source-only** preflight. No live native
 events, Work UI or provider integration were added.
 
+**Work ownership continuation:**
+[QA-only native Work lifetime and Stop wiring](WORK_DEVELOPER_WORK_OWNER_20261116.md)
+connects the dormant authority to Work enablement and desktop teardown.
+There is still **no live start/stop UI or native document attestation**.
+
 ## Source documentation reconciliation
 
 - Earlier `WORK_DEVELOPER_AGENT_PHASE0_20261116.md` lists the native

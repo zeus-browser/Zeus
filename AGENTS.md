@@ -66,6 +66,10 @@ tab observation, CDP adapter or diagnostic stream** in this contract.
 additional **typed no-secrets-by-construction metadata buffer** with a
 fresh Observe authority check on append and delivery; no untrusted page
 text, raw URLs or model/IPC access. Both are dormant QA source contracts.
+`docs/zeus/WORK_DEVELOPER_WORK_OWNER_20261116.md` adds QA-only native Work
+ownership and immediate stop on AI/Work disable, Work pane hide and desktop
+shutdown. **Observe issuance is still test-only**: do not wire a model or
+Svelte tab ID as an attested document, and do not claim native MVP PASS.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials
