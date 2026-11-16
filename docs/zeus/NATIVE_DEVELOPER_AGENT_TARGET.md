@@ -11,6 +11,10 @@ native Windows Work acceptance remain **unverified**.
 [1-tab Rust scope/expiry/revocation policy and negative tests](WORK_DEVELOPER_OBSERVE_CONTRACT_20261116.md).
 No privileged UI start/stop, Work connection, CDP stream or page export was
 added; the Native Developer Agent remains **not implemented**.
+**Evidence preflight (2026-11-16):**
+[Strictly typed, redaction-first DOM/Console/Network summaries](WORK_DEVELOPER_EVIDENCE_CONTRACT_20261116.md)
+with a per-event and pre-delivery authority check. This is not evidence of
+live page collection or model disclosure.
 
 ## Mission, dependencies and non-goals
 

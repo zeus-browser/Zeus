@@ -83,6 +83,12 @@ regression in an actual Windows browser.
 The owner retains responsibility for real foreground Zeus tests; no QA
 application is closed, navigated or restarted by this source-only task.
 
+**2026-11-16 continuation:**
+[No-secrets-by-construction DOM/Console/Network evidence schema and
+time/lease-bound delivery checks](WORK_DEVELOPER_EVIDENCE_CONTRACT_20261116.md)
+have now been added as a second **source-only** preflight. No live native
+events, Work UI or provider integration were added.
+
 ## Source documentation reconciliation
 
 - Earlier `WORK_DEVELOPER_AGENT_PHASE0_20261116.md` lists the native

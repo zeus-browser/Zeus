@@ -62,6 +62,10 @@ reuse audit; the user-facing Developer Agent has **no live Windows MVP PASS**.
 Zeus QA-feature-gated pure Rust authorization contract and offline negative
 tests. There is **no privileged UI consent, Work/provider connection,
 tab observation, CDP adapter or diagnostic stream** in this contract.
+`docs/zeus/WORK_DEVELOPER_EVIDENCE_CONTRACT_20261116.md` defines an
+additional **typed no-secrets-by-construction metadata buffer** with a
+fresh Observe authority check on append and delivery; no untrusted page
+text, raw URLs or model/IPC access. Both are dormant QA source contracts.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials

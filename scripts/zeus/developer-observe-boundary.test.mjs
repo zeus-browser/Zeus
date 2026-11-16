@@ -40,3 +40,18 @@ test("policy contract remains one-tab, revocable and bound to a specific documen
     "pub fn admits(", "pub fn stop(", "pub fn invalidate_if_changed(",
   ]) assert.ok(rust.includes(required), `missing native authority constraint: ${required}`);
 });
+
+test("redaction-first evidence stores only bounded classification enums and refuses stale delivery", () => {
+  const rust = read("crates/zephium-core/src/zeus_evidence.rs");
+  const core = read("crates/zephium-core/src/lib.rs");
+  assert.match(core, /\#\[cfg\(feature = "zeus-developer-observe-contract"\)\]\s*pub mod zeus_evidence;/);
+  for (const required of ["MAX_FACTS", "MAX_EVENT_COUNT", "SanitizedFact", "DomCategory", "ConsoleSeverity", "NetworkResourceKind", "NetworkOutcome", "LatencyBucket", "SafeReport", "EvidenceBuffer", "authority.admits(", "pub fn finish(", "pub fn clear("]) {
+    assert.ok(rust.includes(required), `missing no-secrets evidence safety: ${required}`);
+  }
+  // Only Rust documentation/comments may mention raw secret-bearing types;
+  // data structures and fields contain no dynamic strings or byte arrays.
+  const sourceWithoutComments = rust.replace(/\/\/[^\r\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.doesNotMatch(sourceWithoutComments, /\bString\b|&str|Vec\s*<\s*u8\s*>|serde::|Serialize|WebView|CDP/);
+  assert.doesNotMatch(sourceWithoutComments, /\b(?:url|body|cookie|raw_header)\s*:\s*(?:String|&str|Vec)/);
+  assert.doesNotMatch(rust, /\#\[tauri::command\]|\#\[specta::specta\]/);
+});

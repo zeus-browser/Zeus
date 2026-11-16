@@ -64,6 +64,7 @@
     "liminalRequired": false,
     "mvp": "one-consented-tab-read-only-observation",
     "observePolicyContract": "qa-only-pure-rust-scope-no-live-observation",
+    "evidencePolicyContract": "qa-only-bounded-enums-no-live-page-capture",
     "implementationSequence": ["phase-0-windows-work-feasibility", "phase-1-consented-one-tab-observe", "phase-2-correlated-diagnostics", "phase-3-separate-approved-control"],
     "prerequisites": ["native-work-windows-qualification", "ui-review", "identity-and-password-feasibility"],
     "status": "planned-not-implemented"
