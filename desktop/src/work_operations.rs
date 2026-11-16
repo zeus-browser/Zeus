@@ -81,6 +81,19 @@ impl Drop for Registry {
 pub(crate) struct WorkOperations(Arc<Mutex<Registry>>);
 
 impl WorkOperations {
+    /// No Observe candidate while Work is disabled, shutting down or while
+    /// a user preference is unsettled. A later direct user consent is still
+    /// required; this predicate itself conveys no browsing authority.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn developer_observe_preflight_allowed(&self) -> bool {
+        self.0.lock().is_ok_and(|registry| {
+            !registry.closing
+                && registry.preference.is_none()
+                && registry.ai_enabled
+                && registry.work_enabled
+        })
+    }
+
     pub(crate) fn with_enablement(ai_enabled: bool, work_enabled: bool) -> Self {
         Self(Arc::new(Mutex::new(Registry {
             ai_enabled,
@@ -319,6 +332,34 @@ impl WorkOperations {
 mod tests {
     use super::*;
     use zephium_core::work::{WorkId, WorkRevision};
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    #[tokio::test]
+    async fn developer_preflight_refuses_pending_disabled_and_shutdown_work() {
+        for (ai, work) in [(false, true), (true, false), (false, false)] {
+            let disabled = WorkOperations::with_enablement(ai, work);
+            assert!(!disabled.developer_observe_preflight_allowed());
+            assert!(disabled.shutdown().await);
+        }
+        let owner = WorkOperations::with_enablement(true, true);
+        assert!(owner.developer_observe_preflight_allowed());
+        owner
+            .preference("work.enabled", "false", || queued("disable"))
+            .unwrap();
+        assert!(!owner.developer_observe_preflight_allowed());
+        // Store refusal may release the pending fence but never grants an
+        // Observe receipt; this is only a read-only feasibility predicate.
+        owner.preference_processed(&processed("disable", false));
+        assert!(owner.developer_observe_preflight_allowed());
+        owner
+            .preference("ai.enabled", "false", || queued("disable-ai"))
+            .unwrap();
+        assert!(!owner.developer_observe_preflight_allowed());
+        owner.preference_processed(&processed("disable-ai", true));
+        assert!(!owner.developer_observe_preflight_allowed());
+        assert!(owner.shutdown().await);
+        assert!(!owner.developer_observe_preflight_allowed());
+    }
     fn input(id: u128) -> WorkOperationV1 {
         WorkOperationV1::Plan {
             request: zephium_ipc::work::WorkPlanRequestV1 {

@@ -11,9 +11,34 @@ pub(crate) struct WorkProductState {
     providers: std::sync::Arc<super::work_provider::WorkProviders>,
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) developer_observe: super::zeus_work_observe::WorkObserveOwner,
+    // Borrow the SAME engine as Work providers; no second WebView, profile,
+    // background window or native diagnostics worker is created.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    native_observe_engine: std::sync::Arc<zephium_engine::WebviewEngine>,
 }
 #[cfg(feature = "work-product")]
 impl WorkProductState {
+    /// Work-side read-only native identity preflight, deliberately NOT
+    /// exposed as a Tauri command/JS/model tool. This is not user consent.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    #[allow(dead_code)] // Explicit user-gesture admission is still missing.
+    pub(crate) async fn developer_observe_preflight(
+        &self,
+        shell: &zephium_app::Handle,
+    ) -> Option<zephium_core::zeus_observe::BrowseDocument> {
+        if !self.operations.developer_observe_preflight_allowed() {
+            return None;
+        }
+        let result = self
+            .developer_observe
+            .preflight_selected(shell, &self.native_observe_engine)
+            .await;
+        self.operations
+            .developer_observe_preflight_allowed()
+            .then_some(result)
+            .flatten()
+    }
+
     pub(crate) fn page_frame(
         &self,
         attempt: zephium_core::work::WorkAttemptId,
@@ -66,6 +91,8 @@ pub(crate) fn install(
     zephium_app::work_screenshots::initialize(store.app_setting_readback("work.screenshots"));
     let ai_enabled = store.app_setting("ai.enabled").as_deref() != Some("false");
     let work_enabled = store.app_setting("work.enabled").as_deref() != Some("false");
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    let native_observe_engine = engine.clone();
     let providers = std::sync::Arc::new(super::work_provider::WorkProviders::new(
         engine, store, frames,
     ));
@@ -112,6 +139,8 @@ pub(crate) fn install(
         providers,
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         developer_observe: super::zeus_work_observe::WorkObserveOwner::default(),
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        native_observe_engine,
     })
 }
 

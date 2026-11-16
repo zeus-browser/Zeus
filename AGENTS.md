@@ -72,9 +72,13 @@ shutdown. **Observe issuance is still test-only**: do not wire a model or
 Svelte tab ID as an attested document, and do not claim native MVP PASS.
 `docs/zeus/WORK_DEVELOPER_NATIVE_DOCUMENT_WITNESS_20261116.md` now defines
 independent QA-only Shell scope and native WebView2 committed epoch witnesses.
-Neither is a user-gesture proof; they remain **unjoined** and cannot issue
-grants or read pages. Never treat two separate successful queries as an
-atomic observation without matching and rechecking their actual generations.
+  Neither is a user-gesture proof; they cannot issue grants or read pages.
+  The QA Work owner now performs a **read-only join**, not an atomic grant.
+  Never treat two separate successful queries as atomic authorization.
+`docs/zeus/WORK_DEVELOPER_NATIVE_JOIN_20261116.md` adds a QA-only internal
+Work preflight that rechecks Shell/engine identities and a Work Stop serial;
+it **does not** issue Observe grants and is not wired to UI, native document
+events or model submission. It cannot be used as cached authorization.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials

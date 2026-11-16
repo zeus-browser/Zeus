@@ -192,7 +192,7 @@ test("Work inheritance and generic Native Developer Agent have bounded future ga
   assert.equal(product.developerAgentGoal.observePolicyContract, "qa-only-pure-rust-scope-no-live-observation");
   assert.equal(product.developerAgentGoal.evidencePolicyContract, "qa-only-bounded-enums-no-live-page-capture");
   assert.equal(product.developerAgentGoal.workOwnerStatus, "qa-native-owner-dormant-stop-wired-no-start-or-page-access");
-  assert.equal(product.developerAgentGoal.nativeWitnessStatus, "qa-shell-and-webview2-committed-witness-unjoined-no-grants");
+  assert.equal(product.developerAgentGoal.nativeWitnessStatus, "qa-work-read-only-rechecked-no-consent-or-page-collection");
   assert.ok(product.developerAgentGoal.prerequisites.includes("identity-and-password-feasibility"));
   assert.ok(product.gates.includes("work-windows-inheritance"));
   assert.ok(product.gates.includes("native-developer-agent-read-only-observe"));

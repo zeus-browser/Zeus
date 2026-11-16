@@ -66,7 +66,7 @@
     "observePolicyContract": "qa-only-pure-rust-scope-no-live-observation",
     "evidencePolicyContract": "qa-only-bounded-enums-no-live-page-capture",
     "workOwnerStatus": "qa-native-owner-dormant-stop-wired-no-start-or-page-access",
-    "nativeWitnessStatus": "qa-shell-and-webview2-committed-witness-unjoined-no-grants",
+    "nativeWitnessStatus": "qa-work-read-only-rechecked-no-consent-or-page-collection",
     "implementationSequence": ["phase-0-windows-work-feasibility", "phase-1-consented-one-tab-observe", "phase-2-correlated-diagnostics", "phase-3-separate-approved-control"],
     "prerequisites": ["native-work-windows-qualification", "ui-review", "identity-and-password-feasibility"],
     "status": "planned-not-implemented"

@@ -1,6 +1,6 @@
 # Zeus Developer Agent — native selected-tab/document witness preflight
 
-**2026-11-16. Status: `NATIVE_WITNESSES_AVAILABLE_UNJOINED`, NOT a live Observe MVP.**
+**2026-11-16. Source checkpoint: `NATIVE_WITNESSES_AVAILABLE`, NOT a live Observe MVP.**
 
 The earlier [Work owner](WORK_DEVELOPER_WORK_OWNER_20261116.md) holds a dormant
 Rust `ObserveAuthority` and discards its metadata on Work disable, pane
@@ -47,11 +47,11 @@ button. A cached Shell witness must never become a capability.
 
 ## 3. The remaining critical join
 
-**NOT_IMPLEMENTED:** The Work owner must request the Shell witness, then
-the engine witness for the exact `(profile,tab)` pair, then **requery and
-compare the Shell and native engine identities** immediately before any
-grant, ensuring one consistent navigation activity and surviving tab/window
-selection. It must also prove a genuine direct privileged Work user gesture,
+**Read-only Work recheck is now implemented** in
+[native Work join preflight](WORK_DEVELOPER_NATIVE_JOIN_20261116.md): Shell,
+engine, Shell, engine, Shell must agree or fail closed. This recheck does
+**not** mint an Observe grant or make a proof atomic with any page event.
+Work must still prove a genuine direct privileged Work user gesture,
 expose an explicit Observe Start/Stop indicator, and retire on provisional
 navigation/close/renderer crash *before* events are read. No model/page
 code may provide either witness. The isolated Work windows/identity and

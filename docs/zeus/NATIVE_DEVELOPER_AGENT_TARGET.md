@@ -24,6 +24,9 @@ remain **NOT_IMPLEMENTED / NOT_TESTED**.
 [Shell selected ordinary Browse scope and exact WebView2 commit witness](WORK_DEVELOPER_NATIVE_DOCUMENT_WITNESS_20261116.md).
 Each source is QA-only, content-free and independent. Work has not yet joined
 them under a verified user gesture; Developer Agent remains unimplemented.
+**Work read-only recheck:**
+[Bounded Shell/engine identity join and in-flight Stop invalidation](WORK_DEVELOPER_NATIVE_JOIN_20261116.md)
+are compiled and testable behind QA. This does **not** permit Observe Start.
 
 ## Mission, dependencies and non-goals
 
