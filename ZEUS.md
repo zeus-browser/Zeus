@@ -30,6 +30,7 @@ Astraのソース調査は完了したが、約4秒遅延の支配的原因・�
 
 **将来の差別化:** [Work継承 + 汎用Native Developer Agent](docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md)
 ／[Windows版WorkとNative Developer AgentのPhase 0ソース監査](docs/zeus/WORK_DEVELOPER_AGENT_PHASE0_20261116.md)
+／[1タブObserve権限のRust契約と失効テスト](docs/zeus/WORK_DEVELOPER_OBSERVE_CONTRACT_20261116.md)
 （Liminal非依存、Zephium Work基盤は既存、Zeus固有Agentは未実装。Windows実機Work・認証・パスワードが前提の未合格項目）。
 
 **長期保守の正本:** [AI主体のZephium上流追従・長期保守](docs/zeus/MAINTENANCE_STRATEGY_V1.md)。

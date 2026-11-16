@@ -58,6 +58,10 @@ browser/authentication baseline work.
 **2026-11-16 AI scope is tracked, not shipped:**
 `docs/zeus/WORK_DEVELOPER_AGENT_PHASE0_20261116.md` documents the source
 reuse audit; the user-facing Developer Agent has **no live Windows MVP PASS**.
+`docs/zeus/WORK_DEVELOPER_OBSERVE_CONTRACT_20261116.md` defines a
+Zeus QA-feature-gated pure Rust authorization contract and offline negative
+tests. There is **no privileged UI consent, Work/provider connection,
+tab observation, CDP adapter or diagnostic stream** in this contract.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials

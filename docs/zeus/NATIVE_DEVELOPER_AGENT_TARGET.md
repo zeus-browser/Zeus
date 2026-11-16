@@ -7,6 +7,10 @@ verified**. Source: user-supplied
 [Windows Work reuse, existing admission and identity blockers](WORK_DEVELOPER_AGENT_PHASE0_20261116.md).
 Source inventory and static tests are available; the Developer Agent and
 native Windows Work acceptance remain **unverified**.
+**Observe security policy preflight (2026-11-16):**
+[1-tab Rust scope/expiry/revocation policy and negative tests](WORK_DEVELOPER_OBSERVE_CONTRACT_20261116.md).
+No privileged UI start/stop, Work connection, CDP stream or page export was
+added; the Native Developer Agent remains **not implemented**.
 
 ## Mission, dependencies and non-goals
 

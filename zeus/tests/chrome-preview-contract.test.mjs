@@ -189,6 +189,7 @@ test("Work inheritance and generic Native Developer Agent have bounded future ga
   assert.equal(product.developerAgentGoal.focus, "general-native-browser-diagnostics");
   assert.equal(product.developerAgentGoal.liminalRequired, false);
   assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
+  assert.equal(product.developerAgentGoal.observePolicyContract, "qa-only-pure-rust-scope-no-live-observation");
   assert.ok(product.developerAgentGoal.prerequisites.includes("identity-and-password-feasibility"));
   assert.ok(product.gates.includes("work-windows-inheritance"));
   assert.ok(product.gates.includes("native-developer-agent-read-only-observe"));

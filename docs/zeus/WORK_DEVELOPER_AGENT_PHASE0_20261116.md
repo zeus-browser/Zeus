@@ -71,6 +71,12 @@ feasibility with the owner. Then design the **read-only one-tab authority
 contract and its negative tests** against the current Work lease and Shell
 admission types; do not wire provider/CDP access before that review.
 
+**2026-11-16 continuation:** A QA-gated pure Rust authorization contract
+and negative tests now exist in `crates/zephium-core/src/zeus_observe.rs`;
+see [one-tab Observe policy preflight](WORK_DEVELOPER_OBSERVE_CONTRACT_20261116.md).
+This updates the above *source-only contract* task, **not** any Phase 1
+MVP/Windows authorization/DOM/Console/Network pass status.
+
 Source-level gates can be checked with
 `node --test scripts/zeus/work-developer-phase0-contract.test.mjs`.
 The tests assert *wiring and known missing gates*, not native AI behavior.

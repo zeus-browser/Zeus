@@ -45,6 +45,10 @@ pub mod work;
 /// Page zoom levels and their bounds.
 pub mod zoom;
 
+/// Zeus Native Developer Agent preflight only; no live tab observation or IPC.
+#[cfg(feature = "zeus-developer-observe-contract")]
+pub mod zeus_observe;
+
 /// Allowlisted application appearance preferences.
 pub mod preferences;
 /// Colour themes and the window ground native derives from them.

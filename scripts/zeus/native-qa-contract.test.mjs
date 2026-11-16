@@ -34,6 +34,7 @@ test("Build refuses misidentified and non-debug Zeus QA binaries", () => {
     "tauri/custom-protocol",
     "zephium-engine/zeus-native-site-adblock",
     "zephium-engine/zeus-native-fullscreen-seamless",
+    "zephium-core/zeus-developer-observe-contract",
   ]);
   assert.ok(build.includes("CARGO_FEATURE_ZEUS_NATIVE_QA"));
   assert.ok(build.includes('env::var("PROFILE").as_deref() != Ok("debug")'));
