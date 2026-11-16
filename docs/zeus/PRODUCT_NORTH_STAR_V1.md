@@ -148,6 +148,27 @@ history, bookmarks, downloads, extensions and settings.
 notices, trademark/license clearance, signed updates, profile isolation,
 regression coverage and security update policy.
 
+**G6 Work and Native Developer Agent (independent AI product gate):**
+inherit the existing Zephium Work conversation, task execution, approvals,
+retained browser resources and Windows browser observation without regression.
+**Phase 0** audits actual Windows operation and reuse; do not substitute
+source inventory for runtime qualification. After owner-approved UI and
+critical native identity/password feasibility, qualify a **single consented
+ordinary tab** for bounded, redacted, read-only DOM/Console/Network
+observations, native start/stop, navigation/profile invalidation, and a local
+report on a non-Liminal test Web app. Only afterward add correlated timing
+and separately authorized reversible control. No unrestricted CDP/JS access
+to an AI actor. The dedicated target and status remain
+`NATIVE_DEVELOPER_AGENT_TARGET.md` / `zeus/product.json`.
+
+**G7 ZMA maintenance (independent external AI maintainer gate):** maintain
+an offline, read-only Git/upstream-ancestry/lockfile/CI/license audit before
+any isolated update branch or impact-based Windows qualification. Unattended
+upstream merges, code signing and stable publishing are **not** a required
+pre-release autonomous capability and remain disabled unless separately
+approved and proven safe. ZMA is not the Work/Developer Agent. A simulated
+test or source-only audit never establishes an automated release PASS.
+
 ## Explicit non-goals
 
 - Rewrite Blink/V8, Chromium or WebView2 from scratch in Rust.

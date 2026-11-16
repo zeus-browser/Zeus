@@ -29,10 +29,12 @@ Astraのソース調査は完了したが、約4秒遅延の支配的原因・�
 **製品目標:** [Google/YouTubeログインとZeus内パスワード保存](docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md)。
 
 **将来の差別化:** [Work継承 + 汎用Native Developer Agent](docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md)
-（Liminal非依存、1タブread-only観測から段階導入、未実装）。
+／[Windows版WorkとNative Developer AgentのPhase 0ソース監査](docs/zeus/WORK_DEVELOPER_AGENT_PHASE0_20261116.md)
+（Liminal非依存、Zephium Work基盤は既存、Zeus固有Agentは未実装。Windows実機Work・認証・パスワードが前提の未合格項目）。
 
 **長期保守の正本:** [AI主体のZephium上流追従・長期保守](docs/zeus/MAINTENANCE_STRATEGY_V1.md)。
-StackMarshalを導入しPhase Aローカル監査から開始。自動マージ・公開は無効。
+／[ZMA Phase Aの監査・CI定義・保留ゲート](docs/zeus/ZMA_PHASE_A_CHECKPOINT_20261116.md)。
+Phase Aローカル監査から開始。自動マージ・公開は無効。
 
 **Windows初回ビルド記録:** [Rust/Cargo導入とnative検証の現状](docs/zeus/WINDOWS_NATIVE_BOOTSTRAP_20261113.md)
 （MSVC/CFG維持。ASCIIのCargoビルド出力先でWindowsネイティブ起動・閲覧PASS）。

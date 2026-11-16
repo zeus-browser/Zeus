@@ -3,6 +3,10 @@
 **Status:** Owner-requested product objective, **not implemented or native
 verified**. Source: user-supplied
 `ZEUS_WORK_DEVELOPER_AGENT_PROPOSAL_V2_20261113.md` (2026-11-13, v2).
+**Phase 0 source audit (2026-11-16):**
+[Windows Work reuse, existing admission and identity blockers](WORK_DEVELOPER_AGENT_PHASE0_20261116.md).
+Source inventory and static tests are available; the Developer Agent and
+native Windows Work acceptance remain **unverified**.
 
 ## Mission, dependencies and non-goals
 

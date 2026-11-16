@@ -55,6 +55,13 @@ admission/leases/semantic observation; do not expose raw CDP or arbitrary JS
 to models, enable isolated-world probes without native proof or make the
 Developer Agent depend on Liminal. Do not displace UI approval or native
 browser/authentication baseline work.
+**2026-11-16 AI scope is tracked, not shipped:**
+`docs/zeus/WORK_DEVELOPER_AGENT_PHASE0_20261116.md` documents the source
+reuse audit; the user-facing Developer Agent has **no live Windows MVP PASS**.
+Product acceptance now explicitly includes G6 Work/Developer Agent and G7
+external ZMA, separate from the running performance, UI and packaging lanes.
+Do not turn source-presence checks into implicit consent, native credentials
+access or a claim of AI-driven browser debugging.
 **Owner-approved AI maintenance:** Read docs/zeus/MAINTENANCE_STRATEGY_V1.md
 and zeus/maintenance-policy.json before upstream sync, runtime/SDK upgrades
 or release automation. Microsoft handles Evergreen engine updates, while
@@ -62,6 +69,9 @@ Zeus handles compatibility, safety, Work, extensions and release decisions.
 ZMA is external to Zeus and the user-facing Developer Agent; no auto-merge,
 release, signing-key use or real user profile tests without independent
 permission. This clone is shallow; verify history/merge-base before sync.
+Its current source-only Phase A report is
+`docs/zeus/ZMA_PHASE_A_CHECKPOINT_20261116.md`; local CI file hashes prove
+neither actual CI execution nor a safe signed release.
 Keep the denser celestial geometry, Frost Light / Mystic Night mode switch,
 and optional gentle floating animation (ON by default, user switchable,
 persisted locally, disabled by OS reduced-motion preference). Do not

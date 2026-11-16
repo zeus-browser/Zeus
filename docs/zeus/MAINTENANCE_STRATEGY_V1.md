@@ -4,6 +4,9 @@
 `ZEUS_AI_MAINTENANCE_UPSTREAM_STRATEGY_20261113.md`, v1.0.
 **Status:** Phase A local tooling only; unattended updates and release
 publishing are **not enabled**.
+**2026-11-16 Phase A checkpoint:**
+[read-only local provenance, CI definition hashes and unverified gates](ZMA_PHASE_A_CHECKPOINT_20261116.md).
+Hashing CI definitions does not attest that those workflows ran or passed.
 
 ## Engine and ownership boundaries
 

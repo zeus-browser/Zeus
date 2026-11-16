@@ -50,6 +50,7 @@
     "browsingCompatibilityTarget": "chrome-like-behavior",
     "extensionCompatibilityTarget": "mv3-evidence-gated",
     "youtubeBaseline": "unmodified-zephium-native-stack",
+    "youtubeCurrentQaTreatment": "zephium-native-plus-zeus-guarded-midroll-skip-fallback",
     "groundUpChromiumRewrite": false,
     "accountLoginGoal": "google-youtube-web-sign-in-feasibility-gated",
     "localPasswordGoal": "secure-save-edit-delete-autofill",
@@ -62,6 +63,8 @@
     "focus": "general-native-browser-diagnostics",
     "liminalRequired": false,
     "mvp": "one-consented-tab-read-only-observation",
+    "implementationSequence": ["phase-0-windows-work-feasibility", "phase-1-consented-one-tab-observe", "phase-2-correlated-diagnostics", "phase-3-separate-approved-control"],
+    "prerequisites": ["native-work-windows-qualification", "ui-review", "identity-and-password-feasibility"],
     "status": "planned-not-implemented"
   },
   "maintenanceGoal": {
@@ -73,5 +76,18 @@
     "automaticMergeEnabled": false,
     "automaticReleaseEnabled": false
   },
-  "gates": ["upstream-build", "site-identity-login", "local-credentials", "extension-compatibility", "liminal-site-regression", "prime-drm", "zeus-brand-identity", "license-security"]
+  "gates": [
+    "upstream-build",
+    "browser-ux",
+    "site-identity-login",
+    "local-credentials",
+    "extension-compatibility",
+    "liminal-site-regression",
+    "prime-drm",
+    "zeus-brand-identity",
+    "license-security",
+    "work-windows-inheritance",
+    "native-developer-agent-read-only-observe",
+    "zma-read-only-audit"
+  ]
 }

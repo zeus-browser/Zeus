@@ -44,6 +44,10 @@ test("Browser goal is Chrome practical compatibility with Rust core and WebView2
  assert.equal(p.browsingCompatibilityTarget,"chrome-like-behavior");
  assert.equal(p.extensionCompatibilityTarget,"mv3-evidence-gated");
  assert.equal(p.youtubeBaseline,"unmodified-zephium-native-stack");
+ assert.equal(p.youtubeCurrentQaTreatment,"zephium-native-plus-zeus-guarded-midroll-skip-fallback");
+ const native=txt("crates/zephium-engine/src/host/scriptlet_source.rs");
+ assert.ok(native.includes('include_str!("native_site_adapters/youtube-midroll.js")'));
+ assert.ok(native.includes('feature = "zeus-native-site-adblock"'));
  assert.equal(p.groundUpChromiumRewrite,false);
  assert.equal(product.releaseEnabled,false);
  const spec=txt(p.canonical);

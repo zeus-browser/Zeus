@@ -54,6 +54,13 @@ const lockfileHashes = {
   cargo: sha256("Cargo.lock"),
   pnpm: sha256("pnpm-lock.yaml"),
 };
+// Phase A includes LOCAL CI inventory only. Read a fixed small allowlist,
+// never run workflow contents or infer that GitHub Actions has passed.
+const ciWorkflowHashes = {
+  zeusPolicy: sha256(".github/workflows/zeus-policy.yml"),
+  mainCI: sha256(".github/workflows/ci.yml"),
+  securityReview: sha256(".github/workflows/security-review.yml"),
+};
 const checks = {
   gitRepository: verdict(head ? true : null),
   upstreamRemote: verdict(upstreamUrl === null ? null : upstreamUrl === policy.upstream.expectedFetchUrl),
@@ -65,6 +72,11 @@ const checks = {
     shallowValue === "false" ? status.PASS : status.BLOCKED,
   cargoLockfile: verdict(lockfileHashes.cargo === null ? null : true),
   pnpmLockfile: verdict(lockfileHashes.pnpm === null ? null : true),
+  // Definitions present != successful CI execution. Independent Zeus
+  // qualification and currently published upstream state remain unknown.
+  ciDefinitionsPresent: verdict(Object.values(ciWorkflowHashes).every(Boolean)),
+  zeusCiExecution: status.NOT_TESTED,
+  upstreamTipFreshness: status.NOT_TESTED,
   // Expected during feature development; BLOCKED means do not promote this
   // checkout as an already-clean release, not a faulty audit command.
   localTreeClean: changes === null ? status.NOT_TESTED :
@@ -86,6 +98,7 @@ const report = {
   upstream: { fetchUrl: upstreamUrl, pushDisabled: pushUrl === "zeus-upstream-push-disabled",
     recordedBase: base, trackedTip: upstreamTip, mergeBase, shallow: shallowValue === "true" },
   lockfileHashes,
+  ciWorkflowHashes,
   checks,
   // Not a GitHub update signal: the clone may not have fetched recently.
   limitations: [
@@ -93,6 +106,8 @@ const report = {
     "Shallow history blocks automatic upstream merge qualification",
     "No Windows native login, browser or credential tests performed by this script",
     "A working upstream CI file does not prove Zeus-specific CI is passing",
+    "Local CI workflow hashes attest only inspected bytes, not execution or policy efficacy",
+    "The last fetched upstream tip may be stale; Phase A does not fetch network updates",
   ],
 };
 if (process.argv.includes("--json")) {

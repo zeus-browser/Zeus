@@ -44,6 +44,11 @@ test("Maintenance audit is strictly read-only and never claims local tests are n
   assert.ok(source.includes('sha256("pnpm-lock.yaml")'));
   assert.ok(source.includes("nativeWindowsBuild: status.NOT_TESTED"));
   assert.ok(source.includes("googleYoutubeSignIn: status.NOT_TESTED"));
+  assert.ok(source.includes('sha256(".github/workflows/zeus-policy.yml")'));
+  assert.ok(source.includes('sha256(".github/workflows/ci.yml")'));
+  assert.ok(source.includes("ciDefinitionsPresent:"));
+  assert.ok(source.includes("zeusCiExecution: status.NOT_TESTED"));
+  assert.ok(source.includes("upstreamTipFreshness: status.NOT_TESTED"));
   assert.ok(!source.includes('git(["fetch"'));
   assert.ok(!source.includes('git(["push"'));
   assert.ok(!source.includes('git(["merge",'));
