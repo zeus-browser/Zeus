@@ -83,3 +83,8 @@ sources and keep provider disclosure separately approved.
 The pure auth and evidence contracts remain documented in
 `WORK_DEVELOPER_OBSERVE_CONTRACT_20261116.md` and
 `WORK_DEVELOPER_EVIDENCE_CONTRACT_20261116.md`.
+
+**Later 2026-11-17 continuation:** [Work-owned 30-second QA local lease](WORK_DEVELOPER_LOCAL_LEASE_20261117.md)
+adds a main-chrome Start/status/Stop lifecycle, without page collection,
+native physical-gesture attestation or model access. Earlier statements
+above describe the state as of this 2026-11-16 checkpoint.

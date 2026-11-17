@@ -191,12 +191,12 @@ test("Work inheritance and generic Native Developer Agent have bounded future ga
   assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
   assert.equal(product.developerAgentGoal.observePolicyContract, "qa-only-pure-rust-scope-no-live-observation");
   assert.equal(product.developerAgentGoal.evidencePolicyContract, "qa-only-bounded-enums-no-live-page-capture");
-  assert.equal(product.developerAgentGoal.workOwnerStatus, "qa-native-owner-dormant-stop-wired-no-start-or-page-access");
+  assert.equal(product.developerAgentGoal.workOwnerStatus, "qa-work-owned-30s-local-lease-no-page-access");
   assert.equal(product.developerAgentGoal.nativeWitnessStatus, "qa-work-read-only-rechecked-no-consent-or-page-collection");
   assert.equal(product.developerAgentGoal.nativeRevocationStatus, "qa-engine-shell-event-preflight-cancellation-not-atomic-grants");
   assert.equal(product.developerAgentGoal.nativeScopeStatus, "qa-selected-tab-scoped-preflight-no-runtime-consent-or-collection");
   assert.equal(product.developerAgentGoal.nativeNavigationFenceStatus, "qa-native-policy-entry-fences-committed-witness-no-reader");
-  assert.equal(product.developerAgentGoal.observeUiStatus, "qa-work-preflight-and-stop-no-collection");
+  assert.equal(product.developerAgentGoal.observeUiStatus, "qa-work-preflight-30s-local-lease-status-stop-no-collection");
   assert.ok(product.developerAgentGoal.prerequisites.includes("identity-and-password-feasibility"));
   assert.ok(product.gates.includes("work-windows-inheritance"));
   assert.ok(product.gates.includes("native-developer-agent-read-only-observe"));

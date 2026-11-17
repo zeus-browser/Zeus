@@ -7,12 +7,14 @@
 //! production build intentionally has no way to issue a new Observe grant.
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zephium_app::ZeusSelectedBrowseScope;
 use zephium_core::ports::engine::EngineEvent;
 use zephium_core::zeus_evidence::EvidenceBuffer;
-use zephium_core::zeus_observe::{BrowseDocument, BrowseSource, ObserveAuthority};
+use zephium_core::zeus_observe::{
+    BrowseDocument, BrowseSource, DirectUserConsent, ObserveAuthority, ObserveReceipt,
+};
 use zephium_engine::ZeusNativeDocumentWitness;
 use zephium_ipc::Projection;
 
@@ -20,6 +22,8 @@ use zephium_ipc::Projection;
 // Repeating both witnesses does not make a future grant race-free: a
 // privileged native document-change event gate is still mandatory.
 const PROBE_WAIT: Duration = Duration::from_millis(350);
+// A short local-only lease. No diagnostic reader or provider can consume it.
+const LOCAL_LEASE_LIFETIME: Duration = Duration::from_secs(30);
 
 /// A conservative, native-only cancellation fence for the *read-only*
 /// preflight. These are already-admitted engine events, so this does not
@@ -166,9 +170,17 @@ struct Session {
     authority: ObserveAuthority,
     evidence: Option<EvidenceBuffer>,
     preflight: Option<ProbeScope>,
+    lease: Option<LocalLease>,
     /// Invalidates an in-flight read-only preflight immediately on Stop.
     revocations: u64,
     retired: bool,
+}
+
+#[derive(Clone, Copy)]
+struct LocalLease {
+    document: BrowseDocument,
+    scope: ZeusSelectedBrowseScope,
+    receipt: ObserveReceipt,
 }
 
 /// Native-only single Work owner. Closing Work or turning AI/Work OFF clears
@@ -183,7 +195,9 @@ impl WorkObserveOwner {
         if state.retired || state.preflight.is_some() {
             return None;
         }
-        state.preflight = Some(ProbeScope::Unknown);
+        state.preflight = Some(state.lease.map_or(ProbeScope::Unknown, |lease| {
+            ProbeScope::Selected(lease.scope)
+        }));
         Some(ProbeGuard {
             owner: self,
             revision: state.revocations,
@@ -191,7 +205,8 @@ impl WorkObserveOwner {
     }
 
     /// Event callbacks run before forwarding native changes to Shell/UI.
-    /// Only the active preflight is affected; no model/page can register one.
+    /// Both in-flight candidates and locally armed leases are revoked on
+    /// selected native lifecycle events. No reader exists for the lease.
     pub(crate) fn engine_event(&self, event: &EngineEvent) {
         let Ok(mut state) = self.0.lock() else {
             return;
@@ -199,6 +214,9 @@ impl WorkObserveOwner {
         if state
             .preflight
             .is_some_and(|scope| engine_event_affects(event, scope))
+            || state
+                .lease
+                .is_some_and(|lease| engine_event_affects(event, ProbeScope::Selected(lease.scope)))
         {
             Self::revoke(&mut state);
         }
@@ -211,6 +229,9 @@ impl WorkObserveOwner {
         if state
             .preflight
             .is_some_and(|scope| shell_event_affects(projection, scope))
+            || state.lease.is_some_and(|lease| {
+                shell_event_affects(projection, ProbeScope::Selected(lease.scope))
+            })
         {
             Self::revoke(&mut state);
         }
@@ -220,6 +241,7 @@ impl WorkObserveOwner {
         state.authority.stop();
         state.evidence = None;
         state.preflight = None;
+        state.lease = None;
         match state.revocations.checked_add(1) {
             Some(next) => state.revocations = next,
             None => state.retired = true,
@@ -270,6 +292,105 @@ impl WorkObserveOwner {
         engine: &zephium_engine::WebviewEngine,
     ) -> Option<BrowseDocument> {
         let guard = self.begin_preflight()?;
+        Self::attest_selected(&guard, shell, engine).await
+    }
+
+    /// Only a privileged main-chrome Work action calls this method. Unlike
+    /// the prior preflight, its temporary revision guard remains alive until
+    /// the authority is armed under the *same* Work owner mutex. This grants
+    /// **no page reading or AI disclosure**, and does not yet prove a
+    /// hardware/browser-trusted click (IPC can be triggered programmatically
+    /// by the main chrome). Do not reuse it as a collector admission.
+    pub(crate) async fn arm_selected(
+        &self,
+        shell: &zephium_app::Handle,
+        engine: &zephium_engine::WebviewEngine,
+    ) -> bool {
+        let Some(guard) = self.begin_preflight() else {
+            return false;
+        };
+        let Some(candidate) = Self::attest_selected(&guard, shell, engine).await else {
+            return false;
+        };
+        self.arm_attested(&guard, candidate, Instant::now())
+    }
+
+    fn arm_attested(&self, guard: &ProbeGuard<'_>, document: BrowseDocument, now: Instant) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return false;
+        };
+        if state.retired || state.revocations != guard.revision || state.lease.is_some() {
+            return false;
+        }
+        let Some(ProbeScope::Selected(scope)) = state.preflight else {
+            return false;
+        };
+        if (scope.profile, scope.space, scope.tab, scope.window)
+            != (
+                document.profile,
+                document.space,
+                document.tab,
+                document.window,
+            )
+        {
+            return false;
+        }
+        let Ok(receipt) = state.authority.start(
+            DirectUserConsent::SelectedBrowseTab,
+            document,
+            now,
+            LOCAL_LEASE_LIFETIME,
+        ) else {
+            return false;
+        };
+        state.lease = Some(LocalLease {
+            document,
+            scope,
+            receipt,
+        });
+        true
+    }
+
+    /// An informational status check, not a data admission. A positive
+    /// response contains no tab ID, receipt, URL or page content. A future
+    /// collector MUST recheck the native document in its own delivery path.
+    pub(crate) async fn selected_lease_status(
+        &self,
+        shell: &zephium_app::Handle,
+        engine: &zephium_engine::WebviewEngine,
+    ) -> bool {
+        if !self.0.lock().is_ok_and(|state| state.lease.is_some()) {
+            return false;
+        }
+        let candidate = if let Some(guard) = self.begin_preflight() {
+            Self::attest_selected(&guard, shell, engine).await
+        } else {
+            None
+        };
+        self.validate_local_lease(candidate, Instant::now())
+    }
+
+    fn validate_local_lease(&self, candidate: Option<BrowseDocument>, now: Instant) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return false;
+        };
+        let Some(lease) = state.lease else {
+            return false;
+        };
+        if candidate != Some(lease.document)
+            || !state.authority.admits(lease.receipt, candidate, now)
+        {
+            Self::revoke(&mut state);
+            return false;
+        }
+        true
+    }
+
+    async fn attest_selected(
+        guard: &ProbeGuard<'_>,
+        shell: &zephium_app::Handle,
+        engine: &zephium_engine::WebviewEngine,
+    ) -> Option<BrowseDocument> {
         let first = query_shell(shell).await?;
         if !guard.scope(first) {
             return None;
@@ -348,6 +469,88 @@ mod tests {
     use zephium_core::ids::{ItemId, ProfileId, SpaceId};
     use zephium_core::zeus_evidence::{ConsoleSeverity, EvidenceRefusal, SanitizedFact};
     use zephium_core::zeus_observe::{BrowseSource, DirectUserConsent};
+
+    #[test]
+    fn local_qa_lease_is_bounded_to_one_document_and_expires_at_30_seconds() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let guard = owner.begin_preflight().expect("single selected probe");
+        assert!(guard.scope(shell_scope()));
+        assert!(owner.arm_attested(&guard, document(), now));
+        drop(guard);
+        assert!(owner.validate_local_lease(Some(document()), now + Duration::from_secs(29)));
+        assert!(!owner.validate_local_lease(Some(document()), now + Duration::from_secs(30)));
+        assert!(owner.0.lock().unwrap().lease.is_none());
+        assert!(owner.0.lock().unwrap().evidence.is_none());
+    }
+
+    #[test]
+    fn local_qa_lease_denies_second_start_and_mismatched_document() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let first = owner.begin_preflight().unwrap();
+        assert!(first.scope(shell_scope()));
+        assert!(owner.arm_attested(&first, document(), now));
+        assert!(!owner.arm_attested(&first, document(), now));
+        drop(first);
+        assert!(!owner.validate_local_lease(
+            Some(BrowseDocument {
+                navigation_epoch: 99,
+                ..document()
+            }),
+            now,
+        ));
+        assert!(!owner.validate_local_lease(Some(document()), now));
+    }
+
+    #[test]
+    fn local_qa_lease_survives_unrelated_tab_event_but_stops_on_selected_navigation() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let guard = owner.begin_preflight().unwrap();
+        assert!(guard.scope(shell_scope()));
+        assert!(owner.arm_attested(&guard, document(), now));
+        drop(guard);
+        owner.engine_event(&EngineEvent::LoadingChanged {
+            id: ItemId::from(777),
+            loading: true,
+        });
+        assert!(owner.validate_local_lease(Some(document()), now));
+        owner.engine_event(&EngineEvent::LoadingChanged {
+            id: shell_scope().tab,
+            loading: true,
+        });
+        assert!(!owner.validate_local_lease(Some(document()), now));
+    }
+
+    #[test]
+    fn local_qa_lease_stop_during_preflight_cannot_rearm_from_stale_guard() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let guard = owner.begin_preflight().unwrap();
+        assert!(guard.scope(shell_scope()));
+        owner.stop();
+        assert!(!owner.arm_attested(&guard, document(), now));
+        drop(guard);
+        assert!(owner.0.lock().unwrap().lease.is_none());
+    }
+
+    #[test]
+    fn local_qa_lease_refuses_wrong_scope_and_leaves_no_receipt() {
+        let owner = WorkObserveOwner::default();
+        let guard = owner.begin_preflight().unwrap();
+        assert!(guard.scope(shell_scope()));
+        assert!(!owner.arm_attested(
+            &guard,
+            BrowseDocument {
+                tab: ItemId::from(555),
+                ..document()
+            },
+            Instant::now(),
+        ));
+        drop(guard);
+        assert!(owner.0.lock().unwrap().lease.is_none());
+    }
 
     #[test]
     fn native_navigation_crash_and_restart_events_cancel_inflight_observation() {

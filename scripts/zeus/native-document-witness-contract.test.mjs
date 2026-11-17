@@ -69,7 +69,7 @@ test("the Shell actor—not an untrusted Work UI ID—selects the exact ordinary
   assert.doesNotMatch(api, /\#\[tauri::command\]|\#\[specta::specta\]/);
 });
 
-test("there is no new observation start, page content capture or model tool", () => {
+test("the new QA-only local authorization lease has no page content capture or model tool", () => {
   const desktop = read("desktop/src/lib.rs");
   const owner = read("desktop/src/zeus_work_observe.rs");
   const engine = read("crates/zephium-engine/src/lib.rs");
@@ -77,6 +77,9 @@ test("there is no new observation start, page content capture or model tool", ()
   assert.ok(engine.includes("pub fn zeus_native_document_witness("));
   assert.ok(engine.includes("self.answer_on_host("));
   assert.ok(!desktop.includes("zeus_native_document_witness("));
-  assert.doesNotMatch(owner.split("#[cfg(test)]")[0], /\.start\(|EvidenceBuffer::begin\(/);
+  const runtime = owner.split("#[cfg(test)]")[0];
+  assert.match(runtime, /fn arm_attested\(/);
+  assert.match(runtime, /LOCAL_LEASE_LIFETIME: Duration = Duration::from_secs\(30\)/);
+  assert.doesNotMatch(runtime, /EvidenceBuffer::begin\(|Runtime.callFunctionOn|\.eval\(/);
   assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
 });

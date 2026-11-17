@@ -97,6 +97,12 @@ NOT native atomic Observe grant/read authorization or a working AI agent.
 QA-only **readiness check and native Stop** control with explicit
 `ready_no_observation` status. Three Specta commands are inert on ordinary
 builds. No runtime Observe grant, page read or model submission is enabled.
+`docs/zeus/WORK_DEVELOPER_LOCAL_LEASE_20261117.md` adds a **30-second,
+readless, native QA local authorization lease** with explicit Start,
+status polling and Stop. Existing source-only no-start statements describe
+earlier checkpoints; this lease is **not trusted human gesture proof** and
+**never authorizes any page collector or model/provider delivery**. Regular
+builds are inert. Do not report a working DOM/Console/Network Developer Agent.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials

@@ -104,3 +104,9 @@ There is still **no live start/stop UI or native document attestation**.
   the absence of any Work UI/native data connection. Its phase status can
   additionally cite this policy contract, without changing the product's
   implemented/accepted status.
+
+**Later 2026-11-17 continuation:** [QA-only 30-second local receipt lifecycle](WORK_DEVELOPER_LOCAL_LEASE_20261117.md)
+now calls this `ObserveAuthority` from the Work main-chrome Start path.
+Earlier missing-Start descriptions are historical; this is **neither
+tamper-proof human click proof nor a live page collector**. All per-read,
+provider-delivery and native Windows acceptance gates remain open.

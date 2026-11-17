@@ -1790,6 +1790,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             work_product::work_context_preview,
             zeus_observe_qa_supported,
             zeus_observe_qa_prepare,
+            zeus_observe_qa_arm,
+            zeus_observe_qa_status,
             zeus_observe_qa_stop,
             media::media_import,
             media::media_open,
@@ -3395,6 +3397,71 @@ async fn zeus_observe_qa_prepare(
     {
         let _ = (caller, app);
         Ok("unavailable".into())
+    }
+}
+
+/// Privileged QA **local lease only**: no page data, no reader, no provider.
+/// The UI's direct click initiates the request, but a Tauri command cannot
+/// cryptographically attest a human gesture. Do NOT attach collectors to
+/// this endpoint without a separate native trusted-gesture admission gate.
+#[tauri::command]
+#[specta::specta]
+async fn zeus_observe_qa_arm(
+    caller: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    {
+        if !zeus_observe_qa_supported(caller.clone()) {
+            return Ok("unavailable".into());
+        }
+        let Some(work) = app.try_state::<work_product::WorkProductState>() else {
+            return Ok("unavailable".into());
+        };
+        if !work.operations.developer_observe_preflight_allowed() {
+            return Ok("work_disabled".into());
+        }
+        let Some(shell) = app.try_state::<Handle>() else {
+            return Ok("unavailable".into());
+        };
+        if work.developer_observe_arm(&shell).await {
+            Ok("armed_no_collection".into())
+        } else {
+            Ok("no_eligible_tab".into())
+        }
+    }
+    #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+    {
+        let _ = (caller, app);
+        Ok("unavailable".into())
+    }
+}
+
+/// Boolean UI status only; a fresh Shell + native witness must still match
+/// the held lease and expiry. The opaque receipt never reaches this API.
+#[tauri::command]
+#[specta::specta]
+async fn zeus_observe_qa_status(
+    caller: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<bool, String> {
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    {
+        if !zeus_observe_qa_supported(caller.clone()) {
+            return Ok(false);
+        }
+        let Some(work) = app.try_state::<work_product::WorkProductState>() else {
+            return Ok(false);
+        };
+        let Some(shell) = app.try_state::<Handle>() else {
+            return Ok(false);
+        };
+        Ok(work.developer_observe_status(&shell).await)
+    }
+    #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+    {
+        let _ = (caller, app);
+        Ok(false)
     }
 }
 

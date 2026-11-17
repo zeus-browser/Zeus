@@ -7,7 +7,7 @@ import path from "node:path";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (name) => readFileSync(path.join(root, name), "utf8");
 
-test("work owns a dormant QA-gated native Observe authority and no browser page or model can issue grants", () => {
+test("work owns QA-gated local lease; no browser page/model can access receipts or collectors", () => {
   const desktop = read("desktop/src/lib.rs");
   const work = read("desktop/src/work_product.rs");
   const owner = read("desktop/src/zeus_work_observe.rs");
@@ -21,7 +21,9 @@ test("work owns a dormant QA-gated native Observe authority and no browser page 
   assert.doesNotMatch(codeOnly, /\#\[tauri::command\]|\#\[specta::specta\]|serde::|Serialize|\bWebView2\b|Runtime\.callFunctionOn/);
   assert.match(owner, /fn test_begin\(/);
   const beforeTests = owner.split("#[cfg(test)]")[0];
-  assert.doesNotMatch(beforeTests, /\.start\(/);
+  assert.equal((beforeTests.match(/\.start\(/g) ?? []).length, 1);
+  assert.match(beforeTests, /DirectUserConsent::SelectedBrowseTab/);
+  assert.match(beforeTests, /state\.lease = Some\(LocalLease/);
   assert.doesNotMatch(beforeTests, /EvidenceBuffer::begin\(/);
 });
 

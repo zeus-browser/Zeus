@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (file) => readFileSync(path.join(root, file), "utf8");
 
-test("Work reuses the existing native engine for a QA-only readiness UI, without grants or model exposure", () => {
+test("Work reuses the existing native engine for a QA-only readiness and local lease, without model exposure", () => {
   const work = read("desktop/src/work_product.rs");
   const owner = read("desktop/src/zeus_work_observe.rs");
   const desktop = read("desktop/src/lib.rs");
@@ -25,12 +25,14 @@ test("Work reuses the existing native engine for a QA-only readiness UI, without
   assert.match(qaCheck, /feature = "zeus-native-qa"/);
   assert.ok(!desktop.includes("ObserveAuthority::start("));
   assert.ok(!desktop.includes("EvidenceBuffer::begin("));
+  assert.match(work, /pub\(crate\) async fn developer_observe_arm\(/);
+  assert.match(work, /pub\(crate\) async fn developer_observe_status\(/);
   assert.doesNotMatch(owner, /\#\[tauri::command\]|\#\[specta::specta\]|Runtime.callFunctionOn/);
 });
 
 test("native preflight checks shell/engine/shell/engine/shell and refuses mismatched identity", () => {
   const owner = read("desktop/src/zeus_work_observe.rs");
-  const preflight = owner.slice(owner.indexOf("pub(crate) async fn preflight_selected("), owner.indexOf("async fn query_shell("));
+  const preflight = owner.slice(owner.indexOf("async fn attest_selected("), owner.indexOf("async fn query_shell("));
   assert.match(preflight, /let first = query_shell\(shell\)\.await\?/);
   assert.match(preflight, /let first_native = query_engine\(engine, first\)\.await\?/);
   assert.match(preflight, /let second = query_shell\(shell\)\.await\?/);

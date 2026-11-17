@@ -4,10 +4,13 @@
 
   // The regular production app does not register these QA commands. The
   // component remains entirely hidden there; no user URL, tab ID or model
-  // data crosses this channel. Even a positive check is NOT an Observe grant.
+  // data crosses this channel. The local lease has NO page reader attached.
   type Result =
     | "idle"
     | "checking"
+    | "arming"
+    | "armed_no_collection"
+    | "expired"
     | "ready_no_observation"
     | "no_eligible_tab"
     | "work_disabled"
@@ -16,12 +19,14 @@
 
   let supported = $state(false);
   let busy = $state(false);
+  let leaseActive = $state(false);
   let result = $state<Result>("idle");
   let mounted = false;
   let revision = 0;
 
   onMount(() => {
     mounted = true;
+    const statusTimer = window.setInterval(() => void pollStatus(), 2500);
     void invoke<boolean>("zeus_observe_qa_supported")
       .then((available) => {
         if (mounted) supported = available;
@@ -32,6 +37,7 @@
     return () => {
       mounted = false;
       revision += 1;
+      window.clearInterval(statusTimer);
       // Work disappearing must not leave an in-flight native check active.
       // QA command rejection in an ordinary Zephium build is expected.
       if (supported) void invoke("zeus_observe_qa_stop").catch(() => {});
@@ -39,7 +45,7 @@
   });
 
   async function check() {
-    if (busy || !supported) return;
+    if (busy || !supported || leaseActive) return;
     const request = ++revision;
     busy = true;
     result = "checking";
@@ -58,10 +64,61 @@
     }
   }
 
+  // A direct click asks the privileged native owner to arm one short-lived,
+  // document-scoped lease. It never enables a collector or AI disclosure.
+  async function arm() {
+    if (busy || !supported || leaseActive) return;
+    const request = ++revision;
+    busy = true;
+    result = "arming";
+    try {
+      const response = await invoke<string>("zeus_observe_qa_arm");
+      if (!mounted || request !== revision) {
+        // Stop/unmount can overtake a delayed native Start RPC. A stale
+        // success must trigger another Stop, never silently keep its lease.
+        if (response === "armed_no_collection") {
+          void invoke("zeus_observe_qa_stop").catch(() => {});
+        }
+        return;
+      }
+      if (response === "armed_no_collection") {
+        leaseActive = true;
+        result = "armed_no_collection";
+      } else {
+        leaseActive = false;
+        result =
+          response === "work_disabled" || response === "no_eligible_tab" ? response : "unavailable";
+      }
+    } catch {
+      if (mounted && request === revision) result = "unavailable";
+    } finally {
+      if (mounted && request === revision) busy = false;
+    }
+  }
+
+  async function pollStatus() {
+    if (!mounted || !supported || !leaseActive || busy) return;
+    const request = revision;
+    try {
+      const active = await invoke<boolean>("zeus_observe_qa_status");
+      if (!mounted || request !== revision) return;
+      if (!active) {
+        leaseActive = false;
+        result = "expired";
+      }
+    } catch {
+      if (mounted && request === revision) {
+        leaseActive = false;
+        result = "unavailable";
+      }
+    }
+  }
+
   async function stop() {
     if (!supported) return;
     const request = ++revision;
     busy = false;
+    leaseActive = false;
     result = "stopped";
     try {
       const stopped = await invoke<boolean>("zeus_observe_qa_stop");
@@ -74,6 +131,9 @@
   const descriptions: Record<Result, string> = {
     idle: "観測は停止中です。準備確認でもページ内容は取得されません。",
     checking: "選択中の通常タブと確定済み文書を確認しています。",
+    arming: "選択タブの文書を照合し、30秒間のネイティブ権限を準備しています。",
+    armed_no_collection: "30秒限定の権限が有効です。ページの観測・収集・AI送信は行っていません。",
+    expired: "権限の期限切れ、ページ遷移またはタブ変更により停止しました。",
     ready_no_observation: "条件は一致しました。観測はまだ開始されず、データ収集も無効です。",
     no_eligible_tab:
       "対象タブを確認できません。通常タブの読み込み完了・フォーカス・Workペインの状態を確認してください。",
@@ -87,11 +147,14 @@
   <div class="zeus-observe-preflight" role="group" aria-label="Developer Agent 観測準備（QA限定）">
     <div class="zeus-observe-heading">
       <strong>Developer Agent</strong>
-      <span>QA • 観測準備のみ</span>
+      <span>{leaseActive ? "QA • 権限有効／収集OFF" : "QA • 観測未開始"}</span>
     </div>
     <div class="zeus-observe-buttons">
-      <button type="button" disabled={busy} onclick={() => void check()}>
+      <button type="button" disabled={busy || leaseActive} onclick={() => void check()}>
         {busy ? "確認中…" : "対象タブを確認"}
+      </button>
+      <button type="button" disabled={busy || leaseActive} onclick={() => void arm()}>
+        {result === "arming" ? "準備中…" : "30秒の権限を開始（収集なし）"}
       </button>
       <button type="button" onclick={() => void stop()}>停止・破棄</button>
     </div>

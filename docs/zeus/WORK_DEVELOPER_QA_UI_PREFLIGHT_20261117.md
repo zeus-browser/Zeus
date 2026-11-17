@@ -87,3 +87,8 @@ after the already-passing QA `cargo check` and focused checks. The QA-only
 Svelte surface uses the locally typed `@tauri-apps/api/core` invoke API.
 Do not report the generated bindings as synchronized until that exporter
 is run successfully; this does not imply any model/page-data permission.
+
+**Later 2026-11-17 continuation:** [30-second Work-owned local lease](WORK_DEVELOPER_LOCAL_LEASE_20261117.md)
+adds explicit QA Start and boolean status to this earlier readiness-only
+UI. The above "no Start" text describes this previous checkpoint; **no
+page reader, model/provider access or trusted-gesture proof was added**.

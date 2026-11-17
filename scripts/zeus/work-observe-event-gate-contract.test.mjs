@@ -56,7 +56,7 @@ test("only the selected actor/engine identity can revoke after the first Shell w
     "fn engine_event_affects(", "*id == selected.tab",
     "*profile == selected.profile", "*window == selected.window",
     "fn shell_event_affects(", "tab.id == selected.tab.to_string()",
-    "fn begin_preflight(", "state.preflight = Some(ProbeScope::Unknown)",
+    "fn begin_preflight(", "state.lease.map_or(ProbeScope::Unknown",
     "guard.scope(first)", "impl Drop for ProbeGuard",
   ]) assert.ok(owner.includes(required), `missing scoped preflight behavior: ${required}`);
   assert.ok(!owner.includes("Projection::Focus(_)"));

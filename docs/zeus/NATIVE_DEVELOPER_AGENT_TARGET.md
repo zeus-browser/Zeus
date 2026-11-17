@@ -42,6 +42,12 @@ No real Observe Start, read or provider disclosure is enabled.
 [Explicit readiness check and Stop/discard in the lazy Work workspace](WORK_DEVELOPER_QA_UI_PREFLIGHT_20261117.md).
 These are real QA native commands with fixed statuses, not a live grant,
 DOM/Console/Network collector, model tool or Windows end-to-end PASS.
+**2026-11-17 local lease continuation:**
+[30-second native Work-owned lease with explicit QA Start/Stop and status](WORK_DEVELOPER_LOCAL_LEASE_20261117.md)
+now uses the existing `ObserveAuthority` on the trusted main-chrome command
+path. It exposes **no page data or receipt**. Main-chrome IPC alone cannot
+prove a hardware-trusted click: this is **not a collector admission** or
+an operational Developer Agent.
 
 ## Mission, dependencies and non-goals
 

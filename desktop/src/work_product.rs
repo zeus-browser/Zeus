@@ -18,6 +18,44 @@ pub(crate) struct WorkProductState {
 }
 #[cfg(feature = "work-product")]
 impl WorkProductState {
+    /// A QA-only, no-reader local lease issued from the main-chrome control.
+    /// The native owner checks a fresh selected browser document and holds
+    /// its revocation mutex through issuance. No token reaches JS or Work AI.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) async fn developer_observe_arm(&self, shell: &zephium_app::Handle) -> bool {
+        if !self.operations.developer_observe_preflight_allowed() {
+            return false;
+        }
+        let armed = self
+            .developer_observe
+            .arm_selected(shell, &self.native_observe_engine)
+            .await;
+        if !self.operations.developer_observe_preflight_allowed() {
+            self.developer_observe.stop();
+            return false;
+        }
+        armed
+    }
+
+    /// UI-only boolean, always rechecks the same native scope/document;
+    /// even true does not authorize DOM, CDP, screenshots or model delivery.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) async fn developer_observe_status(&self, shell: &zephium_app::Handle) -> bool {
+        if !self.operations.developer_observe_preflight_allowed() {
+            self.developer_observe.stop();
+            return false;
+        }
+        let valid = self
+            .developer_observe
+            .selected_lease_status(shell, &self.native_observe_engine)
+            .await;
+        if !self.operations.developer_observe_preflight_allowed() {
+            self.developer_observe.stop();
+            return false;
+        }
+        valid
+    }
+
     /// Work-side read-only native identity preflight, deliberately NOT
     /// exposed as a Tauri command/JS/model tool. This is not user consent.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
