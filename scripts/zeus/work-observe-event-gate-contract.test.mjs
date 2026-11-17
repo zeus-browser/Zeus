@@ -43,7 +43,7 @@ test("explicit risky event set is native-owned and cancels on navigation, crash,
   assert.ok(!shell.includes("Projection::Focus"), "Focus projection means Focus Mode, not OS window focus");
   const desktop = read("desktop/src/lib.rs");
   const blurred = desktop.slice(desktop.indexOf("tauri::WindowEvent::Focused(false) => {"));
-  assert.ok(blurred.indexOf("work.developer_observe.stop();") < blurred.indexOf("resize_shell.dispatch(Command::SetWindowFocused(false));"));
+  assert.ok(blurred.indexOf("work.developer_observe.stop_on_window_focus_loss();") < blurred.indexOf("resize_shell.dispatch(Command::SetWindowFocused(false));"));
   assert.doesNotMatch(engine, /\.eval\(|Runtime.callFunctionOn|\bfetch\(|cookie|Authorization/);
   const product = JSON.parse(read("zeus/product.json"));
   assert.equal(product.developerAgentGoal.status, "planned-not-implemented");

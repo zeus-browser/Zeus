@@ -22,13 +22,23 @@ impl WorkProductState {
     /// The native owner checks a fresh selected browser document and holds
     /// its revocation mutex through issuance. No token reaches JS or Work AI.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
-    pub(crate) async fn developer_observe_arm(&self, shell: &zephium_app::Handle) -> bool {
+    pub(crate) async fn developer_observe_arm(
+        &self,
+        shell: &zephium_app::Handle,
+        consent: &super::zeus_work_observe::NativeConsentGuard<'_>,
+        pre_dialog_document: zephium_core::zeus_observe::BrowseDocument,
+    ) -> bool {
         if !self.operations.developer_observe_preflight_allowed() {
             return false;
         }
         let armed = self
             .developer_observe
-            .arm_selected(shell, &self.native_observe_engine)
+            .arm_selected(
+                shell,
+                &self.native_observe_engine,
+                consent,
+                pre_dialog_document,
+            )
             .await;
         if !self.operations.developer_observe_preflight_allowed() {
             self.developer_observe.stop();

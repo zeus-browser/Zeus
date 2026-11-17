@@ -48,6 +48,11 @@ now uses the existing `ObserveAuthority` on the trusted main-chrome command
 path. It exposes **no page data or receipt**. Main-chrome IPC alone cannot
 prove a hardware-trusted click: this is **not a collector admission** or
 an operational Developer Agent.
+**2026-11-17 QA consent/race refinement:**
+[Native OS confirmation and generation-bound status responses](WORK_DEVELOPER_NATIVE_CONSENT_RACE_20261117.md)
+make a local Start a deliberate OS-level decision and prevent stale status
+callbacks from cancelling later leases. The Windows dialog itself has not
+been live-tested. DOM/Console/Network collection remains disabled.
 
 ## Mission, dependencies and non-goals
 

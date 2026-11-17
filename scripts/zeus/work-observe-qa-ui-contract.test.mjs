@@ -20,7 +20,13 @@ test("the main-chrome-only Tauri QA endpoints cannot read pages and have inert o
   assert.match(block, /feature = "zeus-native-qa"/);
   assert.match(block, /cfg\(not\(all\(target_os = "windows", feature = "zeus-native-qa"\)\)\)/);
   assert.match(block, /work\.developer_observe_preflight\(&shell\)\.await/);
-  assert.match(block, /work\.developer_observe_arm\(&shell\)\.await/);
+  assert.match(block, /work\.developer_observe_arm\(&shell, &consent, before\)\.await/);
+  assert.match(block, /work\.developer_observe\.begin_native_consent\(\)/);
+  assert.match(block, /work\.developer_observe_preflight\(&shell\)\.await/);
+  assert.match(block, /MessageDialogButtons::OkCancelCustom/);
+  assert.match(block, /\.show\(move \|confirmed\|/);
+  assert.match(block, /if !confirmed\s*\|\| !consent\.current\(\)/);
+  assert.match(block, /caller\.set_focus\(\)/);
   assert.match(block, /work\.developer_observe_status\(&shell\)\.await/);
   assert.match(block, /work\.developer_observe\.stop\(\)/);
   assert.ok(!block.includes("ObserveAuthority::start"));
@@ -54,6 +60,7 @@ test("QA Work UI has explicit local readiness and native Stop, while never claim
   assert.ok(ui.includes("role=\"status\""));
   assert.ok(ui.includes("30秒の権限を開始（収集なし）"));
   assert.ok(ui.includes("armed_no_collection"));
+  assert.ok(ui.includes("cancelled"));
   assert.ok(ui.includes("window.clearInterval(statusTimer)"));
   assert.ok(ui.includes("aria-live=\"polite\""));
   assert.ok(ui.includes("return () =>"));

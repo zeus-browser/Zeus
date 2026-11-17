@@ -134,6 +134,30 @@ struct ProbeGuard<'a> {
     revision: u64,
 }
 
+/// A single, native-owned outstanding OS confirmation. Its generation is
+/// invalidated by Stop/shutdown, so a delayed dialog result cannot start a
+/// lease after the owner has revoked the request. This is never serialized.
+pub(crate) struct NativeConsentGuard<'a> {
+    owner: &'a WorkObserveOwner,
+    revision: u64,
+}
+
+impl NativeConsentGuard<'_> {
+    pub(crate) fn current(&self) -> bool {
+        self.owner.revision_matches(self.revision)
+    }
+}
+
+impl Drop for NativeConsentGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.owner.0.lock() {
+            if state.revocations == self.revision {
+                state.consent_dialog_pending = false;
+            }
+        }
+    }
+}
+
 impl ProbeGuard<'_> {
     fn scope(&self, selected: ZeusSelectedBrowseScope) -> bool {
         let Ok(mut state) = self.owner.0.lock() else {
@@ -171,6 +195,7 @@ struct Session {
     evidence: Option<EvidenceBuffer>,
     preflight: Option<ProbeScope>,
     lease: Option<LocalLease>,
+    consent_dialog_pending: bool,
     /// Invalidates an in-flight read-only preflight immediately on Stop.
     revocations: u64,
     retired: bool,
@@ -190,6 +215,37 @@ struct LocalLease {
 pub(crate) struct WorkObserveOwner(Mutex<Session>);
 
 impl WorkObserveOwner {
+    /// Acquire before opening the native OS dialog. Only one confirmation
+    /// may be outstanding; later attempts refuse instead of stacking modals.
+    pub(crate) fn begin_native_consent(&self) -> Option<NativeConsentGuard<'_>> {
+        let mut state = self.0.lock().ok()?;
+        if state.retired
+            || state.consent_dialog_pending
+            || state.preflight.is_some()
+            || state.lease.is_some()
+        {
+            return None;
+        }
+        state.consent_dialog_pending = true;
+        Some(NativeConsentGuard {
+            owner: self,
+            revision: state.revocations,
+        })
+    }
+
+    /// Opening a native confirmation temporarily removes OS window focus.
+    /// There is no reader or active grant while that dialog is open; preserve
+    /// its pending decision, then require a freshly focused Shell witness
+    /// *after* confirmation. Active grants still revoke on focus loss.
+    pub(crate) fn stop_on_window_focus_loss(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            if state.consent_dialog_pending && state.lease.is_none() && state.preflight.is_none() {
+                return;
+            }
+            Self::revoke(&mut state);
+        }
+    }
+
     fn begin_preflight(&self) -> Option<ProbeGuard<'_>> {
         let mut state = self.0.lock().ok()?;
         if state.retired || state.preflight.is_some() {
@@ -242,6 +298,7 @@ impl WorkObserveOwner {
         state.evidence = None;
         state.preflight = None;
         state.lease = None;
+        state.consent_dialog_pending = false;
         match state.revocations.checked_add(1) {
             Some(next) => state.revocations = next,
             None => state.retired = true,
@@ -295,23 +352,36 @@ impl WorkObserveOwner {
         Self::attest_selected(&guard, shell, engine).await
     }
 
-    /// Only a privileged main-chrome Work action calls this method. Unlike
-    /// the prior preflight, its temporary revision guard remains alive until
-    /// the authority is armed under the *same* Work owner mutex. This grants
-    /// **no page reading or AI disclosure**, and does not yet prove a
-    /// hardware/browser-trusted click (IPC can be triggered programmatically
-    /// by the main chrome). Do not reuse it as a collector admission.
+    /// Only a positively confirmed native OS consent gate calls this method.
+    /// The pre- and post-dialog document must match. Its temporary revision
+    /// guard stays alive until the authority is armed under the *same* Work
+    /// owner mutex. This grants **no page reading or AI disclosure**;
+    /// do not reuse the QA lease as a collector's permission.
     pub(crate) async fn arm_selected(
         &self,
         shell: &zephium_app::Handle,
         engine: &zephium_engine::WebviewEngine,
+        consent: &NativeConsentGuard<'_>,
+        pre_dialog_document: BrowseDocument,
     ) -> bool {
+        if !consent.current() {
+            return false;
+        }
         let Some(guard) = self.begin_preflight() else {
             return false;
         };
+        if guard.revision != consent.revision {
+            return false;
+        }
         let Some(candidate) = Self::attest_selected(&guard, shell, engine).await else {
             return false;
         };
+        if candidate != pre_dialog_document {
+            return false;
+        }
+        if !consent.current() {
+            return false;
+        }
         self.arm_attested(&guard, candidate, Instant::now())
     }
 
@@ -359,24 +429,52 @@ impl WorkObserveOwner {
         shell: &zephium_app::Handle,
         engine: &zephium_engine::WebviewEngine,
     ) -> bool {
-        if !self.0.lock().is_ok_and(|state| state.lease.is_some()) {
-            return false;
-        }
-        let candidate = if let Some(guard) = self.begin_preflight() {
-            Self::attest_selected(&guard, shell, engine).await
-        } else {
-            None
+        // Pin the exact local lease to this status request. A pending status
+        // callback must never revoke a *new* lease started after Stop.
+        let expected = match self.0.lock() {
+            Ok(state) => match state.lease {
+                Some(lease) => lease,
+                None => return false,
+            },
+            Err(_) => return false,
         };
-        self.validate_local_lease(candidate, Instant::now())
+        let Some(guard) = self.begin_preflight() else {
+            // A concurrent status/preflight is not evidence of invalidity.
+            return false;
+        };
+        let candidate = Self::attest_selected(&guard, shell, engine).await;
+        self.validate_expected_lease(expected, candidate, Instant::now())
     }
 
+    #[cfg(test)]
     fn validate_local_lease(&self, candidate: Option<BrowseDocument>, now: Instant) -> bool {
+        let expected = match self.0.lock() {
+            Ok(state) => match state.lease {
+                Some(lease) => lease,
+                None => return false,
+            },
+            Err(_) => return false,
+        };
+        self.validate_expected_lease(expected, candidate, now)
+    }
+
+    /// Status checks can overlap Stop, a fresh Start, or UI unmount. Never
+    /// invalidate a newer authority using an older request's snapshot.
+    fn validate_expected_lease(
+        &self,
+        expected: LocalLease,
+        candidate: Option<BrowseDocument>,
+        now: Instant,
+    ) -> bool {
         let Ok(mut state) = self.0.lock() else {
             return false;
         };
         let Some(lease) = state.lease else {
             return false;
         };
+        if lease.receipt != expected.receipt {
+            return false;
+        }
         if candidate != Some(lease.document)
             || !state.authority.admits(lease.receipt, candidate, now)
         {
@@ -471,6 +569,54 @@ mod tests {
     use zephium_core::zeus_observe::{BrowseSource, DirectUserConsent};
 
     #[test]
+    fn native_dialog_consent_is_single_use_and_stop_invalidates_late_confirmation() {
+        let owner = WorkObserveOwner::default();
+        let gate = owner.begin_native_consent().expect("one pending OS dialog");
+        assert!(gate.current());
+        assert!(
+            owner.begin_native_consent().is_none(),
+            "no stacked native dialogs"
+        );
+        owner.stop();
+        assert!(!gate.current(), "a later Yes must not undo Stop");
+        drop(gate);
+        let next = owner
+            .begin_native_consent()
+            .expect("new explicit attempt allowed");
+        assert!(next.current());
+    }
+
+    #[test]
+    fn dialog_native_focus_loss_is_not_a_stop_but_real_active_lease_focus_loss_is() {
+        let owner = WorkObserveOwner::default();
+        let gate = owner.begin_native_consent().unwrap();
+        owner.stop_on_window_focus_loss();
+        assert!(gate.current(), "the OS dialog can temporarily take focus");
+        drop(gate);
+
+        let now = Instant::now();
+        let guard = owner.begin_preflight().unwrap();
+        assert!(guard.scope(shell_scope()));
+        assert!(owner.arm_attested(&guard, document(), now));
+        drop(guard);
+        owner.stop_on_window_focus_loss();
+        assert!(owner.0.lock().unwrap().lease.is_none());
+    }
+
+    #[test]
+    fn stopped_native_dialog_does_not_clear_newer_consent_gate() {
+        let owner = WorkObserveOwner::default();
+        let old = owner.begin_native_consent().unwrap();
+        owner.stop();
+        let new = owner.begin_native_consent().unwrap();
+        drop(old);
+        assert!(new.current());
+        assert!(owner.begin_native_consent().is_none());
+        drop(new);
+        assert!(owner.begin_native_consent().is_some());
+    }
+
+    #[test]
     fn local_qa_lease_is_bounded_to_one_document_and_expires_at_30_seconds() {
         let owner = WorkObserveOwner::default();
         let now = Instant::now();
@@ -549,6 +695,62 @@ mod tests {
             Instant::now(),
         ));
         drop(guard);
+        assert!(owner.0.lock().unwrap().lease.is_none());
+    }
+
+    #[test]
+    fn stale_status_failure_cannot_revoke_new_lease_after_stop_and_restart() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let first_guard = owner.begin_preflight().unwrap();
+        assert!(first_guard.scope(shell_scope()));
+        assert!(owner.arm_attested(&first_guard, document(), now));
+        drop(first_guard);
+        let first = owner.0.lock().unwrap().lease.unwrap();
+
+        // The first status RPC has already captured this lease, but Stop
+        // runs while its async Shell/engine witness requests are in flight.
+        owner.stop();
+        let next_guard = owner.begin_preflight().unwrap();
+        assert!(next_guard.scope(shell_scope()));
+        assert!(owner.arm_attested(&next_guard, document(), now));
+        drop(next_guard);
+        let second = owner.0.lock().unwrap().lease.unwrap();
+        assert_ne!(first.receipt, second.receipt);
+
+        // A late invalid or even a late *matching-document* response from
+        // the older RPC must not clear or reauthorize the new lease.
+        assert!(!owner.validate_expected_lease(first, None, now));
+        assert!(!owner.validate_expected_lease(first, Some(document()), now));
+        assert!(owner.validate_expected_lease(second, Some(document()), now));
+    }
+
+    #[test]
+    fn current_status_failure_still_revokes_matching_lease() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let guard = owner.begin_preflight().unwrap();
+        assert!(guard.scope(shell_scope()));
+        assert!(owner.arm_attested(&guard, document(), now));
+        drop(guard);
+        let expected = owner.0.lock().unwrap().lease.unwrap();
+
+        assert!(!owner.validate_expected_lease(expected, None, now));
+        assert!(owner.0.lock().unwrap().lease.is_none());
+        assert!(!owner.validate_expected_lease(expected, Some(document()), now));
+    }
+
+    #[test]
+    fn in_flight_status_cannot_mark_newer_lease_valid() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let guard = owner.begin_preflight().unwrap();
+        assert!(guard.scope(shell_scope()));
+        assert!(owner.arm_attested(&guard, document(), now));
+        drop(guard);
+        let old = owner.0.lock().unwrap().lease.unwrap();
+        owner.stop();
+        assert!(!owner.validate_expected_lease(old, Some(document()), now));
         assert!(owner.0.lock().unwrap().lease.is_none());
     }
 

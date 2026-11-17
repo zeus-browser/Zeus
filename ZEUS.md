@@ -40,6 +40,7 @@ Astraのソース調査は完了したが、約4秒遅延の支配的原因・�
 ／[WebView2同期遷移ポリシーによる文書照合の早期失効](docs/zeus/WORK_DEVELOPER_NAVIGATION_POLICY_FENCE_20261117.md)
 ／[Work画面のQA準備確認・停止UI（観測は未実装）](docs/zeus/WORK_DEVELOPER_QA_UI_PREFLIGHT_20261117.md)
 ／[Work画面の30秒限定ネイティブ権限セッション（収集OFF）](docs/zeus/WORK_DEVELOPER_LOCAL_LEASE_20261117.md)
+／[Windowsネイティブ同意ダイアログと古い状態応答の競合対策](docs/zeus/WORK_DEVELOPER_NATIVE_CONSENT_RACE_20261117.md)
 （Liminal非依存、Zephium Work基盤は既存、Zeus固有Agentは未実装。Windows実機Work・認証・パスワードが前提の未合格項目）。
 
 **長期保守の正本:** [AI主体のZephium上流追従・長期保守](docs/zeus/MAINTENANCE_STRATEGY_V1.md)。

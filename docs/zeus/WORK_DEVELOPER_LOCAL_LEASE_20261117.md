@@ -86,3 +86,10 @@ Rustfmt and Git whitespace **PASS**. No screenshot or live browser acceptance.
 The prior Tauri Specta TypeScript code generator remains **not rerun**;
 QA UI uses a locally typed `@tauri-apps/api/core` call to fixed-status
 native commands, which are inert on ordinary builds.
+
+**Later 2026-11-17 continuation:** [Native OS consent and stale-status race
+fix](WORK_DEVELOPER_NATIVE_CONSENT_RACE_20261117.md) add explicit native
+confirmation between two matching Shell/WebView2 document joins, and
+prevent old status callbacks from invalidating a newly armed lease. The
+main-chrome-IPC-only consent limitation above describes this earlier
+checkpoint; **live page data collection is still forbidden**.

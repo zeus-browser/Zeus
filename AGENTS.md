@@ -103,6 +103,11 @@ status polling and Stop. Existing source-only no-start statements describe
 earlier checkpoints; this lease is **not trusted human gesture proof** and
 **never authorizes any page collector or model/provider delivery**. Regular
 builds are inert. Do not report a working DOM/Console/Network Developer Agent.
+`docs/zeus/WORK_DEVELOPER_NATIVE_CONSENT_RACE_20261117.md` adds a **QA-only
+native OS confirmation** bound to the same pre- and post-dialog document,
+and receipt-specific status validation so stale responses cannot revoke
+new leases. This is a testable native consent path, **not** live Windows QA
+or authorization for any DOM/Console/Network reader or model disclosure.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials

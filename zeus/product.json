@@ -70,6 +70,7 @@
     "nativeRevocationStatus": "qa-engine-shell-event-preflight-cancellation-not-atomic-grants",
     "nativeScopeStatus": "qa-selected-tab-scoped-preflight-no-runtime-consent-or-collection",
     "nativeNavigationFenceStatus": "qa-native-policy-entry-fences-committed-witness-no-reader",
+    "nativeConsentStatus": "qa-native-os-dialog-pre-post-document-match-no-page-reader",
       "observeUiStatus": "qa-work-preflight-30s-local-lease-status-stop-no-collection",
     "implementationSequence": ["phase-0-windows-work-feasibility", "phase-1-consented-one-tab-observe", "phase-2-correlated-diagnostics", "phase-3-separate-approved-control"],
     "prerequisites": ["native-work-windows-qualification", "ui-review", "identity-and-password-feasibility"],

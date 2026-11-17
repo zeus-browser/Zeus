@@ -3401,9 +3401,8 @@ async fn zeus_observe_qa_prepare(
 }
 
 /// Privileged QA **local lease only**: no page data, no reader, no provider.
-/// The UI's direct click initiates the request, but a Tauri command cannot
-/// cryptographically attest a human gesture. Do NOT attach collectors to
-/// this endpoint without a separate native trusted-gesture admission gate.
+/// The operating system shows a native confirmation before this exact
+/// preflight may arm its lease. A later collector needs its own gate.
 #[tauri::command]
 #[specta::specta]
 async fn zeus_observe_qa_arm(
@@ -3424,7 +3423,51 @@ async fn zeus_observe_qa_arm(
         let Some(shell) = app.try_state::<Handle>() else {
             return Ok("unavailable".into());
         };
-        if work.developer_observe_arm(&shell).await {
+        let Some(consent) = work.developer_observe.begin_native_consent() else {
+            return Ok("unavailable".into());
+        };
+        // Native selected document identity is snapshotted before the dialog
+        // and MUST remain identical when the user accepts. A page can
+        // navigate behind the native modal; never consent to the replacement.
+        let Some(before) = work.developer_observe_preflight(&shell).await else {
+            return Ok("no_eligible_tab".into());
+        };
+        if !consent.current() || !work.operations.developer_observe_preflight_allowed() {
+            return Ok("unavailable".into());
+        }
+        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+        let (send, receive) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .message("選択中の通常タブについて、30秒限定のローカル権限を有効にしますか？\n\nページ内容・Cookie・通信本文の取得やAIへの送信は行いません。遷移・停止・期限切れで無効になります。")
+            .title("Zeus Developer Agent — QA確認")
+            .kind(MessageDialogKind::Info)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "30秒の権限を承認".into(),
+                "キャンセル".into(),
+            ))
+            .show(move |confirmed| {
+                let _ = send.send(confirmed);
+            });
+        let confirmed = tokio::time::timeout(std::time::Duration::from_secs(120), receive)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        if !confirmed
+            || !consent.current()
+            || !work.operations.developer_observe_preflight_allowed()
+        {
+            return Ok("cancelled".into());
+        }
+        // An OS modal can temporarily remove browser focus. Re-focus the
+        // original trusted main chrome and independently recheck the same
+        // document before issuance. No lease exists before this point.
+        let _ = caller.set_focus();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if !consent.current() {
+            return Ok("cancelled".into());
+        }
+        if work.developer_observe_arm(&shell, &consent, before).await {
             Ok("armed_no_collection".into())
         } else {
             Ok("no_eligible_tab".into())
@@ -8262,7 +8305,7 @@ pub fn run() {
                         // candidate synchronously before Shell notification.
                         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
                         if let Some(work) = exit_handle.try_state::<work_product::WorkProductState>() {
-                            work.developer_observe.stop();
+                            work.developer_observe.stop_on_window_focus_loss();
                         }
                         resize_shell.dispatch(Command::SetWindowFocused(false));
                         voice::window_blurred(resize_window.app_handle());

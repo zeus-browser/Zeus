@@ -10,6 +10,7 @@
     | "checking"
     | "arming"
     | "armed_no_collection"
+    | "cancelled"
     | "expired"
     | "ready_no_observation"
     | "no_eligible_tab"
@@ -86,8 +87,9 @@
         result = "armed_no_collection";
       } else {
         leaseActive = false;
-        result =
-          response === "work_disabled" || response === "no_eligible_tab" ? response : "unavailable";
+        result = ["work_disabled", "no_eligible_tab", "cancelled"].includes(response)
+          ? (response as Result)
+          : "unavailable";
       }
     } catch {
       if (mounted && request === revision) result = "unavailable";
@@ -131,8 +133,10 @@
   const descriptions: Record<Result, string> = {
     idle: "観測は停止中です。準備確認でもページ内容は取得されません。",
     checking: "選択中の通常タブと確定済み文書を確認しています。",
-    arming: "選択タブの文書を照合し、30秒間のネイティブ権限を準備しています。",
+    arming:
+      "選択タブの文書を照合します。Windowsの確認画面で承認すると30秒限定の権限が開始します。ページ収集は無効です。",
     armed_no_collection: "30秒限定の権限が有効です。ページの観測・収集・AI送信は行っていません。",
+    cancelled: "ネイティブの確認がキャンセルされたため、権限は発行されていません。",
     expired: "権限の期限切れ、ページ遷移またはタブ変更により停止しました。",
     ready_no_observation: "条件は一致しました。観測はまだ開始されず、データ収集も無効です。",
     no_eligible_tab:
