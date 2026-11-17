@@ -59,7 +59,7 @@ test("the Shell actor—not an untrusted Work UI ID—selects the exact ordinary
   assert.ok(scope.includes("pub(super) fn zeus_selected_browse_scope(&self)"));
   assert.ok(scope.includes("self.window_focused"));
   assert.ok(scope.includes("self.work_pane.is_some()"));
-  assert.ok(scope.includes("self.active_browser_page().is_some()"));
+  assert.ok(scope.includes("page != crate::BrowserPage::Work"));
   assert.ok(scope.includes("self.item_in_scope(tab, window.profile, window.space)"));
   assert.ok(scope.includes("TabContent::Web"));
   assert.ok(scope.includes("state.loading"));

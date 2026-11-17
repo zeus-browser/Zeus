@@ -93,6 +93,10 @@ the **native committed document witness stale synchronously at Windows
 WebView2/Wry main-frame navigation policy entry** (QA feature only), before
 engine/Shell notification. This is an early source-of-truth witness fence,
 NOT native atomic Observe grant/read authorization or a working AI agent.
+`docs/zeus/WORK_DEVELOPER_QA_UI_PREFLIGHT_20261117.md` adds a Work-only,
+QA-only **readiness check and native Stop** control with explicit
+`ready_no_observation` status. Three Specta commands are inert on ordinary
+builds. No runtime Observe grant, page read or model submission is enabled.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials

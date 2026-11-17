@@ -1788,6 +1788,9 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             work_product::work_operation_status,
             work_product::work_running,
             work_product::work_context_preview,
+            zeus_observe_qa_supported,
+            zeus_observe_qa_prepare,
+            zeus_observe_qa_stop,
             media::media_import,
             media::media_open,
             media::media_admit_remote,
@@ -3334,6 +3337,91 @@ fn trusted_web_url(url: &str) -> bool {
                 && parsed.username().is_empty()
                 && parsed.password().is_none()
         })
+}
+
+/// In production these three registered endpoints are inert: Specta's
+/// collect_commands! does not support per-entry cfg attributes. The only
+/// implementation with native access is the isolated Windows Zeus QA build.
+/// No selected IDs, URLs, page content or model messages cross this IPC.
+#[tauri::command]
+#[specta::specta]
+fn zeus_observe_qa_supported(caller: WebviewWindow) -> bool {
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    {
+        return authorize(&caller, CallerPolicy::Main, "zeus_observe_qa_supported")
+            && !shutdown_started(caller.app_handle())
+            && caller
+                .app_handle()
+                .try_state::<work_product::WorkProductState>()
+                .is_some();
+    }
+    #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+    {
+        let _ = caller;
+        false
+    }
+}
+
+/// Explicit Work UI **readiness check**, NOT Observe Start. It never issues
+/// an ObserveReceipt, reads page data or invokes a provider. Return values
+/// are fixed status codes without any tab/profile/URL/document identifiers.
+#[tauri::command]
+#[specta::specta]
+async fn zeus_observe_qa_prepare(
+    caller: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    {
+        if !zeus_observe_qa_supported(caller.clone()) {
+            return Ok("unavailable".into());
+        }
+        let Some(work) = app.try_state::<work_product::WorkProductState>() else {
+            return Ok("unavailable".into());
+        };
+        if !work.operations.developer_observe_preflight_allowed() {
+            return Ok("work_disabled".into());
+        }
+        let Some(shell) = app.try_state::<Handle>() else {
+            return Ok("unavailable".into());
+        };
+        if work.developer_observe_preflight(&shell).await.is_some() {
+            Ok("ready_no_observation".into())
+        } else {
+            Ok("no_eligible_tab".into())
+        }
+    }
+    #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+    {
+        let _ = (caller, app);
+        Ok("unavailable".into())
+    }
+}
+
+/// Idempotent immediate native Stop and buffer revocation; normal product
+/// builds return false without touching any Work/browser state.
+#[tauri::command]
+#[specta::specta]
+fn zeus_observe_qa_stop(caller: WebviewWindow) -> bool {
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    {
+        if !zeus_observe_qa_supported(caller.clone()) {
+            return false;
+        }
+        let Some(work) = caller
+            .app_handle()
+            .try_state::<work_product::WorkProductState>()
+        else {
+            return false;
+        };
+        work.developer_observe.stop();
+        true
+    }
+    #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+    {
+        let _ = caller;
+        false
+    }
 }
 
 /// Shows the transient Work browser pane over a Space tab or a fresh tab at

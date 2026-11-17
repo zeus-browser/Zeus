@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (file) => readFileSync(path.join(root, file), "utf8");
 
-test("Work reuses the existing native engine for a QA-only Rust preflight, without UI or model exposure", () => {
+test("Work reuses the existing native engine for a QA-only readiness UI, without grants or model exposure", () => {
   const work = read("desktop/src/work_product.rs");
   const owner = read("desktop/src/zeus_work_observe.rs");
   const desktop = read("desktop/src/lib.rs");
@@ -20,7 +20,11 @@ test("Work reuses the existing native engine for a QA-only Rust preflight, witho
   assert.match(operations, /pub\(crate\) fn developer_observe_preflight_allowed\(&self\)/);
   assert.match(operations, /!registry.closing[\s\S]*registry.preference.is_none\(\)[\s\S]*registry.ai_enabled[\s\S]*registry.work_enabled/);
   assert.match(owner, /pub\(crate\) async fn preflight_selected\(/);
-  assert.doesNotMatch(desktop, /\.developer_observe_preflight\(/);
+  const qaCheck = desktop.slice(desktop.indexOf("async fn zeus_observe_qa_prepare("), desktop.indexOf("fn zeus_observe_qa_stop("));
+  assert.match(qaCheck, /work\.developer_observe_preflight\(&shell\)\.await/);
+  assert.match(qaCheck, /feature = "zeus-native-qa"/);
+  assert.ok(!desktop.includes("ObserveAuthority::start("));
+  assert.ok(!desktop.includes("EvidenceBuffer::begin("));
   assert.doesNotMatch(owner, /\#\[tauri::command\]|\#\[specta::specta\]|Runtime.callFunctionOn/);
 });
 

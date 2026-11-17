@@ -38,6 +38,10 @@ reduce unrelated-tab cancellations. Still **no runtime Observe grant**.
 [Synchronous Wry/WebView2 policy invalidation of the document witness](WORK_DEVELOPER_NAVIGATION_POLICY_FENCE_20261117.md)
 reduces dependence on delayed engine notifications for witness freshness.
 No real Observe Start, read or provider disclosure is enabled.
+**2026-11-17 Work QA UI:**
+[Explicit readiness check and Stop/discard in the lazy Work workspace](WORK_DEVELOPER_QA_UI_PREFLIGHT_20261117.md).
+These are real QA native commands with fixed statuses, not a live grant,
+DOM/Console/Network collector, model tool or Windows end-to-end PASS.
 
 ## Mission, dependencies and non-goals
 

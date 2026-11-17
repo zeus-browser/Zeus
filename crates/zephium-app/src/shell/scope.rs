@@ -12,7 +12,13 @@ impl Shell {
         if !self.window_visible
             || !self.window_focused
             || self.work_pane.is_some()
-            || self.active_browser_page().is_some()
+            // Work's *chrome-owned* canvas may sit above a previously
+            // selected ordinary tab. It does not become that tab, nor does
+            // it acquire its session or credentials. All other browser-owned
+            // pages still reject Observe preflight.
+            || self
+                .active_browser_page()
+                .is_some_and(|page| page != crate::BrowserPage::Work)
         {
             return None;
         }

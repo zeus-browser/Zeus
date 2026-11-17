@@ -11,6 +11,7 @@
   import { loadWorkEnvironmentWorkspace } from "$features/work";
   import { commands } from "$shared/ipc/bindings";
   import LazyView from "$shared/ui/LazyView";
+  import ZeusObserveReadiness from "$app/zeus/ZeusObserveReadiness.svelte";
   import * as m from "$shared/i18n/messages";
   let session = $state.raw<WorkEnvironmentSession | null>(null);
   let navigationError = $state(false);
@@ -43,36 +44,48 @@
 </script>
 
 <section class="workspace zeus-work" aria-label={m.mode_work()}>
-  {#if session}{@const owner = session}{#key `${owner.profile}:${owner.space}`}
-      <LazyView
-        loader={loadWorkEnvironmentWorkspace}
-        loadingLabel={m.surface_loading()}
-        failureLabel={m.surface_render_failed()}
-        retryLabel={m.surface_retry()}
-        >{#snippet children(Environment)}<Environment
-            session={owner}
-            tabs={tabs.tabs()}
-            spaceName={tabs.spaces().find((space) => space.id === owner.space)?.name ?? ""}
-            currentTabId={tabs.activeId()}
-            aiEnabled={preferences.value("ai.enabled") !== "false"}
-            onopen={(id: string) => void browse(id)}
-            onnewtab={() => void browse()}
-          />{/snippet}</LazyView
-      >
-    {/key}{:else}<p>{m.work_regular_profile()}</p>{/if}
-  {#if navigationError || surface.navigationFailed()}<p class="navigation-error" role="status">
-      {m.work_env_navigation_failed()}
-    </p>{/if}
+  <ZeusObserveReadiness />
+  <div class="work-content">
+    {#if session}{@const owner = session}{#key `${owner.profile}:${owner.space}`}
+        <LazyView
+          loader={loadWorkEnvironmentWorkspace}
+          loadingLabel={m.surface_loading()}
+          failureLabel={m.surface_render_failed()}
+          retryLabel={m.surface_retry()}
+          >{#snippet children(Environment)}<Environment
+              session={owner}
+              tabs={tabs.tabs()}
+              spaceName={tabs.spaces().find((space) => space.id === owner.space)?.name ?? ""}
+              currentTabId={tabs.activeId()}
+              aiEnabled={preferences.value("ai.enabled") !== "false"}
+              onopen={(id: string) => void browse(id)}
+              onnewtab={() => void browse()}
+            />{/snippet}</LazyView
+        >
+      {/key}{:else}<p>{m.work_regular_profile()}</p>{/if}
+    {#if navigationError || surface.navigationFailed()}<p class="navigation-error" role="status">
+        {m.work_env_navigation_failed()}
+      </p>{/if}
+  </div>
 </section>
 
 <style>
   .workspace {
     position: relative;
+    display: flex;
+    flex-direction: column;
     height: 100%;
     min-width: 0;
     min-height: 0;
     overflow: clip;
     background: transparent;
+  }
+
+  .work-content {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
   }
 
   .navigation-error {

@@ -52,6 +52,30 @@ fn zeus_shell_witness_denies_navigation_pending_and_non_main_windows() {
     assert_eq!(shell.zeus_selected_browse_scope(), None);
 }
 
+#[cfg(feature = "zeus-observe-shell-witness")]
+#[test]
+fn zeus_work_canvas_may_witness_underlying_selected_regular_tab_but_settings_cannot() {
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    shell.handle(Command::SetWindowFocused(true));
+    let tab = active_id(&screen);
+    navigate_and_commit(&mut shell, tab, "https://example.test/ordinary");
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: tab,
+        loading: false,
+    }));
+    let window = shell.windows.focused().unwrap().id;
+    shell.browser_page = Some((window, crate::BrowserPage::Work));
+    assert_eq!(
+        shell.zeus_selected_browse_scope().map(|view| view.tab),
+        Some(tab)
+    );
+    shell.browser_page = Some((window, crate::BrowserPage::Settings));
+    assert!(shell.zeus_selected_browse_scope().is_none());
+    shell.browser_page = Some((window, crate::BrowserPage::Extensions));
+    assert!(shell.zeus_selected_browse_scope().is_none());
+}
+
 #[test]
 fn automatic_pip_follows_tab_selection_and_respects_split_visibility_and_preference() {
     let (mut shell, engine, screen) = setup();
