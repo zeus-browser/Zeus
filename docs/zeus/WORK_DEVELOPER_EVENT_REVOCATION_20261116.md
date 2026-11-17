@@ -47,6 +47,14 @@ checks. No `ObserveAuthority::start` is called outside synthetic Rust tests.
   The next implementation must track exact selected tab/partition and
   deliver revocation from the native owner at navigation *begin* and tab/
   window/space/profile mutation, with stale in-flight reads rejected.
+
+**2026-11-17 continuation:** The above global behaviour describes this
+historical checkpoint. [QA-only scoped preflight](WORK_DEVELOPER_SCOPED_PREFLIGHT_20261117.md)
+now tracks the actual Shell-selected tab and filters unrelated events after
+selection. The `Projection::Focus` case above also denoted Focus Mode, not
+window focus: the later implementation uses the actual native window
+`Focused(false)` event for revocation. Native navigation-begin atomicity
+and a usable Observe Start remain **unimplemented**.
 - **No consent:** Work does not yet expose a privileged direct-gesture
   Observe Start/Stop UI with a visible indicator. Page and model actions
   never obtain a grant. The user-facing Native Developer Agent remains

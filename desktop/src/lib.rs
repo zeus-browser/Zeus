@@ -7426,7 +7426,7 @@ pub fn run() {
                     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
                     if zeus_work_observe::invalidates_engine_preflight(&event) {
                         if let Some(work) = sink_app.try_state::<work_product::WorkProductState>() {
-                            work.developer_observe.stop();
+                            work.developer_observe.engine_event(&event);
                         }
                     }
                     #[cfg(feature = "adblock-qa")]
@@ -7764,7 +7764,7 @@ pub fn run() {
                     if let Some(work) = observe_revocation_app
                         .try_state::<work_product::WorkProductState>()
                     {
-                        work.developer_observe.stop();
+                        work.developer_observe.shell_projection(&projection);
                     }
                 }
                 forward_emit(projection);
@@ -8102,6 +8102,13 @@ pub fn run() {
                     // background work: audio and timers must continue. Only
                     // an OS-minimized window hides all content views.
                     tauri::WindowEvent::Focused(false) => {
+                        // Actual OS focus (not Projection::Focus, which means
+                        // productivity Focus Mode) invalidates a selected-tab
+                        // candidate synchronously before Shell notification.
+                        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+                        if let Some(work) = exit_handle.try_state::<work_product::WorkProductState>() {
+                            work.developer_observe.stop();
+                        }
                         resize_shell.dispatch(Command::SetWindowFocused(false));
                         voice::window_blurred(resize_window.app_handle());
                         if resize_window.is_minimized().unwrap_or(false) {

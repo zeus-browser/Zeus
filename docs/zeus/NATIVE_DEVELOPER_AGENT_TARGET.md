@@ -31,6 +31,9 @@ are compiled and testable behind QA. This does **not** permit Observe Start.
 [QA engine/Shell lifecycle event revocation before event delivery](WORK_DEVELOPER_EVENT_REVOCATION_20261116.md).
 This is a **conservative, non-atomic** preflight fence, not permission to
 observe or a finished user-facing Developer Agent.
+**2026-11-17 candidate scope refinement:**
+[Exact-tab/profile event filtering and native focus-loss Stop](WORK_DEVELOPER_SCOPED_PREFLIGHT_20261117.md)
+reduce unrelated-tab cancellations. Still **no runtime Observe grant**.
 
 ## Mission, dependencies and non-goals
 

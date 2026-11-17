@@ -54,16 +54,118 @@ pub(crate) fn invalidates_shell_preflight(projection: &Projection) -> bool {
         Projection::Items(_)
             | Projection::Tab(_)
             | Projection::Layout(_)
-            | Projection::Focus(_)
             | Projection::Profiles(_)
             | Projection::RuntimeStatus(_)
     )
+}
+
+#[derive(Clone, Copy)]
+enum ProbeScope {
+    /// Before the first trusted Shell reply, any risky event must cancel.
+    Unknown,
+    /// Only the Shell actor can name this selected native tab and profile.
+    Selected(ZeusSelectedBrowseScope),
+}
+
+/// A native-engine event may affect one tab, one profile, one window or the
+/// entire engine. The event is never forwarded or logged to the Work model.
+fn engine_event_affects(event: &EngineEvent, scope: ProbeScope) -> bool {
+    if !invalidates_engine_preflight(event) {
+        return false;
+    }
+    let ProbeScope::Selected(selected) = scope else {
+        return true;
+    };
+    match event {
+        EngineEvent::LoadingChanged { id, .. }
+        | EngineEvent::UrlChanged { id, .. }
+        | EngineEvent::PresentationPending { id, .. }
+        | EngineEvent::PresentationReady { id, .. }
+        | EngineEvent::NavigationFailed { id, .. }
+        | EngineEvent::NavigationFailureReported { id, .. }
+        | EngineEvent::NavigationBlocked { id, .. }
+        | EngineEvent::Crashed { id }
+        | EngineEvent::ViewCreationFailed { id }
+        | EngineEvent::ViewDiscarded { id, .. } => *id == selected.tab,
+        EngineEvent::ProfileProcessExited { profile, .. }
+        | EngineEvent::ProfileRestartRequired { profile } => *profile == selected.profile,
+        EngineEvent::SplitChanged { window, .. } => *window == selected.window,
+        // Native runtime restart invalidates every WebView2 session.
+        EngineEvent::RuntimeRestartRequired => true,
+        _ => true, // fail closed if a new risk event is added in the future
+    }
+}
+
+fn shell_event_affects(projection: &Projection, scope: ProbeScope) -> bool {
+    if !invalidates_shell_preflight(projection) {
+        return false;
+    }
+    let ProbeScope::Selected(selected) = scope else {
+        return true;
+    };
+    match projection {
+        Projection::Tab(tab) => tab.id == selected.tab.to_string(),
+        Projection::Items(items) => {
+            let selected_tab = selected.tab.to_string();
+            let selected_profile = selected.profile.to_string();
+            let selected_space = selected.space.to_string();
+            items.active.as_deref() != Some(selected_tab.as_str())
+                || items.profile.as_ref().map(|p| p.id.as_str()) != Some(selected_profile.as_str())
+                || items.active_space_id.as_deref() != Some(selected_space.as_str())
+                || items.split_group.is_some()
+                || !items.tabs.iter().any(|tab| tab.id == selected_tab)
+        }
+        Projection::Layout(layout) => layout.work_pane.is_some(),
+        // Profile summary and runtime status can change the trusted native
+        // browsing context without a matching per-tab view update.
+        Projection::Profiles(_) | Projection::RuntimeStatus(_) => true,
+        _ => true,
+    }
+}
+
+/// The only temporary candidate owner. Dropping an incomplete async future
+/// clears the scope so a cancelled probe cannot block or influence another.
+struct ProbeGuard<'a> {
+    owner: &'a WorkObserveOwner,
+    revision: u64,
+}
+
+impl ProbeGuard<'_> {
+    fn scope(&self, selected: ZeusSelectedBrowseScope) -> bool {
+        let Ok(mut state) = self.owner.0.lock() else {
+            return false;
+        };
+        if state.retired || state.revocations != self.revision {
+            return false;
+        }
+        match state.preflight {
+            Some(ProbeScope::Unknown) => state.preflight = Some(ProbeScope::Selected(selected)),
+            Some(ProbeScope::Selected(previous)) if previous == selected => {}
+            _ => return false,
+        }
+        true
+    }
+
+    fn current(&self) -> bool {
+        self.owner.revision_matches(self.revision)
+    }
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.owner.0.lock() {
+            if state.revocations == self.revision {
+                state.preflight = None;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct Session {
     authority: ObserveAuthority,
     evidence: Option<EvidenceBuffer>,
+    preflight: Option<ProbeScope>,
     /// Invalidates an in-flight read-only preflight immediately on Stop.
     revocations: u64,
     retired: bool,
@@ -76,6 +178,54 @@ struct Session {
 pub(crate) struct WorkObserveOwner(Mutex<Session>);
 
 impl WorkObserveOwner {
+    fn begin_preflight(&self) -> Option<ProbeGuard<'_>> {
+        let mut state = self.0.lock().ok()?;
+        if state.retired || state.preflight.is_some() {
+            return None;
+        }
+        state.preflight = Some(ProbeScope::Unknown);
+        Some(ProbeGuard {
+            owner: self,
+            revision: state.revocations,
+        })
+    }
+
+    /// Event callbacks run before forwarding native changes to Shell/UI.
+    /// Only the active preflight is affected; no model/page can register one.
+    pub(crate) fn engine_event(&self, event: &EngineEvent) {
+        let Ok(mut state) = self.0.lock() else {
+            return;
+        };
+        if state
+            .preflight
+            .is_some_and(|scope| engine_event_affects(event, scope))
+        {
+            Self::revoke(&mut state);
+        }
+    }
+
+    pub(crate) fn shell_projection(&self, projection: &Projection) {
+        let Ok(mut state) = self.0.lock() else {
+            return;
+        };
+        if state
+            .preflight
+            .is_some_and(|scope| shell_event_affects(projection, scope))
+        {
+            Self::revoke(&mut state);
+        }
+    }
+
+    fn revoke(state: &mut Session) {
+        state.authority.stop();
+        state.evidence = None;
+        state.preflight = None;
+        match state.revocations.checked_add(1) {
+            Some(next) => state.revocations = next,
+            None => state.retired = true,
+        }
+    }
+
     fn revision(&self) -> Option<u64> {
         let session = self.0.lock().ok()?;
         (!session.retired).then_some(session.revocations)
@@ -89,12 +239,7 @@ impl WorkObserveOwner {
     /// recovered to continue observation; it is kept disabled in-place.
     pub(crate) fn stop(&self) {
         if let Ok(mut session) = self.0.lock() {
-            session.authority.stop();
-            session.evidence = None;
-            match session.revocations.checked_add(1) {
-                Some(next) => session.revocations = next,
-                None => session.retired = true,
-            }
+            Self::revoke(&mut session);
         }
     }
 
@@ -104,13 +249,8 @@ impl WorkObserveOwner {
     pub(crate) fn invalidate_if_changed(&self, current: Option<BrowseDocument>) {
         if let Ok(mut session) = self.0.lock() {
             session.authority.invalidate_if_changed(current);
-            // Retain no buffered metadata on **any** unexpected transition,
-            // including begin-navigation, actor errors or layout detach.
-            session.evidence = None;
-            match session.revocations.checked_add(1) {
-                Some(next) => session.revocations = next,
-                None => session.retired = true,
-            }
+            // Retain no buffered metadata on any unexpected native transition.
+            Self::revoke(&mut session);
         }
     }
 
@@ -129,8 +269,11 @@ impl WorkObserveOwner {
         shell: &zephium_app::Handle,
         engine: &zephium_engine::WebviewEngine,
     ) -> Option<BrowseDocument> {
-        let serial = self.revision()?;
+        let guard = self.begin_preflight()?;
         let first = query_shell(shell).await?;
+        if !guard.scope(first) {
+            return None;
+        }
         let first_native = query_engine(engine, first).await?;
         let second = query_shell(shell).await?;
         if second != first {
@@ -139,7 +282,7 @@ impl WorkObserveOwner {
         let second_native = query_engine(engine, second).await?;
         let third = query_shell(shell).await?;
         let candidate = join_read_only(first, first_native, second, second_native, third)?;
-        self.revision_matches(serial).then_some(candidate)
+        guard.current().then_some(candidate)
     }
 }
 
@@ -241,6 +384,119 @@ mod tests {
         assert!(!invalidates_shell_preflight(&Projection::UiCommand(
             "theme.light".into(),
         )));
+        // Projection::Focus is a productivity Focus Mode status, not OS focus.
+        assert!(!invalidates_shell_preflight(&Projection::Focus(
+            zephium_ipc::FocusStatus {
+                session: None,
+                shut: Vec::new(),
+            }
+        )));
+    }
+
+    #[test]
+    fn unknown_preflight_cancels_on_any_risk_before_selected_tab_is_known() {
+        let owner = WorkObserveOwner::default();
+        let guard = owner.begin_preflight().expect("first single probe");
+        assert!(
+            owner.begin_preflight().is_none(),
+            "never run concurrent probes"
+        );
+        owner.engine_event(&EngineEvent::LoadingChanged {
+            id: ItemId::from(999),
+            loading: true,
+        });
+        assert!(!guard.current());
+        assert!(!guard.scope(shell_scope()));
+    }
+
+    #[test]
+    fn unrelated_tab_navigation_does_not_cancel_exact_selected_tab_probe() {
+        let owner = WorkObserveOwner::default();
+        let guard = owner.begin_preflight().expect("fresh probe");
+        assert!(guard.scope(shell_scope()));
+        owner.engine_event(&EngineEvent::LoadingChanged {
+            id: ItemId::from(999),
+            loading: true,
+        });
+        assert!(guard.current());
+        owner.engine_event(&EngineEvent::UrlChanged {
+            id: ItemId::from(999),
+            url: "https://example.test/other".into(),
+        });
+        assert!(guard.current());
+        owner.engine_event(&EngineEvent::LoadingChanged {
+            id: shell_scope().tab,
+            loading: true,
+        });
+        assert!(!guard.current(), "selected tab still must fail closed");
+    }
+
+    #[test]
+    fn profile_restart_and_window_split_are_exactly_scoped() {
+        let s = shell_scope();
+        let targeted = ProbeScope::Selected(s);
+        assert!(!engine_event_affects(
+            &EngineEvent::ProfileRestartRequired {
+                profile: ProfileId::from(999),
+            },
+            targeted
+        ));
+        assert!(engine_event_affects(
+            &EngineEvent::ProfileRestartRequired { profile: s.profile },
+            targeted
+        ));
+        assert!(engine_event_affects(
+            &EngineEvent::RuntimeRestartRequired,
+            targeted
+        ));
+    }
+
+    #[test]
+    fn candidate_cancelled_or_dropped_cannot_leak_into_a_later_probe() {
+        let owner = WorkObserveOwner::default();
+        {
+            let guard = owner.begin_preflight().unwrap();
+            assert!(guard.scope(shell_scope()));
+            assert!(guard.current());
+        }
+        let next = owner
+            .begin_preflight()
+            .expect("dropped guard cleared its identity");
+        assert!(next.scope(shell_scope()));
+        owner.stop();
+        assert!(!next.current());
+        drop(next);
+        let later = owner
+            .begin_preflight()
+            .expect("stale drop did not clear new probe");
+        assert!(later.current());
+    }
+
+    #[test]
+    fn shell_layout_changes_do_not_cancel_unrelated_geometry_only() {
+        let selected = ProbeScope::Selected(shell_scope());
+        assert!(!shell_event_affects(
+            &Projection::Layout(zephium_ipc::LayoutState {
+                dividers: Vec::new(),
+                work_pane: None,
+            }),
+            selected,
+        ));
+        assert!(shell_event_affects(
+            &Projection::Layout(zephium_ipc::LayoutState {
+                dividers: Vec::new(),
+                work_pane: Some(zephium_ipc::WorkPaneLayout {
+                    tab: "work-tab".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 200.0,
+                    height: 300.0,
+                    presented: true,
+                    generation: 1,
+                }),
+            }),
+            selected,
+        ));
     }
 
     #[test]

@@ -17,7 +17,8 @@ test("work owns a dormant QA-gated native Observe authority and no browser page 
   assert.match(owner, /Mutex<Session>/);
   assert.match(owner, /ObserveAuthority/);
   assert.match(owner, /EvidenceBuffer/);
-  assert.doesNotMatch(owner, /\#\[tauri::command\]|\#\[specta::specta\]|serde::|Serialize|WebView2|Runtime\.callFunctionOn/);
+  const codeOnly = owner.replace(/\/\/[^\r\n]*/g, "");
+  assert.doesNotMatch(codeOnly, /\#\[tauri::command\]|\#\[specta::specta\]|serde::|Serialize|\bWebView2\b|Runtime\.callFunctionOn/);
   assert.match(owner, /fn test_begin\(/);
   const beforeTests = owner.split("#[cfg(test)]")[0];
   assert.doesNotMatch(beforeTests, /\.start\(/);

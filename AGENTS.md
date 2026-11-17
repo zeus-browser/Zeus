@@ -84,6 +84,10 @@ cached authorization.
 engine/Shell event *cancellation* to the dormant Work preflight. Its events
 are NOT native navigation-start-atomic; this is not a user gesture, scoped
 live grant or approval to send page data to a model.
+`docs/zeus/WORK_DEVELOPER_SCOPED_PREFLIGHT_20261117.md` further scopes the
+**temporary** candidate to the Shell-selected tab/profile/space/window,
+fail-closes before native selection and stops on real Windows focus loss.
+It does NOT implement atomic navigation-begin, user consent or a live reader.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials
