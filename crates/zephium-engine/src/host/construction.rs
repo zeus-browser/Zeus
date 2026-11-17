@@ -1245,6 +1245,11 @@ impl EngineHost {
                 // WebKitGTK asks here for every frame, WebView2 only for the
                 // top (its frames count in FrameNavigationStarting); macOS
                 // asks the Apple handler below instead.
+                // Sync policy-boundary invalidation precedes all decisions,
+                // including blocked navigations. It is not URL identity or
+                // an Observe grant, and does not wait for Shell event delivery.
+                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                policy_navigation.zeus_note_main_frame_policy_entry();
                 zephium_core::blocker::PageActivity::shared().note_navigation();
                 let admitted = navigation_permit.allows_navigation(&target)
                     && policy_navigation.admits_target(&target);

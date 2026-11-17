@@ -26,6 +26,14 @@ struct NavigationEpochState {
     // therefore prove that no navigation attempt occurred since issuance,
     // even if the same committed epoch becomes visible again.
     activity: Option<NavigationActivity>,
+    // Zeus QA-only synchronous WebView2 main-frame policy fence. The Wry
+    // callback runs before native navigation is admitted, rather than
+    // waiting for the engine's later lifecycle event sink. Every policy
+    // entry invalidates the last committed witness, including denied loads.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    policy_generation: u64,
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    committed_policy_generation: Option<u64>,
     revoked: bool,
     // Provider redirects may advance epochs. Explicit browser actions and
     // native main-frame link/history/reload navigation relinquish cleanup.
@@ -100,6 +108,10 @@ impl NavigationEpochTracker {
             state: Arc::new(Mutex::new(NavigationEpochState {
                 current: None,
                 activity: None,
+                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                policy_generation: 0,
+                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                committed_policy_generation: None,
                 revoked: false,
                 auth_cleanup_owned: true,
                 auth_cleanup_fence: None,
@@ -153,6 +165,10 @@ impl NavigationEpochTracker {
     ) -> Option<NavigationEpoch> {
         if state.revoked {
             return None;
+        }
+        #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+        {
+            state.committed_policy_generation = None;
         }
         let previous_committed = state.current.as_ref().and_then(|current| {
             if current.phase == TrackedNavigationPhase::Committed {
@@ -273,6 +289,32 @@ impl NavigationEpochTracker {
         !state.revoked
     }
 
+    /// A synchronous **main-frame** Wry/WebView2 navigation policy callback
+    /// is about to evaluate an attempted transition, *before* a later
+    /// observer event or Shell projection is queued. This is deliberately a
+    /// one-way invalidation, NOT proof of URL identity, commit or consent.
+    /// Even a denied navigation keeps the previous Observe witness fenced
+    /// until a fresh native committed document is verified.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    pub(crate) fn zeus_note_main_frame_policy_entry(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.committed_policy_generation = None;
+        if state.revoked {
+            return;
+        }
+        match state.policy_generation.checked_add(1) {
+            Some(next) => state.policy_generation = next,
+            None => {
+                // A wrap could otherwise reauthorize an old frame.
+                state.revoked = true;
+                state.current = None;
+            }
+        }
+    }
+
     pub(crate) fn observe_navigation(
         &self,
         event: &NavigationEvent,
@@ -308,6 +350,10 @@ impl NavigationEpochTracker {
 
         match event.phase {
             NavigationEventPhase::Started => {
+                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                {
+                    state.committed_policy_generation = None;
+                }
                 let target = target?;
                 let current_phase = state.current.as_ref().map(|current| current.phase);
                 match current_phase {
@@ -378,6 +424,10 @@ impl NavigationEpochTracker {
                 current.phase = TrackedNavigationPhase::Committed;
                 current.request = None;
                 let epoch = current.epoch;
+                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                {
+                    state.committed_policy_generation = Some(state.policy_generation);
+                }
                 Some(NavigationTransition::Committed(epoch))
             }
             NavigationEventPhase::Finished => {
@@ -580,6 +630,16 @@ impl NavigationEpochTracker {
         (current.phase == TrackedNavigationPhase::Committed
             && !current.document_replaced
             && state.activity == Some(NavigationActivity(current.epoch.0))
+            && {
+                #[cfg(target_os = "windows")]
+                {
+                    state.committed_policy_generation == Some(state.policy_generation)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    true
+                }
+            }
             && url::Url::parse(&current.target)
                 .ok()
                 .is_some_and(|url| matches!(url.scheme(), "http" | "https")))
@@ -747,6 +807,87 @@ fn same_document_origin(current: &str, observed: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[test]
+    fn zeus_policy_entry_fences_prior_document_before_later_observer_event() {
+        let tracker = NavigationEpochTracker::new();
+        let initial = commit(
+            &tracker,
+            401,
+            "https://example.test/initial",
+            "https://example.test/initial",
+        );
+        assert_eq!(tracker.zeus_observe_committed_epoch(), Some(initial.0));
+        // This occurs inside the Wry/WebView2 main-frame navigation policy
+        // callback, *before* the asynchronous engine/Shell event is queued.
+        tracker.zeus_note_main_frame_policy_entry();
+        assert_eq!(tracker.current_committed(), Some(initial));
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+        // A rejected load doesn't magically reauthorize the previous page.
+        assert!(tracker.admits_target("https://example.test/next"));
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+        let fresh = commit(
+            &tracker,
+            402,
+            "https://example.test/fresh",
+            "https://example.test/fresh",
+        );
+        assert_eq!(tracker.zeus_observe_committed_epoch(), Some(fresh.0));
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[test]
+    fn zeus_policy_start_failed_navigation_does_not_resurrect_old_committed_epoch() {
+        let tracker = NavigationEpochTracker::new();
+        let old = commit(
+            &tracker,
+            501,
+            "https://example.test/old",
+            "https://example.test/old",
+        );
+        assert_eq!(tracker.zeus_observe_committed_epoch(), Some(old.0));
+        tracker.zeus_note_main_frame_policy_entry();
+        let next = tracker.begin("https://example.test/new").unwrap();
+        tracker.observe_navigation(&event(
+            502,
+            NavigationEventPhase::Started,
+            "https://example.test/new",
+        ));
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+        assert_eq!(
+            tracker.observe_navigation(&event(
+                502,
+                NavigationEventPhase::Failed,
+                "https://example.test/new",
+            )),
+            Some(NavigationTransition::Failed {
+                failed: next,
+                restored: Some(old),
+                request: None,
+            }),
+        );
+        assert_eq!(tracker.current_committed(), Some(old));
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[test]
+    fn zeus_policy_fence_overflow_permanently_refuses_stale_witness() {
+        let tracker = NavigationEpochTracker::new();
+        commit(
+            &tracker,
+            601,
+            "https://example.test/",
+            "https://example.test/",
+        );
+        tracker.state.lock().unwrap().policy_generation = u64::MAX;
+        tracker.zeus_note_main_frame_policy_entry();
+        assert!(tracker.state.lock().unwrap().revoked);
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+        tracker.zeus_note_main_frame_policy_entry();
+        assert_eq!(tracker.zeus_observe_committed_epoch(), None);
+    }
 
     #[cfg(feature = "zeus-native-document-witness")]
     #[test]

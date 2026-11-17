@@ -33,6 +33,25 @@ test("native witness refuses stale navigation, private partitions and unpresente
   assert.doesNotMatch(host, /Runtime\.callFunctionOn|\.eval\(|\.fetch\(|Cookie|Authorization|requestBody/);
 });
 
+test("Windows WebView2 policy callback fences the Observe witness synchronously before native event delivery", () => {
+  const tracker = read("crates/zephium-engine/src/navigation_epoch.rs");
+  const builder = read("crates/zephium-engine/src/host/construction.rs");
+  const handler = builder.slice(builder.indexOf(".with_navigation_handler(move |target| {"));
+  const fence = handler.indexOf("policy_navigation.zeus_note_main_frame_policy_entry();");
+  const admission = handler.indexOf("navigation_permit.allows_navigation(&target)");
+  assert.ok(fence > 0 && admission > fence && admission - fence < 1000);
+  assert.match(handler.slice(0, fence), /target_os = "windows", feature = "zeus-native-document-witness"/);
+  assert.ok(tracker.includes("pub(crate) fn zeus_note_main_frame_policy_entry(&self)"));
+  assert.ok(tracker.includes("state.committed_policy_generation = None;"));
+  assert.ok(tracker.includes("state.committed_policy_generation = Some(state.policy_generation);"));
+  assert.ok(tracker.includes("state.committed_policy_generation == Some(state.policy_generation)"));
+  for (const name of [
+    "zeus_policy_entry_fences_prior_document_before_later_observer_event",
+    "zeus_policy_start_failed_navigation_does_not_resurrect_old_committed_epoch",
+    "zeus_policy_fence_overflow_permanently_refuses_stale_witness",
+  ]) assert.ok(tracker.includes(name));
+});
+
 test("the Shell actor—not an untrusted Work UI ID—selects the exact ordinary tab", () => {
   const scope = read("crates/zephium-app/src/shell/scope.rs");
   const actor = read("crates/zephium-app/src/actor/mod.rs");

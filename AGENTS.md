@@ -88,6 +88,11 @@ live grant or approval to send page data to a model.
 **temporary** candidate to the Shell-selected tab/profile/space/window,
 fail-closes before native selection and stops on real Windows focus loss.
 It does NOT implement atomic navigation-begin, user consent or a live reader.
+`docs/zeus/WORK_DEVELOPER_NAVIGATION_POLICY_FENCE_20261117.md` now marks
+the **native committed document witness stale synchronously at Windows
+WebView2/Wry main-frame navigation policy entry** (QA feature only), before
+engine/Shell notification. This is an early source-of-truth witness fence,
+NOT native atomic Observe grant/read authorization or a working AI agent.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials

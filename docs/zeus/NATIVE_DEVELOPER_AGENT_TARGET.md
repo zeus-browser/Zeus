@@ -34,6 +34,10 @@ observe or a finished user-facing Developer Agent.
 **2026-11-17 candidate scope refinement:**
 [Exact-tab/profile event filtering and native focus-loss Stop](WORK_DEVELOPER_SCOPED_PREFLIGHT_20261117.md)
 reduce unrelated-tab cancellations. Still **no runtime Observe grant**.
+**2026-11-17 early native navigation fence:**
+[Synchronous Wry/WebView2 policy invalidation of the document witness](WORK_DEVELOPER_NAVIGATION_POLICY_FENCE_20261117.md)
+reduces dependence on delayed engine notifications for witness freshness.
+No real Observe Start, read or provider disclosure is enabled.
 
 ## Mission, dependencies and non-goals
 

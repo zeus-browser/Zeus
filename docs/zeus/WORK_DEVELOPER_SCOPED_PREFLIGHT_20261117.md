@@ -61,6 +61,13 @@ already-authorized collection remains safe. The pending Google/YouTube
 authentication, password manager and Windows Work runtime tests remain
 independent product gates.
 
+**2026-11-17 continuation:**
+[Synchronous WebView2 main-frame policy witness fence](WORK_DEVELOPER_NAVIGATION_POLICY_FENCE_20261117.md)
+now marks an existing committed witness stale at native navigation-policy
+entry, before asynchronous lifecycle delivery. The paragraph above still
+applies to **runtime Observe grants and event-to-read atomicity**, which
+remain unimplemented; the new policy fence is not a complete reader.
+
 ## Validation
 
 ```powershell
