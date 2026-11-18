@@ -41,6 +41,8 @@ Astraのソース調査は完了したが、約4秒遅延の支配的原因・�
 ／[Work画面のQA準備確認・停止UI（観測は未実装）](docs/zeus/WORK_DEVELOPER_QA_UI_PREFLIGHT_20261117.md)
 ／[Work画面の30秒限定ネイティブ権限セッション（収集OFF）](docs/zeus/WORK_DEVELOPER_LOCAL_LEASE_20261117.md)
 ／[Windowsネイティブ同意ダイアログと古い状態応答の競合対策](docs/zeus/WORK_DEVELOPER_NATIVE_CONSENT_RACE_20261117.md)
+／[Workネイティブ権限の30秒自動失効（収集OFF）](docs/zeus/WORK_DEVELOPER_NATIVE_LEASE_EXPIRY_20261118.md)
+／[2026-11-18 全開発レーン／次チャット引継ぎ・未達ゲート](docs/zeus/HANDOFF_20261118.md)
 （Liminal非依存、Zephium Work基盤は既存、Zeus固有Agentは未実装。Windows実機Work・認証・パスワードが前提の未合格項目）。
 
 **長期保守の正本:** [AI主体のZephium上流追従・長期保守](docs/zeus/MAINTENANCE_STRATEGY_V1.md)。

@@ -53,6 +53,11 @@ an operational Developer Agent.
 make a local Start a deliberate OS-level decision and prevent stale status
 callbacks from cancelling later leases. The Windows dialog itself has not
 been live-tested. DOM/Console/Network collection remains disabled.
+**2026-11-18 QA timer refinement:**
+[Native-only, receipt-bound 30-second hard expiration](WORK_DEVELOPER_NATIVE_LEASE_EXPIRY_20261118.md)
+removes dependence on frontend polling to retire stale local leases.
+The safe, content-free QA lifecycle is more complete, but the user-facing
+general-purpose Developer Agent is **not implemented**.
 
 ## Mission, dependencies and non-goals
 

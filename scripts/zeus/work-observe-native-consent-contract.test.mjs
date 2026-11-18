@@ -56,3 +56,25 @@ test("native consent is QA-only, reveals no document and is not collector/provid
   assert.equal(product.developerAgentGoal.nativeConsentStatus, "qa-native-os-dialog-pre-post-document-match-no-page-reader");
   assert.equal(product.releaseEnabled, false);
 });
+
+test("native 30-second timer revokes its exact receipt independently of UI status polling", () => {
+  const desktop = read("desktop/src/lib.rs");
+  const owner = read("desktop/src/zeus_work_observe.rs");
+  const work = read("desktop/src/work_product.rs");
+  const arm = desktop.slice(desktop.indexOf("async fn zeus_observe_qa_arm("), desktop.indexOf("async fn zeus_observe_qa_status("));
+  assert.match(arm, /if let Some\(expiry\) = work\.developer_observe_arm\(&shell, &consent, before\)\.await/);
+  assert.match(arm, /tokio::spawn\(async move/);
+  assert.match(arm, /sleep_until\(tokio::time::Instant::from_std\(expiry\.deadline\(\)\)\)/);
+  assert.match(arm, /\.expire_if_matching\(expiry, std::time::Instant::now\(\)\)/);
+  assert.match(owner, /pub\(crate\) struct LocalLeaseExpiry/);
+  assert.match(owner, /receipt: ObserveReceipt/);
+  assert.match(owner, /pub\(crate\) fn expire_if_matching\(&self, ticket: LocalLeaseExpiry, now: Instant\) -> bool/);
+  assert.match(owner, /lease\.receipt == ticket\.receipt\s*&& lease\.expires_at == ticket\.deadline\s*&& now >= ticket\.deadline/);
+  for (const name of [
+    "native_expiry_timer_revokes_without_any_ui_status_polling",
+    "expired_old_timer_cannot_revoke_a_new_grant_with_identical_deadline",
+    "cancelled_expiry_worker_cannot_reopen_a_stopped_lease",
+  ]) assert.ok(owner.includes(name), `missing timed lease regression: ${name}`);
+  assert.match(work, /Option<super::zeus_work_observe::LocalLeaseExpiry>/);
+  assert.doesNotMatch(arm, /\.eval\(|Runtime\.callFunctionOn|\.cookies\(|console\.log|fetch\(/);
+});

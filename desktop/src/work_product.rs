@@ -27,9 +27,9 @@ impl WorkProductState {
         shell: &zephium_app::Handle,
         consent: &super::zeus_work_observe::NativeConsentGuard<'_>,
         pre_dialog_document: zephium_core::zeus_observe::BrowseDocument,
-    ) -> bool {
+    ) -> Option<super::zeus_work_observe::LocalLeaseExpiry> {
         if !self.operations.developer_observe_preflight_allowed() {
-            return false;
+            return None;
         }
         let armed = self
             .developer_observe
@@ -42,7 +42,7 @@ impl WorkProductState {
             .await;
         if !self.operations.developer_observe_preflight_allowed() {
             self.developer_observe.stop();
-            return false;
+            return None;
         }
         armed
     }

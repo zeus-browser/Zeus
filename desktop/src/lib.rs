@@ -3467,7 +3467,19 @@ async fn zeus_observe_qa_arm(
         if !consent.current() {
             return Ok("cancelled".into());
         }
-        if work.developer_observe_arm(&shell, &consent, before).await {
+        if let Some(expiry) = work.developer_observe_arm(&shell, &consent, before).await {
+            // Independent *native* deadline: JS status polling is only a
+            // visual indicator, never a prerequisite for revocation. An
+            // old timer cannot stop a newer grant because its receipt is
+            // checked by Work's Rust owner under the same state mutex.
+            let owner_app = app.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(expiry.deadline())).await;
+                if let Some(work) = owner_app.try_state::<work_product::WorkProductState>() {
+                    work.developer_observe
+                        .expire_if_matching(expiry, std::time::Instant::now());
+                }
+            });
             Ok("armed_no_collection".into())
         } else {
             Ok("no_eligible_tab".into())

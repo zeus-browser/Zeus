@@ -93,3 +93,9 @@ confirmation between two matching Shell/WebView2 document joins, and
 prevent old status callbacks from invalidating a newly armed lease. The
 main-chrome-IPC-only consent limitation above describes this earlier
 checkpoint; **live page data collection is still forbidden**.
+
+**2026-11-18 continuation:** [Independent native expiry task](WORK_DEVELOPER_NATIVE_LEASE_EXPIRY_20261118.md)
+now retires the exact local receipt at its 30-second deadline without
+depending on frontend status polling. The earlier statement describing
+status-based expiry is historical; actual DOM/Console/Network collection
+and model delivery are **still absent**.

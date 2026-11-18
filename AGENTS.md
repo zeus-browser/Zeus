@@ -108,6 +108,12 @@ native OS confirmation** bound to the same pre- and post-dialog document,
 and receipt-specific status validation so stale responses cannot revoke
 new leases. This is a testable native consent path, **not** live Windows QA
 or authorization for any DOM/Console/Network reader or model disclosure.
+`docs/zeus/WORK_DEVELOPER_NATIVE_LEASE_EXPIRY_20261118.md` adds a
+**receipt-checked native 30-second expiry task**, independent of UI polling.
+It only retires stale local authorization and does not add page access.
+**Before any continuation, read `docs/zeus/HANDOFF_20261118.md` and its
+canonical G0–G7 goals; do not mistake extended G6 safety-contract work
+for Chrome-replacement, account, blocker, UI or release acceptance.**
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials
