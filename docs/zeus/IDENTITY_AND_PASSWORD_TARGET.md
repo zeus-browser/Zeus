@@ -68,6 +68,46 @@ acceptance are not complete. Updated source audit: 2026-11-18.**
   browsing session in the WebView2 profile. No UA spoof, cookie transfer or
   token scraping is permitted.
 
+## 2026-11-18 native profile verification implementation
+
+- `crates/zephium-engine/src/platform/windows/mod.rs`
+  `enable_persistent_human_autofill` now checks that a native
+  `ICoreWebView2_13::Profile` is **not InPrivate**, applies both Settings4
+  autofill controls, and reads back **both independent values on that same
+  native `ICoreWebView2Profile6`**. No saved credential, profile identifier,
+  form input, origin or cookie is read.
+- `host/construction.rs` uses this helper only for persistent human views,
+  after the controller's existing security/persistence checks and before
+  the first untrusted page navigation. An unsupported API or unverifiable
+  property does **not** abort normal browsing; it explicitly refuses to
+  claim password readiness. In the isolated QA feature, setting
+  `ZEUS_CREDENTIAL_QA_TRACE=1` **before launch** emits only
+  `zeus-credential-qa: human-profile-autofill-verified=true|false`.
+  The trace is process-local capability evidence, **not evidence that a
+  password was saved, filled, persisted or OS-protected**.
+- Microsoft explicitly defines Settings4/Profile6 values as **shared within
+  each native WebView2 profile**. Privileged/agent/bootstrap views that
+  disable these properties must be isolated or their lifecycle must be
+  reviewed to prevent cross-controller policy flips. Do not expose global
+  `system_password_autofill=true` in `browser_credentials.rs` on the basis
+  of one view's readback; it lacks a profile-specific current-state report.
+
+### Google web sign-in architecture decision (blocked, not a bypass task)
+
+Microsoft's published WebView2-vs-Edge feature matrix expressly states that
+Google authentication is disabled in embedded webviews **including WebView2**.
+This makes Google/YouTube website login a structural blocker under the
+current renderer, independent of password-save API success.
+
+| Path | Outcome against owner requirement | Decision state |
+| --- | --- | --- |
+| Keep WebView2 | Preserve existing Windows QA, Rust host, blocker and Work, but Google website login is not a supported acceptance path | Allowed to continue ordinary compatibility/credential work; G1a remains BLOCKED |
+| System-browser OAuth/WAM | Supported for **Zeus's own account authorization**, but does not create a signed-in google.com/youtube.com session in WebView2 | Not a solution to required site login |
+| Revisit a true standalone browser architecture | Potential route to website-login parity, but requires research into Google policy, MV3 support, DRM, migration cost and security/upgrade ownership; replacing WebView2 with another embedded webview alone offers no guarantee | **Owner architecture decision required before implementation** |
+
+Official evidence: https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/browser-features
+and https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2profile6 .
+
 **Next native gate on a disposable Zeus QA profile:** use only newly-created
 test credentials on a harmless controlled HTTPS test site; verify Save/Update
 prompt, fill only on matching origin, rejection at a different origin,

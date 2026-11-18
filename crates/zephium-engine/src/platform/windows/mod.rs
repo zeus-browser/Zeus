@@ -148,8 +148,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2AcceleratorKeyPressedEventArgs, ICoreWebView2Controller,
     ICoreWebView2Environment, ICoreWebView2Environment10, ICoreWebView2Environment5,
     ICoreWebView2Environment7, ICoreWebView2Environment8, ICoreWebView2Profile2,
-    ICoreWebView2Settings4, ICoreWebView2Settings7, ICoreWebView2_10, ICoreWebView2_13,
-    ICoreWebView2_14, ICoreWebView2_18, ICoreWebView2_5,
+    ICoreWebView2Profile6, ICoreWebView2Settings4, ICoreWebView2Settings7, ICoreWebView2_10,
+    ICoreWebView2_13, ICoreWebView2_14, ICoreWebView2_18, ICoreWebView2_5,
     COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_FAILED, COREWEBVIEW2_BROWSER_PROCESS_EXIT_KIND_NORMAL,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_PDF_TOOLBAR_ITEMS_PRINT, COREWEBVIEW2_PDF_TOOLBAR_ITEMS_SAVE,
@@ -288,6 +288,41 @@ pub fn configure(
         expected_user_data_folder,
         None,
     )
+}
+
+/// Enable WebView2's own profile-scoped credential prompts and autofill on a
+/// verified *non-private human content* view only. This API never reads any
+/// saved password, cookies, form values or origin. Settings4 writes are shared
+/// by every controller in the same native profile, so verify the native
+/// Profile6 result rather than treating a successful COM setter as proof.
+pub(crate) fn enable_persistent_human_autofill(webview: &wry::WebView) -> windows_core::Result<()> {
+    let core = webview.webview();
+    let profile = unsafe { core.cast::<ICoreWebView2_13>()?.Profile()? };
+    let mut in_private = windows_core::BOOL::default();
+    unsafe { profile.IsInPrivateModeEnabled(&mut in_private)? };
+    if in_private.as_bool() {
+        return Err(windows_core::Error::from_hresult(
+            windows::Win32::Foundation::E_ACCESSDENIED,
+        ));
+    }
+    let settings = unsafe { core.Settings()? }.cast::<ICoreWebView2Settings4>()?;
+    let profile6 = profile.cast::<ICoreWebView2Profile6>()?;
+    unsafe {
+        settings.SetIsPasswordAutosaveEnabled(true)?;
+        settings.SetIsGeneralAutofillEnabled(true)?;
+    }
+    let mut password_enabled = windows_core::BOOL::default();
+    let mut general_enabled = windows_core::BOOL::default();
+    unsafe {
+        profile6.IsPasswordAutosaveEnabled(&mut password_enabled)?;
+        profile6.IsGeneralAutofillEnabled(&mut general_enabled)?;
+    }
+    if !password_enabled.as_bool() || !general_enabled.as_bool() {
+        return Err(windows_core::Error::from_hresult(
+            windows::Win32::Foundation::E_ACCESSDENIED,
+        ));
+    }
+    Ok(())
 }
 
 /// Owned Work views can remove public lineage when credential UI is cancelled.

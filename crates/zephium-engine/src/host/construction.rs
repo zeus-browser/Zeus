@@ -2406,21 +2406,25 @@ impl EngineHost {
             }
             // WebView2's own password and form autofill, saved in this
             // profile's data folder, until Zephium has its own manager.
-            // Private tabs and agent views keep it off.
-            if !matches!(partition, Partition::Ephemeral(_))
-                && unsafe { view.webview().Settings() }
-                    .and_then(|settings| {
-                        windows_core::Interface::cast::<
-                            webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings4,
-                        >(&settings)
-                    })
-                    .and_then(|settings| unsafe {
-                        settings.SetIsPasswordAutosaveEnabled(true)?;
-                        settings.SetIsGeneralAutofillEnabled(true)
-                    })
-                    .is_err()
-            {
-                eprintln!("engine: WebView2 autofill could not be enabled");
+            // Only ordinary non-private human tabs may opt in. Verify the
+            // profile-wide native postcondition, not just setter success.
+            // No credential values are read or logged in this path.
+            if !matches!(partition, Partition::Ephemeral(_)) {
+                let verified =
+                    crate::platform::windows::enable_persistent_human_autofill(&view).is_ok();
+                // Optional QA trace reports only a native capability result,
+                // never tab/profile identity, origin, or credential contents.
+                #[cfg(feature = "zeus-native-document-witness")]
+                if std::env::var("ZEUS_CREDENTIAL_QA_TRACE").as_deref() == Ok("1") {
+                    eprintln!("zeus-credential-qa: human-profile-autofill-verified={verified}");
+                }
+                if !verified {
+                    // Browsing must remain available if an old or unsupported
+                    // Evergreen runtime cannot prove this optional capability.
+                    eprintln!(
+                        "engine: WebView2 profile autofill unverified; not claiming readiness"
+                    );
+                }
             }
             debug_assert!(!self.construction_unproven.contains(&partition.profile()));
         }
