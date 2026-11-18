@@ -145,6 +145,18 @@ This is a **StackMarshal run-state issue**, not proof of a Zeus source
 failure. The run is not marked COMPLETE. Retry/checkpoint only after
 the file access issue is resolved; never fabricate successful tasks.
 
+**2026-11-18 terminal follow-up:** The CLI is installed and `stackmarshal
+doctor` reports READY, but `resume inspect` for historical Run
+`20261113-104836-1f0a15bf` failed because its checkpoint was absent.
+`stackmarshal next` confirmed missing task-graph/finalization and missing
+run-internal implementation/verification activity (the repository has since
+advanced well beyond the recorded HEAD). At the owner's explicit direction
+to bypass recurring Run errors and continue product work, this Run was
+**stopped as `INVALID_STATE`**, generating an honest checkpoint and recording
+the unfulfilled gates. This is **not** a retroactive `COMPLETE` or proof of
+original StackMarshal verification. Subsequent large scopes start a fresh
+managed Run, not this stale identity; see `AGENTS.md`.
+
 Two auxiliary ChatGPT worker invocations were attempted; both reported
 failure to attach via the desktop companion, so no worker changes are
 claimed. The prime performed the concrete toolchain and Phase A work.

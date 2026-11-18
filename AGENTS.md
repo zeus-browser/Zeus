@@ -1,5 +1,53 @@
 # Engineering instructions
 
+## StackMarshal orchestration — owner decision 2026-11-18
+
+Use **StackMarshal automatically for substantial Zeus work**, then carry out
+real implementation with the available MCP/terminal tools. It is an execution
+ledger and guardrail, **not a substitute for doing the work**. Do not wait for
+the owner to ask for a Run again when the work clearly qualifies.
+
+Start a fresh, scoped Run **before implementation** if any of these applies:
+multiple independent engineering lanes/subagents; a multi-stage migration or
+new subsystem; core renderer/YouTube playback and blocking architecture;
+native Work/Developer Agent permissions or security-sensitive integration;
+release/installer/updater architecture; or a broad change spanning multiple
+teams/modules with separate acceptance gates. Define a narrow objective,
+expected changed surfaces, acceptance tests, stop conditions and ownership;
+use the Windows wrapper (`powershell -NoProfile -File
+scripts/zeus/start-stackmarshal-run.ps1 -Objective "<bounded objective>"`),
+which probes `stackmarshal doctor`, launches a build Run and reports whether
+it can really be verified. Equivalently use the installed CLI directly with
+`stackmarshal start --mode build --workflow build --budget standard
+--invocation "<bounded objective>"`. Record the real Run ID/checkpoint in
+the handoff. Reuse a valid existing Run for the **same** continuing large
+work instead of starting a duplicate. Select budget/workflow to fit the
+task; never inflate a tiny change into ceremony. Ordinary localized fixes,
+isolated UI polishing, unit tests and simple docs use direct MCP.
+
+**Run lifecycle is real:** inspect `stackmarshal next`/state and record actual
+task, tool activity and validation. Finalize or mark COMPLETE only when the
+Run's own gates genuinely pass; never forge evidence, retroactively invent
+steps or treat a source-only test as a physical native browser PASS. On real
+completion checkpoint/document the result and commit the code. Incomplete
+work must be checkpointed/stopped with a true reason, not left as a claimed
+success. No automatic push, public release, signing, credentials access,
+DRM/policy bypass or owner-profile manipulation merely because a Run exists.
+
+**Mandatory nonblocking fallback:** if StackMarshal is unavailable, hits a
+workspace fingerprint/permission error, cannot resume, or creates excessive
+overhead without implementation progress, attempt at most one targeted
+recovery; capture the error/Run ID, checkpoint or stop if supported, then
+**continue implementing via direct MCP immediately** under the same product
+requirements and normal Git/test gates. Do not burn turns on Run bookkeeping
+or halt engineering to satisfy a broken orchestrator. A later large task may
+start a fresh Run, but must not silently inherit an invalid historical Run.
+
+Historical `20261113-104836-1f0a15bf` is **terminal INVALID_STATE** after
+a real fingerprint failure and missing task-graph, execution records and
+checkpoint. It was stopped with an honest recovery note on 2026-11-18; it is
+**not COMPLETE**, and later Zeus commits must not be ascribed to that Run.
+
 ## Zeus project-level non-negotiable contract (2026-11-13)
 
 **Approved visual extension v1.1:** Read

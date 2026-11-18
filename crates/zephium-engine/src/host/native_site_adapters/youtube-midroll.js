@@ -17,6 +17,7 @@
   let parentObserver = null;
   let scheduled = false;
   let attempted = new WeakMap();
+  let adWasActive = false;
 
   function adActive(player) {
     return player.classList?.contains("ad-showing") === true || player.classList?.contains("ad-interrupting") === true;
@@ -47,6 +48,12 @@
     try { button.click(); } catch { /* Fail open; never touch the content media */ }
   }
   function schedule() {
+    const active = current ? adActive(current) : false;
+    // A player can reuse the same Skip button for later midroll breaks.
+    // Exhaust retries within one continuous ad break, never for the entire
+    // content video. A brief DOM mutation *within* the ad cannot rearm it.
+    if (adWasActive && !active) attempted = new WeakMap();
+    adWasActive = active;
     if (scheduled) return;
     scheduled = true;
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(trySkip);
@@ -60,6 +67,7 @@
     current = null;
     contentStarted = false;
     attempted = new WeakMap();
+    adWasActive = false;
   }
   function attach() {
     const now = location.pathname + location.search;

@@ -61,7 +61,8 @@ scriptlet program:
 - Detect main-content time progress **≥10 seconds** outside an active ad;
   then, only if the player visibly enters `ad-showing`/`ad-interrupting`,
   activate an actual **visible, enabled native Skip button**. Limit attempts
-  to two per button. Reset on SPA route change and replacement media.
+  to two per button **within one continuous ad break**. Reset on SPA route
+  change, replacement media, and the observed return from ad to content.
 - No `fetch`, XHR, JSON, DRM, media source, audio, volume, seek, rate,
   player identity, network proxy or reload modification; no permanent scan
   of all document nodes once the player is found. Focus on minimizing
@@ -75,6 +76,15 @@ server-inserted ad; compare pause ON/OFF, A/V, seek/replay, 1080p+, warning
 dialogs and back-to-back videos. A passing Node VM simulation is **not** a
 live YouTube success. Report exact seconds and content continuity; no need
 to capture usernames, full URLs, account state or private session data.
+
+**2026-11-18 follow-up:** Source review found that the same DOM Skip button
+could exhaust its two WeakMap attempts during the first midroll and therefore
+never act on later midrolls in that same content video. The Zeus-only fallback
+now resets attempts only on the observed active-ad -> non-ad class boundary;
+mutation bursts during an ongoing ad cannot rearm it. A new Node VM test
+covers repeated breaks using the same button. This increases *opportunity to
+skip* skippable later breaks, not prevention of unskippable/network midrolls;
+live YouTube video QA remains **NOT_TESTED**.
 
 ## Parallel P0–P3 constraints
 

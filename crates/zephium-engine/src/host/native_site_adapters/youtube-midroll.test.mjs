@@ -104,6 +104,27 @@ test("only a visible enabled midroll skip control is clicked, at most twice", ()
   assert.equal(page.clicks(), 2);
 });
 
+test("a later midroll can skip again when YouTube reuses the same Skip button", () => {
+  const page = youtube();
+  page.played(20);
+  page.setAd(true);
+  for (let i = 0; i < 5; i++) { page.mutated(); page.flush(); }
+  assert.equal(page.clicks(), 2);
+
+  // Mutations during the SAME ad cannot give extra attempts.
+  page.mutated();
+  page.flush();
+  assert.equal(page.clicks(), 2);
+
+  // Only a real ad-showing -> content boundary starts a new attempt window.
+  page.setAd(false);
+  page.mutated();
+  page.flush();
+  page.setAd(true);
+  for (let i = 0; i < 5; i++) { page.mutated(); page.flush(); }
+  assert.equal(page.clicks(), 4);
+});
+
 test("route change clears a previous video's content-start permission", () => {
   const page = youtube();
   page.played(80);
