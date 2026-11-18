@@ -128,6 +128,37 @@
   border-color: var(--zeus-interior-gold);
 }
 
+/* Live rows use the same quiet stone/glass treatment as the empty state.
+   A narrow state edge helps distinguish a held safety decision from an
+   ordinary transfer; the existing localized text remains the real status. */
+.shell[data-zeus-native="v1.5"] .downloads-list li[data-state="receiving"] {
+  border-inline-start: 2px solid var(--zeus-interior-gold);
+}
+
+.shell[data-zeus-native="v1.5"] .downloads-list li[data-state="held"] {
+  border-inline-start: 3px solid var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger) 7%, var(--zeus-interior-pane));
+}
+
+.shell[data-zeus-native="v1.5"]
+  .downloads-list
+  li:is([data-state="failed"], [data-state="interrupted"]) {
+  border-inline-start: 2px solid var(--color-danger);
+}
+
+.shell[data-zeus-native="v1.5"] .downloads-list li .track {
+  height: 4px;
+  background: color-mix(in srgb, var(--zeus-interior-gold) 16%, transparent);
+}
+
+.shell[data-zeus-native="v1.5"] .downloads-list li .track i {
+  background: var(--zeus-interior-gold);
+}
+
+.shell[data-zeus-native="v1.5"] .downloads-list li .actions {
+  padding-inline: 4px;
+}
+
 .shell[data-zeus-native="v1.5"] .downloads-list .day {
   border-bottom: 1px solid var(--zeus-interior-line);
 }
@@ -193,6 +224,22 @@
   .shell[data-zeus-native="v1.5"] .internal-toolbar {
     padding-inline: 10px;
   }
+
+  .shell[data-zeus-native="v1.5"] .downloads-list li {
+    flex-wrap: wrap;
+    padding-block: 3px;
+  }
+
+  .shell[data-zeus-native="v1.5"] .downloads-list li .body {
+    flex-basis: 100%;
+  }
+
+  .shell[data-zeus-native="v1.5"] .downloads-list li .actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    width: 100%;
+    padding-block-end: 4px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -206,5 +253,19 @@
     background: Canvas;
     color: CanvasText;
     border: 1px solid CanvasText;
+  }
+
+  .shell[data-zeus-native="v1.5"] .downloads-list li {
+    border-color: CanvasText;
+    background: Canvas;
+  }
+
+  .shell[data-zeus-native="v1.5"] .downloads-list li .track {
+    border: 1px solid CanvasText;
+    background: Canvas;
+  }
+
+  .shell[data-zeus-native="v1.5"] .downloads-list li .track i {
+    background: Highlight;
   }
 }

@@ -21,6 +21,14 @@ surfaces, line icons, typography, focus states and geometric framing.
 | Work canvas | Native workflow and task interfaces with Zeus visual vocabulary | FUNCTIONAL_UI_PASS, VISUAL_PARTIAL — v1.5 lazy workspace surface/background and navigation error styles; underlying canvas/cards unchanged; native visual QA outstanding |
 
 **One screen migrated** does not imply the whole browser has migrated.
+**2026-11-18 Downloads row UX continuation:** Real-state download entries now
+keep completed-file reveal, held Keep/Discard, paused retry/cancel and
+failed/cancelled cleanup actions discoverable without desktop hover; touch
+users always see the actions. The v1.5 trusted internal stylesheet now
+distinguishes running/held/failed rows, fills the progress indicator with
+the approved muted metallic accent, and wraps actions on narrow screens.
+The focused Chromium component test passes; actual Windows populated rows,
+forced-colors/native screenshots and long transfers remain NOT_TESTED.
 Changing a state requires visual screenshots at 1672×941 and 1366×768,
 keyboard/accessibility validation, and a relative performance measurement.
 

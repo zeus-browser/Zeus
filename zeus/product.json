@@ -53,6 +53,7 @@
     "youtubeCurrentQaTreatment": "zephium-native-plus-zeus-guarded-midroll-skip-fallback",
     "groundUpChromiumRewrite": false,
     "accountLoginGoal": "google-youtube-web-sign-in-feasibility-gated",
+    "accountLoginWorkstream": "deferred-by-owner-2026-11-18-no-webview2-bypass-or-engine-rewrite",
     "localPasswordGoal": "secure-save-edit-delete-autofill",
     "googleChromeSyncRequired": false,
     "identityContract": "docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md"

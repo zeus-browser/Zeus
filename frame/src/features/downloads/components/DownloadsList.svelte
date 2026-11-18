@@ -377,8 +377,10 @@
     align-items: flex-start;
   }
 
-  button.body {
-    cursor: default;
+  /* A finished download's body opens the file. Show a real action cursor
+     rather than making the row look like non-interactive static text. */
+  button.body:not(:disabled) {
+    cursor: pointer;
   }
 
   button.body:focus-visible {
@@ -476,8 +478,25 @@
   li:hover .actions,
   li:focus-within .actions,
   li[data-state="receiving"] .actions,
-  li[data-state="pending"] .actions {
+  li[data-state="pending"] .actions,
+  /* Pause, trust decisions, retries and revealing a completed file must not
+     depend on hovering a tiny icon in a browser's everyday downloads list. */
+  li:is(
+      [data-state="paused"],
+      [data-state="held"],
+      [data-state="failed"],
+      [data-state="interrupted"],
+      [data-state="cancelled"],
+      [data-state="completed"]
+    ) .actions {
     opacity: 1;
+  }
+
+  @media (hover: none), (pointer: coarse) {
+    /* Touch/pen users have no reliable pointer-hover discovery affordance. */
+    .actions {
+      opacity: 1;
+    }
   }
 
   @keyframes sweep {

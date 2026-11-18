@@ -127,6 +127,12 @@ test("native completion replaces cancellation with ID-scoped open and reveal act
   await expect
     .element(page.getByRole("button", { name: "Show in folder", exact: true }))
     .toBeInTheDocument();
+  // Revealing a completed file is an everyday browser operation, not a
+  // hidden-hover-only affordance. Keep the action visible at rest.
+  const completedActions = screen.container.querySelector('li[data-state="completed"] .actions');
+  expect(completedActions).not.toBeNull();
+  await expect.poll(() => getComputedStyle(completedActions!).opacity).toBe("1");
+  expect(getComputedStyle(open.element()).cursor).toBe("pointer");
   await expect
     .element(page.getByRole("button", { name: "Cancel", exact: true }))
     .not.toBeInTheDocument();
@@ -405,6 +411,9 @@ test("a download of a risky type asks before it is kept and can be deleted inste
   await expect
     .element(page.getByText("This type of file can harm your computer. Keep it?"))
     .toBeVisible();
+  const heldActions = screen.container.querySelector('li[data-state="held"] .actions');
+  expect(heldActions).not.toBeNull();
+  await expect.poll(() => getComputedStyle(heldActions!).opacity).toBe("1");
   // Held is not finished: it cannot be opened or forgotten before a decision.
   await expect
     .element(page.getByRole("button", { name: "Open setup.exe", exact: true }))
@@ -433,5 +442,8 @@ test("deleting a held download sends the discard and no keep", async () => {
   expect(native.call).toHaveBeenCalledWith(profile, { kind: "discard", id: base.id });
   expect(native.call).not.toHaveBeenCalledWith(profile, { kind: "keep", id: base.id });
   await expect.element(page.getByText("Cancelled · example.com")).toBeVisible();
+  const cancelledActions = screen.container.querySelector('li[data-state="cancelled"] .actions');
+  expect(cancelledActions).not.toBeNull();
+  await expect.poll(() => getComputedStyle(cancelledActions!).opacity).toBe("1");
   await screen.unmount();
 });

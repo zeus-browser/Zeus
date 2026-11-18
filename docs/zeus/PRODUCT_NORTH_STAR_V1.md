@@ -48,6 +48,14 @@ does not prove it is allowed in a WebView2-embedded browser. Use compliant
 authentication only. If the current engine cannot meet the goal, bring
 architectural choices to the owner rather than quietly skipping login.
 
+**Owner scope decision, 2026-11-18:** Google/YouTube sign-in parity is
+**DEFERRED** for the current WebView2-based Zeus, not a reason to stall
+ordinary browsing, blocker, UI, performance, Work or installer engineering.
+Do not start an engine rewrite, Google OAuth bypass, cookie migration or
+repeat feasibility research without a new owner decision. The original
+Chrome-replacement acceptance limitation remains documented and must not be
+misrepresented as PASS or silently dropped from the long-term product goal.
+
 ## Work and Native Developer Agent — future differentiation
 
 Preserve the upstream Zephium Work workspace, task execution, conversation,

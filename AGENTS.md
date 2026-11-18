@@ -48,6 +48,11 @@ credentials handling read docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md.
 WebView2 is not the full Edge browser, and Google's OAuth policy is a known
 blocker. Never spoof agents or transfer cookies/tokens unsafely. Do not claim
 login, password-manager readiness or Chrome Sync without native evidence.
+**2026-11-18 owner deferral:** The Google/YouTube WebView2 sign-in parity
+workstream is explicitly on hold. Preserve its unmet product gate, but do
+NOT repeatedly research OAuth bypasses, start a renderer rewrite, or block
+independent UI, blocker, performance, Work and release work on G1a. Only
+reopen Google login architecture if the owner explicitly changes direction.
 **General diagnostic agent goal:** Read
 docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md before modifying Work, browser
 observability or native diagnostics for Zeus. Reuse existing Zephium Work
