@@ -60,6 +60,55 @@ test("counts search entrance without leaking private search words or URLs", () =
   assert.ok(!JSON.stringify(result).includes("105"));
 });
 
+test("isolates one synchronous native admission using only the process clock", () => {
+  const result = analyze(
+    [
+      "zeus-search-perf: phase=omnibox-submit-requested unix_ms=1790000000000 app_elapsed_ms=400",
+      "zeus-search-perf: phase=omnibox-submit-accepted unix_ms=1790000000030 app_elapsed_ms=430",
+    ].join("\n"),
+  );
+  assert.deepEqual(result.singleCommandAdmission, {
+    entrance: "omnibox-submit",
+    outcome: "accepted",
+    elapsedMs: 30,
+    evidence: "single-request-same-process-clock-only",
+  });
+});
+
+test("refuses to mispair admission phases in a concurrent or incomplete trace", () => {
+  const interleaved = analyze(
+    [
+      "zeus-search-perf: phase=omnibox-submit-requested unix_ms=1790000000000 app_elapsed_ms=400",
+      "zeus-search-perf: phase=newtab-run-requested unix_ms=1790000000010 app_elapsed_ms=410",
+      "zeus-search-perf: phase=omnibox-submit-accepted unix_ms=1790000000020 app_elapsed_ms=420",
+    ].join("\n"),
+  );
+  assert.equal(interleaved.singleCommandAdmission, null);
+  const backwards = analyze(
+    [
+      "zeus-search-perf: phase=newtab-run-requested unix_ms=1790000000000 app_elapsed_ms=500",
+      "zeus-search-perf: phase=newtab-run-accepted unix_ms=1790000000020 app_elapsed_ms=300",
+    ].join("\n"),
+  );
+  assert.equal(backwards.singleCommandAdmission, null);
+});
+
+test("measures a single launcher refusal without treating it as page paint", () => {
+  const result = analyze(
+    [
+      "zeus-search-perf: phase=launcher-run-requested unix_ms=1790000000000 app_elapsed_ms=1000",
+      "zeus-search-perf: phase=launcher-run-rejected unix_ms=1790000000002 app_elapsed_ms=1002",
+    ].join("\n"),
+  );
+  assert.deepEqual(result.singleCommandAdmission, {
+    entrance: "launcher-run",
+    outcome: "refused",
+    elapsedMs: 2,
+    evidence: "single-request-same-process-clock-only",
+  });
+  assert.equal(result.paintCoverUncoverElapsed, null);
+});
+
 test("unrecognized events, invalid times and malformed logs cannot be replayed", () => {
   const result = analyze(
     [

@@ -56,6 +56,18 @@ URLs, titles, cookies, profile/tab IDs and query hashes out of persistent
 logs. Classify all events as either app-local monotonic clock, per-span
 elapsed time or coarse Unix wall time; do not subtract unlike clocks.
 
+**2026-11-18 instrumentation continuation:** `launcher_run` now writes a
+matching accepted/rejected native event on every post-validation return path.
+`scripts/zeus/analyze-native-perf.mjs` can report a
+`singleCommandAdmission` elapsed duration only when exactly one recognized
+submission request and its matching terminal event exist in the local log,
+in monotonic process time. This covers top omnibox, New Tab Run, launcher
+Run and browser-open-url. Concurrent, unmatched, mismatched or reversed
+events yield `null`, not an invented result. This measures synchronous
+native **command admission**, not button Enter time, actual view creation,
+first content pixels, page usability or browser-wide Chrome parity. The
+source check alone does not resolve the owner's approximately four seconds.
+
 **Current implementation checkpoint:** `desktop/src/lib.rs` logs native
 admissions for New Tab, top-omnibox, launcher and browser-open (including
 validation refusals) with Unix and process-local `app_elapsed_ms` markers.

@@ -31,6 +31,8 @@ const KNOWN_PHASES = new Set([
   "launcher-search-refused",
   "launcher-run-refused-validation",
   "launcher-run-requested",
+  "launcher-run-accepted",
+  "launcher-run-rejected",
   "browser-open-url-refused-validation",
   "browser-open-url-requested",
   "browser-open-url-accepted",
@@ -59,6 +61,15 @@ const SPAN_NAMES = new Set([
   "native-view-create",
   "native-presentation-apply",
 ]);
+// These pairs bracket one synchronous native command, not a whole search or
+// a renderer paint. Never join arbitrary phase events from a busy QA log.
+const ADMISSION_PAIRS = new Map([
+  ["omnibox-submit-requested", ["omnibox-submit-accepted", "omnibox-submit-refused"]],
+  ["newtab-run-requested", ["newtab-run-accepted", "newtab-run-rejected"]],
+  ["launcher-run-requested", ["launcher-run-accepted", "launcher-run-rejected"]],
+  ["browser-open-url-requested", ["browser-open-url-accepted", "browser-open-url-refused"]],
+]);
+const ADMISSION_TERMINALS = new Set([...ADMISSION_PAIRS.values()].flat());
 
 function millis(value) {
   if (typeof value !== "string" || !/^\d{1,12}$/.test(value)) return null;
@@ -89,6 +100,7 @@ export function analyze(text) {
   const searchPhases = new Map();
   const spans = new Map();
   const paintElapsed = [];
+  const admissionEvents = [];
   let acceptedLines = 0;
 
   for (const line of text.split(/\r?\n/)) {
@@ -112,6 +124,10 @@ export function analyze(text) {
       // A phase alone has no guaranteed tab correlation. Report aggregate
       // occurrences rather than subtracting unrelated action timestamps.
       searchPhases.set(match[1], (searchPhases.get(match[1]) ?? 0) + 1);
+      if (ADMISSION_PAIRS.has(match[1]) || ADMISSION_TERMINALS.has(match[1])) {
+        const elapsed = millis(match[3]);
+        admissionEvents.push({ phase: match[1], elapsed });
+      }
       acceptedLines++;
       continue;
     }
@@ -153,6 +169,24 @@ export function analyze(text) {
     }
   }
 
+  // Correlate only when the entire input has exactly one candidate request
+  // and its immediate terminal result. This is a diagnostic upper bound on
+  // command dispatch, not Enter-to-visible-pixels or a cross-tab correlation.
+  const [requested, settled] = admissionEvents;
+  const singleCommandAdmission =
+    admissionEvents.length === 2 &&
+    requested.elapsed !== null &&
+    settled.elapsed !== null &&
+    settled.elapsed >= requested.elapsed &&
+    ADMISSION_PAIRS.get(requested.phase)?.includes(settled.phase)
+      ? {
+          entrance: requested.phase.replace(/-requested$/, ""),
+          outcome: settled.phase.endsWith("-accepted") ? "accepted" : "refused",
+          elapsedMs: settled.elapsed - requested.elapsed,
+          evidence: "single-request-same-process-clock-only",
+        }
+      : null;
+
   return {
     kind: "zeus-qa-sanitized-performance-summary-v1",
     acceptedLines,
@@ -160,6 +194,7 @@ export function analyze(text) {
     searchPhaseCounts: Object.fromEntries(
       [...searchPhases].sort(([a], [b]) => a.localeCompare(b)),
     ),
+    singleCommandAdmission,
     measuredSpanStatistics: Object.fromEntries(
       [...spans]
         .sort(([a], [b]) => a.localeCompare(b))
@@ -167,7 +202,7 @@ export function analyze(text) {
     ),
     paintCoverUncoverElapsed: statistics(paintElapsed),
     limitation:
-      "No page pixels, tab linkage or Chrome control. Log-phase order and individual native spans alone do not prove Enter-to-usable or performance parity.",
+      "No page pixels, tab linkage or Chrome control. Single-command admission is conditional and does not prove Enter-to-usable or performance parity.",
   };
 }
 

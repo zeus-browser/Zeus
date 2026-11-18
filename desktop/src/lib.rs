@@ -4761,21 +4761,31 @@ fn launcher_run(
         return rejected_operation();
     }
     zeus_search_perf_trace("launcher-run-requested");
+    // Preserve a same-command admission bracket for performance triage. The
+    // asynchronous launcher disposition is deliberately not a paint marker.
+    let traced_admission = |admission: zephium_ipc::OperationAdmission| {
+        zeus_search_perf_trace(if admission.accepted {
+            "launcher-run-accepted"
+        } else {
+            "launcher-run-rejected"
+        });
+        admission
+    };
     let (Some(shell), Some(overlay), Some(ledger)) = (
         app.try_state::<Handle>(),
         app.try_state::<overlay::Overlay>(),
         app.try_state::<OperationLedger>(),
     ) else {
-        return rejected_operation();
+        return traced_admission(rejected_operation());
     };
     let Ok(sequence) = NEXT_OPERATION_ID
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
     else {
-        return rejected_operation();
+        return traced_admission(rejected_operation());
     };
     let operation_id = format!("{sequence:016x}");
     if !ledger.reserve(&operation_id) {
-        return rejected_operation();
+        return traced_admission(rejected_operation());
     }
     // Only an address can be sent behind the current tab; every other action
     // is about where the user is going next.
@@ -4783,10 +4793,10 @@ fn launcher_run(
     // Armed before either path runs, so one action at a time reaches the
     // launcher's outcome, wherever it is carried out.
     if !overlay.arm_action(&operation_id, &context, background) {
-        return finish_operation_admission(&ledger, operation_id, false);
+        return traced_admission(finish_operation_admission(&ledger, operation_id, false));
     }
     let zephium_ipc::SearchAction::RunCommand { id } = &action else {
-        return run_in_shell(
+        return traced_admission(run_in_shell(
             &shell,
             &overlay,
             &ledger,
@@ -4794,7 +4804,7 @@ fn launcher_run(
             action,
             context,
             background,
-        );
+        ));
     };
     let (admission, settlement) = route_launcher_command(
         |to_shell| execute_command_or(&app, id, to_shell),
@@ -4826,7 +4836,7 @@ fn launcher_run(
             overlay.action_rejected(&operation_id);
         }
     }
-    admission
+    traced_admission(admission)
 }
 
 /// Who settles an armed launcher command, and when.
