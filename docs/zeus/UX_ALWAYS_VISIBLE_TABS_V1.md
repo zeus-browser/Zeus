@@ -2,6 +2,19 @@
 
 **2026-11-14 | Windows-first implementation | owner-requested**
 
+**2026-11-19 owner amendment — supersedes the permanent 56px left rail:**
+Ordinary Browse now uses **only the permanent top controls**. In addition to
+tabs/address/Back/Forward/Reload, the second top row owns Work/Browse,
+History, Downloads, a native Tools/Settings menu (Notes/Tasks/Time/Bookmarks/
+Settings), and a native Profile menu. Inactive Browse has no occupying left
+rail or edge-hover popover. The inherited left infrastructure remains only
+as the required **contextual** Settings navigation, Work controls or an
+explicitly opened tool panel; closing the destination returns the space to
+the page. This preserves native WebView2 content placement and avoids a
+missing function when discarding the old everyday rail. Code/UI contract and
+scoped state tests passed; the latest Windows QA build must be manually
+rebuilt and exercised before claiming actual native UX PASS.
+
 ## Why
 
 The inherited Zephium UX hid the only tab list and address/navigation
@@ -34,8 +47,10 @@ use the whole surface.
   exact-title `[data-zephium-tab-label]` plus the address input.
   The top strip carries those values directly from the native projection;
   do not remove them or invent client-generated IDs.
-- `enableZeusPersistentRail` selects a compact, always-present auxiliary
-  rail. Hidden-sidebar peeking is not the primary navigation mechanism.
+- **Historical 2026-11-14 behavior (superseded):**
+  `enableZeusPersistentRail` selected a compact, always-present auxiliary
+  rail. The 2026-11-19 implementation instead hides it for ordinary Browse
+  while preserving contextual Settings/Work/tool panels.
 - Windows WebView2 site content is a **separate native child view** above the
   Tauri Chrome WebView. The 76px top strip needs the same **76px native
   page-rect reservation** (`layout::Metrics.caption`), so normal site

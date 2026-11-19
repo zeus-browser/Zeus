@@ -83,8 +83,15 @@ hidden left-edge sidebar to find tabs. Preserve the unique projected tab
 row and authoritative address field required by Rust's chrome presentation
 barrier. The 76px bar has an equally sized Windows native content offset;
 fullscreen site video retains full-window behavior.
-For Zeus, the 56px left command rail expands *only while Settings is open*
-so its navigation labels and search remain usable, then shrinks automatically.
+**Owner update, 2026-11-19:** The left rail is no longer the ordinary Browse
+command surface. Zeus uses **top-only browsing**: tab list, address, reload,
+Work, history, downloads, tool/settings menu and profile are reachable from
+the permanent top bar. The old left-edge hover card is disabled. Settings
+still opens its labeled left navigation; Work and explicitly opened tools may
+retain a contextual sidebar/panel until those native views are fully migrated.
+Closing them restores top-only Browse, rather than a permanent 56px rail.
+Preserve native WebView2 placement and trusted tab/address projection when
+changing this. See `docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md` amendment.
 Product-owned UI translations are rebranded by
 `scripts/zeus/rebrand-product-i18n.mjs`; NEVER rename upstream Zephium
 account, billing, hosted-provider or source-credit identities as Zeus.

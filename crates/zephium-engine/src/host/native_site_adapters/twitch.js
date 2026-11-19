@@ -10,10 +10,17 @@
  */
 (() => {
     'use strict';
+    // VAFT is a *live-HLS* mitigation. Archived Twitch recordings (VODs)
+    // have independent playback manifests/tokens; changing those requests
+    // or replacing their workers can stall a video instead of removing ads.
+    // Recheck on worker/fetch activity because Twitch navigates via SPA.
+    const isRecordingRoute = () => /^\/videos\/\d+(?:\/|$)/.test(location.pathname) ||
+        /^\/[^/]+\/(?:v|video)\/\d+(?:\/|$)/.test(location.pathname);
     // Defense-in-depth: exact top-level HTTPS Twitch origin, even after SPA routes.
     if (typeof window !== 'object' || window !== window.top ||
         location.protocol !== 'https:' ||
         location.hostname.toLowerCase().replace(/\.$/, '') !== 'www.twitch.tv' ||
+        isRecordingRoute() ||
         typeof window.Worker !== 'function' ||
         typeof window.fetch !== 'function' ||
         typeof window.Blob !== 'function') return;
@@ -151,6 +158,13 @@
         const reinsert = getWorkersForReinsert(window.Worker);
         const newWorker = class Worker extends getCleanWorker(window.Worker) {
             constructor(twitchBlobUrl, options) {
+                // A live channel can route into a VOD without reloading the
+                // top document. Keep recorded-video workers native on that
+                // route rather than injecting live HLS playlist rewriting.
+                if (isRecordingRoute()) {
+                    super(twitchBlobUrl, options);
+                    return;
+                }
                 let isTwitchWorker = false;
                 try {
                     // Only replace workers owned by this top-level Twitch origin.
@@ -873,6 +887,7 @@
         };
     }
     function doTwitchPlayerTask(isPausePlay, isReload) {
+        if (isRecordingRoute()) return;
         const playerAndState = getPlayerAndState();
         if (!playerAndState) {
             console.log('Could not find react root');
@@ -967,6 +982,7 @@
         const realFetch = window.fetch;
         pristinePageFetch = realFetch;
         window.fetch = function(url, init, ...args) {
+            if (isRecordingRoute()) return realFetch.apply(this, arguments);
             if (typeof url === 'string') {
                 // Read auth/integrity headers only for Twitch's exact GraphQL API.
                 // This hook is page-wide, so arbitrary URLs containing "gql"

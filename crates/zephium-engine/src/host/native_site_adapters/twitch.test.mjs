@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const twitch = readFileSync(new URL('./twitch.js', import.meta.url), 'utf8');
 
-function fixture({ hostname = 'www.twitch.tv', protocol = 'https:', framed = false } = {}) {
+function fixture({ hostname = 'www.twitch.tv', protocol = 'https:', framed = false, path = '/somechannel' } = {}) {
   const createdBlobs = [];
   const workerRequests = [];
   const fetched = [];
@@ -34,7 +34,7 @@ function fixture({ hostname = 'www.twitch.tv', protocol = 'https:', framed = fal
     return Promise.resolve({ status: 200 });
   };
   const context = vm.createContext({
-    location: { hostname, protocol, pathname: '/somechannel' },
+    location: { hostname, protocol, pathname: path },
     Worker: NativeWorker,
     Blob: MockBlob,
     URL: MockURL,
@@ -69,6 +69,34 @@ test('only an HTTPS, top-level, exact Twitch host can activate playback hooks', 
     assert.equal(f.context.twitchAdSolutionsVersion, undefined);
     assert.equal(f.events.length, 0);
   }
+});
+
+test('Twitch recorded videos bypass the live VAFT adapter entirely', () => {
+  for (const path of ['/videos/12345', '/videos/12345/', '/somechannel/v/12345', '/somechannel/video/12345']) {
+    const f = fixture({ path });
+    execute(f);
+    assert.equal(f.context.Worker, f.NativeWorker, `worker altered on ${path}`);
+    assert.equal(f.context.fetch, f.realFetch, `fetch altered on ${path}`);
+    assert.equal(f.context.twitchAdSolutionsVersion, undefined);
+    assert.equal(f.events.length, 0);
+  }
+});
+
+test('SPA live-to-VOD transitions preserve original Worker and fetch requests', async () => {
+  const f = fixture();
+  execute(f);
+  assert.notEqual(f.context.Worker, f.NativeWorker);
+  f.context.location.pathname = '/videos/56789';
+
+  const worker = new f.context.Worker('blob:https://www.twitch.tv/recorded-worker');
+  assert.equal(worker.url, 'blob:https://www.twitch.tv/recorded-worker');
+  assert.equal(f.createdBlobs.length, 0, 'VOD worker must not be patched');
+
+  const body = JSON.stringify({ operationName: 'PlaybackAccessToken', variables: { playerType: 'site' } });
+  const request = { body, headers: { 'X-Device-Id': 'local-test-id' } };
+  await f.context.fetch('https://gql.twitch.tv/gql', request);
+  assert.equal(request.body, body, 'recording token request must be unchanged');
+  assert.equal(f.fetched.at(-1)[1], request);
 });
 
 test('native Twitch adapter owns the actual Worker/HLS/alternate-player engine', () => {

@@ -84,3 +84,21 @@ successful Skip click as total ad prevention.
   authentication responses or DRM-media dumps in reports.
 - Keep the project's real release gates disabled; StackMarshal remains
   nonblocking orchestration under `AGENTS.md`, not a substitute for QA.
+
+## Owner's actual feedback on the 2026-11-19 field trial
+
+These are owner-observed **FAIL** cases, not simulated QA or historical
+expectations. An approximately 20-second desktop recording accompanies
+the Twitch report. The recording shows a visually stationary VOD picture,
+but cannot independently establish which ad/playlist transition caused it.
+
+| Gate | Owner evidence | Current engineering response |
+| --- | --- | --- |
+| YouTube preroll | Ads now appear **even at video start**; previous successful preroll report is historical | Investigate the original Zephium native blocker, uBO source/trust and document-start registration before adding another ad-skip script. Source audit only; actual root cause UNKNOWN |
+| Twitch VOD | During an archived video, no ad is played, but playback visibly stops around a suspected ad break | Limit live-only VAFT interception on `/videos/<id>` and SPA live→recording paths; source tests PASS, **physical VOD retest required** |
+| Browser UI | Side actions worked while top equivalents were absent, and the permanent left rail wasted space | Ordinary Browse now has only top controls for tabs, address, Work, History, Downloads, native Tools/Settings and Profile. Contextual Settings/Work/tool panels remain when opened; native screenshot/interaction QA required |
+
+The QA executable built earlier on 2026-11-19 at 05:36 UTC **predates these
+fixes**. Test the newer changes only after exiting the isolated QA app and
+rebuilding it with the pinned build script above. Do not interpret old binary
+behavior as proof the new code failed.

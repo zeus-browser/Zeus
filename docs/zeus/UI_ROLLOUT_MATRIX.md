@@ -7,9 +7,9 @@ surfaces, line icons, typography, focus states and geometric framing.
 
 | Surface | Required canonical treatment | Implementation state |
 | --- | --- | --- |
-| Tabs and window controls | Compact, permanently visible upper tab strip; no hover required | NATIVE_SMOKE_PASS — visible on New Tab and real GitHub page, not all tab workflows |
+| Tabs and window controls | Compact, permanently visible upper tab strip; no hover required | NATIVE_SMOKE_PASS on historical tabs; 2026-11-19 top-only addition CODE_AND_TEST_PASS, native recheck outstanding |
 | Omnibox/navigation | Permanent top URL/search field, real back/forward/reload | NATIVE_SMOKE_PASS — manual address input and GitHub ↔ Example Domain Back/Forward passed |
-| Left command rail | Auxiliary Work/history/settings only; no essential hidden tab list | NATIVE_SMOKE_PASS — persistent compact rail, auxiliary panel opens |
+| Left contextual panel | Hidden during ordinary Browse, Settings/Work/explicit tools only; full navigation stays above | CODE_AND_TEST_PASS — 2026-11-19 owner amendment supersedes historical persistent rail; native QA NOT_TESTED |
 | New Tab | Original reference composition, geometric wallpaper | NATIVE_SMOKE_PASS — Mystic Night and legible Frost Light tested at 1200×800; 1920×1080 fidelity review pending |
 | Settings | Frosted panels, restrained controls, clear hierarchy | NATIVE_PARTIAL — native dark/light General/Appearance passed; nested sections incomplete |
 | History | Crisp list density, coherent glass accents | NATIVE_PARTIAL — page/search first v1.5 pass, nested interactions outstanding |

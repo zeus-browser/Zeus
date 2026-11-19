@@ -17,6 +17,7 @@
     sidebarResizeActive,
     sidebarResizeSettlement,
     toggleMode,
+    zeusTopOnly,
   } from "$session/sidebar-mode.svelte";
   import { commands } from "$shared/ipc/bindings";
   import { uiCommands as ui } from "$domain/ui-commands";
@@ -354,6 +355,9 @@
   }
   $effect(() => {
     const edge = (event: Event) => {
+      // Zeus top navigation replaces the inherited edge-hover card. A tool
+      // explicitly requested from the top bar is shown through setPanelExtent.
+      if (zeusTopOnly()) return;
       if (!(event instanceof CustomEvent) || typeof event.detail?.near !== "boolean") return;
       atEdge = event.detail.near;
       overCard = event.detail.over === true;

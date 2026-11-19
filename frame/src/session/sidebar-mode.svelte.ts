@@ -26,27 +26,28 @@ const WIDTH_SETTING = "sidebar.width";
 
 let mode = $state.raw<SidebarMode>("default");
 let desiredMode: SidebarMode = "default";
-// Zeus has a permanent top tab/address bar. The left rail is for auxiliary
-// tools, not hidden tab navigation requiring an edge-hover gesture.
+// Zeus owns all normal browsing navigation in the always-present top bar.
+// Settings/Work/tool panels still need their existing contextual column,
+// but the redundant 56px rail must not occupy everyday browsing space.
 let zeusPersistentRail = false;
 let zeusSettingsExpanded = false;
+export const zeusTopOnly = () => zeusPersistentRail;
 export function enableZeusPersistentRail() {
   if (zeusPersistentRail) return;
   zeusPersistentRail = true;
   cancelSidebarResize();
-  mode = "compact";
-  desiredMode = "compact";
+  mode = "hidden";
+  desiredMode = "hidden";
   publish();
 }
 
-/** Settings has real labels and a search field, unlike the icon-only
- * auxiliary rail. Widen it only while Settings is open; don't persist
- * this automatic shape or replace the always-visible top tab bar. */
+/** Settings keeps its labeled navigation, while tool panels have a narrow
+ * contextual rail. Otherwise Zeus shows only its top toolbar. */
 export function setZeusSettingsExpanded(expanded: boolean) {
   if (!zeusPersistentRail || zeusSettingsExpanded === expanded) return;
   zeusSettingsExpanded = expanded;
   cancelSidebarResize();
-  mode = expanded ? "default" : "compact";
+  mode = expanded ? "default" : panelExtent > 0 ? "compact" : "hidden";
   desiredMode = mode;
   publish(true);
 }
@@ -66,7 +67,7 @@ export const sidebarResizeSettlement = () => resizeSettlement;
 
 export const sidebarMode = () => mode;
 export const isCompact = () => mode === "compact";
-export const isHidden = () => !zeusPersistentRail && mode === "hidden" && !held;
+export const isHidden = () => mode === "hidden" && !held;
 
 /** A destination that wants the column in view, the rail of Work or a tool,
  *  holds a hidden sidebar out for as long as it is shown. */
@@ -97,6 +98,10 @@ export function setPanelExtent(extent: number) {
   const next = Math.max(0, Math.min(MAX_EXPANDED_WIDTH - COMPACT_WIDTH - PANEL_GAP, extent));
   if (next === panelExtent) return;
   panelExtent = next;
+  if (zeusPersistentRail && !zeusSettingsExpanded) {
+    mode = next > 0 ? "compact" : "hidden";
+    desiredMode = mode;
+  }
   publish(true);
 }
 
@@ -267,7 +272,9 @@ const chosen = (stored: SidebarMode): SidebarMode =>
   zeusPersistentRail
     ? zeusSettingsExpanded
       ? "default"
-      : "compact"
+      : panelExtent > 0
+        ? "compact"
+        : "hidden"
     : stored === "compact"
       ? PUT_AWAY
       : stored;
@@ -290,7 +297,7 @@ export function adoptMode(stored: SidebarMode) {
 }
 
 export function setMode(next: SidebarMode) {
-  if (zeusPersistentRail) next = zeusSettingsExpanded ? "default" : "compact";
+  if (zeusPersistentRail) next = chosen(next);
   cancelSidebarResize();
   if (next === mode) return;
   mode = next;

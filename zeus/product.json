@@ -29,7 +29,7 @@
     "navigationUx": "docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md",
     "tabsAlwaysVisible": true,
     "topBarHeight": 76,
-    "leftRailUse": "auxiliary-tools-not-tab-hover",
+    "leftRailUse": "top-only-browse-contextual-settings-work-tools-no-edge-hover",
     "settingsRailAutoExpanded": true,
     "productOwnedBrandLocales": 13,
     "upstreamHostedServiceIdentityPreserved": true,

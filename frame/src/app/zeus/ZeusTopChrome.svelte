@@ -1,6 +1,22 @@
 <script lang="ts">
-  import { ArrowLeft, ArrowRight, RotateCw, Plus, X, Globe, Zap } from "@lucide/svelte";
+  import {
+    ArrowLeft,
+    ArrowRight,
+    RotateCw,
+    Plus,
+    X,
+    Globe,
+    Zap,
+    BriefcaseBusiness,
+    History,
+    Download,
+    Ellipsis,
+    UserRound,
+  } from "@lucide/svelte";
   import { tabs } from "$domain/tabs";
+  import { surface } from "$domain/surface";
+  import { preferences } from "$domain/preferences";
+  import { commands } from "$shared/ipc/bindings";
   import { AddressField, SiteDetails, SiteHead } from "$features/address";
   import { BlockerShield } from "$features/blocker";
   import { ExtensionsSection } from "$features/extensions";
@@ -10,6 +26,15 @@
   let { onSelect }: { onSelect: (id: string) => void } = $props();
   let active = $derived(tabs.activeTab());
   let all = $derived(tabs.tabs());
+  let inWork = $derived(surface.currentPage() === "work");
+
+  function popup(event: MouseEvent, menu: "tools" | "profile") {
+    const rect = (event.currentTarget as HTMLButtonElement).getBoundingClientRect();
+    // Native popup rather than an HTML menu below the 76px strip: the site
+    // is a separate WebView2 HWND and would occlude a web-only dropdown.
+    const action = menu === "tools" ? commands.toolsMenuPopup : commands.profileMenuPopup;
+    void action(rect.left, rect.bottom).catch(() => {});
+  }
 </script>
 
 <!-- Stable browser-owned top chrome. Native content starts below this strip.
@@ -107,5 +132,49 @@
         {/snippet}
       </AddressField>
     </div>
+    <nav class="zeus-top-utilities" aria-label="Zeusのツールと設定">
+      {#if preferences.enabled("work")}
+        <button
+          class="zeus-top-action"
+          type="button"
+          aria-label={inWork ? "ブラウズに戻る" : "Workを開く"}
+          title={inWork ? "ブラウズに戻る" : "Workを開く"}
+          aria-pressed={inWork}
+          onclick={() => void surface.open(inWork ? null : "work")}
+        >
+          <BriefcaseBusiness size={17} />
+        </button>
+      {/if}
+      <button
+        class="zeus-top-action zeus-top-utility-secondary"
+        type="button"
+        aria-label="履歴"
+        title="履歴"
+        onclick={() => void surface.open("history")}><History size={17} /></button
+      >
+      <button
+        class="zeus-top-action zeus-top-utility-secondary"
+        type="button"
+        aria-label="ダウンロード"
+        title="ダウンロード"
+        onclick={() => void surface.open("downloads")}><Download size={17} /></button
+      >
+      <button
+        class="zeus-top-action"
+        type="button"
+        aria-label="ツールと設定"
+        title="ツールと設定"
+        aria-haspopup="menu"
+        onclick={(event) => popup(event, "tools")}><Ellipsis size={18} /></button
+      >
+      <button
+        class="zeus-top-action"
+        type="button"
+        aria-label="プロフィール"
+        title="プロフィール"
+        aria-haspopup="menu"
+        onclick={(event) => popup(event, "profile")}><UserRound size={17} /></button
+      >
+    </nav>
   </div>
 </header>

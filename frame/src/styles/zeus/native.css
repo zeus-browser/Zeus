@@ -222,6 +222,26 @@
   height: 36px;
 }
 
+.zeus-top-utilities {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+}
+
+.zeus-top-utilities .zeus-top-action[aria-pressed="true"] {
+  background: var(--row-active);
+  border-color: var(--color-border);
+}
+
+/* The native Tools popup also lists History/Downloads. When the window is
+   narrow, prioritize a usable address field without restoring the left rail. */
+@media (max-width: 620px) {
+  .zeus-top-utility-secondary {
+    display: none;
+  }
+}
+
 .zeus-top-address form {
   width: 100%;
   padding-bottom: 0;

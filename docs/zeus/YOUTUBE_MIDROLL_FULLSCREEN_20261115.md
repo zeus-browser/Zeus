@@ -5,6 +5,31 @@ Zephium baseline blocked a YouTube preroll, but an ad played later during a
 long video. The owner also uploaded a 1920×1080, ~60fps, 9.14-second
 recording of entering and exiting HTML5 video fullscreen.
 
+**New 2026-11-19 owner observation supersedes the earlier success as a
+current acceptance result:** Actual preroll ads **also play** in the latest
+QA. Treat both preroll and midroll ad absence as **FAIL/NOT_QUALIFIED**, not
+as the older initial-ad success. The small `youtube-midroll.js` fallback
+requires at least ten seconds of real content progression and cannot handle
+preroll; do not keep modifying it as a substitute for investigating the
+original Zephium/uBO native blocker. Current source traces through:
+
+- `crates/zephium-blocker/src/scriptlets.rs`: trusted uBO quick-fix
+  player-response/request rules and native player-marker support
+- `crates/zephium-blocker/src/compiler.rs`: official source permission gate
+- `crates/zephium-engine/src/host/scriptlet_source.rs`: the active profile's
+  applied cosmetic policy/site settings must exist to produce a scriptlet
+- `crates/zephium-engine/src/host/scriptlets_windows.rs`: registration via
+  WebView2 `AddScriptToExecuteOnDocumentCreated`, bounded by `READY_WITHIN`
+  (two seconds). A failure or timeout logs and **does not install** that
+  scriptlet for that first navigation; no site credentials are logged.
+
+These are **possible** paths to a missing first-page rule, not proof that
+the user's ad was caused by an installation timeout. The next evidence gate
+is a consented QA reproduction with policy/source phase, existing redacted
+startup error marker, and real first-video behavior; keep full URLs,
+cookies, ad requests and authentication out of the trace. Never claim
+YouTube/Zephium native blocker success from source tests alone.
+
 ## Ground truth from the uploaded recording
 
 Frame analysis of `Desktop 2026.11.15 - 21.59.14.02.mp4` shows two sustained

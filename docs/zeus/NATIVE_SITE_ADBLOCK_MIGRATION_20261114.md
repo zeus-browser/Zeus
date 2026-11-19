@@ -110,6 +110,17 @@ download, DRM interception or background daemon.
 | ABEMA VOD | Reviewed Liminal VOD state machine, SPA route watcher, visible CM/ad-slot detection across ordinary/shadow/same-origin DOM, owned short ad media handling and content restoration | Only ABEMA VOD episode/title routes, never ABEMA Live; verify no wrong main program video, audible ad, or capture of short legitimate content |
 | TVer VOD | Reviewed Liminal MAIN Google IMA AdsManager lifecycle plus DOM/direct-short lane and corresponding restoration, with bounded failure release | Only top-level TVer VOD, **never TVer Live**; check screen masking, same-break transitions, IMA ownership, A/V and subtitles |
 
+**2026-11-19 Twitch recorded-video correction:** The owner observed a VOD
+freeze at a suspected ad transition (no visible ad). The bundled
+`twitch.js` retained *live* VAFT Worker and GraphQL PlaybackAccessToken
+changes even on `/videos/<id>` recording pages. Recorded-video routes now
+skip injection of the live worker/fetch modifications; live→VOD SPA changes
+also stop altering new workers, GQL requests and player pause/reload actions.
+The targeted Node VM regressions pass. This is a **high-confidence scope
+correction**, not evidence that archived video playback resumes correctly in
+a real Twitch session: an already-intercepted worker from a prior live route
+could persist across SPA transitions; the actual freeze cause is unproven.
+
 The user remembered Twitch as using an additional window or playback. Source
 analysis establishes a **backup playlist/player identity** within the HLS
 interception, not an independent user-visible ad window. Historical Liminal

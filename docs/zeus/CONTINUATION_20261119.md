@@ -118,3 +118,42 @@ opened or modified. The user's next high-value action is to run the exact
 binary manually and report the first reproducible symptom from the runbook;
 engineering then fixes that specific failure rather than accumulating only
 synthetic test passes.
+
+## Owner field feedback and scope updates, later 2026-11-19
+
+See `NATIVE_FIELD_TRIAL_20261119.md` for the precise owner feedback: current
+YouTube **preroll ad visible**, Twitch recorded video **freeze without a
+visible ad**, and a strong UX rejection of redundant left-only controls.
+
+- The original Zephium/uBO YouTube chain was traced via the native scriptlet
+  compiler/trust list and Windows document-start installation. It requires a
+  profile cosmetic policy and has a two-second WebView2 registration bound.
+  Registration timeout is an unverified possible failure, not an established
+  cause; keep native redacted timing/admission evidence separate from guesses.
+- Built-in live Twitch VAFT now excludes direct VOD and declines to rewrite
+  new Worker/GQL/playback-control work when SPA navigation enters VOD. An
+  existing intercepted worker can survive an SPA transition; VOD liveness
+  still needs the owner's real recording retest.
+- Top-only Browse is now the owner requirement. Tool, Work and Settings
+  content retains a contextual panel only when explicitly needed. Historical
+  documents and product metadata were reconciled; do not restore a permanent
+  compact rail to satisfy earlier tests.
+- Managed StackMarshal Run for this major scope:
+  `20261119-071519-c32276f0`. Implementation and source tests use direct MCP;
+  it was stopped explicitly as **CHECKPOINT_READY** and generated its actual
+  `checkpoint.json` / `checkpoint.md`. The in-Run task graph, verification
+  activity and phase snapshots were missing; **NOT COMPLETE**, despite
+  separate code/test evidence.
+- **Active owner QA process:** `zephium-desktop.exe` PID 44316 was detected
+  running from the isolated `%TEMP%\zeus-cargo-ascii-target\debug` path.
+  It was **not terminated, relaunched or overwritten**. New frontend and
+  Twitch modifications are therefore source changes only until the owner
+  normally exits the QA application and rebuilds through the existing
+  build-only script. The prior executable is stale for this patch.
+- **Source tests after updated UX contract:** Twitch Node VM **7/7 PASS**,
+  YouTube VM **12/12 PASS**, Prime/Zeta **3/3 PASS**; Zeus top UI/native
+  menu/Windows controls source contracts **12/12 PASS**; sidebar-mode unit
+  **16/16 PASS**, new top-only panel-state unit **1/1 PASS**, Shell Chromium
+  component **5/5 PASS** (legacy permanent-rail assumptions replaced by
+  explicit top-only and contextual Work/Settings behavior). These are
+  **not** actual native site/DRM/fullscreen/advertising acceptance tests.
