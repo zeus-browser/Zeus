@@ -118,3 +118,85 @@ owner's new explicit permission.
 - The isolated QA application was returned to Browse. Neither this follow-up
   nor the earlier narrow localhost PASS qualifies the full Developer Agent or
   authorizes starting external MCP plugins.
+
+## Further 2026-11-20 rebuild and authorized Computer Use
+
+**Exact source baseline:** branch `feat/zeus-ui-first-fullframe` at
+`4bc757c` before these changes. User authorized independent Computer Use
+within isolated Zeus QA. No owner Chrome tabs, browsing data, accounts or
+credentials were intentionally accessed.
+
+### Concrete source correction and checks
+
+- `frame/src/app/zeus/ZeusObserveReadiness.svelte` no longer issues an
+  unscoped native Stop from a stale arm/snapshot completion *after* Cancel,
+  unmount or a replacement diagnostic. Those transitions already revoke
+  the old native permission, and the old callback must not revoke the
+  newer permission. This is a UI/native lifecycle race fix, **not** a
+  bypass of the existing native OS consent or receipt checks.
+- Added two Chromium component regressions for delayed snapshot and delayed
+  consent completion following cancellation and immediate replacement.
+  Focused Chromium suite **5/5 PASS**; focused ESLint and Prettier **PASS**.
+- Existing `vitest.bench-commands.ts` uses an explicit `.ts` import, but
+  the shared TypeScript configuration did not permit it. Added
+  `allowImportingTsExtensions: true` to `frame/tsconfig.json` under
+  its existing `noEmit: true` and bundler module resolution. Subsequent
+  Svelte check **0 errors / 0 warnings** and Node TypeScript check **PASS**.
+- Closed the previously running isolated QA normally, then
+  `scripts/zeus/build-native-adblock-qa.ps1` completed **main Vite PASS**,
+  **onboarding Vite PASS**, and **Windows MSVC Cargo PASS**. Isolated
+  executable was updated at approximately 08:27 JST. The localhost fixture
+  answered HTTP 200.
+
+### New executable: direct observation, not simulation
+
+- Re-launched only the isolated `app.zeus.native-qa` app and selected a
+  new ordinary tab navigated to `http://127.0.0.1:18718/`. The native
+  Windows `Zeus — ページ診断` consent appeared; a clean approved diagnosis
+  produced an actual Work `診断結果` group: **PASS** for the one-tab local
+  read-only result path.
+- On the old executable, approved diagnosis followed by a **physical
+  mid-sample `キャンセル`** displayed the cancellation state with no
+  result, and subsequent permission/regrant and Work-hide/reenter
+  diagnostics succeeded. This proves visible cancellation UX on that run,
+  **not** independent native receipt-revocation coverage.
+- On the rebuilt executable, repeat diagnosis after a success
+  **sometimes** produced `ページを診断できませんでした`, including a
+  cancel-during-sampling attempt. Later repeated approved diagnoses on
+  the same new fixture tab **did** produce `診断結果` again. Thus a
+  repeat-use reliability defect remains **intermittent / root cause
+  UNKNOWN**, despite the new stale-frontend-callback regression pass.
+  A restored historical localhost tab also showed a post-consent failure
+  until a new normal fixture tab was used.
+- A deliberate native approval followed immediately by the top-chrome
+  Reload control during sampling yielded the safe no-report error state,
+  rather than an accepted diagnostic report: **observed fail-closed UI**
+  for this one reload race; navigation timing/receipt and callback
+  ordering were not independently instrumented, so broader navigation
+  revocation remains **NOT_QUALIFIED**.
+- The rebuilt QA window was left in Browse; the synthetic fixture generator
+  was stopped. No personal profile, Google login or external MCP testing.
+
+### Remaining prioritized acceptance
+
+1. Investigate the *intermittent* repeat-use native failure with
+   **privacy-safe** per-stage outcome codes/timing (preflight, consent,
+   engine witness, CDP response, post-attestation, Stop). Check asynchronous
+   `Log/Runtime/Network/Performance.disable` versus next enable and
+   cancellation queue ordering; **these are hypotheses, not established
+   causes**. Do not collect raw URLs or content or relax native identity.
+2. Physical same-tab Cancel -> immediate regrant, profile/focus/crash
+   invalidation, native receipt-denied late disclosure, positive
+   `Network.loadingFailed` and debugger coexistence remain
+   **NOT_QUALIFIED** as full release gates.
+3. Complete bounded, redacted DOM/Console/Network details and authorized
+   Work model tool integration before starting the already-planned local
+   Codex / remote ChatGPT MCP plugins. Google/YouTube sign-in remains
+   **owner-DEFERRED**, and user-facing multistep QA controls remain forbidden.
+
+**StackMarshal lifecycle:** historical Native Agent Run
+`20261119-083745-0289bb44` was found stuck at
+`INVOCATION_CHECK` without task graph/activity; the actual
+`stackmarshal stop CHECKPOINT_READY` command produced its checkpoint
+files. Do not label it `COMPLETE`, or start a duplicate Run just to
+count this direct-MCP work retroactively.

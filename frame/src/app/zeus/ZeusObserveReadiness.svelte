@@ -81,10 +81,9 @@
       // committed-document checks. A separate Prepare button is redundant.
       const response = await invoke<string>("zeus_observe_qa_arm");
       if (!mounted || request !== revision) {
-        // A stale native consent result must never leave an active lease.
-        if (response === "armed_no_collection") {
-          void invoke("zeus_observe_qa_stop").catch(() => {});
-        }
+        // Cancel/unmount already issued native Stop, which invalidates the
+        // consent generation. An old callback must NEVER issue an unscoped
+        // Stop against a newer diagnostic's lease.
         return;
       }
       if (response !== "armed_no_collection") {
@@ -120,7 +119,10 @@
     } finally {
       // Never leave the native 30-second authority running after the single
       // sample. The local report remains visible but no longer grants access.
-      if (granted) await invoke("zeus_observe_qa_stop").catch(() => {});
+      // Cancellation and unmount revoke independently. A stale completion
+      // must not revoke a subsequent diagnostic that has already started.
+      if (granted && mounted && request === revision)
+        await invoke("zeus_observe_qa_stop").catch(() => {});
       if (mounted && request === revision) {
         leaseActive = false;
         busy = false;
