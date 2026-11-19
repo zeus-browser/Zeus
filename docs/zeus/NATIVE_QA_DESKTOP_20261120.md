@@ -95,3 +95,26 @@ this is an evidence-status update, not a feature promotion.
 lease expiry and Stop remain automatic; no multi-step engineering QA
 process belongs in the normal user UI. Any future Desktop Use requires the
 owner's new explicit permission.
+
+## Later 2026-11-20 Desktop follow-up — repeat-use observation
+
+- Revisited the already-running isolated `Zeus Native QA` window and its
+  loopback-only Developer Agent fixture; no personal site or browser tab was
+  deliberately opened or diagnosed. The native permission dialog and a
+  completed diagnostic result were observed again in Work.
+- In additional automated Desktop interaction, clicking `もう一度診断` after a
+  completed report sometimes yielded `診断できるページがありません` with **no new native
+  consent dialog**. Returning to a known localhost fixture tab through the
+  persistent top tabstrip, then opening Work, permitted a fresh native consent
+  and completed report. The displayed message maps to the native
+  `no_eligible_tab` admission result. This is an **observed repeat-use edge
+  case**, not proof of its cause; focus transitions, selected-tab attestation
+  and automation timing need to be distinguished from a normal-user defect.
+- An attempted in-flight cancellation experiment encountered stale Desktop
+  accessibility references before the required input sequence completed;
+  therefore **mid-sample Stop is still NOT_TESTED**, not PASS or FAIL.
+  Navigation/profile/focus/crash races remain NOT_QUALIFIED. No product code,
+  credential state or release binary was changed in this follow-up.
+- The isolated QA application was returned to Browse. Neither this follow-up
+  nor the earlier narrow localhost PASS qualifies the full Developer Agent or
+  authorizes starting external MCP plugins.
