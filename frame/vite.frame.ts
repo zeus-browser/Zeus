@@ -82,7 +82,11 @@ export function frameConfig(pages: readonly Page[]): UserConfig {
               },
               {
                 name: "ui-core",
-                test: /[\\/]src[\\/]shared[\\/]ui[\\/](Icon|Button|FavIcon)[\\/]/u,
+                // Native cold start may only request 24 assets. These small
+                // controls already belong to the browser's eager graph, so
+                // sharing them with Icon/Button prevents two needless JS
+                // requests without loading a lazy Work destination at boot.
+                test: /[\\/]src[\\/]shared[\\/]ui[\\/](Icon|Button|FavIcon|IconButton|SegmentedControl)[\\/]/u,
                 tags: ["$initial"],
               },
               {

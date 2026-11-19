@@ -142,7 +142,11 @@ export function bootstrapReport(pages: readonly Page[]): Plugin {
         walk(root.file);
         if (root.surface && visited.size + css.size > 24) {
           this.error(
-            `${name} startup requests exceed the native asset budget: ${visited.size + css.size} (limit 24)`,
+            `${name} startup requests exceed the native asset budget: ${visited.size + css.size} (limit 24)\n` +
+              `Startup assets:\n${[...visited, ...css]
+                .sort()
+                .map((file) => `  ${file}`)
+                .join("\n")}`,
           );
         }
         if (root.surface) surfaceStyles.set(name, css);
