@@ -155,3 +155,41 @@ counts **inside the sample window**, and all counts should stop appearing
 after Stop/expiration/navigation. The fixture's HTTP transport and controlled
 abort were covered by `serve-developer-agent-fixture.test.mjs` (1/1 PASS).
 It does **not** replace real WebView2 end-to-end observation evidence.
+
+## 2026-11-19 follow-up after conversation delivery timeout
+
+The initial live sample above reported an implausibly large number of
+Console/Log events for a 1.8-second window (88/119, or 91/123 on another
+run). CDP `Log.enable` and `Runtime.enable` can replay prior page entries;
+the event receivers were counting messages before the domain-enable
+callbacks completed. That was a **measurement defect**, not evidence of
+hundreds of current page errors. The source now requires each relevant
+CDP domain to be successfully enabled before its event receiver increments
+its count. Network event receivers use the same condition; no Network
+request payload is read. The fixed native metrics prerequisite
+(`Performance.enable` before `Performance.getMetrics`) remains in place.
+
+After a **fresh full Windows Native QA build PASS**, Windows Desktop
+computer-use reopened the isolated QA executable and exercised the
+localhost-only synthetic page. With its 750-ms event generator active,
+the real Work UI displayed **276 DOM nodes, 2 warnings, 2 errors,
+2 new requests, 0 loading-failed events** in a 1.8-second report.
+After the fixture generator was stopped, the Work report displayed
+**286 DOM nodes, 0 warnings, 0 errors, 0 requests and 0 loading-failed
+events**. This before/after comparison supports that historical Console
+replay is no longer being counted as new activity. The counts are event
+occurrences, not distinct problems, full-history totals or a guarantee
+that every WebView2 stream delivers every expected event.
+
+**Separate new UX defect:** trying to leave Work for normal Browse using
+the browser's mode control produced a visible `browser.return-failed`
+notification; clicking an ordinary top tab opened a Work-contained
+preview instead of consistently restoring the Browse view. Neither
+UI action was fixed by this diagnostic collector patch. Record it as a
+separate high-priority Work/Browse navigation acceptance failure, not a
+reason to mislabel the numeric page diagnostic itself as failed.
+
+Native repeated-run, Stop-while-in-flight, tab/navigation/focus races,
+renderer crashes, overall Work provider integration and Control rights
+remain open. The Developer Agent is still **not complete** and external
+Codex/ChatGPT MCP work remains deferred.

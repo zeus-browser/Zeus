@@ -205,7 +205,13 @@ fn listen_log(sample: &Rc<Sample>) -> Option<Registration> {
     let receiver = unsafe { sample.core.GetDevToolsProtocolEventReceiver(&name) }.ok()?;
     let weak = Rc::downgrade(sample);
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-        let Some(sample) = weak.upgrade().filter(|state| state.active.get()) else {
+        // CDP Log.enable replays entries collected before the diagnostic
+        // began. Ignore everything delivered before enable completed: a
+        // 1.8-second sample must never masquerade as the page's history.
+        let Some(sample) = weak
+            .upgrade()
+            .filter(|state| state.active.get() && state.log_enabled.get())
+        else {
             return Ok(());
         };
         let Some(args) = args else {
@@ -244,7 +250,10 @@ fn listen_network(sample: &Rc<Sample>) -> Option<Registration> {
     let receiver = unsafe { sample.core.GetDevToolsProtocolEventReceiver(&name) }.ok()?;
     let weak = Rc::downgrade(sample);
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
-        let Some(sample) = weak.upgrade().filter(|state| state.active.get()) else {
+        let Some(sample) = weak
+            .upgrade()
+            .filter(|state| state.active.get() && state.network_enabled.get())
+        else {
             return Ok(());
         };
         // This event can carry full request URLs and headers. Deliberately do
@@ -266,7 +275,10 @@ fn listen_network_failed(sample: &Rc<Sample>) -> Option<Registration> {
     let receiver = unsafe { sample.core.GetDevToolsProtocolEventReceiver(&name) }.ok()?;
     let weak = Rc::downgrade(sample);
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
-        let Some(sample) = weak.upgrade().filter(|state| state.active.get()) else {
+        let Some(sample) = weak
+            .upgrade()
+            .filter(|state| state.active.get() && state.network_enabled.get())
+        else {
             return Ok(());
         };
         // Includes cancellation. No event JSON, URL, failed URL, headers,
@@ -288,7 +300,12 @@ fn listen_console_api(sample: &Rc<Sample>) -> Option<Registration> {
     let receiver = unsafe { sample.core.GetDevToolsProtocolEventReceiver(&name) }.ok()?;
     let weak = Rc::downgrade(sample);
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
-        let Some(sample) = weak.upgrade().filter(|state| state.active.get()) else {
+        // Runtime.enable can replay prior console messages. Only count new
+        // events *after* the domain activation callback has completed.
+        let Some(sample) = weak
+            .upgrade()
+            .filter(|state| state.active.get() && state.runtime_enabled.get())
+        else {
             return Ok(());
         };
         let Some(args) = args else {
@@ -329,7 +346,10 @@ fn listen_uncaught_exceptions(sample: &Rc<Sample>) -> Option<Registration> {
     let receiver = unsafe { sample.core.GetDevToolsProtocolEventReceiver(&name) }.ok()?;
     let weak = Rc::downgrade(sample);
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
-        let Some(sample) = weak.upgrade().filter(|state| state.active.get()) else {
+        let Some(sample) = weak
+            .upgrade()
+            .filter(|state| state.active.get() && state.runtime_enabled.get())
+        else {
             return Ok(());
         };
         // An exception event contains stack text and page URLs. Never even

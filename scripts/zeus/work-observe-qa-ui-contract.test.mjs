@@ -129,6 +129,11 @@ test("bounded native source counts only events, never network event payloads, an
   assert.match(native, /Performance\.enable/);
   assert.match(native, /Performance\.disable/);
   assert.match(native, /fn request_node_metrics\(sample: &Rc<Sample>\)/);
+  // CDP may replay historical Log/Runtime events while enabling domains;
+  // these must not count as new events in the 1.8-second sampling window.
+  assert.match(native, /state\.active\.get\(\) && state\.log_enabled\.get\(\)/);
+  assert.match(native, /state\.active\.get\(\) && state\.runtime_enabled\.get\(\)/);
+  assert.match(native, /state\.active\.get\(\) && state\.network_enabled\.get\(\)/);
   assert.match(native, /Log\.entryAdded/);
   assert.match(native, /Runtime\.consoleAPICalled/);
   assert.match(native, /Runtime\.exceptionThrown/);

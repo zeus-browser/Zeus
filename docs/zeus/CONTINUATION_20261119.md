@@ -308,3 +308,33 @@ disable/re-enable and Stop races. Do not collect raw site URLs,
 authentication or private page content while diagnosing. The first
 successful localhost-native report remains proven; **repeatability is not
 accepted**. Do not claim Developer Agent complete or start external MCP.
+
+### Follow-up after message delivery timeout — native event replay and UX
+
+The 1.8s Console counts from the first successful live fixture were
+inflated by CDP historical replay during `Log.enable`/`Runtime.enable`.
+`crates/zephium-engine/src/platform/windows/zeus_diagnostics.rs` now
+counts events **only after the relevant CDP domain-enable completion**,
+and the source contract regression test requires these filters.
+After a fresh full Windows QA build **PASS**, actual Desktop-controlled
+Zeus Work displayed **276 nodes / warnings 2 / errors 2 / requests 2 /
+failed-or-cancelled 0** with the localhost fixture generating events.
+After stopping synthetic generation, a subsequent Work report displayed
+**286 nodes / warnings 0 / errors 0 / requests 0 / failures 0**.
+These are the observed *bounded event counts*; sample receipt and
+Stop/lifecycle race verification still need independent physical tests.
+
+New independent **P1 Work/Browse navigation UX failure** observed via
+Computer Use: leaving Work with the browser-mode toggle emitted a
+`browser.return-failed` / cannot-verify-operation notification and left
+the user in Work; selecting a regular tab opened a Work web preview.
+Do not claim standard Chrome-style Work-to-Browse navigation fully usable.
+Root cause is not established. Trace the native `browser.return` command,
+`frame/src/domain/surface/surface.svelte.ts`, the WorkWorkspace `flushView`
+gate and tab-presentation admission using a controlled QA profile. Preserve
+pending Work drafts rather than forcibly changing the active surface.
+
+The owner requires **non-developer UX**. Retain the one-action page
+diagnostic with explicit native OS consent, automatically released
+authority, plain-language feedback and expandable technical details.
+Do not reintroduce the former four-button QA procedure in the main UI.
