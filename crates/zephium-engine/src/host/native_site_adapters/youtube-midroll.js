@@ -77,6 +77,14 @@
     }
     const player = document.getElementById?.("movie_player");
     if (!player) return;
+    // The player may appear just before DOMContentLoaded or an SPA event,
+    // outside our document-wide observer callback. Retire that observer on
+    // *every* successful attach path; keeping it across a long YouTube visit
+    // would rescan mutations throughout the unrelated page chrome.
+    if (parentObserver) {
+      parentObserver.disconnect();
+      parentObserver = null;
+    }
     const video = playerVideo(player);
     if (player === current && video === media) { schedule(); return; }
     detach();

@@ -68,6 +68,28 @@ native **command admission**, not button Enter time, actual view creation,
 first content pixels, page usability or browser-wide Chrome parity. The
 source check alone does not resolve the owner's approximately four seconds.
 
+**2026-11-19 P0 submission improvement:** The shared
+`frame/src/features/search/lib/search-controller.ts` keeps a 60ms debounce
+while typing. The precise Enter/queued-intent path in
+`search-surface.svelte.ts` now flushes **only the pending coalescing timer**,
+so a committed query is sent to the native search service without another
+intentional 60ms wait. It still requires the current native search result and
+the exact scoped `SearchContext` before execution; stale rows, IME
+composition, background selection, pause and disposal cannot use the flush
+to bypass admission. Unit regression checks that flush is exactly once and
+does not resend after the timer; Chrome-like New Tab component tests are
+also required. This removes at most a small known wait, **not** the observed
+four-second delay or the requirement for a real Enter-to-usable measurement.
+
+Source-review elimination: `createSearchController.receive` marks any
+nonempty current-query native result `settled: true` even when supplementary
+providers still say `pending`, and `shell/search.rs` projects local results
+before asynchronous history retrieval. Do not claim the UI waits for all
+remote suggestions. `zephium-store/src/actor.rs::record_search` uses
+`try_send`, not a blocking response wait; do not speculate it causes a 2s
+RPC timeout. Keep the remaining cold native controller/presentation/paint
+cost as UNKNOWN pending actual trace.
+
 **Current implementation checkpoint:** `desktop/src/lib.rs` logs native
 admissions for New Tab, top-omnibox, launcher and browser-open (including
 validation refusals) with Unix and process-local `app_elapsed_ms` markers.

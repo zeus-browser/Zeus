@@ -86,6 +86,16 @@ covers repeated breaks using the same button. This increases *opportunity to
 skip* skippable later breaks, not prevention of unskippable/network midrolls;
 live YouTube video QA remains **NOT_TESTED**.
 
+**2026-11-19 follow-up:** `attach()` could find the native YouTube player
+via `DOMContentLoaded` or an SPA callback while the earlier document-wide
+`MutationObserver` remained active. The global observer could then inspect
+every unrelated DOM change indefinitely on busy YouTube pages. The observer
+is now disconnected from every successful player-attachment path, including
+attachment by its own callback, while the narrow player observer continues.
+The Node VM harness models observer connection state and covers both races.
+This is a real avoided observer leak, **not** proof of fewer YouTube ads or a
+measured reduction in memory/CPU on a live page.
+
 ## Parallel P0–P3 constraints
 
 - **P0:** Astra's investigation is complete but root ~4s search delay remains

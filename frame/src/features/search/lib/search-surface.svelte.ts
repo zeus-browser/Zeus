@@ -351,7 +351,13 @@ export function createSearchSurface(options: {
     // Until the user aims at a row, the row on screen is the previous query's
     // typed action, whose identity carries the previous text. Queuing that id
     // would match nothing in the answer and drop the Enter.
-    if (query.trim() && !background) queued = moved ? (row?.id ?? "") : "";
+    if (query.trim() && !background) {
+      queued = moved ? (row?.id ?? "") : "";
+      // The person pressed Enter, not another key in a burst. Do not make
+      // them wait out the 60ms typing-coalescence timer before native even
+      // sees this exact query. The scoped answer is still mandatory.
+      controller?.flushPending();
+    }
   }
 
   async function copy() {

@@ -63,6 +63,38 @@ describe("search request lifecycle", () => {
     controller.dispose();
   });
 
+  it("flushes a queued typed query immediately on Enter, never duplicating the coalesced send", async () => {
+    const send = vi.fn(async () => true);
+    let id = 0;
+    const controller = createSearchController({
+      owner,
+      send,
+      update: () => {},
+      id: () => String(++id),
+    });
+    controller.change("r");
+    await vi.advanceTimersByTimeAsync(0);
+    controller.change("rust");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(controller.flushPending()).toBe(true);
+    expect(send).toHaveBeenLastCalledWith("rust", "2");
+    expect(controller.flushPending()).toBe(false);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(send).toHaveBeenCalledTimes(2);
+    controller.compositionStart();
+    controller.change("日本語");
+    expect(controller.flushPending()).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(send).toHaveBeenCalledTimes(2);
+    controller.compositionEnd("日本語");
+    controller.pause();
+    expect(controller.flushPending()).toBe(false);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(send).toHaveBeenCalledTimes(2);
+    controller.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("keeps the previous rows visible but unsettled while a replacement is in flight", async () => {
     const snapshots: SearchSnapshot[] = [];
     let id = 0;

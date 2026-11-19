@@ -68,6 +68,7 @@ export function createSearchController(options: {
   };
   const clear = () => {
     clearTimeout(debounce);
+    debounce = undefined;
     clearTimeout(deadline);
     clearTimeout(hold);
   };
@@ -165,12 +166,28 @@ export function createSearchController(options: {
     publish(retained());
     // The first character after an idle field answers at once; inside a burst
     // the requests coalesce.
-    if (!composing && !disposed) debounce = setTimeout(() => void send(), first ? 0 : COALESCE_MS);
+    if (!composing && !disposed)
+      debounce = setTimeout(
+        () => {
+          debounce = undefined;
+          void send();
+        },
+        first ? 0 : COALESCE_MS,
+      );
   }
 
   return {
     start: () => void send(),
     change,
+    /** Enter has already committed the query. Skip only the keystroke
+     *  coalescing timer; still wait for the exact native result/authority. */
+    flushPending() {
+      if (disposed || composing || !query.trim() || debounce === undefined) return false;
+      clearTimeout(debounce);
+      debounce = undefined;
+      void send();
+      return true;
+    },
     compositionStart() {
       composing = true;
       clear();

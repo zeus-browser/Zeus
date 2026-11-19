@@ -14,6 +14,7 @@ function youtube(options = {}) {
   let clicks = 0;
   let disabled = false;
   let visible = true;
+  let playerReady = options.playerReady ?? true;
   const video = {
     currentTime: 0,
     readyState: 4,
@@ -35,7 +36,7 @@ function youtube(options = {}) {
   const doc = {
     readyState: "complete",
     documentElement: {},
-    getElementById(name) { return name === "movie_player" ? player : null; },
+    getElementById(name) { return playerReady && name === "movie_player" ? player : null; },
     addEventListener(type, fn) { callbacks.set(type, fn); },
   };
   const location = { protocol: "https:", hostname: options.host ?? "www.youtube.com", pathname: "/watch", search: "?v=one" };
@@ -43,9 +44,9 @@ function youtube(options = {}) {
     document: doc,
     location,
     MutationObserver: class {
-      constructor(fn) { this.callback = fn; observers.push(this); }
-      observe() {}
-      disconnect() {}
+      constructor(fn) { this.callback = fn; this.target = null; this.connected = false; observers.push(this); }
+      observe(target) { this.target = target; this.connected = true; }
+      disconnect() { this.connected = false; }
     },
     requestAnimationFrame(fn) { animation.push(fn); },
     getComputedStyle() { return { display: "block", visibility: "visible" }; },
@@ -63,11 +64,13 @@ function youtube(options = {}) {
     location,
     callbacks,
     setAd(value) { ad = value; },
+    setPlayerReady(value) { playerReady = value; },
+    rootObserverConnected() { return observers.some((observer) => observer.target === doc.documentElement && observer.connected); },
     setDisabled(value) { disabled = value; },
     setVisible(value) { visible = value; },
     played(seconds) { video.currentTime = seconds; videoCallbacks.get("timeupdate")?.(); },
     flush() { while (animation.length) animation.shift()(); },
-    mutated() { for (const observer of [...observers]) observer.callback(); },
+    mutated() { for (const observer of [...observers]) if (observer.connected) observer.callback(); },
     clicks: () => clicks,
   };
 }
@@ -142,6 +145,27 @@ test("the fallback never runs in embedded frames or unrelated domains", () => {
     assert.equal(page.context.__zeusMidrollFallbackV1, undefined);
     assert.equal(page.clicks(), 0);
   }
+});
+
+test("document-wide player discovery observer retires on DOMContentLoaded attachment", () => {
+  const page = youtube({ playerReady: false });
+  assert.equal(page.rootObserverConnected(), true);
+  page.setPlayerReady(true);
+  page.callbacks.get("DOMContentLoaded")();
+  assert.equal(page.rootObserverConnected(), false);
+  page.played(30);
+  page.setAd(true);
+  page.mutated();
+  page.flush();
+  assert.equal(page.clicks(), 1);
+});
+
+test("document-wide player discovery observer retires when its own callback attaches", () => {
+  const page = youtube({ playerReady: false });
+  assert.equal(page.rootObserverConnected(), true);
+  page.setPlayerReady(true);
+  page.mutated();
+  assert.equal(page.rootObserverConnected(), false);
 });
 
 test("source does not override video identity, audio/video or network APIs", () => {

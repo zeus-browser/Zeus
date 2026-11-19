@@ -19,7 +19,10 @@ scripts/zeus/start-stackmarshal-run.ps1 -Objective "<bounded objective>"`),
 which probes `stackmarshal doctor`, launches a build Run and reports whether
 it can really be verified. Equivalently use the installed CLI directly with
 `stackmarshal start --mode build --workflow build --budget standard
---invocation "<bounded objective>"`. Record the real Run ID/checkpoint in
+--invocation "Use StackMarshal to manage <bounded objective>"`. StackMarshal
+1.2.4 **requires the named-tool phrase** in the invocation and rejects a
+bare project objective with `explicit_invocation_required`. Record the real
+Run ID/checkpoint in
 the handoff. Reuse a valid existing Run for the **same** continuing large
 work instead of starting a duplicate. Select budget/workflow to fit the
 task; never inflate a tiny change into ceremony. Ordinary localized fixes,
@@ -167,6 +170,9 @@ It only retires stale local authorization and does not add page access.
 **Before any continuation, read `docs/zeus/HANDOFF_20261118.md` and its
 canonical G0–G7 goals; do not mistake extended G6 safety-contract work
 for Chrome-replacement, account, blocker, UI or release acceptance.**
+Also read `docs/zeus/CONTINUATION_20261119.md` for the current P0 search,
+YouTube observer and StackMarshal Run checkpoint; newer factual source and
+owner decisions supersede older historical next-action suggestions.
 Product acceptance now explicitly includes G6 Work/Developer Agent and G7
 external ZMA, separate from the running performance, UI and packaging lanes.
 Do not turn source-presence checks into implicit consent, native credentials
