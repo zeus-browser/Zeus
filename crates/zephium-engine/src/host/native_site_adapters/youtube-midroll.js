@@ -19,6 +19,14 @@
   let attempted = new WeakMap();
   let adWasActive = false;
 
+  function playbackRoute() {
+    // This fallback is only for real video playback routes. On home, results,
+    // channels and feeds there may never be a movie_player; a document-wide
+    // MutationObserver would otherwise run for the entire browsing session.
+    const path = location.pathname;
+    return path === "/watch" || /^\/(?:live|shorts|clip|embed)\/[^/]+/.test(path);
+  }
+
   function adActive(player) {
     return player.classList?.contains("ad-showing") === true || player.classList?.contains("ad-interrupting") === true;
   }
@@ -62,6 +70,8 @@
   function detach() {
     playerObserver?.disconnect();
     playerObserver = null;
+    parentObserver?.disconnect();
+    parentObserver = null;
     if (media) media.removeEventListener?.("timeupdate", observeContent);
     media = null;
     current = null;
@@ -74,6 +84,10 @@
     if (now !== route) {
       route = now;
       detach();
+    }
+    if (!playbackRoute()) {
+      detach();
+      return;
     }
     const player = document.getElementById?.("movie_player");
     if (!player) return;
@@ -109,7 +123,8 @@
   document.addEventListener("yt-navigate-start", () => {
     detach();
     route = location.pathname + location.search;
-    watchForPlayer();
+    // The old route may still be /watch here. Do not arm a document-wide
+    // observer before yt-navigate-finish tells us the destination route.
   });
   document.addEventListener("yt-navigate-finish", onRoute);
   document.addEventListener("DOMContentLoaded", () => {
@@ -119,7 +134,7 @@
   if (document.readyState !== "loading") attach();
   // Look for the first player without a permanent document-wide observer.
   function watchForPlayer() {
-    if (current || !document.documentElement || parentObserver) return;
+    if (!playbackRoute() || current || !document.documentElement || parentObserver) return;
     parentObserver = new MutationObserver(() => {
       if (current) { parentObserver?.disconnect(); parentObserver = null; return; }
       attach();

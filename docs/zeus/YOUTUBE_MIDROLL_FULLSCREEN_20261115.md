@@ -96,6 +96,21 @@ The Node VM harness models observer connection state and covers both races.
 This is a real avoided observer leak, **not** proof of fewer YouTube ads or a
 measured reduction in memory/CPU on a live page.
 
+**2026-11-19 follow-up (non-video routes):** The previous cleanup only
+stopped the document-wide discovery observer *after a player was found*.
+On `www.youtube.com/`, `/results`, `/feed/*`, channel and playlist pages, no
+`movie_player` may ever appear, so the discovery observer could still run for
+the entire page lifetime. `youtube-midroll.js` now arms discovery only on
+real playback paths (`/watch`, `/live/*`, `/shorts/*`, `/clip/*`, `/embed/*`).
+SPA `yt-navigate-start` detaches old observers without arming one against the
+old URL; `yt-navigate-finish` rechecks the destination path and restores the
+needed watcher on video pages. Switching back to non-video pages retires both
+player and discovery observers, even if a mini-player element remains.
+Dedicated Node VM tests verify inactive home/results/feed/channel/playlist,
+direct video paths, home→watch→home and watch discovery/skip. This prevents
+unnecessary global DOM observation on non-video routes; **live CPU/latency,
+YouTube ad blocking and no-Slow remain NOT_TESTED**.
+
 ## Parallel P0–P3 constraints
 
 - **P0:** Astra's investigation is complete but root ~4s search delay remains

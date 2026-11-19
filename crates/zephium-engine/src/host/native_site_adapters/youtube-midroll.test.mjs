@@ -39,7 +39,7 @@ function youtube(options = {}) {
     getElementById(name) { return playerReady && name === "movie_player" ? player : null; },
     addEventListener(type, fn) { callbacks.set(type, fn); },
   };
-  const location = { protocol: "https:", hostname: options.host ?? "www.youtube.com", pathname: "/watch", search: "?v=one" };
+  const location = { protocol: "https:", hostname: options.host ?? "www.youtube.com", pathname: options.path ?? "/watch", search: options.path ? "" : "?v=one" };
   const context = {
     document: doc,
     location,
@@ -166,6 +166,68 @@ test("document-wide player discovery observer retires when its own callback atta
   page.setPlayerReady(true);
   page.mutated();
   assert.equal(page.rootObserverConnected(), false);
+});
+
+test("non-video YouTube pages never install a document-wide observer or skip a preview player", () => {
+  for (const path of ["/", "/results", "/feed/subscriptions", "/@somechannel", "/playlist"]) {
+    const page = youtube({ path });
+    assert.equal(page.rootObserverConnected(), false, `unexpected observer on ${path}`);
+    page.played(40);
+    page.setAd(true);
+    page.mutated();
+    page.flush();
+    assert.equal(page.clicks(), 0, `unexpected ad handling on ${path}`);
+  }
+});
+
+test("direct video routes retain discovery without watching the homepage", () => {
+  for (const path of ["/watch", "/live/stream-id", "/shorts/clip-id", "/clip/clip-id", "/embed/clip-id"]) {
+    const page = youtube({ path, playerReady: false });
+    assert.equal(page.rootObserverConnected(), true, `video route not observed: ${path}`);
+  }
+});
+
+test("YouTube SPA navigation arms the discovery observer on watch, then retires it on home", () => {
+  const page = youtube({ path: "/", playerReady: false });
+  assert.equal(page.rootObserverConnected(), false);
+
+  page.location.pathname = "/watch";
+  page.location.search = "?v=one";
+  page.callbacks.get("yt-navigate-start")();
+  assert.equal(page.rootObserverConnected(), false, "navigation start must not observe an unsettled route");
+  page.callbacks.get("yt-navigate-finish")();
+  assert.equal(page.rootObserverConnected(), true);
+
+  page.location.pathname = "/";
+  page.location.search = "";
+  page.callbacks.get("yt-navigate-start")();
+  assert.equal(page.rootObserverConnected(), false);
+  page.callbacks.get("yt-navigate-finish")();
+  assert.equal(page.rootObserverConnected(), false);
+
+  page.setPlayerReady(true);
+  page.played(50);
+  page.setAd(true);
+  page.mutated();
+  page.flush();
+  assert.equal(page.clicks(), 0);
+});
+
+test("a subsequent watch navigation still discovers a player and skips a real later midroll", () => {
+  const page = youtube({ path: "/", playerReady: false });
+  page.location.pathname = "/watch";
+  page.location.search = "?v=two";
+  page.callbacks.get("yt-navigate-start")();
+  page.callbacks.get("yt-navigate-finish")();
+  assert.equal(page.rootObserverConnected(), true);
+  page.setPlayerReady(true);
+  page.mutated();
+  assert.equal(page.rootObserverConnected(), false);
+  page.played(20);
+  page.setAd(true);
+  page.mutated();
+  page.flush();
+  assert.equal(page.clicks(), 1);
 });
 
 test("source does not override video identity, audio/video or network APIs", () => {

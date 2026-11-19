@@ -50,3 +50,25 @@ adapters **3/3 PASS**, search-controller unit **13/13 PASS**, New Tab
 Chromium component **18/18 PASS**, StackMarshal helper **4/4 PASS**. Focused
 ESLint, Prettier and Git diff hygiene PASS. No measured Chrome control,
 native UX qualification, actual midroll absence or installer proof.
+
+## Next scoped continuation: no global YouTube observer on non-video pages
+
+- `host/native_site_adapters/youtube-midroll.js` already disconnected its
+  discovery `MutationObserver` when the watch player appeared, but the
+  observer remained active forever on YouTube home/results/feed/playlist
+  when no watch player ever appeared. The previous cleanup did not cover
+  this case; this is a **code/doc scope gap**, not a newly measured slowdown.
+- The discovery observer is now video-route-only, and SPA navigation
+  disconnects old watchers before deciding whether the destination is a
+  playback path. Native requests, YouTube network filtering, media playback,
+  authentication and WebView2 settings are unchanged.
+- New Node VM cases cover non-video routes, direct playback routes and both
+  directions of SPA navigation. Actual YouTube homepage CPU/Slow and long
+  midroll removal remain unqualified until a real test.
+- Focused regression after this update: YouTube VM **12/12 PASS**, existing
+  Prime/Zeta native adapters **3/3 PASS**; the source-only tests do not
+  establish real-world YouTube ad-block success or a speed improvement.
+- Windows MSVC `cargo check -p zephium-desktop --features zeus-native-qa
+  --locked -q` **PASS** using the isolated ASCII target directory and Zeus
+  native QA Tauri config. `git diff --check` **PASS**. Native browser playback,
+  YouTube homepage CPU and Chrome-search latency remain **NOT_TESTED**.
