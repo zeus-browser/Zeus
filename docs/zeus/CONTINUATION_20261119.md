@@ -72,3 +72,49 @@ native UX qualification, actual midroll absence or installer proof.
   --locked -q` **PASS** using the isolated ASCII target directory and Zeus
   native QA Tauri config. `git diff --check` **PASS**. Native browser playback,
   YouTube homepage CPU and Chrome-search latency remain **NOT_TESTED**.
+
+## Owner requested native field-trial readiness audit (2026-11-19)
+
+`PRODUCT_NORTH_STAR_V1.md` and `UI_ROLLOUT_MATRIX.md` were reconciled against
+`zeus/product.json` and actual `scripts/zeus/build-native-adblock-qa.ps1`.
+**The owner can already begin a native bug-report/fix loop**, without waiting
+for G1a account parity, full visual migration, native Developer Agent or the
+Windows signed installer. A QA build is **not** a finished Chrome replacement.
+
+The existing QA binary found at `%TEMP%\zeus-cargo-ascii-target\debug\
+zephium-desktop.exe` was from **2026-11-16 UTC**, predating current search and
+YouTube changes; testing that old binary would not validate recent commits.
+The build-only script checks that the QA process is not running, embeds both
+frontends with the separate QA identity and creates a fresh MSVC binary. The
+complete owner-run manual launch and compact public-page test order are in
+`docs/zeus/NATIVE_FIELD_TRIAL_20261119.md`. No real profile operations,
+automatic launch, install or release are authorized by that runbook.
+
+The essential gaps for **shipping**, not for **starting field trials**, remain:
+real browser QA on current binaries; Google sign-in owner-DEFERRED; site/DRM,
+MV3 and password interoperability; Ctrl+L/F11/video and 10+ tabs; unfinished
+v1.5 Settings/history/downloads/dialog/work styling; general native Developer
+Agent real DOM/Console/Network reader and approved control; future automated
+maintenance and signed distribution. Continue prioritizing failures observed
+in a physical QA process over further contract-only tests.
+
+**Verified latest build, 2026-11-19:** Ran the exact build-only script
+`scripts/zeus/build-native-adblock-qa.ps1` from a clean source checkout with
+no running `zephium-desktop` process. Both production-style Vite frontends
+**PASS**, MSVC `cargo build -p zephium-desktop --features zeus-native-qa
+--locked` **PASS**, and the helper reported `Build complete` (exit 0).
+The QA binary at `%TEMP%\zeus-cargo-ascii-target\debug\zephium-desktop.exe`
+was updated to **2026-11-19 05:36:02 UTC**, size **165,883,904 bytes**,
+SHA-256 `7CE81547CFCF10790AF937F2A64F207CD427D18862D92E01D357CC096A30C073`.
+`desktop/tauri.zeus-qa.conf.json` independently confirmed
+`app.zeus.native-qa`, `Zeus Native QA`, no updater endpoints, and no running
+QA process after the build. Existing branded QA/native-toolbar/navigation
+contract tests **14/14 PASS**; Git whitespace check **PASS**.
+
+**Acceptance boundary:** This is a freshly built **executable ready for
+owner-run native field trial**, not an actual live launch/interaction PASS.
+No browser process was launched in this turn, and no user browser profile was
+opened or modified. The user's next high-value action is to run the exact
+binary manually and report the first reproducible symptom from the runbook;
+engineering then fixes that specific failure rather than accumulating only
+synthetic test passes.
