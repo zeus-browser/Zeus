@@ -1,5 +1,6 @@
-//! Zeus Native QA's Work-owned observation lifetime. **No live Observe
-//! start, page reader, CDP, model/provider or UI command is exposed here.**
+//! Zeus Native QA's Work-owned observation lifetime. A fixed, consented
+//! WebView2 CDP **numeric** sampler is now connected to the Work UI; no
+//! arbitrary page reader, model/provider tool or external port is exposed.
 //!
 //! Work owns this controller, not a page, extension or Svelte component.
 //! Until a native Shell actor can attest an actual selected regular tab and
@@ -11,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use zephium_app::ZeusSelectedBrowseScope;
 use zephium_core::ports::engine::EngineEvent;
-use zephium_core::zeus_evidence::EvidenceBuffer;
+use zephium_core::zeus_evidence::{
+    ConsoleSeverity, DomCategory, EvidenceBuffer, LatencyBucket, NetworkOutcome,
+    NetworkResourceKind, SafeReport, SanitizedFact,
+};
 use zephium_core::zeus_observe::{
     BrowseDocument, BrowseSource, DirectUserConsent, ObserveAuthority, ObserveReceipt,
 };
@@ -22,7 +26,8 @@ use zephium_ipc::Projection;
 // Repeating both witnesses does not make a future grant race-free: a
 // privileged native document-change event gate is still mandatory.
 const PROBE_WAIT: Duration = Duration::from_millis(350);
-// A short local-only lease. No diagnostic reader or provider can consume it.
+// A short local-only lease. Only the fixed QA numeric diagnostic sample may
+// consume its receipt; no provider or arbitrary page reader can consume it.
 const LOCAL_LEASE_LIFETIME: Duration = Duration::from_secs(30);
 
 /// A conservative, native-only cancellation fence for the *read-only*
@@ -278,35 +283,38 @@ impl WorkObserveOwner {
 
     /// Event callbacks run before forwarding native changes to Shell/UI.
     /// Both in-flight candidates and locally armed leases are revoked on
-    /// selected native lifecycle events. No reader exists for the lease.
-    pub(crate) fn engine_event(&self, event: &EngineEvent) {
+    /// selected native lifecycle events. Return whether the diagnostic
+    /// collector must also be cancelled on its own WebView2 STA.
+    pub(crate) fn engine_event(&self, event: &EngineEvent) -> bool {
         let Ok(mut state) = self.0.lock() else {
-            return;
+            return true;
         };
-        if state
+        let invalidated = state
             .preflight
             .is_some_and(|scope| engine_event_affects(event, scope))
             || state
                 .lease
-                .is_some_and(|lease| engine_event_affects(event, ProbeScope::Selected(lease.scope)))
-        {
+                .is_some_and(|lease| engine_event_affects(event, ProbeScope::Selected(lease.scope)));
+        if invalidated {
             Self::revoke(&mut state);
         }
+        invalidated
     }
 
-    pub(crate) fn shell_projection(&self, projection: &Projection) {
+    pub(crate) fn shell_projection(&self, projection: &Projection) -> bool {
         let Ok(mut state) = self.0.lock() else {
-            return;
+            return true;
         };
-        if state
+        let invalidated = state
             .preflight
             .is_some_and(|scope| shell_event_affects(projection, scope))
             || state.lease.is_some_and(|lease| {
                 shell_event_affects(projection, ProbeScope::Selected(lease.scope))
-            })
-        {
+            });
+        if invalidated {
             Self::revoke(&mut state);
         }
+        invalidated
     }
 
     fn revoke(state: &mut Session) {
@@ -488,6 +496,118 @@ impl WorkObserveOwner {
         self.validate_expected_lease(expected, candidate, Instant::now())
     }
 
+    /// Execute a real, read-only native sample under an already-authorized
+    /// 30-second local lease. This is NOT consent to send any data to a model.
+    /// In particular, the engine's CDP reply is provisional until a second
+    /// trusted Shell/engine attestation and an authority check under the same
+    /// Work-owner mutex. A Stop/navigation/expiry during the sample discards
+    /// everything and never creates a report.
+    pub(crate) async fn selected_diagnostic_snapshot(
+        &self,
+        shell: &zephium_app::Handle,
+        engine: &zephium_engine::WebviewEngine,
+    ) -> Option<SafeReport> {
+        let expected = self.0.lock().ok()?.lease?;
+        let guard = self.begin_preflight()?;
+        let before = Self::attest_selected(&guard, shell, engine).await?;
+        if before != expected.document || !guard.current() {
+            return None;
+        }
+
+        let (send, receive) = tokio::sync::oneshot::channel();
+        engine.zeus_native_diagnostic_snapshot(
+            expected.scope.tab,
+            expected.scope.profile,
+            expected.document.navigation_epoch,
+            move |counts| {
+                let _ = send.send(counts);
+            },
+        );
+        // A dead WebView2 STA or absent CDP response can never hold Work's
+        // lease open or cause a report to be issued after its expiry.
+        let counts = tokio::time::timeout(Duration::from_secs(4), receive)
+            .await
+            .ok()?
+            .ok()??;
+        let after = Self::attest_selected(&guard, shell, engine).await?;
+        if after != expected.document || !guard.current() {
+            return None;
+        }
+        self.finish_snapshot(expected, counts, Instant::now())
+    }
+
+    fn finish_snapshot(
+        &self,
+        expected: LocalLease,
+        counts: zephium_engine::ZeusDiagnosticCounts,
+        now: Instant,
+    ) -> Option<SafeReport> {
+        let mut state = self.0.lock().ok()?;
+        let lease = state.lease?;
+        if lease.receipt != expected.receipt
+            || lease.document != expected.document
+            || now >= lease.expires_at
+            || state.retired
+        {
+            return None;
+        }
+        let mut evidence = EvidenceBuffer::begin(
+            &mut state.authority,
+            lease.receipt,
+            Some(lease.document),
+            now,
+        )
+        .ok()?;
+        if let Some(nodes) = counts.dom_nodes {
+            evidence
+                .record(
+                    &mut state.authority,
+                    Some(lease.document),
+                    now,
+                    SanitizedFact::Dom {
+                        category: DomCategory::NodeCount,
+                        count: nodes,
+                    },
+                )
+                .ok()?;
+        }
+        for (severity, count) in [
+            (ConsoleSeverity::Warning, counts.console_warnings),
+            (ConsoleSeverity::Error, counts.console_errors),
+        ] {
+            if let Some(count) = count {
+                evidence
+                    .record(
+                        &mut state.authority,
+                        Some(lease.document),
+                        now,
+                        SanitizedFact::Console { severity, count },
+                    )
+                    .ok()?;
+            }
+        }
+        if let Some(count) = counts.network_requests {
+            // Counting Network.requestWillBeSent did not read its URL or
+            // headers. No outcome, resource subtype or timing was observed.
+            evidence
+                .record(
+                    &mut state.authority,
+                    Some(lease.document),
+                    now,
+                    SanitizedFact::Network {
+                        resource: NetworkResourceKind::Other,
+                        outcome: NetworkOutcome::Unknown,
+                        latency: LatencyBucket::Unavailable,
+                        count,
+                    },
+                )
+                .ok()?;
+        }
+        evidence
+            .finish(&mut state.authority, Some(lease.document), now)
+            .ok()
+    }
+
     #[cfg(test)]
     fn validate_local_lease(&self, candidate: Option<BrowseDocument>, now: Instant) -> bool {
         let expected = match self.0.lock() {
@@ -643,6 +763,58 @@ mod tests {
         drop(guard);
         owner.stop_on_window_focus_loss();
         assert!(owner.0.lock().unwrap().lease.is_none());
+    }
+
+    #[test]
+    fn native_metric_snapshot_is_numeric_only_and_stop_or_expiry_denies_delivery() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let guard = owner.begin_preflight().expect("fresh local preflight");
+        assert!(guard.scope(shell_scope()));
+        let _expiry = owner
+            .arm_attested(&guard, document(), now)
+            .expect("synthetic native lease");
+        drop(guard);
+        let lease = owner.0.lock().unwrap().lease.unwrap();
+        let counts = zephium_engine::ZeusDiagnosticCounts {
+            dom_nodes: Some(83),
+            console_warnings: Some(2),
+            console_errors: Some(0),
+            network_requests: Some(17),
+        };
+        let report = owner
+            .finish_snapshot(lease, counts, now + Duration::from_millis(30))
+            .expect("same native receipt and document");
+        assert_eq!(report.events.len(), 4);
+        assert_eq!(
+            report.events[0].fact,
+            SanitizedFact::Dom {
+                category: DomCategory::NodeCount,
+                count: 83,
+            }
+        );
+        assert_eq!(report.events[1].fact, SanitizedFact::Console { severity: ConsoleSeverity::Warning, count: 2 });
+        assert_eq!(report.events[2].fact, SanitizedFact::Console { severity: ConsoleSeverity::Error, count: 0 });
+        assert_eq!(report.events[3].fact, SanitizedFact::Network {
+            resource: NetworkResourceKind::Other,
+            outcome: NetworkOutcome::Unknown,
+            latency: LatencyBucket::Unavailable,
+            count: 17,
+        });
+        owner.stop();
+        assert!(owner
+            .finish_snapshot(lease, counts, now + Duration::from_millis(40))
+            .is_none());
+
+        let second = WorkObserveOwner::default();
+        let guard = second.begin_preflight().unwrap();
+        assert!(guard.scope(shell_scope()));
+        second.arm_attested(&guard, document(), now).unwrap();
+        drop(guard);
+        let stale = second.0.lock().unwrap().lease.unwrap();
+        assert!(second
+            .finish_snapshot(stale, counts, now + Duration::from_secs(31))
+            .is_none());
     }
 
     #[test]

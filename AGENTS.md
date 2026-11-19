@@ -177,8 +177,14 @@ It only retires stale local authorization and does not add page access.
 **Owner 2026-11-19 external AI proposal:**
 `docs/zeus/EXTERNAL_AI_PLUGIN_AND_BRANDING_20261119.md` specifies one shared
 Rust Developer Diagnostics core with future adapters for Zeus Work, Codex
-and ChatGPT MCP. No live DOM/Console/Network collector or MCP listener exists
-yet. Do not mistake a skills/plugin definition or local lease for page access;
+and ChatGPT MCP. **Later same-day native milestone:**
+`docs/zeus/NATIVE_DEVELOPER_READER_20261119.md` adds a QA-only fixed CDP
+DOM node count and 1.8s Console/Network event counter, native consent,
+read-time identity joins, local Work report and Stop cancellation. Earlier
+preflight documentation's "no reader" statement is historical. It is still
+**not** full native Developer Agent functionality, physical QA or model tool
+integration. No MCP listener exists yet. Do not confuse a source sample
+with production-ready page diagnostics or approved provider disclosure;
 remote MCP requires separate authentication, native authorization and
 redacted egress. The same note defines the Zeus UI branding boundary:
 native Zeus-owned labels should say Zeus, but do not relabel the upstream

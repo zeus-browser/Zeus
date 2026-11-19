@@ -6,9 +6,46 @@ use zephium_core::ids::{ItemId, ProfileId};
 use zephium_core::ports::engine::Partition;
 
 use super::EngineHost;
+use crate::ZeusDiagnosticCounts;
 use crate::ZeusNativeDocumentWitness;
 
 impl EngineHost {
+    /// A fixed one-shot CDP metric sample from an existing, presentable
+    /// regular tab. Both before dispatch and after the native callback the
+    /// engine independently rechecks the same committed document epoch.
+    /// Caller remains responsible for a separately granted Work Observe
+    /// receipt and a second validation at report delivery time.
+    pub(crate) fn zeus_native_diagnostic_snapshot(
+        &mut self,
+        id: ItemId,
+        profile: ProfileId,
+        epoch: u64,
+        done: impl FnOnce(Option<ZeusDiagnosticCounts>) + Send + 'static,
+    ) {
+        if self
+            .zeus_native_document_witness(id, profile)
+            .is_none_or(|document| document.committed_epoch != epoch)
+        {
+            done(None);
+            return;
+        }
+        let Some(view) = self.views.get(&id) else {
+            done(None);
+            return;
+        };
+        crate::platform::windows::zeus_diagnostics::snapshot(&view.view, move |counts| {
+            // The source may navigate between WebView2 dispatch and its CDP
+            // completion. Check the actual native view again before any data
+            // may be returned to the privileged desktop Work owner.
+            let _ = super::try_with(move |host| {
+                let still_same = host
+                    .zeus_native_document_witness(id, profile)
+                    .is_some_and(|document| document.committed_epoch == epoch);
+                done(if still_same { counts } else { None });
+            });
+        });
+    }
+
     /// An independent, native identity witness for an *explicitly supplied*
     /// ordinary tab. This does NOT prove that the person selected the tab:
     /// the privileged Shell must validate selection/space/window in its own

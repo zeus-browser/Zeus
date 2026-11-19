@@ -23,6 +23,8 @@ mod agentic_probe_resources;
 #[cfg(feature = "native-agentic-semantic-probe")]
 mod agentic_semantic_probe;
 pub(crate) mod browsing_data;
+#[cfg(feature = "zeus-native-document-witness")]
+pub(crate) mod zeus_diagnostics;
 #[cfg(any(test, feature = "windows-cdp-spike"))]
 #[allow(dead_code)]
 mod cdp;

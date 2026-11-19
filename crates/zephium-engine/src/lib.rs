@@ -66,6 +66,17 @@ pub struct ZeusNativeDocumentWitness {
     pub committed_generation: u64,
 }
 
+/// Coarse numeric facts obtained inside the Windows native WebView2 host.
+/// A `None` field means **not observed**, not zero. No page data or identity.
+#[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ZeusDiagnosticCounts {
+    pub dom_nodes: Option<u16>,
+    pub console_warnings: Option<u16>,
+    pub console_errors: Option<u16>,
+    pub network_requests: Option<u16>,
+}
+
 #[cfg(all(target_os = "windows", feature = "agentic-browser"))]
 pub use platform::windows::{install_work_rendering_backing, remove_work_rendering_backing};
 
@@ -1844,6 +1855,35 @@ impl WebviewEngine {
             |done| done(None),
             move |host, done| done(host.zeus_native_document_witness(id, profile)),
         );
+    }
+
+    /// One native, read-only CDP sample of the *already committed* ordinary
+    /// tab. This is a data source, not an Observe grant: the Work authority
+    /// must independently validate consent before and after invoking it.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    pub fn zeus_native_diagnostic_snapshot(
+        &self,
+        id: zephium_core::ids::ItemId,
+        profile: zephium_core::ids::ProfileId,
+        epoch: u64,
+        done: impl FnOnce(Option<ZeusDiagnosticCounts>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| host.zeus_native_diagnostic_snapshot(id, profile, epoch, done),
+        );
+    }
+
+    /// Revokes an in-flight Zeus QA CDP collection on its host STA. No
+    /// credentials, IDs, sample contents, or result cross this command.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    pub fn zeus_native_diagnostic_cancel(&self) {
+        let _ = self.run(move || {
+            let _ = host::try_with(|_| {
+                platform::windows::zeus_diagnostics::cancel_active();
+            });
+        });
     }
 
     /// The browser window came back in front.

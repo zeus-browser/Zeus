@@ -1,5 +1,13 @@
 # Zeus Native Developer Agent — Work-integrated general-purpose diagnostics
 
+**2026-11-19 new milestone:** [QA-only real WebView2 CDP numeric
+DOM/Console/Network sampler](NATIVE_DEVELOPER_READER_20261119.md) connects
+the existing one-tab native 30s consent/lease to a local Work report.
+Earlier historical no-reader status paragraphs below are superseded by
+this new bounded source. It is **NOT** a complete Developer Agent or a
+native Windows acceptance PASS: detailed DOM/errors/requests, real model
+tooling, authorized control, native QA and external MCP remain unavailable.
+
 **Status:** Owner-requested product objective, **not implemented or native
 verified**. Source: user-supplied
 `ZEUS_WORK_DEVELOPER_AGENT_PROPOSAL_V2_20261113.md` (2026-11-13, v2).

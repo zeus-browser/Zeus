@@ -17,6 +17,9 @@ const MAX_EVENT_COUNT: u16 = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DomCategory {
+    /// CDP Performance.Nodes includes text and document nodes, not just
+    /// elements. Never mislabel this as `ElementCount` in a developer report.
+    NodeCount,
     ElementCount,
     MutationCount,
     ShadowRootCount,

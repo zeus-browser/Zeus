@@ -1093,7 +1093,7 @@ impl ShutdownCoordinator {
         #[cfg(feature = "work-product")]
         if let Some(work) = app.try_state::<work_product::WorkProductState>() {
             #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
-            work.developer_observe.stop();
+            work.developer_observe_stop();
             let operations = work.operations.clone();
             let coordinator = self.clone();
             tauri::async_runtime::spawn(async move {
@@ -1792,6 +1792,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             zeus_observe_qa_prepare,
             zeus_observe_qa_arm,
             zeus_observe_qa_status,
+            zeus_observe_qa_snapshot,
             zeus_observe_qa_stop,
             media::media_import,
             media::media_open,
@@ -3476,8 +3477,9 @@ async fn zeus_observe_qa_arm(
             tokio::spawn(async move {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(expiry.deadline())).await;
                 if let Some(work) = owner_app.try_state::<work_product::WorkProductState>() {
-                    work.developer_observe
-                        .expire_if_matching(expiry, std::time::Instant::now());
+                    if work.developer_observe.expire_if_matching(expiry, std::time::Instant::now()) {
+                        work.developer_observe_cancel_sample();
+                    }
                 }
             });
             Ok("armed_no_collection".into())
@@ -3520,6 +3522,123 @@ async fn zeus_observe_qa_status(
     }
 }
 
+#[derive(Clone, Debug, Serialize, specta::Type)]
+struct ZeusQaDomCount {
+    nodes: Option<u16>,
+    max_reported: u16,
+}
+
+#[derive(Clone, Debug, Serialize, specta::Type)]
+struct ZeusQaConsoleCounts {
+    status: String,
+    warnings: Option<u16>,
+    errors: Option<u16>,
+}
+
+#[derive(Clone, Debug, Serialize, specta::Type)]
+struct ZeusQaNetworkCounts {
+    status: String,
+    requests: Option<u16>,
+}
+
+#[derive(Clone, Debug, Serialize, specta::Type)]
+struct ZeusQaSnapshotResponse {
+    status: String,
+    source: String,
+    dom: Option<ZeusQaDomCount>,
+    console: ZeusQaConsoleCounts,
+    network: ZeusQaNetworkCounts,
+    sample_window_ms: u16,
+    provenance: String,
+    disclosed_to_model: bool,
+}
+
+impl ZeusQaSnapshotResponse {
+    fn unavailable(status: &str) -> Self {
+        Self {
+            status: status.to_owned(),
+            source: "native_webview2_cdp".into(),
+            dom: None,
+            console: ZeusQaConsoleCounts {
+                status: "not_instrumented".into(),
+                warnings: None,
+                errors: None,
+            },
+            network: ZeusQaNetworkCounts {
+                status: "not_instrumented".into(),
+                requests: None,
+            },
+            sample_window_ms: 1800,
+            provenance: "selected_regular_tab_current_document_native_consent".into(),
+            disclosed_to_model: false,
+        }
+    }
+}
+
+/// Explicit **read-only** native diagnostic snapshot in Zeus QA. It does
+/// not start or extend a lease and never discloses site text, URLs, origin,
+/// cookies, network bodies, credentials, tab/profile IDs or a receipt.
+/// An unavailable CDP event subscription is reported as "not_instrumented",
+/// never an invented zero. Counts cover only a 1.8s post-click sample, not a
+/// page's entire history. No AI provider sees this report.
+#[tauri::command]
+#[specta::specta]
+async fn zeus_observe_qa_snapshot(
+    caller: WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<ZeusQaSnapshotResponse, String> {
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    {
+        if !zeus_observe_qa_supported(caller.clone()) {
+            return Ok(ZeusQaSnapshotResponse::unavailable("unavailable"));
+        }
+        let Some(work) = app.try_state::<work_product::WorkProductState>() else {
+            return Ok(ZeusQaSnapshotResponse::unavailable("unavailable"));
+        };
+        let Some(shell) = app.try_state::<Handle>() else {
+            return Ok(ZeusQaSnapshotResponse::unavailable("unavailable"));
+        };
+        let Some(report) = work.developer_observe_snapshot(&shell).await else {
+            return Ok(ZeusQaSnapshotResponse::unavailable("expired_or_unavailable"));
+        };
+        let nodes = report.events.iter().find_map(|event| match event.fact {
+            zephium_core::zeus_evidence::SanitizedFact::Dom {
+                category: zephium_core::zeus_evidence::DomCategory::NodeCount,
+                count,
+            } => Some(count),
+            _ => None,
+        });
+        let console = |wanted| report.events.iter().find_map(|event| match event.fact {
+            zephium_core::zeus_evidence::SanitizedFact::Console { severity, count } if severity == wanted => Some(count),
+            _ => None,
+        });
+        let warnings = console(zephium_core::zeus_evidence::ConsoleSeverity::Warning);
+        let errors = console(zephium_core::zeus_evidence::ConsoleSeverity::Error);
+        let requests = report.events.iter().find_map(|event| match event.fact {
+            zephium_core::zeus_evidence::SanitizedFact::Network { count, .. } => Some(count),
+            _ => None,
+        });
+        let sampled = nodes.is_some() || warnings.is_some() || errors.is_some() || requests.is_some();
+        let mut response = ZeusQaSnapshotResponse::unavailable(if sampled { "partial" } else { "unavailable" });
+        response.dom = Some(ZeusQaDomCount { nodes, max_reported: 1024 });
+        if warnings.is_some() && errors.is_some() {
+            response.console.status = "sample_window".into();
+            response.console.warnings = warnings;
+            response.console.errors = errors;
+        }
+        if requests.is_some() {
+            response.network.status = "sample_window".into();
+            response.network.requests = requests;
+        }
+        return Ok(response);
+    }
+    #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+    {
+        let _ = (caller, app);
+        Ok(ZeusQaSnapshotResponse::unavailable("unavailable"))
+    }
+}
+
 /// Idempotent immediate native Stop and buffer revocation; normal product
 /// builds return false without touching any Work/browser state.
 #[tauri::command]
@@ -3536,7 +3655,7 @@ fn zeus_observe_qa_stop(caller: WebviewWindow) -> bool {
         else {
             return false;
         };
-        work.developer_observe.stop();
+        work.developer_observe_stop();
         true
     }
     #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
@@ -3621,7 +3740,7 @@ fn work_pane_hide(
         .app_handle()
         .try_state::<work_product::WorkProductState>()
     {
-        owner.developer_observe.stop();
+        owner.developer_observe_stop();
     }
     work_product::release_human_presentations(caller.app_handle());
     dispatch_operation(caller.app_handle(), &shell, Command::WorkPaneHide)
@@ -5624,7 +5743,7 @@ fn setting_set(
             // still be required; no receipt silently reactivates.
             #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
             if result.accepted && value == "false" {
-                owner.developer_observe.stop();
+                owner.developer_observe_stop();
             }
             return result;
         }
@@ -7646,7 +7765,9 @@ pub fn run() {
                     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
                     if zeus_work_observe::invalidates_engine_preflight(&event) {
                         if let Some(work) = sink_app.try_state::<work_product::WorkProductState>() {
-                            work.developer_observe.engine_event(&event);
+                            if work.developer_observe.engine_event(&event) {
+                                work.developer_observe_cancel_sample();
+                            }
                         }
                     }
                     #[cfg(feature = "adblock-qa")]
@@ -7984,7 +8105,9 @@ pub fn run() {
                     if let Some(work) = observe_revocation_app
                         .try_state::<work_product::WorkProductState>()
                     {
-                        work.developer_observe.shell_projection(&projection);
+                        if work.developer_observe.shell_projection(&projection) {
+                            work.developer_observe_cancel_sample();
+                        }
                     }
                 }
                 forward_emit(projection);
@@ -8328,6 +8451,7 @@ pub fn run() {
                         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
                         if let Some(work) = exit_handle.try_state::<work_product::WorkProductState>() {
                             work.developer_observe.stop_on_window_focus_loss();
+                            work.developer_observe_cancel_sample();
                         }
                         resize_shell.dispatch(Command::SetWindowFocused(false));
                         voice::window_blurred(resize_window.app_handle());

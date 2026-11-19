@@ -18,7 +18,21 @@ pub(crate) struct WorkProductState {
 }
 #[cfg(feature = "work-product")]
 impl WorkProductState {
-    /// A QA-only, no-reader local lease issued from the main-chrome control.
+    /// Synchronous Work-owner grant revocation followed by a queued native
+    /// WebView2 STA collector cancellation. Even if the latter is delayed,
+    /// no data can pass the Rust receipt check after the first operation.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn developer_observe_stop(&self) {
+        self.developer_observe.stop();
+        self.native_observe_engine.zeus_native_diagnostic_cancel();
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn developer_observe_cancel_sample(&self) {
+        self.native_observe_engine.zeus_native_diagnostic_cancel();
+    }
+
+    /// A QA-only local lease issued from the main-chrome OS consent control.
     /// The native owner checks a fresh selected browser document and holds
     /// its revocation mutex through issuance. No token reaches JS or Work AI.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
@@ -41,18 +55,19 @@ impl WorkProductState {
             )
             .await;
         if !self.operations.developer_observe_preflight_allowed() {
-            self.developer_observe.stop();
+            self.developer_observe_stop();
             return None;
         }
         armed
     }
 
     /// UI-only boolean, always rechecks the same native scope/document;
-    /// even true does not authorize DOM, CDP, screenshots or model delivery.
+    /// even true does not itself perform a diagnostic read, permit arbitrary
+    /// CDP, screenshots or disclose any model data.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) async fn developer_observe_status(&self, shell: &zephium_app::Handle) -> bool {
         if !self.operations.developer_observe_preflight_allowed() {
-            self.developer_observe.stop();
+            self.developer_observe_stop();
             return false;
         }
         let valid = self
@@ -60,10 +75,33 @@ impl WorkProductState {
             .selected_lease_status(shell, &self.native_observe_engine)
             .await;
         if !self.operations.developer_observe_preflight_allowed() {
-            self.developer_observe.stop();
+            self.developer_observe_stop();
             return false;
         }
         valid
+    }
+
+    /// Read-only CDP diagnostic sample, joined to Work's current native
+    /// 30-second consent lease. No model/provider or external MCP adapter
+    /// receives these facts; only the privileged Zeus Work UI can ask.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) async fn developer_observe_snapshot(
+        &self,
+        shell: &zephium_app::Handle,
+    ) -> Option<zephium_core::zeus_evidence::SafeReport> {
+        if !self.operations.developer_observe_preflight_allowed() {
+            self.developer_observe_stop();
+            return None;
+        }
+        let sampled = self
+            .developer_observe
+            .selected_diagnostic_snapshot(shell, &self.native_observe_engine)
+            .await;
+        if !self.operations.developer_observe_preflight_allowed() {
+            self.developer_observe_stop();
+            return None;
+        }
+        sampled
     }
 
     /// Work-side read-only native identity preflight, deliberately NOT

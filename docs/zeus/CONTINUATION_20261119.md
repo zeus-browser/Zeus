@@ -213,3 +213,28 @@ and Svelte diagnostics **0 errors / 0 warnings**. The full inherited Account
 component test suite had 3 unrelated-looking date/platform expectation
 failures, not baseline-confirmed; see the proposal document. No native
 browser binary was replaced and no external diagnostic MCP plugin installed.
+
+## 2026-11-19 Native Developer Agent source implementation
+
+Owner reprioritized explicitly: **finish Native Developer Agent first;
+Codex/ChatGPT MCP plugins only after native acceptance**. Implemented a
+QA-only fixed CDP diagnostic sample (DOM node count, 1.8s Console Log
+warning/error counts, Network request event counts) and a local Work UI
+report. Existing one-tab OS consent, 30s lease, exact trusted Shell/native
+document matching, native receipt/expiry and Stop revocation are reused.
+The native sample is cancelled on Stop and tracked lifecycle invalidation;
+only numeric enums enter the Rust `SafeReport`. No page text/URLs,
+headers, credentials or response bodies are disclosed to any AI model.
+See `NATIVE_DEVELOPER_READER_20261119.md` for source paths and the open
+gates. **Not yet a completed Developer Agent:** physical native WebView2
+acceptance, detailed DOM/Console/Network, approved AI Work model tool,
+independent Control permission, privacy/debugger QA and release gating
+are outstanding. No external MCP/plugin and no native executable was
+created or launched as part of this implementation. An isolated native
+build attempt was interrupted while Vite was transforming because the
+frontend had a direct Tauri invoke import prohibited by ESLint; the import
+was moved to `frame/src/shared/ipc/zeus-observe.ts`, and frontend lint/type
+checks **PASS** afterward. There is **no new verified QA executable** from
+this work. Rust final-source `cargo check` PASS; owner 32-test Rust Observe
+suite and 18 source/Zeus contract tests PASS. Manual native observation and
+the remaining Agent/MCP milestones remain outstanding.

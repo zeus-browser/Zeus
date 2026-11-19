@@ -1,15 +1,31 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { invoke } from "@tauri-apps/api/core";
+  import { zeusObserveQa as invoke } from "$shared/ipc/zeus-observe";
 
-  // The regular production app does not register these QA commands. The
-  // component remains entirely hidden there; no user URL, tab ID or model
-  // data crosses this channel. The local lease has NO page reader attached.
+  // The regular production app does not register these QA commands. One
+  // explicit read-only native metrics sample is available after the 30s OS
+  // consent. The sample is local and NEVER forwarded to a model/provider.
+  type NativeSnapshot = {
+    status: "partial" | "unavailable" | "expired_or_unavailable";
+    dom?: { nodes: number | null; max_reported: number };
+    console?: {
+      status: "not_instrumented" | "sample_window";
+      warnings: number | null;
+      errors: number | null;
+    };
+    network?: {
+      status: "not_instrumented" | "sample_window";
+      requests: number | null;
+    };
+    sample_window_ms?: number;
+    disclosed_to_model?: boolean;
+  };
   type Result =
     | "idle"
     | "checking"
     | "arming"
     | "armed_no_collection"
+    | "sampled"
     | "cancelled"
     | "expired"
     | "ready_no_observation"
@@ -21,6 +37,7 @@
   let supported = $state(false);
   let busy = $state(false);
   let leaseActive = $state(false);
+  let snapshot = $state<NativeSnapshot | null>(null);
   let result = $state<Result>("idle");
   let mounted = false;
   let revision = 0;
@@ -38,6 +55,7 @@
     return () => {
       mounted = false;
       revision += 1;
+      snapshot = null;
       window.clearInterval(statusTimer);
       // Work disappearing must not leave an in-flight native check active.
       // QA command rejection in an ordinary Zephium build is expected.
@@ -71,6 +89,7 @@
     if (busy || !supported || leaseActive) return;
     const request = ++revision;
     busy = true;
+    snapshot = null;
     result = "arming";
     try {
       const response = await invoke<string>("zeus_observe_qa_arm");
@@ -106,13 +125,43 @@
       if (!mounted || request !== revision) return;
       if (!active) {
         leaseActive = false;
+        snapshot = null;
         result = "expired";
       }
     } catch {
       if (mounted && request === revision) {
         leaseActive = false;
+        snapshot = null;
         result = "unavailable";
       }
+    }
+  }
+
+  async function readSnapshot() {
+    if (busy || !leaseActive || !supported) return;
+    const request = ++revision;
+    busy = true;
+    snapshot = null;
+    try {
+      const response = await invoke<NativeSnapshot>("zeus_observe_qa_snapshot");
+      if (!mounted || request !== revision) return;
+      if (response.status === "partial") {
+        // Display only the native whitelist of numeric metrics. Never render
+        // arbitrary page text, response bodies or model/tool output here.
+        snapshot = response;
+        result = "sampled";
+      } else {
+        snapshot = null;
+        result = "unavailable";
+        if (response.status === "expired_or_unavailable") leaseActive = false;
+      }
+    } catch {
+      if (mounted && request === revision) {
+        snapshot = null;
+        result = "unavailable";
+      }
+    } finally {
+      if (mounted && request === revision) busy = false;
     }
   }
 
@@ -121,6 +170,7 @@
     const request = ++revision;
     busy = false;
     leaseActive = false;
+    snapshot = null;
     result = "stopped";
     try {
       const stopped = await invoke<boolean>("zeus_observe_qa_stop");
@@ -136,6 +186,8 @@
     arming:
       "選択タブの文書を照合します。Windowsの確認画面で承認すると30秒限定の権限が開始します。ページ収集は無効です。",
     armed_no_collection: "30秒限定の権限が有効です。ページの観測・収集・AI送信は行っていません。",
+    sampled:
+      "選択中タブから読み取り専用のDOM・Log・Network統計を取得しました。AIへ送信していません。",
     cancelled: "ネイティブの確認がキャンセルされたため、権限は発行されていません。",
     expired: "権限の期限切れ、ページ遷移またはタブ変更により停止しました。",
     ready_no_observation: "条件は一致しました。観測はまだ開始されず、データ収集も無効です。",
@@ -151,7 +203,7 @@
   <div class="zeus-observe-preflight" role="group" aria-label="Developer Agent 観測準備（QA限定）">
     <div class="zeus-observe-heading">
       <strong>Developer Agent</strong>
-      <span>{leaseActive ? "QA • 権限有効／収集OFF" : "QA • 観測未開始"}</span>
+      <span>{leaseActive ? "QA • 権限有効／読み取り専用" : "QA • 観測未開始"}</span>
     </div>
     <div class="zeus-observe-buttons">
       <button type="button" disabled={busy || leaseActive} onclick={() => void check()}>
@@ -160,9 +212,38 @@
       <button type="button" disabled={busy || leaseActive} onclick={() => void arm()}>
         {result === "arming" ? "準備中…" : "30秒の権限を開始（収集なし）"}
       </button>
+      <button type="button" disabled={busy || !leaseActive} onclick={() => void readSnapshot()}>
+        ネイティブ解析レポートを取得
+      </button>
       <button type="button" onclick={() => void stop()}>停止・破棄</button>
     </div>
     <p class="zeus-observe-status" role="status" aria-live="polite">{descriptions[result]}</p>
+    {#if snapshot?.status === "partial"}
+      <div class="zeus-observe-report" role="group" aria-label="ネイティブ診断レポート">
+        <strong
+          >DOMノード数: {snapshot.dom?.nodes == null
+            ? "未計測"
+            : snapshot.dom.nodes >= snapshot.dom.max_reported
+              ? `${snapshot.dom.max_reported}以上`
+              : snapshot.dom.nodes}</strong
+        >
+        <span
+          >Console (Log): {snapshot.console?.status === "sample_window"
+            ? `警告 ${snapshot.console.warnings ?? 0} / エラー ${snapshot.console.errors ?? 0}`
+            : "未計測"}</span
+        >
+        <span
+          >Network: {snapshot.network?.status === "sample_window"
+            ? `新規リクエスト ${snapshot.network.requests ?? 0}`
+            : "未計測"}</span
+        >
+        <span
+          >出典: WebView2 CDP。直近 {snapshot.sample_window_ms ?? 1800}ms
+          のイベントだけを集計（過去の全履歴ではありません）。</span
+        >
+        <span>ページ本文・URL・Cookie・認証情報はレポートに含まず、AIにも送信していません。</span>
+      </div>
+    {/if}
   </div>
 {/if}
 
@@ -200,6 +281,7 @@
     display: flex;
     flex: none;
     gap: 6px;
+    flex-wrap: wrap;
   }
 
   .zeus-observe-buttons button {
@@ -226,6 +308,21 @@
     flex: 1;
     min-width: 0;
     color: var(--color-muted);
+  }
+
+  .zeus-observe-report {
+    display: grid;
+    flex: 1 1 100%;
+    gap: 4px;
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-control);
+    color: var(--color-muted);
+  }
+
+  .zeus-observe-report strong {
+    color: var(--color-text);
   }
 
   @media (width <= 980px) {

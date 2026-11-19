@@ -7,10 +7,10 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (file) => readFileSync(path.join(root, file), "utf8");
 
-test("the main-chrome-only Tauri QA endpoints cannot read pages and have inert ordinary-build branches", () => {
+test("main-chrome-only Tauri QA endpoints have inert production branches and no arbitrary JS or account data", () => {
   const desktop = read("desktop/src/lib.rs");
   for (const name of [
-    "zeus_observe_qa_supported", "zeus_observe_qa_prepare", "zeus_observe_qa_arm", "zeus_observe_qa_status", "zeus_observe_qa_stop",
+    "zeus_observe_qa_supported", "zeus_observe_qa_prepare", "zeus_observe_qa_arm", "zeus_observe_qa_status", "zeus_observe_qa_snapshot", "zeus_observe_qa_stop",
   ]) {
     assert.match(desktop, new RegExp(`\\b${name},`));
     assert.match(desktop, new RegExp(`fn ${name}\\(`));
@@ -28,7 +28,8 @@ test("the main-chrome-only Tauri QA endpoints cannot read pages and have inert o
   assert.match(block, /if !confirmed\s*\|\| !consent\.current\(\)/);
   assert.match(block, /caller\.set_focus\(\)/);
   assert.match(block, /work\.developer_observe_status\(&shell\)\.await/);
-  assert.match(block, /work\.developer_observe\.stop\(\)/);
+  assert.match(block, /work\.developer_observe_snapshot\(&shell\)\.await/);
+  assert.match(block, /work\.developer_observe_stop\(\)/);
   assert.ok(!block.includes("ObserveAuthority::start"));
   assert.ok(!block.includes("EvidenceBuffer::begin"));
   assert.doesNotMatch(block, /Runtime.callFunctionOn|\.eval\(|\.execute_script\(|cookies\(|Authorization/);
@@ -46,10 +47,10 @@ test("Work canvas may query the underlying ordinary tab, but Settings/Extensions
   assert.match(tests, /BrowserPage::Extensions/);
 });
 
-test("QA Work UI has explicit local readiness and native Stop, while never claiming live collection", () => {
+test("QA Work UI has explicit consent, bounded native sample, and native Stop without model forwarding", () => {
   const ui = read("frame/src/app/zeus/ZeusObserveReadiness.svelte");
   const workspace = read("frame/src/app/browser/WorkWorkspace.svelte");
-  for (const command of ["zeus_observe_qa_supported", "zeus_observe_qa_prepare", "zeus_observe_qa_arm", "zeus_observe_qa_status", "zeus_observe_qa_stop"]) {
+  for (const command of ["zeus_observe_qa_supported", "zeus_observe_qa_prepare", "zeus_observe_qa_arm", "zeus_observe_qa_status", "zeus_observe_qa_snapshot", "zeus_observe_qa_stop"]) {
     assert.ok(ui.includes(command));
   }
   assert.ok(workspace.includes("<ZeusObserveReadiness />"));
@@ -60,6 +61,9 @@ test("QA Work UI has explicit local readiness and native Stop, while never claim
   assert.ok(ui.includes("role=\"status\""));
   assert.ok(ui.includes("30秒の権限を開始（収集なし）"));
   assert.ok(ui.includes("armed_no_collection"));
+  assert.ok(ui.includes("ネイティブ解析レポートを取得"));
+  assert.ok(ui.includes("Console (Log):"));
+  assert.ok(ui.includes("Network:"));
   assert.ok(ui.includes("cancelled"));
   assert.ok(ui.includes("window.clearInterval(statusTimer)"));
   assert.ok(ui.includes("aria-live=\"polite\""));
@@ -67,5 +71,21 @@ test("QA Work UI has explicit local readiness and native Stop, while never claim
   assert.doesNotMatch(ui, /cookie|pageHtml|console\.log|DOMParser|document\.querySelector/);
   const product = JSON.parse(read("zeus/product.json"));
   assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
-  assert.equal(product.developerAgentGoal.observeUiStatus, "qa-work-preflight-30s-local-lease-status-stop-no-collection");
+  assert.equal(product.developerAgentGoal.observeUiStatus, "qa-work-explicit-readonly-dom-console-network-1800ms-sample-not-native-qualified");
+});
+
+test("bounded native source counts only events, never network event payloads, and stop cancels the native sampler", () => {
+  const native = read("crates/zephium-engine/src/platform/windows/zeus_diagnostics.rs");
+  const owner = read("desktop/src/zeus_work_observe.rs");
+  const work = read("desktop/src/work_product.rs");
+  assert.match(native, /Performance\.getMetrics/);
+  assert.match(native, /Log\.entryAdded/);
+  assert.match(native, /Network\.requestWillBeSent/);
+  assert.match(native, /_args\|/);
+  assert.match(native, /cancel_active\(\)/);
+  assert.doesNotMatch(native, /Runtime\.evaluate|Runtime\.callFunctionOn|Network\.getResponseBody/);
+  assert.match(owner, /selected_diagnostic_snapshot\(/);
+  assert.match(owner, /self\.finish_snapshot\(expected, counts, Instant::now\(\)\)/);
+  assert.match(work, /developer_observe_stop\(&self\)/);
+  assert.match(work, /native_observe_engine\.zeus_native_diagnostic_cancel\(\)/);
 });

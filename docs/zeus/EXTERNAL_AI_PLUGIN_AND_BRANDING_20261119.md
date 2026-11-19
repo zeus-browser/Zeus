@@ -6,6 +6,12 @@ that ordinary browser UI stop looking like Zephium. This records the
 architecture and the first scoped UI change; **no working diagnostic MCP
 server or native DOM/Console/Network collector is claimed**.
 
+**Later 2026-11-19 amendment:** Owner chose to finish the native Developer
+Agent before any plugin. The QA-only bounded CDP counter reader and Work
+numeric report have now been coded; see
+`NATIVE_DEVELOPER_READER_20261119.md`. The source work does not satisfy
+the missing native acceptance/AI-tool gates, so external MCP is deferred.
+
 ## Why an MCP plugin instead of three separate implementations
 
 One **Rust-owned diagnostics core** must be the sole authority over page
