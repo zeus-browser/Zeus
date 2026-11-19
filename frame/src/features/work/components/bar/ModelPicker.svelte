@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Popover } from "bits-ui";
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { getContext, onDestroy, onMount, tick, untrack } from "svelte";
+  import { ZEUS_UI_CONTEXT } from "$shared/lib/zeus-ui-context";
   import { accountSession, planName } from "$domain/account";
   import type { WorkModelEntry, WorkModelProvider, WorkModelReasoning } from "$shared/ipc/bindings";
   import { commands } from "$shared/ipc/bindings";
@@ -41,6 +42,8 @@
   import "$shared/ui/Menu/popover.css";
   import "$shared/ui/Shine/shine.css";
 
+  const zeusUI = getContext<boolean>(ZEUS_UI_CONTEXT) === true;
+
   let {
     profile,
     role = "lead",
@@ -64,13 +67,14 @@
   });
 
   onMount(() => {
+    if (zeusUI) return;
     void accountSession.retain();
     return () => accountSession.release();
   });
   const account = $derived(accountSession.account());
   /** Hosted models this server offers to someone not yet signed in. */
   const hostedOffer = $derived(
-    !!account?.available && !account.signed_in && account.hosted_models === true,
+    !zeusUI && !!account?.available && !account.signed_in && account.hosted_models === true,
   );
 
   let open = $state(false);
@@ -83,7 +87,12 @@
   const models = $derived(session?.models ?? null);
   const current = $derived(entryOf(models, models?.effective[role]));
   const chosen = $derived(models?.effective[role] ?? null);
-  const groups = $derived(pickerGroups(models, role, session?.endpoint ?? []));
+  const groups = $derived.by(() => {
+    const available = pickerGroups(models, role, session?.endpoint ?? []);
+    return zeusUI
+      ? { ...available, ready: available.ready.filter((group) => group.provider !== "cloud") }
+      : available;
+  });
   const tierOf = $derived(tiers(groups.ready));
 
   type Item = { id: string; entry: WorkModelEntry };
@@ -103,6 +112,7 @@
     const rest: Seat[] = [];
     for (const provider of ["cloud", ...keyedProviders] as const) {
       if (provider === "cloud") {
+        if (zeusUI) continue;
         if (usable(models, provider) || account?.signed_in)
           own.push({ provider, standing: "ready" });
         else if (account?.available && account.hosted_models === true)

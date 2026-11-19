@@ -16,6 +16,7 @@
   import ZeusTopChrome from "../zeus/ZeusTopChrome.svelte";
   const loadZeusNativeHome = () => import("../zeus/ZeusNativeHome.svelte");
   import { zeusNativeAppearance } from "../zeus/native-appearance.svelte";
+  import { ZEUS_UI_CONTEXT } from "$shared/lib/zeus-ui-context";
   import RenderBoundary from "$shared/ui/RenderBoundary";
   import { loadClearSiteData, loadSettings } from "$features/settings";
   import { EssentialTile } from "$features/essentials";
@@ -42,7 +43,8 @@
     setZeusSettingsExpanded,
   } from "$session/sidebar-mode.svelte";
   import { uiCommands as ui } from "$domain/ui-commands";
-  import { untrack, type Component } from "svelte";
+  import { setContext, untrack, type Component } from "svelte";
+  setContext(ZEUS_UI_CONTEXT, true);
   import { clearRequest } from "$domain/site-data";
   import { HidingBar, hideElements, toggleSiteProtection } from "$features/blocker";
 

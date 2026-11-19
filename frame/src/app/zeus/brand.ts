@@ -1,3 +1,2 @@
-/** Replace the visual app brand, without changing upstream account/provider
- * identifiers, API endpoints, or translation keys owned by Zephium. */
+/** Replace an app-owned visual label, not external providers or attribution. */
 export const zeusBrandLabel = (label: string): string => label.replaceAll("Zephium", "Zeus");

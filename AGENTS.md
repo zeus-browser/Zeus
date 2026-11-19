@@ -174,6 +174,15 @@ or authorization for any DOM/Console/Network reader or model disclosure.
 `docs/zeus/WORK_DEVELOPER_NATIVE_LEASE_EXPIRY_20261118.md` adds a
 **receipt-checked native 30-second expiry task**, independent of UI polling.
 It only retires stale local authorization and does not add page access.
+**Owner 2026-11-19 external AI proposal:**
+`docs/zeus/EXTERNAL_AI_PLUGIN_AND_BRANDING_20261119.md` specifies one shared
+Rust Developer Diagnostics core with future adapters for Zeus Work, Codex
+and ChatGPT MCP. No live DOM/Console/Network collector or MCP listener exists
+yet. Do not mistake a skills/plugin definition or local lease for page access;
+remote MCP requires separate authentication, native authorization and
+redacted egress. The same note defines the Zeus UI branding boundary:
+native Zeus-owned labels should say Zeus, but do not relabel the upstream
+hosted Zephium AI account as if Zeus operated it. Preserve attribution.
 **Before any continuation, read `docs/zeus/HANDOFF_20261118.md` and its
 canonical G0–G7 goals; do not mistake extended G6 safety-contract work
 for Chrome-replacement, account, blocker, UI or release acceptance.**

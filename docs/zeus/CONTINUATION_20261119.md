@@ -188,3 +188,28 @@ hit Windows `SetFileSecurityW` at the same cache-test ACL setup line
 (`cache.rs:1940`), an unchanged code path. Do **not** claim full suite PASS
 or that these are conclusively historical failures without a baseline.
 No native Zeus executable was rebuilt or launched during this investigation.
+
+## Zeus external AI diagnostics proposal and branding (2026-11-19)
+
+Owner requested a common browser diagnostic interface usable from Zeus Work,
+Codex, and ChatGPT, plus visible Zeus-first UI naming. See
+`EXTERNAL_AI_PLUGIN_AND_BRANDING_20261119.md` for transport separation,
+typed tool plan, per-tab native approval, no-secrets policy and test gates.
+Current Work/native observer source remains a **readless QA contract** with
+no live DOM/Console/Network collector or installed MCP plugin.
+
+An owner screenshot of Settings → AI showed a Zephium hosted-account sign-in
+offer alongside BYOK keys. This is an upstream hosted service, not Zeus's
+own model hosting: **do not mislabel it "Zeus AI"**. Zeus-native Shell now
+sets a scoped brand context. Inside it, AI Settings shows only real BYOK
+providers/roles, the Work model selector omits the upstream cloud provider,
+and Account shows a clear not-yet-available notice + AI settings link rather
+than Zephium's login/billing sheet. Standalone inherited components preserve
+original upstream provider semantics, and About still credits Zephium.
+Other inherited labels are not all migrated yet; native UI remains untested
+on the current source until the owner normally exits/rebuilds QA.
+Scoped Zeus AI Settings, Account, and Work-picker Chromium tests each **PASS**
+and Svelte diagnostics **0 errors / 0 warnings**. The full inherited Account
+component test suite had 3 unrelated-looking date/platform expectation
+failures, not baseline-confirmed; see the proposal document. No native
+browser binary was replaced and no external diagnostic MCP plugin installed.

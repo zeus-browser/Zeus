@@ -19,8 +19,15 @@ surfaces, line icons, typography, focus states and geometric framing.
 | Dialogs and context menus | Same tokens, keyboard focus, opaque fallback | NOT_MIGRATED |
 | Private/Error/Empty states | Same brand and geometry with functional priority | PARTIAL — native navigation errors use lazy v1.5 CSS with dark/forced-color support; certificate controls unchanged, private/other empty states still upstream, screenshots pending |
 | Work canvas | Native workflow and task interfaces with Zeus visual vocabulary | FUNCTIONAL_UI_PASS, VISUAL_PARTIAL — v1.5 lazy workspace surface/background and navigation error styles; underlying canvas/cards unchanged; native visual QA outstanding |
+| AI models/account | Zeus-owned provider-key workflow and honest account limits; no unsupported Zephium hosted AI sign-in advertised as Zeus AI | SOURCE_IMPLEMENTED — Zeus-shell context hides upstream hosted offer on AI Settings/Work picker and shows QA account limitation, native QA screenshot needed. Real provider names preserved |
 
 **One screen migrated** does not imply the whole browser has migrated.
+**2026-11-19 branding audit:** the attached owner screenshot showed the
+upstream hosted-model sign-in row in Zeus AI Settings. That is not a Zeus
+service. Source-level Zeus Shell context now separates first-party branding
+from external service identities. See
+`EXTERNAL_AI_PLUGIN_AND_BRANDING_20261119.md`; remaining browser-owned
+Zephium labels must be audited rather than blind string replacement.
 **2026-11-18 Downloads row UX continuation:** Real-state download entries now
 keep completed-file reveal, held Keep/Discard, paused retry/cancel and
 failed/cancelled cleanup actions discoverable without desktop hover; touch

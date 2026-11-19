@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { getContext, onMount } from "svelte";
+  import { ZEUS_UI_CONTEXT } from "$shared/lib/zeus-ui-context";
+  import { getLocale } from "$shared/i18n/runtime";
   import { accountSession as session } from "$domain/account";
   import { profiles } from "$domain/profiles";
   import * as m from "$shared/i18n/messages";
@@ -15,7 +17,15 @@
   import AccountSignIn from "../account/AccountSignIn.svelte";
   import { explainAccountFault } from "../../lib/account";
 
+  const zeusUI = getContext<boolean>(ZEUS_UI_CONTEXT) === true;
+  const zeusNotice =
+    String(getLocale()) === "ja"
+      ? "Zeus のアカウント連携は現在準備中です。Work には「設定 → AI」から各プロバイダーの API キーを登録できます。"
+      : "Zeus account sign-in is not available yet. Add a provider API key in Settings → AI to use Work.";
+
   onMount(() => {
+    // A Zeus QA build must not silently start upstream hosted-account work.
+    if (zeusUI) return;
     void session.retain().then(() => session.refresh());
     void profiles.retain();
     return () => {
@@ -55,7 +65,18 @@
   }
 </script>
 
-{#if session.unavailable()}<p class="note" role="status">{m.account_unavailable()}</p>
+{#if zeusUI}
+  <div class="zeus-account-pending">
+    <p class="note" role="status">{zeusNotice}</p>
+    <Button
+      size="compact"
+      onclick={() =>
+        import("../../lib/settings-state.svelte").then((settings) => settings.select("ai"))}
+    >
+      {String(getLocale()) === "ja" ? "AI 設定を開く" : "Open AI settings"}
+    </Button>
+  </div>
+{:else if session.unavailable()}<p class="note" role="status">{m.account_unavailable()}</p>
 {:else if account}
   {#if !account.signed_in}
     <AccountGate>
@@ -115,6 +136,12 @@
 {/if}
 
 <style>
+  .zeus-account-pending {
+    display: grid;
+    justify-items: start;
+    gap: 16px;
+    padding: 16px;
+  }
   /* The sign-in scene, or the person's own name, is the page's heading: the
      section's title stays only for assistive technology. */
   :global(.settings-view:has(:is(.account-gate, .account-identity)) > .settings-page-heading) {

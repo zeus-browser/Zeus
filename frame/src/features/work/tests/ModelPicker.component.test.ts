@@ -6,6 +6,7 @@ import type { WorkModelReasoning, WorkModelsReadyV1 } from "$shared/ipc/bindings
 import { preferences } from "$domain/preferences";
 import ModelPicker from "../components/bar/ModelPicker.svelte";
 import ModelBarStage from "./ModelBarStage.svelte";
+import ZeusModelPickerStage from "./ZeusModelPickerStage.svelte";
 import { PROFILE, entry, models } from "$shared/testing/work-models";
 import { accountFixture } from "$shared/testing/account";
 
@@ -543,6 +544,18 @@ test("signed out where hosted models exist, Zephium AI is one sign-in away", asy
   await expect.element(page.getByText("hosted models", { exact: false })).toBeVisible();
   await page.getByRole("button", { name: "Sign in" }).click();
   expect(native.command).toHaveBeenCalledWith("settings.account");
+});
+
+test("Zeus Work model selector does not advertise upstream hosted AI sign-in", async () => {
+  await page.viewport(1200, 800);
+  native.ready.mockImplementation(ready(true));
+  native.read.mockResolvedValue(view("anthropic/claude-opus-5-5"));
+  const screen = await render(ZeusModelPickerStage);
+  await screen.getByRole("button", { name: /Model: Claude Opus 5\.5/u }).click();
+  await expect.element(page.getByRole("tab", { name: "Anthropic" })).toBeVisible();
+  await expect
+    .element(page.getByRole("tab", { name: "Zephium AI, sign in to use" }))
+    .not.toBeInTheDocument();
 });
 
 test("the menu says so when no chosen model can search the web", async () => {

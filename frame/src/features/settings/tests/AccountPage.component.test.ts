@@ -6,6 +6,19 @@ import type { AccountReplyV1, AccountRequestV1, AccountV1 } from "$shared/ipc/bi
 import { accountFixture as account, usageFixture } from "$shared/testing/account";
 import { preferences } from "$domain/preferences";
 import AccountPage from "../components/sections/AccountPage.svelte";
+import ZeusAccountPageStage from "./ZeusAccountPageStage.svelte";
+
+test("Zeus shows its own account limitation instead of upstream sign-in or billing", async () => {
+  await page.viewport(1100, 1000);
+  const screen = await render(ZeusAccountPageStage);
+  await expect
+    .element(screen.getByRole("status"))
+    .toHaveTextContent("Zeus account sign-in is not available yet");
+  await expect.element(screen.getByRole("button", { name: "Open AI settings" })).toBeVisible();
+  await expect
+    .element(screen.getByRole("heading", { name: "Sign in to Zephium" }))
+    .not.toBeInTheDocument();
+});
 
 const native = vi.hoisted(() => ({
   get: vi.fn(),

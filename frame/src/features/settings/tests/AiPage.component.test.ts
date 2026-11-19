@@ -6,6 +6,7 @@ import type { WorkLocalServerV1, WorkMoreModelsV1_Serialize } from "$shared/ipc/
 import { PROFILE, models } from "$shared/testing/work-models";
 import { emitNativeEvent } from "$shared/testing/native-events";
 import AiPage from "../components/sections/AiPage.svelte";
+import ZeusAiPageStage from "./ZeusAiPageStage.svelte";
 
 vi.mock("$domain/tabs", () => ({
   tabs: { profile: () => ({ id: "00000000000000000000000001", kind: "regular" }) },
@@ -194,6 +195,19 @@ test("Zephium AI is offered where the server hosts models, and shows the account
   await expect
     .element(signed.getByText("Add a provider key or sign in", { exact: false }))
     .not.toBeInTheDocument();
+});
+
+test("Zeus AI settings offer provider keys without claiming Zephium's hosted account", async () => {
+  await page.viewport(1100, 1200);
+  native.read.mockResolvedValue(models({}));
+  const screen = await render(ZeusAiPageStage);
+
+  await expect.element(screen.getByRole("button", { name: "Add key" }).first()).toBeVisible();
+  await expect.element(screen.getByText("Zephium AI", { exact: true })).not.toBeInTheDocument();
+  await expect.element(screen.getByRole("button", { name: "Sign in…" })).not.toBeInTheDocument();
+  await expect
+    .element(screen.getByText("Keys are saved securely on this device", { exact: false }).first())
+    .toBeVisible();
 });
 
 test("a model server already running here is one click away", async () => {
