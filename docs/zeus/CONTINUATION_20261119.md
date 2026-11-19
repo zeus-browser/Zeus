@@ -405,3 +405,35 @@ it and its media/forced-colors variants were removed. The upstream
 onboarding's real **inline** vector remains intact and attributed; Zeus's
 native home branding is unchanged. The final production Vite build was
 **PASS**, with none of these three targeted warning sources appearing.
+
+## 2026-11-20 — owner-approved Desktop / full QA rebuild supersedes earlier NOT_TESTED
+
+**Newer source-of-truth:** `docs/zeus/NATIVE_QA_DESKTOP_20261120.md`.
+The owner expressly approved **this** Desktop session. Rebuilt the exact
+`7545f25` commit with the full native QA build script (main Vite,
+onboarding Vite and Windows MSVC Cargo: all **PASS**), launched the
+independent `app.zeus.native-qa` browser, and opened the loopback-only
+`http://127.0.0.1:18718/` fixture in a new regular tab.
+
+**P1 native Work → Browse acceptance is now PASS for the controlled
+localhost tab:** mode toggle returned to actual page without
+`browser.return-failed`; the persistent top tab selected *while in Work*
+also returned to normal Browse rather than opening a Work preview. Repeated
+mode return remained successful. This supersedes the 2026-11-19 source-only
+and Desktop FAIL observations, not full tab/window/split regression gates.
+
+**Native diagnostic evidence:** stopped fixture gave
+`46 nodes / 0 warn / 0 error / 0 request / 0 failure`; active fixture gave
+`209 / 2 / 2 / 2 / 0`, exactly identifying a small number of intentionally
+emitted synthetic events. `もう一度診断` acquired another report without the
+previous failure; a later stopped-fixture reading gave `301 / 0 / 0 / 0 / 0`.
+Explicit Windows permission refusal left the user-visible cancelled state,
+and another consented diagnostic worked afterward. One retry sampled zero
+new events while the fixture generator was still active; 1.8s event counts
+cannot establish absence of past/future errors or guarantee hidden-page
+timer progress. A **positive** Network.loadingFailed and physical Stop
+mid-sample/race remain unverified. Product G6 completion is still NOT_MET.
+
+The synthetic generator was stopped and the QA window left in Browse on
+localhost; unrelated private browser windows/tabs were not controlled.
+**Future Desktop Use needs new express owner permission.**

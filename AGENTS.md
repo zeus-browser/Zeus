@@ -213,6 +213,14 @@ replicas with the same `data-zephium-tab-id`; native Browse restore must
 verify exactly one canonical `.zeus-top-tabstrip` row, not one marker in
 the entire DOM. Ordinary top-tab selection must behave like browser tabs,
 including when the Work canvas is open. See `CONTINUATION_20261119.md`.
+**2026-11-20 owner-approved isolated Desktop qualification:** a fresh
+full Windows QA rebuild and actual localhost `127.0.0.1:18718` interaction
+verified native Work→Browse through both the mode toggle and canonical top
+tab, plus one-button native read-only diagnostics with positive/zero synthetic
+events, repeated report, refusal and recovery. See
+`docs/zeus/NATIVE_QA_DESKTOP_20261120.md` for precise scope/limits. This is
+not product-wide Windows qualification. This explicit Desktop grant applied
+to **that session only**; ask again before any future Desktop interaction.
 **Before any continuation, read `docs/zeus/HANDOFF_20261118.md` and its
 canonical G0–G7 goals; do not mistake extended G6 safety-contract work
 for Chrome-replacement, account, blocker, UI or release acceptance.**

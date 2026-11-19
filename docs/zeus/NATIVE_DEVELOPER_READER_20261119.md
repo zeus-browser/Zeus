@@ -193,3 +193,16 @@ Native repeated-run, Stop-while-in-flight, tab/navigation/focus races,
 renderer crashes, overall Work provider integration and Control rights
 remain open. The Developer Agent is still **not complete** and external
 Codex/ChatGPT MCP work remains deferred.
+
+## Newer verified Desktop result: 2026-11-20
+
+See `NATIVE_QA_DESKTOP_20261120.md` for the complete owner-approved
+Windows session. After the canonical top-tab fix (`7545f25`), both the
+Work/Browse mode toggle and Work's permanent top tab **returned to the
+real localhost WebView page** without the historical `browser.return-failed`.
+The read-only localhost fixture emitted two warnings, two errors and two
+requests inside one measured 1.8s sample, while stopped/other measured
+windows gave zero new events. A repeated sample and a regrant following
+native permission refusal also succeeded. This supersedes the *narrow*
+previous repeatability failure; the full Stop/race and control/AI integration
+matrix remain open. No new Desktop authorization is implied.

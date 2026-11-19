@@ -199,7 +199,7 @@ test("Work inheritance and generic Native Developer Agent have bounded future ga
   assert.equal(product.developerAgentGoal.nativeConsentStatus, "qa-native-os-dialog-pre-post-document-match-no-page-reader");
   assert.equal(product.developerAgentGoal.nativeExpiryStatus, "qa-receipt-bound-native-30s-timer-revokes-and-cancels-sample");
   assert.equal(product.developerAgentGoal.observeUiStatus, "qa-one-action-native-consent-auto-sample-auto-revoke-localhost-native-pass-broader-qa-open");
-  assert.equal(product.developerAgentGoal.readOnlySampleStatus, "qa-only-cdp-bounded-dom-node-runtime-console-exception-browser-log-network-event-counts-not-native-qualified");
+  assert.equal(product.developerAgentGoal.readOnlySampleStatus, "qa-only-cdp-localhost-native-sample-pass-full-lifecycle-not-qualified");
   assert.ok(product.developerAgentGoal.prerequisites.includes("identity-and-password-feasibility"));
   assert.ok(product.gates.includes("work-windows-inheritance"));
   assert.ok(product.gates.includes("native-developer-agent-read-only-observe"));

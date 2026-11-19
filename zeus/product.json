@@ -74,7 +74,7 @@
     "nativeConsentStatus": "qa-native-os-dialog-pre-post-document-match-no-page-reader",
     "nativeExpiryStatus": "qa-receipt-bound-native-30s-timer-revokes-and-cancels-sample",
       "observeUiStatus": "qa-one-action-native-consent-auto-sample-auto-revoke-localhost-native-pass-broader-qa-open",
-    "readOnlySampleStatus": "qa-only-cdp-bounded-dom-node-runtime-console-exception-browser-log-network-event-counts-not-native-qualified",
+    "readOnlySampleStatus": "qa-only-cdp-localhost-native-sample-pass-full-lifecycle-not-qualified",
     "implementationSequence": ["phase-0-windows-work-feasibility", "phase-1-consented-one-tab-observe", "phase-2-correlated-diagnostics", "phase-3-separate-approved-control"],
     "prerequisites": ["native-work-windows-qualification", "ui-review", "identity-and-password-feasibility"],
     "status": "planned-not-implemented"
