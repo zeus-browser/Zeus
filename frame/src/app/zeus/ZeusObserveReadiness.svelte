@@ -16,6 +16,7 @@
     network?: {
       status: "not_instrumented" | "sample_window";
       requests: number | null;
+      failed_or_cancelled: number | null;
     };
     sample_window_ms?: number;
     disclosed_to_model?: boolean;
@@ -228,13 +229,13 @@
               : snapshot.dom.nodes}</strong
         >
         <span
-          >Console (Log): {snapshot.console?.status === "sample_window"
+          >Console / browser log: {snapshot.console?.status === "sample_window"
             ? `警告 ${snapshot.console.warnings ?? 0} / エラー ${snapshot.console.errors ?? 0}`
             : "未計測"}</span
         >
         <span
           >Network: {snapshot.network?.status === "sample_window"
-            ? `新規リクエスト ${snapshot.network.requests ?? 0}`
+            ? `新規リクエスト ${snapshot.network.requests ?? "未計測"} / 中断・失敗イベント ${snapshot.network.failed_or_cancelled ?? "未計測"}`
             : "未計測"}</span
         >
         <span

@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Zeus Developer Agent — ローカル検証ページ</title>
+    <style>
+      body {
+        font:
+          16px system-ui,
+          sans-serif;
+        max-width: 680px;
+        margin: 4rem auto;
+        padding: 0 1rem;
+      }
+      button {
+        padding: 0.8rem 1.2rem;
+        font: inherit;
+        cursor: pointer;
+      }
+      #status {
+        padding: 0.8rem 0;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Zeus Developer Agent — ローカル検証ページ</h1>
+    <p>
+      このページは
+      <strong>127.0.0.1</strong>
+      のみに接続し、実際のアカウント・Cookie・認証情報を使いません。
+    </p>
+    <p>
+      下のボタンで90秒間、Console警告・エラーとHTTPリクエストを一定間隔で生成します。Workで承認と診断を行い、ログ件数が0ではないことを確認してください。
+    </p>
+    <button id="start">検証イベントを開始（90秒）</button>
+    <button id="stop">検証イベントを停止</button>
+    <output id="status" aria-live="polite">停止中</output>
+    <section id="qa-nodes" aria-label="検証用に追加されたDOMノード"></section>
+    <script>
+      (() => {
+        "use strict";
+        let interval;
+        let index = 0;
+        const status = document.getElementById("status");
+        const stop = () => {
+          if (interval !== undefined) clearInterval(interval);
+          interval = undefined;
+          status.textContent = "停止中";
+        };
+        document.getElementById("stop").addEventListener("click", stop);
+        document.getElementById("start").addEventListener("click", () => {
+          stop();
+          index = 0;
+          interval = setInterval(() => {
+            index += 1;
+            if (index > 120) {
+              stop();
+              return;
+            }
+            console.warn("Zeus QA warning", index);
+            console.error("Zeus QA error", index);
+            // Each tick adds exactly one harmless local DOM node so an
+            // independent native Performance.Nodes sample can be compared
+            // before and after the synthetic mutation burst.
+            const node = document.createElement("span");
+            node.textContent = "·";
+            document.getElementById("qa-nodes").appendChild(node);
+            fetch(`/ok?tick=${index}`, { cache: "no-store" }).catch(() => {});
+            if (index % 3 === 0) {
+              // The test HTTP server intentionally aborts this synthetic
+              // loopback response: Network.loadingFailed, not a 503 status.
+              fetch(`/aborted?tick=${index}`, { cache: "no-store" }).catch(
+                () => {},
+              );
+            }
+            status.textContent = `イベント生成中: ${index}/120`;
+          }, 750);
+        });
+      })();
+    </script>
+  </body>
+</html>

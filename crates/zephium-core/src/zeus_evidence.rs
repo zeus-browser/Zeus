@@ -50,6 +50,10 @@ pub enum NetworkOutcome {
     ClientError,
     ServerError,
     ConnectionFailure,
+    /// A CDP loadingFailed event may also represent intentional cancellation.
+    /// Without reading its sensitive event payload, do not imply a transport
+    /// failure or a completed request.
+    FailedOrCancelled,
     Unknown,
 }
 

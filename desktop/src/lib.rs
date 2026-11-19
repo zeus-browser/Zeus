@@ -3477,7 +3477,10 @@ async fn zeus_observe_qa_arm(
             tokio::spawn(async move {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(expiry.deadline())).await;
                 if let Some(work) = owner_app.try_state::<work_product::WorkProductState>() {
-                    if work.developer_observe.expire_if_matching(expiry, std::time::Instant::now()) {
+                    if work
+                        .developer_observe
+                        .expire_if_matching(expiry, std::time::Instant::now())
+                    {
                         work.developer_observe_cancel_sample();
                     }
                 }
@@ -3539,6 +3542,7 @@ struct ZeusQaConsoleCounts {
 struct ZeusQaNetworkCounts {
     status: String,
     requests: Option<u16>,
+    failed_or_cancelled: Option<u16>,
 }
 
 #[derive(Clone, Debug, Serialize, specta::Type)]
@@ -3567,6 +3571,7 @@ impl ZeusQaSnapshotResponse {
             network: ZeusQaNetworkCounts {
                 status: "not_instrumented".into(),
                 requests: None,
+                failed_or_cancelled: None,
             },
             sample_window_ms: 1800,
             provenance: "selected_regular_tab_current_document_native_consent".into(),
@@ -3599,7 +3604,9 @@ async fn zeus_observe_qa_snapshot(
             return Ok(ZeusQaSnapshotResponse::unavailable("unavailable"));
         };
         let Some(report) = work.developer_observe_snapshot(&shell).await else {
-            return Ok(ZeusQaSnapshotResponse::unavailable("expired_or_unavailable"));
+            return Ok(ZeusQaSnapshotResponse::unavailable(
+                "expired_or_unavailable",
+            ));
         };
         let nodes = report.events.iter().find_map(|event| match event.fact {
             zephium_core::zeus_evidence::SanitizedFact::Dom {
@@ -3608,27 +3615,54 @@ async fn zeus_observe_qa_snapshot(
             } => Some(count),
             _ => None,
         });
-        let console = |wanted| report.events.iter().find_map(|event| match event.fact {
-            zephium_core::zeus_evidence::SanitizedFact::Console { severity, count } if severity == wanted => Some(count),
-            _ => None,
-        });
+        let console = |wanted| {
+            report.events.iter().find_map(|event| match event.fact {
+                zephium_core::zeus_evidence::SanitizedFact::Console { severity, count }
+                    if severity == wanted =>
+                {
+                    Some(count)
+                }
+                _ => None,
+            })
+        };
         let warnings = console(zephium_core::zeus_evidence::ConsoleSeverity::Warning);
         let errors = console(zephium_core::zeus_evidence::ConsoleSeverity::Error);
         let requests = report.events.iter().find_map(|event| match event.fact {
-            zephium_core::zeus_evidence::SanitizedFact::Network { count, .. } => Some(count),
+            zephium_core::zeus_evidence::SanitizedFact::Network {
+                outcome: zephium_core::zeus_evidence::NetworkOutcome::Unknown,
+                count,
+                ..
+            } => Some(count),
             _ => None,
         });
-        let sampled = nodes.is_some() || warnings.is_some() || errors.is_some() || requests.is_some();
-        let mut response = ZeusQaSnapshotResponse::unavailable(if sampled { "partial" } else { "unavailable" });
-        response.dom = Some(ZeusQaDomCount { nodes, max_reported: 1024 });
+        let failed_or_cancelled = report.events.iter().find_map(|event| match event.fact {
+            zephium_core::zeus_evidence::SanitizedFact::Network {
+                outcome: zephium_core::zeus_evidence::NetworkOutcome::FailedOrCancelled,
+                count,
+                ..
+            } => Some(count),
+            _ => None,
+        });
+        let sampled = nodes.is_some()
+            || warnings.is_some()
+            || errors.is_some()
+            || requests.is_some()
+            || failed_or_cancelled.is_some();
+        let mut response =
+            ZeusQaSnapshotResponse::unavailable(if sampled { "partial" } else { "unavailable" });
+        response.dom = Some(ZeusQaDomCount {
+            nodes,
+            max_reported: 1024,
+        });
         if warnings.is_some() && errors.is_some() {
             response.console.status = "sample_window".into();
             response.console.warnings = warnings;
             response.console.errors = errors;
         }
-        if requests.is_some() {
+        if requests.is_some() || failed_or_cancelled.is_some() {
             response.network.status = "sample_window".into();
             response.network.requests = requests;
+            response.network.failed_or_cancelled = failed_or_cancelled;
         }
         return Ok(response);
     }

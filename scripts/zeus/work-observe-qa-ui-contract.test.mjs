@@ -62,7 +62,7 @@ test("QA Work UI has explicit consent, bounded native sample, and native Stop wi
   assert.ok(ui.includes("30秒の権限を開始（収集なし）"));
   assert.ok(ui.includes("armed_no_collection"));
   assert.ok(ui.includes("ネイティブ解析レポートを取得"));
-  assert.ok(ui.includes("Console (Log):"));
+  assert.ok(ui.includes("Console / browser log:"));
   assert.ok(ui.includes("Network:"));
   assert.ok(ui.includes("cancelled"));
   assert.ok(ui.includes("window.clearInterval(statusTimer)"));
@@ -80,7 +80,10 @@ test("bounded native source counts only events, never network event payloads, an
   const work = read("desktop/src/work_product.rs");
   assert.match(native, /Performance\.getMetrics/);
   assert.match(native, /Log\.entryAdded/);
+  assert.match(native, /Runtime\.consoleAPICalled/);
+  assert.match(native, /Runtime\.exceptionThrown/);
   assert.match(native, /Network\.requestWillBeSent/);
+  assert.match(native, /Network\.loadingFailed/);
   assert.match(native, /_args\|/);
   assert.match(native, /cancel_active\(\)/);
   assert.doesNotMatch(native, /Runtime\.evaluate|Runtime\.callFunctionOn|Network\.getResponseBody/);
@@ -88,4 +91,7 @@ test("bounded native source counts only events, never network event payloads, an
   assert.match(owner, /self\.finish_snapshot\(expected, counts, Instant::now\(\)\)/);
   assert.match(work, /developer_observe_stop\(&self\)/);
   assert.match(work, /native_observe_engine\.zeus_native_diagnostic_cancel\(\)/);
+  assert.match(native, /fn console_api_level\(event: &str\)/);
+  assert.match(native, /fn listen_uncaught_exceptions\(sample: &Rc<Sample>\)/);
+  assert.match(native, /fn listen_network_failed\(sample: &Rc<Sample>\)/);
 });

@@ -238,3 +238,29 @@ checks **PASS** afterward. There is **no new verified QA executable** from
 this work. Rust final-source `cargo check` PASS; owner 32-test Rust Observe
 suite and 18 source/Zeus contract tests PASS. Manual native observation and
 the remaining Agent/MCP milestones remain outstanding.
+
+## Later 2026-11-19 native QA build and functional Console work
+
+The main Vite and onboarding builds now PASS while maintaining the strict
+24-request native startup asset budget (eager `IconButton` and
+`SegmentedControl` grouped with existing `ui-core`, no limit increase).
+The full isolated Windows MSVC QA build then **PASS**, generating
+`%TEMP%\zeus-cargo-ascii-target\debug\zephium-desktop.exe`; the app
+was not launched, and in-app CDP observation is still **NOT_TESTED**.
+
+Subsequent source changes additionally collect real
+`Runtime.consoleAPICalled` warnings/errors, `Runtime.exceptionThrown`
+counts and `Network.loadingFailed` event counts without accessing
+Network event payloads, request URLs or headers. Failure events may be
+cancellation; Console/Log counts may overlap and are not deduplicated.
+The first QA executable predates the extension, but a **second full**
+main Vite + onboarding Vite + Windows Native QA build subsequently
+**PASS** with the extended Runtime/Network collector and the improved
+`not_instrumented` handling. The current isolated binary is
+`%TEMP%\zeus-cargo-ascii-target\debug\zephium-desktop.exe`.
+The new direct parser/missing-listener unit tests **4/4 PASS** and the
+Work-owner consent/revocation suite **32/32 PASS**. A loopback-only native
+diagnostic fixture is included in `scripts/zeus/`, with its own **1/1
+PASS** server test. **No real browser UI was launched or controlled**;
+native WebView2 event collection/Stop remains NOT_TESTED on actual pages.
+See `NATIVE_DEVELOPER_READER_20261119.md` for acceptance criteria.

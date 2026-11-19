@@ -292,9 +292,9 @@ impl WorkObserveOwner {
         let invalidated = state
             .preflight
             .is_some_and(|scope| engine_event_affects(event, scope))
-            || state
-                .lease
-                .is_some_and(|lease| engine_event_affects(event, ProbeScope::Selected(lease.scope)));
+            || state.lease.is_some_and(|lease| {
+                engine_event_affects(event, ProbeScope::Selected(lease.scope))
+            });
         if invalidated {
             Self::revoke(&mut state);
         }
@@ -603,6 +603,21 @@ impl WorkObserveOwner {
                 )
                 .ok()?;
         }
+        if let Some(count) = counts.network_loading_failed_events {
+            evidence
+                .record(
+                    &mut state.authority,
+                    Some(lease.document),
+                    now,
+                    SanitizedFact::Network {
+                        resource: NetworkResourceKind::Other,
+                        outcome: NetworkOutcome::FailedOrCancelled,
+                        latency: LatencyBucket::Unavailable,
+                        count,
+                    },
+                )
+                .ok()?;
+        }
         evidence
             .finish(&mut state.authority, Some(lease.document), now)
             .ok()
@@ -781,11 +796,12 @@ mod tests {
             console_warnings: Some(2),
             console_errors: Some(0),
             network_requests: Some(17),
+            network_loading_failed_events: Some(3),
         };
         let report = owner
             .finish_snapshot(lease, counts, now + Duration::from_millis(30))
             .expect("same native receipt and document");
-        assert_eq!(report.events.len(), 4);
+        assert_eq!(report.events.len(), 5);
         assert_eq!(
             report.events[0].fact,
             SanitizedFact::Dom {
@@ -793,14 +809,38 @@ mod tests {
                 count: 83,
             }
         );
-        assert_eq!(report.events[1].fact, SanitizedFact::Console { severity: ConsoleSeverity::Warning, count: 2 });
-        assert_eq!(report.events[2].fact, SanitizedFact::Console { severity: ConsoleSeverity::Error, count: 0 });
-        assert_eq!(report.events[3].fact, SanitizedFact::Network {
-            resource: NetworkResourceKind::Other,
-            outcome: NetworkOutcome::Unknown,
-            latency: LatencyBucket::Unavailable,
-            count: 17,
-        });
+        assert_eq!(
+            report.events[1].fact,
+            SanitizedFact::Console {
+                severity: ConsoleSeverity::Warning,
+                count: 2
+            }
+        );
+        assert_eq!(
+            report.events[2].fact,
+            SanitizedFact::Console {
+                severity: ConsoleSeverity::Error,
+                count: 0
+            }
+        );
+        assert_eq!(
+            report.events[3].fact,
+            SanitizedFact::Network {
+                resource: NetworkResourceKind::Other,
+                outcome: NetworkOutcome::Unknown,
+                latency: LatencyBucket::Unavailable,
+                count: 17,
+            }
+        );
+        assert_eq!(
+            report.events[4].fact,
+            SanitizedFact::Network {
+                resource: NetworkResourceKind::Other,
+                outcome: NetworkOutcome::FailedOrCancelled,
+                latency: LatencyBucket::Unavailable,
+                count: 3,
+            }
+        );
         owner.stop();
         assert!(owner
             .finish_snapshot(lease, counts, now + Duration::from_millis(40))

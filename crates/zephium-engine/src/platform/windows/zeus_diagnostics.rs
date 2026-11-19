@@ -2,7 +2,8 @@
 //!
 //! CDP `Performance.getMetrics` obtains node counts without evaluating page
 //! scripts. A strictly bounded, consented two-second window also subscribes
-//! to browser Log warnings/errors and counts Network.requestWillBeSent events.
+//! to browser Log, JavaScript Console/uncaught exceptions and counts
+//! Network.requestWillBeSent events.
 //! **No request or response payload is read**, and page text/URLs/headers are
 //! never recorded. The event receiver is unregistered at the deadline.
 //! `None` for a category means its WebView2 CDP domain was unavailable;
@@ -25,6 +26,7 @@ use crate::ZeusDiagnosticCounts;
 
 const MAX_METRICS_BYTES: usize = 24 * 1024;
 const MAX_LOG_EVENT_BYTES: usize = 12 * 1024;
+const MAX_RUNTIME_EVENT_BYTES: usize = 12 * 1024;
 const MAX_COUNT: u64 = 1024;
 const SAMPLE_WINDOW: Duration = Duration::from_millis(1_800);
 
@@ -80,6 +82,26 @@ fn log_level(event: &str) -> Option<LogLevel> {
     }
 }
 
+/// Runtime.consoleAPICalled is the actual JavaScript console stream. CDP Log
+/// is a separate browser log and must not be mistaken for console.error.
+/// Both are classified on the native STA; arguments and stack frames are
+/// never retained, forwarded or included in the summary.
+fn console_api_level(event: &str) -> Option<LogLevel> {
+    if event.len() > MAX_RUNTIME_EVENT_BYTES {
+        return None;
+    }
+    let event: serde_json::Value = serde_json::from_str(event).ok()?;
+    match event.get("type")?.as_str()? {
+        "warning" => Some(LogLevel::Warning),
+        "error" | "assert" => Some(LogLevel::Error),
+        _ => None,
+    }
+}
+
+fn measured_count(domain_enabled: bool, listener_installed: bool, count: u16) -> Option<u16> {
+    (domain_enabled && listener_installed).then_some(count)
+}
+
 struct Registration {
     receiver: ICoreWebView2DevToolsProtocolEventReceiver,
     token: i64,
@@ -106,10 +128,14 @@ struct Sample {
     active: Cell<bool>,
     dom_nodes: Cell<Option<u16>>,
     log_enabled: Cell<bool>,
+    runtime_enabled: Cell<bool>,
     network_enabled: Cell<bool>,
+    request_listener: Cell<bool>,
+    failed_listener: Cell<bool>,
     warnings: Cell<u16>,
     errors: Cell<u16>,
     requests: Cell<u16>,
+    failed_or_cancelled: Cell<u16>,
 }
 
 fn command(core: &ICoreWebView2, method: &'static str, state: Weak<Sample>) -> bool {
@@ -119,6 +145,7 @@ fn command(core: &ICoreWebView2, method: &'static str, state: Weak<Sample>) -> b
                 let succeeded = result.is_ok() && !reply.contains("\"error\"");
                 match method {
                     "Log.enable" => sample.log_enabled.set(succeeded),
+                    "Runtime.enable" => sample.runtime_enabled.set(succeeded),
                     "Network.enable" => sample.network_enabled.set(succeeded),
                     _ => {}
                 }
@@ -202,6 +229,91 @@ fn listen_network(sample: &Rc<Sample>) -> Option<Registration> {
     Some(Registration { receiver, token })
 }
 
+fn listen_network_failed(sample: &Rc<Sample>) -> Option<Registration> {
+    let name = HSTRING::from("Network.loadingFailed");
+    // SAFETY: this is a fixed CDP event receiver on the existing live STA.
+    let receiver = unsafe { sample.core.GetDevToolsProtocolEventReceiver(&name) }.ok()?;
+    let weak = Rc::downgrade(sample);
+    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
+        let Some(sample) = weak.upgrade().filter(|state| state.active.get()) else {
+            return Ok(());
+        };
+        // Includes cancellation. No event JSON, URL, failed URL, headers,
+        // request ID or errorText is ever read by the diagnostics collector.
+        sample
+            .failed_or_cancelled
+            .set(sample.failed_or_cancelled.get().saturating_add(1).min(1024));
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: pair the receiver with its native token for bounded deregistration.
+    unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.ok()?;
+    Some(Registration { receiver, token })
+}
+
+fn listen_console_api(sample: &Rc<Sample>) -> Option<Registration> {
+    let name = HSTRING::from("Runtime.consoleAPICalled");
+    // SAFETY: fixed event name and the exact live STA-bound native WebView2.
+    let receiver = unsafe { sample.core.GetDevToolsProtocolEventReceiver(&name) }.ok()?;
+    let weak = Rc::downgrade(sample);
+    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+        let Some(sample) = weak.upgrade().filter(|state| state.active.get()) else {
+            return Ok(());
+        };
+        let Some(args) = args else {
+            return Ok(());
+        };
+        let mut raw = PWSTR::null();
+        // SAFETY: WebView2 owns this callback argument. The bounded helper
+        // releases the returned COM-owned string exactly once on all paths.
+        if unsafe { args.ParameterObjectAsJson(&mut raw) }.is_err() {
+            return Ok(());
+        }
+        let Some(event) =
+            super::take_pwstr_bounded(raw, MAX_RUNTIME_EVENT_BYTES, MAX_RUNTIME_EVENT_BYTES)
+        else {
+            return Ok(());
+        };
+        match console_api_level(&event) {
+            Some(LogLevel::Warning) => sample
+                .warnings
+                .set(sample.warnings.get().saturating_add(1).min(1024)),
+            Some(LogLevel::Error) => sample
+                .errors
+                .set(sample.errors.get().saturating_add(1).min(1024)),
+            None => {}
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: the registration token is stored with the receiver and removed
+    // at the end of the bounded sample, on the same STA.
+    unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.ok()?;
+    Some(Registration { receiver, token })
+}
+
+fn listen_uncaught_exceptions(sample: &Rc<Sample>) -> Option<Registration> {
+    let name = HSTRING::from("Runtime.exceptionThrown");
+    // SAFETY: exact native WebView2 controller with a fixed CDP event name.
+    let receiver = unsafe { sample.core.GetDevToolsProtocolEventReceiver(&name) }.ok()?;
+    let weak = Rc::downgrade(sample);
+    let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
+        let Some(sample) = weak.upgrade().filter(|state| state.active.get()) else {
+            return Ok(());
+        };
+        // An exception event contains stack text and page URLs. Never even
+        // request its JSON: arrival is the only fact we need to count.
+        sample
+            .errors
+            .set(sample.errors.get().saturating_add(1).min(1024));
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: retain the token and receiver as one ownership unit until stop.
+    unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.ok()?;
+    Some(Registration { receiver, token })
+}
+
 impl Sample {
     fn cancel(&self) {
         self.settle(false);
@@ -222,14 +334,32 @@ impl Sample {
         if self.log_enabled.get() {
             disable(&self.core, "Log.disable");
         }
+        if self.runtime_enabled.get() {
+            disable(&self.core, "Runtime.disable");
+        }
         if self.network_enabled.get() {
             disable(&self.core, "Network.disable");
         }
         let counts = ZeusDiagnosticCounts {
             dom_nodes: self.dom_nodes.get(),
-            console_warnings: self.log_enabled.get().then_some(self.warnings.get()),
-            console_errors: self.log_enabled.get().then_some(self.errors.get()),
-            network_requests: self.network_enabled.get().then_some(self.requests.get()),
+            // A warning could appear in both browser Log and Runtime. These
+            // are severity *event counts*, not deduplicated unique errors.
+            console_warnings: (self.log_enabled.get() || self.runtime_enabled.get())
+                .then_some(self.warnings.get()),
+            console_errors: (self.log_enabled.get() || self.runtime_enabled.get())
+                .then_some(self.errors.get()),
+            // A CDP domain can be enabled even if only one receiver could
+            // register. Do not return a fictitious 0 for a missing listener.
+            network_requests: measured_count(
+                self.network_enabled.get(),
+                self.request_listener.get(),
+                self.requests.get(),
+            ),
+            network_loading_failed_events: measured_count(
+                self.network_enabled.get(),
+                self.failed_listener.get(),
+                self.failed_or_cancelled.get(),
+            ),
         };
         if let Some(done) = self.done.borrow_mut().take() {
             done(deliver.then_some(counts));
@@ -255,22 +385,48 @@ pub(crate) fn snapshot(
         core: view.webview().clone(),
         done: RefCell::new(Some(Box::new(done))),
         timer: RefCell::new(None),
-        registrations: RefCell::new(Vec::with_capacity(2)),
+        registrations: RefCell::new(Vec::with_capacity(5)),
         active: Cell::new(true),
         dom_nodes: Cell::new(None),
         log_enabled: Cell::new(false),
+        runtime_enabled: Cell::new(false),
         network_enabled: Cell::new(false),
+        request_listener: Cell::new(false),
+        failed_listener: Cell::new(false),
         warnings: Cell::new(0),
         errors: Cell::new(0),
         requests: Cell::new(0),
+        failed_or_cancelled: Cell::new(0),
     });
     ACTIVE_SAMPLE.with(|active| *active.borrow_mut() = Some(Rc::downgrade(&sample)));
     if let Some(log) = listen_log(&sample) {
         sample.registrations.borrow_mut().push(log);
         let _ = command(&sample.core, "Log.enable", Rc::downgrade(&sample));
     }
+    let mut runtime_receivers = false;
+    if let Some(console) = listen_console_api(&sample) {
+        sample.registrations.borrow_mut().push(console);
+        runtime_receivers = true;
+    }
+    if let Some(exceptions) = listen_uncaught_exceptions(&sample) {
+        sample.registrations.borrow_mut().push(exceptions);
+        runtime_receivers = true;
+    }
+    if runtime_receivers {
+        let _ = command(&sample.core, "Runtime.enable", Rc::downgrade(&sample));
+    }
+    let mut network_receivers = false;
     if let Some(network) = listen_network(&sample) {
         sample.registrations.borrow_mut().push(network);
+        sample.request_listener.set(true);
+        network_receivers = true;
+    }
+    if let Some(failed) = listen_network_failed(&sample) {
+        sample.registrations.borrow_mut().push(failed);
+        sample.failed_listener.set(true);
+        network_receivers = true;
+    }
+    if network_receivers {
         let _ = command(&sample.core, "Network.enable", Rc::downgrade(&sample));
     }
     let weak = Rc::downgrade(&sample);
@@ -349,5 +505,38 @@ mod tests {
         );
         assert_eq!(log_level(r#"{"entry":{"level":"warning"}} trailing"#), None);
         assert_eq!(log_level(&"x".repeat(MAX_LOG_EVENT_BYTES + 1)), None);
+    }
+
+    #[test]
+    fn javascript_console_classification_ignores_all_argument_contents() {
+        assert_eq!(
+            console_api_level(
+                r#"{"type":"error","args":[{"value":"password=secret"}],"stackTrace":{"callFrames":[{"url":"https://sensitive.example"}]}}"#
+            ),
+            Some(LogLevel::Error)
+        );
+        assert_eq!(
+            console_api_level(r#"{"type":"warning","args":[{"value":"Authorization: secret"}]}"#),
+            Some(LogLevel::Warning)
+        );
+        assert_eq!(
+            console_api_level(r#"{"type":"info","args":[{"value":"secret"}]}"#),
+            None
+        );
+        assert_eq!(console_api_level(r#"{"type":"log"}"#), None);
+        assert_eq!(console_api_level(r#"{"type":"error"}garbage"#), None);
+        assert_eq!(
+            console_api_level(&"A".repeat(MAX_RUNTIME_EVENT_BYTES + 1)),
+            None
+        );
+    }
+
+    #[test]
+    fn missing_cdp_domain_or_event_receiver_is_unmeasured_not_a_zero_count() {
+        assert_eq!(measured_count(false, false, 0), None);
+        assert_eq!(measured_count(false, true, 0), None);
+        assert_eq!(measured_count(true, false, 0), None);
+        assert_eq!(measured_count(true, true, 0), Some(0));
+        assert_eq!(measured_count(true, true, 18), Some(18));
     }
 }

@@ -179,7 +179,8 @@ It only retires stale local authorization and does not add page access.
 Rust Developer Diagnostics core with future adapters for Zeus Work, Codex
 and ChatGPT MCP. **Later same-day native milestone:**
 `docs/zeus/NATIVE_DEVELOPER_READER_20261119.md` adds a QA-only fixed CDP
-DOM node count and 1.8s Console/Network event counter, native consent,
+DOM node count and a 1.8s browser Log/real Runtime Console+exception/Network
+request and failed-or-cancelled event counter, native consent,
 read-time identity joins, local Work report and Stop cancellation. Earlier
 preflight documentation's "no reader" statement is historical. It is still
 **not** full native Developer Agent functionality, physical QA or model tool

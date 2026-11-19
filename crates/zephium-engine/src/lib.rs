@@ -75,6 +75,9 @@ pub struct ZeusDiagnosticCounts {
     pub console_warnings: Option<u16>,
     pub console_errors: Option<u16>,
     pub network_requests: Option<u16>,
+    /// Includes cancellations as well as connection failures. Unavailable
+    /// when the native Network domain could not be armed.
+    pub network_loading_failed_events: Option<u16>,
 }
 
 #[cfg(all(target_os = "windows", feature = "agentic-browser"))]
