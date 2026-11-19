@@ -264,3 +264,47 @@ diagnostic fixture is included in `scripts/zeus/`, with its own **1/1
 PASS** server test. **No real browser UI was launched or controlled**;
 native WebView2 event collection/Stop remains NOT_TESTED on actual pages.
 See `NATIVE_DEVELOPER_READER_20261119.md` for acceptance criteria.
+
+## 2026-11-19 real Windows computer-use: non-developer UX + CDP verification
+
+The owner rejected the previous developer-facing four-button Work diagnostic
+strip and authorized direct Windows computer-use testing. The QA app was
+opened and controlled through the Desktop bridge. Direct observation showed
+four cramped technical buttons and tiny explanatory text. The current source
+has **one primary `このページを診断` action**; existing trusted native preflight,
+mandatory OS confirmation (`Zeus — ページ診断`), 1.8s local sample, immediate
+native `Stop` and stale-response protection happen in sequence. Result UI
+starts with a nontechnical summary; numeric evidence/privacy details are
+behind `詳細を見る`. The native confirmation accurately describes the
+read-only collection, scope, automatic revocation and no AI egress.
+
+The first real post-redesign desktop test failed after the OS consent,
+despite frontend component PASS: the reader had called
+`Performance.getMetrics` before `Performance.enable`. Repaired in
+`crates/zephium-engine/src/platform/windows/zeus_diagnostics.rs`, then
+rebuilt the entire Windows QA executable **PASS** and reran the physical
+test. On the localhost-only synthetic `developer-agent-fixture.html`, the
+actual Work UI obtained: **296 DOM nodes, 88 warning events, 119 error
+events, 3 network request events, 1 failed/cancelled event** and showed
+them under `詳細を見る`. The numbers are only a synthetic short-window sample;
+Log and Runtime events are not unique/deduplicated defect counts.
+
+Dedicated Chromium UI regression tests **3/3 PASS** for click→consent→
+snapshot→Stop, denied permission and no eligible tab. Previous historical
+`WORK_DEVELOPER_QA_UI_PREFLIGHT_20261117.md` and the current native reader
+document were reconciled with the implemented design. **Actual native QA
+PASS is limited to the localhost fixture and basic display.** Stop during
+an in-flight sample, navigation/focus/profile race matrix, detailed DOM,
+Work AI model tooling and Control scope are still **NOT_QUALIFIED / NOT
+IMPLEMENTED**; external MCP remains deferred. QA browser remains available
+in its isolated test identity, rather than altering a real Chrome profile.
+
+**Important repeat-run regression:** Another `もう一度診断` attempt on the
+same localhost fixture displayed the native consent dialog but resulted
+in `ページを診断できませんでした` after approval, rather than another completed
+report. The root cause is **UNKNOWN**. Investigate re-arming, selected
+document pre/post attestation, CDP Performance/Log/Runtime/Network
+disable/re-enable and Stop races. Do not collect raw site URLs,
+authentication or private page content while diagnosing. The first
+successful localhost-native report remains proven; **repeatability is not
+accepted**. Do not claim Developer Agent complete or start external MCP.

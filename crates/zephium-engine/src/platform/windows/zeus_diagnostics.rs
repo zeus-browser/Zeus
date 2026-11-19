@@ -127,6 +127,7 @@ struct Sample {
     registrations: RefCell<Vec<Registration>>,
     active: Cell<bool>,
     dom_nodes: Cell<Option<u16>>,
+    performance_enabled: Cell<bool>,
     log_enabled: Cell<bool>,
     runtime_enabled: Cell<bool>,
     network_enabled: Cell<bool>,
@@ -144,6 +145,12 @@ fn command(core: &ICoreWebView2, method: &'static str, state: Weak<Sample>) -> b
             if let Some(sample) = state.upgrade() {
                 let succeeded = result.is_ok() && !reply.contains("\"error\"");
                 match method {
+                    "Performance.enable" => {
+                        sample.performance_enabled.set(succeeded);
+                        if succeeded {
+                            request_node_metrics(&sample);
+                        }
+                    }
                     "Log.enable" => sample.log_enabled.set(succeeded),
                     "Runtime.enable" => sample.runtime_enabled.set(succeeded),
                     "Network.enable" => sample.network_enabled.set(succeeded),
@@ -165,6 +172,30 @@ fn disable(core: &ICoreWebView2, method: &'static str) {
     // SAFETY: fixed CDP domain disable, same STA and existing native core.
     let _ = unsafe {
         core.CallDevToolsProtocolMethod(&HSTRING::from(method), &HSTRING::from("{}"), &handler)
+    };
+}
+
+/// `Performance.getMetrics` is only meaningful after `Performance.enable`.
+/// Starting it before enabling the CDP domain returns an empty metrics list
+/// on some WebView2 engines, incorrectly presenting an unread DOM as zero.
+fn request_node_metrics(sample: &Rc<Sample>) {
+    let weak = Rc::downgrade(sample);
+    let handler =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, data| {
+            if let Some(sample) = weak.upgrade().filter(|sample| sample.active.get()) {
+                sample
+                    .dom_nodes
+                    .set(result.is_ok().then(|| read_node_count(&data)).flatten());
+            }
+            Ok(())
+        }));
+    // SAFETY: fixed read-only CDP method, same STA and native WebView2 core.
+    let _ = unsafe {
+        sample.core.CallDevToolsProtocolMethod(
+            &HSTRING::from("Performance.getMetrics"),
+            &HSTRING::from("{}"),
+            &handler,
+        )
     };
 }
 
@@ -334,6 +365,9 @@ impl Sample {
         if self.log_enabled.get() {
             disable(&self.core, "Log.disable");
         }
+        if self.performance_enabled.get() {
+            disable(&self.core, "Performance.disable");
+        }
         if self.runtime_enabled.get() {
             disable(&self.core, "Runtime.disable");
         }
@@ -388,6 +422,7 @@ pub(crate) fn snapshot(
         registrations: RefCell::new(Vec::with_capacity(5)),
         active: Cell::new(true),
         dom_nodes: Cell::new(None),
+        performance_enabled: Cell::new(false),
         log_enabled: Cell::new(false),
         runtime_enabled: Cell::new(false),
         network_enabled: Cell::new(false),
@@ -429,29 +464,7 @@ pub(crate) fn snapshot(
     if network_receivers {
         let _ = command(&sample.core, "Network.enable", Rc::downgrade(&sample));
     }
-    let weak = Rc::downgrade(&sample);
-    let handler =
-        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, data| {
-            if let Some(sample) = weak.upgrade().filter(|state| state.active.get()) {
-                sample
-                    .dom_nodes
-                    .set(result.is_ok().then(|| read_node_count(&data)).flatten());
-            }
-            Ok(())
-        }));
-    // SAFETY: `view` owns this STA-local WebView2 core, method and parameters
-    // are fixed literal CDP values, and WebView2 retains the completion handler.
-    let called = unsafe {
-        sample.core.CallDevToolsProtocolMethod(
-            &HSTRING::from("Performance.getMetrics"),
-            &HSTRING::from("{}"),
-            &handler,
-        )
-    };
-    if called.is_err() {
-        // A missing DOM metric is NOT an empty DOM. Console/Network may still
-        // yield a bounded sample, otherwise the caller marks it unavailable.
-    }
+    let _ = command(&sample.core, "Performance.enable", Rc::downgrade(&sample));
     let keep = sample.clone();
     let timer = super::schedule_browser_timeout(SAMPLE_WINDOW, move || keep.finish());
     if let Some(timer) = timer {

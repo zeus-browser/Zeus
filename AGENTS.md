@@ -190,6 +190,14 @@ remote MCP requires separate authentication, native authorization and
 redacted egress. The same note defines the Zeus UI branding boundary:
 native Zeus-owned labels should say Zeus, but do not relabel the upstream
 hosted Zephium AI account as if Zeus operated it. Preserve attribution.
+**2026-11-19 owner UX requirement:** judge Work/Developer Agent controls as a
+person who is *not* an engineer. Do not expose the historical multi-click
+`preflight -> 30s lease -> sample -> Stop` QA sequence as the main UX. The
+current Work interface uses **one** `このページを診断` action, mandatory native
+permission, automatic bounded sampling and native Stop, a plain-language
+summary and optional detailed metrics. Technical terms/QA receipts are not
+primary UI. Preserve native selected-document/permission checks; never
+automatically approve for the user. See `NATIVE_DEVELOPER_READER_20261119.md`.
 **Before any continuation, read `docs/zeus/HANDOFF_20261118.md` and its
 canonical G0–G7 goals; do not mistake extended G6 safety-contract work
 for Chrome-replacement, account, blocker, UI or release acceptance.**

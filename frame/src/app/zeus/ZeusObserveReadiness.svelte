@@ -2,9 +2,8 @@
   import { onMount } from "svelte";
   import { zeusObserveQa as invoke } from "$shared/ipc/zeus-observe";
 
-  // The regular production app does not register these QA commands. One
-  // explicit read-only native metrics sample is available after the 30s OS
-  // consent. The sample is local and NEVER forwarded to a model/provider.
+  // Zeus Native QA only. The native authority, not this component, chooses
+  // and re-attests the selected document and its short-lived consent lease.
   type NativeSnapshot = {
     status: "partial" | "unavailable" | "expired_or_unavailable";
     dom?: { nodes: number | null; max_reported: number };
@@ -21,31 +20,34 @@
     sample_window_ms?: number;
     disclosed_to_model?: boolean;
   };
-  type Result =
-    | "idle"
-    | "checking"
-    | "arming"
-    | "armed_no_collection"
-    | "sampled"
-    | "cancelled"
-    | "expired"
-    | "ready_no_observation"
-    | "no_eligible_tab"
-    | "work_disabled"
-    | "unavailable"
-    | "stopped";
+  type Phase = "idle" | "permission" | "sampling" | "complete" | "error" | "cancelled";
+  type Issue = "no_tab" | "disabled" | "declined" | "unavailable";
 
   let supported = $state(false);
   let busy = $state(false);
-  let leaseActive = $state(false);
+  let leaseActive = false;
+  let phase = $state<Phase>("idle");
+  let issue = $state<Issue>("unavailable");
   let snapshot = $state<NativeSnapshot | null>(null);
-  let result = $state<Result>("idle");
+  let detailsOpen = $state(false);
   let mounted = false;
   let revision = 0;
 
+  const problems: Record<Issue, string> = {
+    no_tab: "診断できるページがありません。調べたいWebページを開いてから、もう一度お試しください。",
+    disabled: "ページ診断を利用できません。ZeusのAI・Work設定を確認してください。",
+    declined: "ページ診断をキャンセルしました。ページの情報は取得していません。",
+    unavailable: "ページを診断できませんでした。読み込み完了後に、もう一度お試しください。",
+  };
+
+  let hasIssues = $derived(
+    (snapshot?.console?.errors ?? 0) > 0 ||
+      (snapshot?.console?.warnings ?? 0) > 0 ||
+      (snapshot?.network?.failed_or_cancelled ?? 0) > 0,
+  );
+
   onMount(() => {
     mounted = true;
-    const statusTimer = window.setInterval(() => void pollStatus(), 2500);
     void invoke<boolean>("zeus_observe_qa_supported")
       .then((available) => {
         if (mounted) supported = available;
@@ -56,297 +58,366 @@
     return () => {
       mounted = false;
       revision += 1;
+      const shouldRevoke = busy || leaseActive;
       snapshot = null;
-      window.clearInterval(statusTimer);
-      // Work disappearing must not leave an in-flight native check active.
-      // QA command rejection in an ordinary Zephium build is expected.
-      if (supported) void invoke("zeus_observe_qa_stop").catch(() => {});
+      if (supported && shouldRevoke) void invoke("zeus_observe_qa_stop").catch(() => {});
     };
   });
 
-  async function check() {
-    if (busy || !supported || leaseActive) return;
-    const request = ++revision;
-    busy = true;
-    result = "checking";
-    try {
-      const response = await invoke<string>("zeus_observe_qa_prepare");
-      if (!mounted || request !== revision) return;
-      result = (
-        ["ready_no_observation", "no_eligible_tab", "work_disabled"].includes(response)
-          ? response
-          : "unavailable"
-      ) as Result;
-    } catch {
-      if (mounted && request === revision) result = "unavailable";
-    } finally {
-      if (mounted && request === revision) busy = false;
-    }
-  }
-
-  // A direct click asks the privileged native owner to arm one short-lived,
-  // document-scoped lease. It never enables a collector or AI disclosure.
-  async function arm() {
-    if (busy || !supported || leaseActive) return;
+  // A single user action performs preflight, *native* OS consent, and one
+  // bounded read-only sample. The explicit OS dialog remains mandatory;
+  // there is no automatic permission or page access behind this button.
+  async function diagnose() {
+    if (!supported || busy) return;
     const request = ++revision;
     busy = true;
     snapshot = null;
-    result = "arming";
+    detailsOpen = false;
+    phase = "permission";
+    let granted = false;
+
     try {
+      // Arm already does its own native preflight with selected-tab and
+      // committed-document checks. A separate Prepare button is redundant.
       const response = await invoke<string>("zeus_observe_qa_arm");
       if (!mounted || request !== revision) {
-        // Stop/unmount can overtake a delayed native Start RPC. A stale
-        // success must trigger another Stop, never silently keep its lease.
+        // A stale native consent result must never leave an active lease.
         if (response === "armed_no_collection") {
           void invoke("zeus_observe_qa_stop").catch(() => {});
         }
         return;
       }
-      if (response === "armed_no_collection") {
-        leaseActive = true;
-        result = "armed_no_collection";
-      } else {
-        leaseActive = false;
-        result = ["work_disabled", "no_eligible_tab", "cancelled"].includes(response)
-          ? (response as Result)
-          : "unavailable";
+      if (response !== "armed_no_collection") {
+        issue =
+          response === "no_eligible_tab"
+            ? "no_tab"
+            : response === "work_disabled"
+              ? "disabled"
+              : response === "cancelled"
+                ? "declined"
+                : "unavailable";
+        phase = response === "cancelled" ? "cancelled" : "error";
+        return;
       }
-    } catch {
-      if (mounted && request === revision) result = "unavailable";
-    } finally {
-      if (mounted && request === revision) busy = false;
-    }
-  }
 
-  async function pollStatus() {
-    if (!mounted || !supported || !leaseActive || busy) return;
-    const request = revision;
-    try {
-      const active = await invoke<boolean>("zeus_observe_qa_status");
+      granted = true;
+      leaseActive = true;
+      phase = "sampling";
+      const report = await invoke<NativeSnapshot>("zeus_observe_qa_snapshot");
       if (!mounted || request !== revision) return;
-      if (!active) {
-        leaseActive = false;
-        snapshot = null;
-        result = "expired";
+      if (report.status === "partial" && report.disclosed_to_model === false) {
+        snapshot = report;
+        phase = "complete";
+      } else {
+        issue = "unavailable";
+        phase = "error";
       }
     } catch {
       if (mounted && request === revision) {
-        leaseActive = false;
-        snapshot = null;
-        result = "unavailable";
-      }
-    }
-  }
-
-  async function readSnapshot() {
-    if (busy || !leaseActive || !supported) return;
-    const request = ++revision;
-    busy = true;
-    snapshot = null;
-    try {
-      const response = await invoke<NativeSnapshot>("zeus_observe_qa_snapshot");
-      if (!mounted || request !== revision) return;
-      if (response.status === "partial") {
-        // Display only the native whitelist of numeric metrics. Never render
-        // arbitrary page text, response bodies or model/tool output here.
-        snapshot = response;
-        result = "sampled";
-      } else {
-        snapshot = null;
-        result = "unavailable";
-        if (response.status === "expired_or_unavailable") leaseActive = false;
-      }
-    } catch {
-      if (mounted && request === revision) {
-        snapshot = null;
-        result = "unavailable";
+        issue = "unavailable";
+        phase = "error";
       }
     } finally {
-      if (mounted && request === revision) busy = false;
+      // Never leave the native 30-second authority running after the single
+      // sample. The local report remains visible but no longer grants access.
+      if (granted) await invoke("zeus_observe_qa_stop").catch(() => {});
+      if (mounted && request === revision) {
+        leaseActive = false;
+        busy = false;
+      }
     }
   }
 
-  async function stop() {
-    if (!supported) return;
+  async function cancel() {
+    if (!busy || !supported) return;
     const request = ++revision;
-    busy = false;
-    leaseActive = false;
+    phase = "cancelled";
     snapshot = null;
-    result = "stopped";
+    busy = true; // Prevent a new run until the native Stop command settles.
     try {
-      const stopped = await invoke<boolean>("zeus_observe_qa_stop");
-      if (mounted && request === revision && !stopped) result = "unavailable";
+      await invoke<boolean>("zeus_observe_qa_stop");
     } catch {
-      if (mounted && request === revision) result = "unavailable";
+      if (mounted && request === revision) {
+        issue = "unavailable";
+        phase = "error";
+      }
+    } finally {
+      if (mounted && request === revision) {
+        leaseActive = false;
+        busy = false;
+      }
     }
   }
 
-  const descriptions: Record<Result, string> = {
-    idle: "観測は停止中です。準備確認でもページ内容は取得されません。",
-    checking: "選択中の通常タブと確定済み文書を確認しています。",
-    arming:
-      "選択タブの文書を照合します。Windowsの確認画面で承認すると30秒限定の権限が開始します。ページ収集は無効です。",
-    armed_no_collection: "30秒限定の権限が有効です。ページの観測・収集・AI送信は行っていません。",
-    sampled:
-      "選択中タブから読み取り専用のDOM・Log・Network統計を取得しました。AIへ送信していません。",
-    cancelled: "ネイティブの確認がキャンセルされたため、権限は発行されていません。",
-    expired: "権限の期限切れ、ページ遷移またはタブ変更により停止しました。",
-    ready_no_observation: "条件は一致しました。観測はまだ開始されず、データ収集も無効です。",
-    no_eligible_tab:
-      "対象タブを確認できません。通常タブの読み込み完了・フォーカス・Workペインの状態を確認してください。",
-    work_disabled: "AIまたはWorkが無効、設定変更中、あるいは終了処理中です。",
-    unavailable: "現在このQA診断準備を実行できません。観測は開始されていません。",
-    stopped: "準備を取り消し、ネイティブ側の候補と権限を破棄しました。",
-  };
+  const measured = (value: number | null | undefined) => (value == null ? "未計測" : `${value}件`);
 </script>
 
 {#if supported}
-  <div class="zeus-observe-preflight" role="group" aria-label="Developer Agent 観測準備（QA限定）">
-    <div class="zeus-observe-heading">
-      <strong>Developer Agent</strong>
-      <span>{leaseActive ? "QA • 権限有効／読み取り専用" : "QA • 観測未開始"}</span>
+  <section class="page-diagnostics" aria-label="ページ診断">
+    <div class="diagnostics-heading">
+      <span class="diagnostics-mark" aria-hidden="true"></span>
+      <div class="diagnostics-intro">
+        <strong>ページ診断</strong>
+        <span>開いているページの読み込みやエラーを確認</span>
+      </div>
     </div>
-    <div class="zeus-observe-buttons">
-      <button type="button" disabled={busy || leaseActive} onclick={() => void check()}>
-        {busy ? "確認中…" : "対象タブを確認"}
-      </button>
-      <button type="button" disabled={busy || leaseActive} onclick={() => void arm()}>
-        {result === "arming" ? "準備中…" : "30秒の権限を開始（収集なし）"}
-      </button>
-      <button type="button" disabled={busy || !leaseActive} onclick={() => void readSnapshot()}>
-        ネイティブ解析レポートを取得
-      </button>
-      <button type="button" onclick={() => void stop()}>停止・破棄</button>
+    <div class="diagnostics-actions">
+      {#if busy}
+        <span class="diagnostics-progress" role="status" aria-live="polite">
+          {phase === "permission" ? "許可を確認しています…" : "ページを調べています…"}
+        </span>
+        <button class="diagnostics-cancel" type="button" onclick={() => void cancel()}
+          >キャンセル</button
+        >
+      {:else}
+        <button class="diagnostics-start" type="button" onclick={() => void diagnose()}>
+          {phase === "complete" || phase === "error" ? "もう一度診断" : "このページを診断"}
+        </button>
+      {/if}
     </div>
-    <p class="zeus-observe-status" role="status" aria-live="polite">{descriptions[result]}</p>
-    {#if snapshot?.status === "partial"}
-      <div class="zeus-observe-report" role="group" aria-label="ネイティブ診断レポート">
-        <strong
-          >DOMノード数: {snapshot.dom?.nodes == null
-            ? "未計測"
-            : snapshot.dom.nodes >= snapshot.dom.max_reported
-              ? `${snapshot.dom.max_reported}以上`
-              : snapshot.dom.nodes}</strong
-        >
-        <span
-          >Console / browser log: {snapshot.console?.status === "sample_window"
-            ? `警告 ${snapshot.console.warnings ?? 0} / エラー ${snapshot.console.errors ?? 0}`
-            : "未計測"}</span
-        >
-        <span
-          >Network: {snapshot.network?.status === "sample_window"
-            ? `新規リクエスト ${snapshot.network.requests ?? "未計測"} / 中断・失敗イベント ${snapshot.network.failed_or_cancelled ?? "未計測"}`
-            : "未計測"}</span
-        >
-        <span
-          >出典: WebView2 CDP。直近 {snapshot.sample_window_ms ?? 1800}ms
-          のイベントだけを集計（過去の全履歴ではありません）。</span
-        >
-        <span>ページ本文・URL・Cookie・認証情報はレポートに含まず、AIにも送信していません。</span>
+
+    {#if !busy && (phase === "error" || phase === "cancelled")}
+      <p class="diagnostics-notice" role="status" aria-live="polite">
+        {phase === "cancelled" ? problems.declined : problems[issue]}
+      </p>
+    {/if}
+
+    {#if phase === "complete" && snapshot}
+      <div class="diagnostics-result" role="region" aria-label="診断結果">
+        <div class="diagnostics-result-summary">
+          <div>
+            <strong
+              >{hasIssues ? "確認したい動作が見つかりました" : "ページの確認が終わりました"}</strong
+            >
+            <p>
+              {hasIssues
+                ? "短時間の計測中に、警告・エラーまたは読み込み中断を検出しました。"
+                : "短時間の計測結果です。ページ全体の正常性を保証するものではありません。"}
+            </p>
+          </div>
+          <button
+            class="diagnostics-details-button"
+            type="button"
+            aria-expanded={detailsOpen}
+            aria-controls="zeus-diagnostics-detail"
+            onclick={() => (detailsOpen = !detailsOpen)}
+            >{detailsOpen ? "詳細を閉じる" : "詳細を見る"}</button
+          >
+        </div>
+        {#if detailsOpen}
+          <dl class="diagnostics-detail" id="zeus-diagnostics-detail">
+            <div>
+              <dt>ページの構造</dt>
+              <dd>
+                {snapshot.dom?.nodes == null
+                  ? "未計測"
+                  : snapshot.dom.nodes >= snapshot.dom.max_reported
+                    ? `${snapshot.dom.max_reported}ノード以上`
+                    : `${snapshot.dom.nodes}ノード`}
+              </dd>
+            </div>
+            <div>
+              <dt>警告</dt>
+              <dd>{measured(snapshot.console?.warnings)}</dd>
+            </div>
+            <div>
+              <dt>エラー</dt>
+              <dd>{measured(snapshot.console?.errors)}</dd>
+            </div>
+            <div>
+              <dt>通信開始</dt>
+              <dd>{measured(snapshot.network?.requests)}</dd>
+            </div>
+            <div>
+              <dt>通信の中断・失敗</dt>
+              <dd>{measured(snapshot.network?.failed_or_cancelled)}</dd>
+            </div>
+            <p class="diagnostics-privacy">
+              約{((snapshot.sample_window_ms ?? 1800) / 1000).toFixed(
+                1,
+              )}秒間の読み取り専用診断です。
+              ページ本文・URL・パスワード・Cookieはレポートに含めず、AIにも送信していません。
+              警告やエラーは件数であり、原因を自動特定・修正したものではありません。
+            </p>
+          </dl>
+        {/if}
       </div>
     {/if}
-  </div>
+  </section>
 {/if}
 
 <style>
-  .zeus-observe-preflight {
+  .page-diagnostics {
     display: flex;
     flex: none;
     align-items: center;
-    gap: 12px;
-    min-height: 46px;
-    padding: 7px 16px;
+    flex-wrap: wrap;
+    column-gap: 20px;
+    row-gap: 10px;
+    min-height: 62px;
+    padding: 11px 20px;
     border-bottom: 1px solid var(--zeus-work-edge, var(--color-border));
     background: var(--zeus-work-surface, var(--color-surface));
     color: var(--color-text);
-    font-size: 11px;
+    font-size: 13px;
   }
 
-  .zeus-observe-heading {
-    display: grid;
-    gap: 2px;
-    flex: none;
-  }
-
-  .zeus-observe-heading strong {
-    letter-spacing: 0.04em;
-    font-weight: 550;
-  }
-
-  .zeus-observe-heading span {
-    color: var(--color-muted);
-    font-size: 10px;
-  }
-
-  .zeus-observe-buttons {
+  .diagnostics-heading,
+  .diagnostics-actions,
+  .diagnostics-result-summary {
     display: flex;
-    flex: none;
-    gap: 6px;
-    flex-wrap: wrap;
+    align-items: center;
   }
-
-  .zeus-observe-buttons button {
-    padding: 5px 10px;
-    border: 1px solid var(--zeus-work-edge, var(--color-border));
-    border-radius: var(--radius-control);
-    background: var(--color-raised);
-    color: inherit;
-    cursor: pointer;
-    font-size: 11px;
-  }
-
-  .zeus-observe-buttons button:disabled {
-    cursor: progress;
-    opacity: 0.55;
-  }
-
-  .zeus-observe-buttons button:focus-visible {
-    outline: 2px solid var(--color-text);
-    outline-offset: 2px;
-  }
-
-  .zeus-observe-status {
+  .diagnostics-heading {
     flex: 1;
-    min-width: 0;
-    color: var(--color-muted);
+    min-width: 220px;
+    gap: 12px;
   }
-
-  .zeus-observe-report {
+  .diagnostics-mark {
+    flex: none;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--color-text);
+    opacity: 0.6;
+    box-shadow: 0 0 0 5px var(--color-raised);
+  }
+  .diagnostics-intro {
     display: grid;
-    flex: 1 1 100%;
-    gap: 4px;
-    min-width: 0;
-    padding: 10px 12px;
-    border: 1px solid var(--color-border);
-    border-radius: var(--radius-control);
+    gap: 3px;
+  }
+  .diagnostics-intro strong {
+    font-size: 13px;
+    font-weight: 650;
+  }
+  .diagnostics-intro span {
+    font-size: 12px;
     color: var(--color-muted);
   }
+  .diagnostics-actions {
+    flex: none;
+    gap: 10px;
+  }
 
-  .zeus-observe-report strong {
+  button {
+    min-height: 36px;
+    padding: 8px 15px;
+    border: 1px solid var(--color-border);
+    border-radius: 9px;
+    font: inherit;
+    cursor: pointer;
+    transition: background 100ms ease;
+  }
+  button:focus-visible {
+    outline: 2px solid var(--color-text);
+    outline-offset: 3px;
+  }
+  .diagnostics-start {
+    background: var(--color-text);
+    color: var(--color-surface);
+    font-weight: 600;
+  }
+  .diagnostics-start:hover {
+    opacity: 0.87;
+  }
+  .diagnostics-cancel,
+  .diagnostics-details-button {
+    background: var(--color-raised);
     color: var(--color-text);
   }
-
-  @media (width <= 980px) {
-    .zeus-observe-preflight {
-      flex-wrap: wrap;
+  .diagnostics-cancel:hover,
+  .diagnostics-details-button:hover {
+    background: var(--row-hover);
+  }
+  .diagnostics-progress {
+    color: var(--color-muted);
+    font-size: 12px;
+  }
+  .diagnostics-notice {
+    flex-basis: 100%;
+    margin: 0;
+    color: var(--color-muted);
+    line-height: 1.6;
+  }
+  .diagnostics-result {
+    flex: 1 1 100%;
+    min-width: 0;
+    padding: 14px 16px;
+    border: 1px solid var(--color-border);
+    border-radius: 12px;
+    background: var(--color-raised);
+  }
+  .diagnostics-result-summary {
+    justify-content: space-between;
+    gap: 18px;
+  }
+  .diagnostics-result-summary strong {
+    font-size: 13px;
+    font-weight: 650;
+  }
+  .diagnostics-result-summary p {
+    color: var(--color-muted);
+    margin: 4px 0 0;
+    font-size: 12px;
+  }
+  .diagnostics-details-button {
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .diagnostics-detail {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 12px 18px;
+    margin: 16px 0 0;
+  }
+  .diagnostics-detail > div {
+    display: grid;
+    gap: 5px;
+  }
+  .diagnostics-detail dt {
+    color: var(--color-muted);
+    font-size: 11px;
+  }
+  .diagnostics-detail dd {
+    margin: 0;
+    font-weight: 650;
+    font-size: 14px;
+  }
+  .diagnostics-privacy {
+    grid-column: 1 / -1;
+    margin: 0;
+    color: var(--color-muted);
+    line-height: 1.7;
+    font-size: 11px;
+  }
+  @media (max-width: 720px) {
+    .page-diagnostics {
+      padding: 12px;
     }
-
-    .zeus-observe-status {
-      flex-basis: 100%;
+    .diagnostics-intro span {
+      display: none;
+    }
+    .diagnostics-heading {
+      min-width: 140px;
+    }
+    .diagnostics-result-summary {
+      align-items: flex-start;
     }
   }
-
   @media (forced-colors: active) {
-    .zeus-observe-preflight {
+    .page-diagnostics,
+    .diagnostics-result {
       border-color: CanvasText;
-      background: Canvas;
-      color: CanvasText;
     }
-
-    .zeus-observe-buttons button {
+    button {
       border-color: ButtonText;
-      background: ButtonFace;
-      color: ButtonText;
+    }
+    .diagnostics-start {
+      background: Highlight;
+      color: HighlightText;
+    }
+    .diagnostics-mark {
+      background: CanvasText;
     }
   }
 </style>

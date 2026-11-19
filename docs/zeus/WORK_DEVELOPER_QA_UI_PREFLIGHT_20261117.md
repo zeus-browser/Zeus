@@ -1,5 +1,13 @@
 # Zeus Developer Agent — first Work-owned QA readiness / Stop UI
 
+**2026-11-19 owner UX revision:** This document records the historical
+multi-button QA control, **not** the current user interface. The owner
+requested a non-developer usability standard. The current Work UI presents
+one `このページを診断` action, asks for explicit OS permission, automatically
+captures a bounded sample and immediately revokes the grant; results have
+a concise summary and expandable details. The older source and test state
+below is retained for provenance. See `NATIVE_DEVELOPER_READER_20261119.md`.
+
 **2026-11-17. Status: `QA_WORK_UI_PREFLIGHT_ONLY`, NOT a live Observe session.**
 
 Following [native policy witness fencing](WORK_DEVELOPER_NAVIGATION_POLICY_FENCE_20261117.md),

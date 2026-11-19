@@ -3439,12 +3439,12 @@ async fn zeus_observe_qa_arm(
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
         let (send, receive) = tokio::sync::oneshot::channel();
         app.dialog()
-            .message("選択中の通常タブについて、30秒限定のローカル権限を有効にしますか？\n\nページ内容・Cookie・通信本文の取得やAIへの送信は行いません。遷移・停止・期限切れで無効になります。")
-            .title("Zeus Developer Agent — QA確認")
+            .message("このページの動作を確認しますか？\n\n約2秒間、画面の要素数、警告・エラー、通信の開始や中断の件数を確認します。ページ本文・URL・パスワード・Cookieは取得せず、AIにも送信しません。\n\n許可はこのタブだけに有効で、診断終了時に自動解除されます。")
+            .title("Zeus — ページ診断")
             .kind(MessageDialogKind::Info)
             .buttons(MessageDialogButtons::OkCancelCustom(
-                "30秒の権限を承認".into(),
-                "キャンセル".into(),
+                "診断を許可".into(),
+                "やめる".into(),
             ))
             .show(move |confirmed| {
                 let _ = send.send(confirmed);
