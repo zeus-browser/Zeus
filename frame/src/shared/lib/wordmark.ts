@@ -1,6 +1,6 @@
-/** The wordmark's letters as one path, in the coordinates of its own file
- *  (`public/zephium-wordmark.svg`), so the page can cut them out of its
- *  ground and fill them from one vector drawn in the same pass. */
+/** The upstream Zephium wordmark's letters as an inlined vector path.
+ *  Onboarding's upstream attribution draws it directly; there is no runtime
+ *  `public/zephium-wordmark.svg` asset. Zeus's native home uses its own brand. */
 export const WORDMARK = {
   /** The file's view box. */
   x: 105,

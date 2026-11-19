@@ -106,7 +106,7 @@ test("Settings takes the whole column and returns to the same web tab", async ()
   );
 });
 
-test("Work preserves the top tabstrip, and a tab chosen there opens over the canvas", async () => {
+test("Work preserves the top tabstrip, and choosing a tab requests ordinary Browse", async () => {
   await surface.init();
   await tabs.init();
   const tab = tabFixture();
@@ -138,9 +138,10 @@ test("Work preserves the top tabstrip, and a tab chosen there opens over the can
   const rowSelector = `.zeus-top-tabstrip [data-zephium-tab-id="${tab.id}"] .zeus-top-tab-target`;
   await expect.poll(() => screen.container.querySelector(rowSelector)).not.toBeNull();
   const row = screen.container.querySelector<HTMLElement>(rowSelector)!;
-  const { tabRequest } = await import("$session/work-tab.svelte");
   row.click();
-  await expect.poll(() => tabRequest()?.tab).toBe(tab.id);
+  await expect.poll(() => native.activate.mock.calls.at(-1)).toEqual([tab.id]);
+  // The command itself is only admission; do not fake a completed return.
+  // The native BrowserChromeRestored callback must commit the surface change.
   expect(surface.currentPage()).toBe("work");
 });
 

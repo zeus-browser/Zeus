@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { BrowserCommand } from "vitest/node";
-import { ensurePhotos } from "./scripts/canvas-bench/photos";
+import { ensurePhotos } from "./scripts/canvas-bench/photos.ts";
 
 /** Photo-sized JPEGs for the canvas bench, served at /node_modules/.canvas-bench/photos/. */
 export const benchPhotos: BrowserCommand<[count: number], void> = (_context, count) =>

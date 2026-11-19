@@ -2328,12 +2328,15 @@ pub(crate) fn apply_chrome_presentation(
       if (shell?.dataset.zephiumSurface !== "settings" || shell.dataset.zephiumActiveTab !== (active ?? "")) return rejected;
       return {serialized_nonce};
     }}
-    let row = null;
-    for (const candidate of document.querySelectorAll("[data-zephium-tab-id]")) {{
-      if (candidate.dataset.zephiumTabId === tab.id) {{ row = candidate; break; }}
-    }}
-    // A background tab may have no row on screen (a closed folder, another
-    // space); its content is not shown, so only a row that exists must agree.
+    // Zeus renders the same tab in the top tabstrip, compact rail and Work
+    // preview. Only the persistent top chrome is canonical for native
+    // presentation identity: never let an arbitrary replica satisfy it.
+    const matches = [...document.querySelectorAll('.zeus-top-tabstrip [data-zephium-tab-id]')]
+      .filter(row => row.dataset.zephiumTabId === tab.id);
+    if (matches.length > 1) return rejected;
+    const row = matches[0] ?? null;
+    // A background tab may not be in the current space's top strip. A tab
+    // being presented as active MUST have its one exact canonical row.
     if (!row && active === tab.id) return rejected;
     if (row) {{
       if (row.dataset.zephiumTabUrl !== (tab.url ?? "") ||
@@ -2407,7 +2410,10 @@ pub(crate) fn restore_browser_chrome(
       if (!shell || shell.dataset.zephiumSurface !== 'browse' || shell.dataset.zephiumActiveTab !== (items.active ?? '')) return '';
       const active = items.tabs.find(tab => tab.id === items.active);
       if (active) {{
-        const rows = [...document.querySelectorAll('[data-zephium-tab-id]')].filter(row => row.dataset.zephiumTabId === active.id);
+        // The same ID may appear in the sidebar, Favorites and Work preview;
+        // those are secondary views, not duplicate authoritative tab rows.
+        // Require exactly one identity in the persistent top browser chrome.
+        const rows = [...document.querySelectorAll('.zeus-top-tabstrip [data-zephium-tab-id]')].filter(row => row.dataset.zephiumTabId === active.id);
         if (rows.length !== 1) return '';
         const row = rows[0];
         if (row.dataset.zephiumTabUrl !== (active.url ?? '') || row.dataset.zephiumProjectionRevision !== active.projection_revision || row.querySelector('[data-zephium-tab-label]')?.textContent !== active.title) return '';

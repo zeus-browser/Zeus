@@ -198,6 +198,21 @@ permission, automatic bounded sampling and native Stop, a plain-language
 summary and optional detailed metrics. Technical terms/QA receipts are not
 primary UI. Preserve native selected-document/permission checks; never
 automatically approve for the user. See `NATIVE_DEVELOPER_READER_20261119.md`.
+**Owner's later 2026-11-19 explicit Desktop permission rule:** do not use
+Desktop/Computer Use to view, click, launch or interact with any local window
+until the owner expressly approves that Desktop session. Earlier permission
+for computer use does NOT carry forward. Source inspections, tests and builds
+through the code bridge are a distinct non-GUI workflow. Implement safety
+behind the existing interaction: do not introduce multi-step QA confirmations
+or an extra user-facing control to compensate for internal authorization.
+Aim to remove root causes of Zeus-generated warnings and errors, not hide
+logs or disable evidence; the `developer-agent-fixture.html` intentionally
+generates Console warnings/errors and aborted requests to verify detection.
+**Native UI identity:** Zeus has a persistent top tabstrip AND sidebar/Work
+replicas with the same `data-zephium-tab-id`; native Browse restore must
+verify exactly one canonical `.zeus-top-tabstrip` row, not one marker in
+the entire DOM. Ordinary top-tab selection must behave like browser tabs,
+including when the Work canvas is open. See `CONTINUATION_20261119.md`.
 **Before any continuation, read `docs/zeus/HANDOFF_20261118.md` and its
 canonical G0–G7 goals; do not mistake extended G6 safety-contract work
 for Chrome-replacement, account, blocker, UI or release acceptance.**

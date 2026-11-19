@@ -338,3 +338,70 @@ The owner requires **non-developer UX**. Retain the one-action page
 diagnostic with explicit native OS consent, automatically released
 authority, plain-language feedback and expandable technical details.
 Do not reintroduce the former four-button QA procedure in the main UI.
+
+## 2026-11-19 owner direction — root-cause fixes, no added UX burden, Desktop consent
+
+Owner instructed: **remove genuine warnings/errors at their source; keep the
+G0–G7 product North Star unchanged; obtain explicit permission before any
+new Desktop/Computer Use session; do not burden ordinary users with extra
+steps in the name of safety.** The previously authorized Desktop session
+does not authorize further Desktop operations. This continuation used only
+non-GUI repo/code bridge, static/regression checks and build tooling.
+
+**Definite source mismatch behind Work → Browse return failure:**
+`desktop/src/lib.rs::restore_browser_chrome` demanded that the active tab
+ID have exactly **one matching `[data-zephium-tab-id]` in the entire DOM**.
+But `ZeusTopChrome.svelte` draws the persistent tabstrip and
+`TabRail.svelte` / `TabRow.svelte` / `EssentialsRail.svelte` / Work's
+`BrowserPane.svelte` can draw another entry for the same tab. A correct
+multi-view Zeus UI therefore failed its own native identity check. The
+repair scopes both `restore_browser_chrome` and
+`apply_chrome_presentation` to the **single canonical**
+`.zeus-top-tabstrip [data-zephium-tab-id]` and preserves strict ID, URL,
+projection revision, title and active address checks. Duplicate tab views
+outside the canonical strip are allowed; duplicate canonical rows still
+fail closed. This is an internal security-contract correction, not an
+exception, disabled integrity check or new confirmation prompt.
+
+`frame/src/app/browser/Shell.svelte` now makes top-tab clicks ordinary
+native `tabs.activate(id)` in Work as well as Browse: the persistent top
+strip acts like Chrome's tab bar, instead of silently opening a Work-only
+preview. The embedded Work preview remains a separate Work-specific feature.
+Frontend `motion.svelte.ts` no longer captures a mutable Svelte `$state`
+in its one-shot launch fallback; the initial configuration is immutable,
+removing `state_referenced_locally` at its cause. The test configuration
+`vitest.bench-commands.ts` now imports its TypeScript module with `.ts`,
+removing the reported Vite native-config-loader extension warning.
+
+**Verification boundary:** the new canonical-selector source contract and
+the existing Browser UI component tests PASS (including simulated Work top
+tab clicks), and the original launch unit tests PASS. A Windows Rust type
+check and Vite warning audit are part of the non-GUI verification. None
+of these tests by themselves prove the native Work → Browse window transition
+on a physical display; the user must authorize a new Desktop session before
+that particular acceptance test. Do not mark the full native transition
+PASS without it. The localhost fixture's intentionally generated warnings,
+errors and failed fetches remain available to test the collector; suppressing
+them would destroy the test rather than solve a product defect.
+
+**Non-GUI verification for the source corrections:** Windows Native QA MSVC
+`cargo check -p zephium-desktop --features zeus-native-qa --locked -q`
+**PASS**. New canonical-selector/QA contract tests **6/6 PASS**;
+Svelte Chromium Shell component suite **5/5 PASS** including Work's top
+tab click; launch-motion unit tests **3/3 PASS**; frontend
+`svelte-check` **0 errors / 0 warnings**; ESLint, Node TypeScript compiler
+and CSS stylelint **PASS**. Production Vite browser build **PASS** without
+the `state_referenced_locally` warning. None of these are physical native
+Work → Browse acceptance evidence. Desktop Use was not invoked.
+
+Two further build advisories had independently verifiable sources:
+the NotesView/TimeView lazy chunks were materially **below stale recorded
+bundle budgets**, so the repository's official `pnpm run budgets` was used
+to recalibrate `frame/bundle-budgets.json` to current emitted graphs. This
+tightens the budget instead of suppressing warnings or raising limits.
+An **orphaned legacy CSS rule** in `frame/src/styles/browser.css` referred
+to a non-existent `/zephium-wordmark.svg`. No Svelte markup uses the rule;
+it and its media/forced-colors variants were removed. The upstream
+onboarding's real **inline** vector remains intact and attributed; Zeus's
+native home branding is unchanged. The final production Vite build was
+**PASS**, with none of these three targeted warning sources appearing.

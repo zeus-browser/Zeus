@@ -125,6 +125,17 @@ document-start JavaScript. No blanket copy of old hooks.
 4. Startup, latency, resource use and upstream upgradeability.
 5. Zeus's locked design canonical (required throughout, not optional).
 
+**2026-11-19 owner acceptance clarification:** Safety must be enforced
+inside the native trust/permission/expiry architecture, **not** by exposing
+internal preflight/lease/Stop sequences as multiple user actions. In normal
+use a feature needs a single clear entry point, with any required OS consent
+at the native security boundary. Developer Agent diagnosis must be useful to
+non-engineers; deeper metrics are opt-in *detail*, not required workflow.
+Eliminate reproducible Zeus-owned errors/warnings at their cause and preserve
+the diagnostic evidence; third-party website logs and intentionally synthetic
+fixture errors are not proof of a Zeus runtime failure. Desktop GUI inspection
+or automation requires the owner's **new explicit permission** before use.
+
 ## Definition of done, by gate
 
 **G0 upstream baseline:** Zephium builds on Windows with a separate

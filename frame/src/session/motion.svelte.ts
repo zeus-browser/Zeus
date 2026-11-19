@@ -8,11 +8,15 @@ import { reducedMotion } from "$shared/lib/motion";
  */
 type Launch = "armed" | "running" | "idle";
 
-let launch = $state<Launch>(reducedMotion() ? "idle" : "armed");
+// The fallback decision belongs to the one-time startup configuration, not
+// the reactive state as it changes during reveal(). Svelte correctly warned
+// about snapshotting `launch` here; use an explicit immutable initial value.
+const initialLaunch: Launch = reducedMotion() ? "idle" : "armed";
+let launch = $state<Launch>(initialLaunch);
 let launchTimer: ReturnType<typeof setTimeout> | undefined;
 // Rows must never stay held if the reveal is lost: past this, they show.
 const fallback: ReturnType<typeof setTimeout> | undefined =
-  launch === "armed" ? setTimeout(() => (launch = "idle"), 2500) : undefined;
+  initialLaunch === "armed" ? setTimeout(() => (launch = "idle"), 2500) : undefined;
 let launched = false;
 
 export const launchState = () => launch;

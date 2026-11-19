@@ -250,16 +250,6 @@
   font-size: 13px;
   line-height: 1.7;
 }
-.zephium-wordmark {
-  display: block;
-  width: 260px;
-  height: 38px;
-  flex: none;
-  background: var(--color-text);
-  opacity: 0.9;
-  mask: url(/zephium-wordmark.svg) center / contain no-repeat;
-  -webkit-mask: url(/zephium-wordmark.svg) center / contain no-repeat;
-}
 .essentials-hint {
   display: flex;
   align-items: center;
@@ -305,9 +295,6 @@
   .settings-content {
     border-radius: 0;
   }
-  .zephium-wordmark {
-    max-width: 65%;
-  }
 }
 @media (forced-colors: active) {
   .settings-nav-item[aria-current="page"] {
@@ -315,9 +302,6 @@
   }
   .settings-page .ui-settings-group {
     border: 1px solid CanvasText;
-  }
-  .zephium-wordmark {
-    background: CanvasText;
   }
 }
 .navigation-error {

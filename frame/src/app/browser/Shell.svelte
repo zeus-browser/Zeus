@@ -36,7 +36,6 @@
   import { loadNavigationError, loadTabCapacityState } from "$features/tabs";
   import { selectionGlide } from "$features/tabs";
   import * as tabDrag from "$session/tab-drag.svelte";
-  import { requestTab } from "$session/work-tab.svelte";
   import {
     expanded as sidebarWidth,
     enableZeusPersistentRail,
@@ -345,9 +344,11 @@
       splitting = false;
       return;
     }
-    // In Work a tab opens over the canvas; the work stays where it is.
-    if (inWork) requestTab(id);
-    else tabs.activate(id);
+    // The permanent top strip is a *browser* control, including in Work.
+    // Selecting a tab returns to its actual page through the native
+    // BrowserChromeRestored barrier; Work's own in-canvas preview remains a
+    // separate affordance and must not hijack ordinary Chrome-like tabs.
+    tabs.activate(id);
   }
 </script>
 
