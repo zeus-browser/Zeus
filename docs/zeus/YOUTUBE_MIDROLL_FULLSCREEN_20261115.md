@@ -30,6 +30,57 @@ startup error marker, and real first-video behavior; keep full URLs,
 cookies, ad requests and authentication out of the trace. Never claim
 YouTube/Zephium native blocker success from source tests alone.
 
+### 2026-11-19 — upstream acknowledged the ad leak; exact blocker update selected
+
+The upstream issue tracker has **open** Windows YouTube ad leakage issue
+[`#148`](https://github.com/zephium-browser/Zephium/issues/148): the maintainer
+explicitly says YouTube changes how it serves ads, the issue remains open and
+v1.0.4 did not solve it. A closely matching preroll/midroll report
+[`#243`](https://github.com/zephium-browser/Zephium/issues/243) was closed as
+not planned **with a comment directing follow-up to #148**; its closure is
+not proof the bug was fixed. The general complaint #187 was closed after the
+full uBO list/scriptlet direction was addressed.
+
+Fetched and examined official `upstream/main` at
+`ab7e8e928f364d5e213b71c75d8d9e707edf66d9`, with common ancestor
+`1c4846cec9a9a0ab40ed45113d69a3f3c244d279` and no broad merge.
+Zeus previously carried `lactmilli channel yahi inline` and the **2026-11-07
+16:31 bundled blocker seed**. Upstream fix
+[`04e0ebe`](https://github.com/zephium-browser/Zephium/commit/04e0ebe)
+(PR #514) adds `oaeb` while keeping `lactmilli` for compatibility; upstream
+seed update [`c00d71b`](https://github.com/zephium-browser/Zephium/commit/c00d71b)
+bundles the **2026-11-17 23:16** official lists. The exact upstream files
+were selectively copied: `zephium_rules.txt`, its old/new-marker compiler
+test, the complete nine-source compressed seed and its catalog/NOTICE/
+integrity manifests, the desktop seed integrity/coverage expectations,
+the macOS seed digest checks, and the matching `docs/adblock.md` account.
+**No native media/player interception, WebView2 security admission or
+third-party extension behavior was changed.**
+
+**Important separation:** the `oaeb` marker reduces a *hold after ads are
+already blocked*; it does **not itself** remove preroll/midroll media ads.
+The newer uBO source rules may improve actual ad suppression. The normal
+desktop blocker **does support official network updates** through
+`start_with_updates`; `start_seed_only` is a test fixture, not the runtime.
+Without an actual live profile policy/source snapshot we do not know whether
+the earlier QA app had refreshed its lists, applied its cosmetic policy in
+time, or entered a WebView2 page without a scriptlet. An upstream startup
+budget can allow an initially unprotected load, so it too remains a candidate.
+
+Source compilation / manifest checks establish candidate compatibility,
+**not** a live Windows YouTube preroll or midroll PASS. The owner must first
+normally exit and rebuild the isolated QA binary. Recheck direct-watch and
+home→watch transitions, long-video ad breaks, playback stall, blocker
+status/source phase, warnings and A/V without saving private network bodies.
+
+**Local QA evidence:** focused old/new player-marker compiler unit **PASS**;
+`scripts/zeus/youtube-upstream-seed.test.mjs` verifies the nine release-seed
+hash/length identities and `oaeb` presence **PASS**. The complete blocker
+test run did **not** pass (162 of 185 PASS); 23 tests failed at one unchanged
+Windows `SetFileSecurityW` cache ACL setup, so cache security qualification
+is separately blocked. The owner-run native browser remains NOT_TESTED for
+this new seed and marker; no claim that the visible ads were eliminated.
+
 ## Ground truth from the uploaded recording
 
 Frame analysis of `Desktop 2026.11.15 - 21.59.14.02.mp4` shows two sustained

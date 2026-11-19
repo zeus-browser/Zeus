@@ -157,3 +157,34 @@ visible ad**, and a strong UX rejection of redundant left-only controls.
   component **5/5 PASS** (legacy permanent-rail assumptions replaced by
   explicit top-only and contextual Work/Settings behavior). These are
   **not** actual native site/DRM/fullscreen/advertising acceptance tests.
+
+## Upstream YouTube blocker reconciliation — later 2026-11-19
+
+Fetched Zephium `upstream/main` `ab7e8e9` for **read-only provenance**.
+Its Windows YouTube preroll/in-video leak issue **#148 is still OPEN**;
+#243 was closed and redirected there. Source audit found that Zeus missed
+upstream PR #514 (`04e0ebe`, 2026-11-17 `oaeb` player-request marker)
+and official seed refresh `c00d71b` (`202611172316`, versus Zeus's
+`202611071631`). Selected only the reviewed blocker rules/tests, seed
+assets/integrity expectations/macOS cross-platform digest guards and
+matching `docs/adblock.md`; **no global upstream merge** or user profile
+access. `oaeb` is primarily a player-start-hold mitigation, not a guarantee
+of removing in-video ads. The fresh seed contains uBO quick-fix
+`oaeb` request edits and normal Windows builds have an official list updater;
+native update/installation state and ad behavior remain **NOT_TESTED**.
+
+Owner QA executable was already running when source work began; do not
+terminate or overwrite it. Only a later owner-approved rebuild and
+site playback observation can qualify preroll, midroll, slow, or regressions.
+Source investigation and test evidence live in
+`YOUTUBE_MIDROLL_FULLSCREEN_20261115.md`.
+
+**Verification scope:** The focused Windows Rust test
+`the_built_in_marker_runs_beside_the_quick_fixes_edits` **PASS** for both
+`lactmilli` and `oaeb`; the independent Node seed integrity test **PASS**
+for all nine gzip assets, metadata/hashes and `oaeb` rule. A broader
+`zephium-blocker --lib` run gave **162 PASS / 23 FAIL**: all 23 failures
+hit Windows `SetFileSecurityW` at the same cache-test ACL setup line
+(`cache.rs:1940`), an unchanged code path. Do **not** claim full suite PASS
+or that these are conclusively historical failures without a baseline.
+No native Zeus executable was rebuilt or launched during this investigation.
