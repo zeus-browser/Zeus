@@ -153,6 +153,10 @@ pub struct WorkLeadService {
     /// Additional trusted host-owned tools. Model responses cannot install
     /// tools or choose their native implementation.
     extra_tools: Vec<std::sync::Arc<dyn tools::LeadToolSet>>,
+    /// Embedding opt-in: a narrowly requested, fixed native tool can use a
+    /// small provider request without offering the entire Work toolbox.
+    /// This is an efficiency policy, NOT permission to read any browser data.
+    focused_tool: Option<(String, u32)>,
 }
 
 impl WorkLeadService {
@@ -161,6 +165,7 @@ impl WorkLeadService {
             handle,
             diagnostic: None,
             extra_tools: Vec::new(),
+            focused_tool: None,
         }
     }
     pub fn with_diagnostic(mut self, diagnostic: fn(WorkLeadDiagnostic)) -> Self {
@@ -173,6 +178,17 @@ impl WorkLeadService {
     /// Installing the tool is never itself a data-disclosure grant.
     pub fn with_tool_set(mut self, tool: std::sync::Arc<dyn tools::LeadToolSet>) -> Self {
         self.extra_tools.push(tool);
+        self
+    }
+
+    /// Restrict a run explicitly requesting `tool_name` to that native
+    /// capability and `finish`. In particular, this supports QA on free
+    /// providers with a small TPM allowance. No matching request is changed.
+    /// The host must separately inject the tool and enforce its authority.
+    pub fn with_focused_tool(mut self, tool_name: &str, output_cap: u32) -> Self {
+        if (256..=4_096).contains(&output_cap) && !tool_name.is_empty() && tool_name.len() <= 128 {
+            self.focused_tool = Some((tool_name.to_owned(), output_cap));
+        }
         self
     }
 
@@ -408,6 +424,23 @@ impl WorkLeadService {
             memory,
         );
         lead.extra.extend(self.extra_tools.iter().cloned());
+        if let Some((name, output_cap)) = &self.focused_tool {
+            if lead.objective.contains(name)
+                && lead.extra.iter().any(|set| {
+                    set.tools(
+                        tools::LeadScope::Lead,
+                        &tools::LeadRunView {
+                            run: &run,
+                            service: None,
+                        },
+                    )
+                    .iter()
+                    .any(|tool| tool.name == *name)
+                })
+            {
+                lead.focused_tool = Some((name.clone(), *output_cap));
+            }
+        }
         lead.name_work = unnamed;
         let outcome = lead.drive().await;
         drop(lead);

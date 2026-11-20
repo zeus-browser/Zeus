@@ -208,6 +208,18 @@ had no configured genuine AI provider; the mock is **not** a real
 generative-model E2E pass. Its temporary endpoint was removed and
 its helper stopped after physical QA. Do not conflate protocol-path
 qualification with full Developer Agent or real provider qualification.
+**2026-11-20 real Groq Free API physical follow-up:** See
+`docs/zeus/REAL_GROQ_FREE_API_QA_20261120.md`. Isolated QA on Groq
+GPT-OSS 120B originally hit a single-request Free TPM plan limit
+(Work Lead's 8K output reservation plus input); the new QA-only
+explicit diagnostic-focused tool profile with 1024 output cap passed
+Windows compile/build and actually called the trusted native diagnostic
+via real Groq twice. The first returned an AI Work answer including
+180 DOM nodes; the second showed OS consent but returned no data even
+after approving. Zero events are NOT proof of a healthy page, and
+repeated positive real-model samples are still unqualified. The old
+Work pending-disabled composer required an isolated QA restart; its
+root cause is not repaired. Keep MCP gated.
 **2026-11-19 owner UX requirement:** judge Work/Developer Agent controls as a
 person who is *not* an engineer. Do not expose the historical multi-click
 `preflight -> 30s lease -> sample -> Stop` QA sequence as the main UX. The

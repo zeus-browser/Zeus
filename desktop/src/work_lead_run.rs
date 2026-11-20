@@ -279,7 +279,9 @@ impl WorkProviders {
             record_diagnostic(format_args!("work: phase=lead event={event:?}"));
         });
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
-        let service = service.with_tool_set(self.native_diagnostic_tool.clone());
+        let service = service
+            .with_tool_set(self.native_diagnostic_tool.clone())
+            .with_focused_tool("zeus_diagnose_selected_page", 1_024);
         let local_models = models.all_free();
         let projection = service
             .run(

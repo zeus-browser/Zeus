@@ -81,6 +81,10 @@ pub(crate) struct Lead<'a, B> {
     pub hands: Hands<'a, B>,
     pub skills: Vec<Skill>,
     pub extra: Vec<Arc<dyn LeadToolSet>>,
+    /// When the user explicitly requests one trusted host tool, the host may
+    /// keep its Work model envelope bounded. Tool authority still remains in
+    /// that tool's native implementation and is never model-granted.
+    pub focused_tool: Option<(String, u32)>,
     pub helpers: Vec<Arc<dyn LeadHelper>>,
     pub objective: String,
     pub context: String,
@@ -148,6 +152,7 @@ where
             hands,
             skills,
             extra: super::registry::tool_sets(),
+            focused_tool: None,
             helpers: super::registry::helpers(),
             objective,
             context,
@@ -218,6 +223,14 @@ where
     }
 
     fn system(&self) -> Vec<WorkModelSystemBlock> {
+        if let Some((tool, _)) = &self.focused_tool {
+            return vec![WorkModelSystemBlock {
+                text: format!(
+                    "You are the Zeus Work assistant for a single user-requested, read-only native page diagnostic. Use the {tool} tool once to request the measurements; Zeus, not you, will ask the person for an independent native OS permission to disclose only counts. If refused, no page data exists and never invent counts. After the tool result, call finish with a brief title and reply (headline and text), reporting the measured counts and limitations in the person's language. Do not navigate, inspect other tabs, use other tools, include URLs or request page contents. This is a real provider request, not a mock."
+                ),
+                cache: false,
+            }];
+        }
         let mut index =
             String::from("Skills for workflows (plain fact reads use web_fetch directly):\n");
         for skill in &self.skills {
@@ -256,6 +269,9 @@ where
                 }
             }
         }
+        if let Some((focused, _)) = &self.focused_tool {
+            tools.retain(|tool| tool.name == "finish" || tool.name == *focused);
+        }
         tools
     }
 
@@ -279,7 +295,13 @@ where
                 ));
             }
         }
-        let mut messages = vec![WorkModelMessage::User(vec![WorkModelPart::Text(context)])];
+        let mut messages = vec![WorkModelMessage::User(vec![WorkModelPart::Text(
+            if self.focused_tool.is_some() {
+                self.objective.clone()
+            } else {
+                context
+            },
+        )])];
         let mut idle = 0u8;
         let mut stuck = 0u8;
         let mut failed_calls = 0u8;
@@ -308,13 +330,18 @@ where
                 system: call_system.clone(),
                 tools: call_tools.clone(),
                 messages: call_messages.clone(),
-                max_output_tokens: if ran_long {
-                    model.entry.max_output.min(2_048)
-                } else {
-                    model.entry.max_output.clamp(4_096, LEAD_TURN_OUTPUT)
-                },
+                max_output_tokens: self.focused_tool.as_ref().map_or_else(
+                    || {
+                        if ran_long {
+                            model.entry.max_output.min(2_048)
+                        } else {
+                            model.entry.max_output.clamp(4_096, LEAD_TURN_OUTPUT)
+                        }
+                    },
+                    |(_, cap)| model.entry.max_output.min(*cap),
+                ),
                 reasoning: effort.map(|effort| {
-                    if ran_long {
+                    if ran_long || self.focused_tool.is_some() {
                         WorkModelReasoning::Low
                     } else {
                         effort
