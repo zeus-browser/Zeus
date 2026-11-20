@@ -102,6 +102,35 @@ fn measured_count(domain_enabled: bool, listener_installed: bool, count: u16) ->
     (domain_enabled && listener_installed).then_some(count)
 }
 
+/// CDP completion callbacks can arrive after Stop or the 1800ms deadline.
+/// A successful COM *dispatch* must be followed by a matching disable even
+/// if the enable acknowledgement has not arrived by sample settlement.
+/// Otherwise the domain can become enabled after the original cleanup ran.
+/// Only a completed successful enable qualifies measured event counts.
+#[derive(Default)]
+struct DomainLifecycle {
+    enable_dispatched: Cell<bool>,
+    enable_acknowledged: Cell<bool>,
+}
+
+impl DomainLifecycle {
+    fn dispatched(&self, accepted: bool) {
+        self.enable_dispatched.set(accepted);
+    }
+
+    fn acknowledged(&self, succeeded: bool) {
+        self.enable_acknowledged.set(succeeded);
+    }
+
+    fn measured(&self) -> bool {
+        self.enable_acknowledged.get()
+    }
+
+    fn should_disable(&self) -> bool {
+        self.enable_dispatched.get()
+    }
+}
+
 struct Registration {
     receiver: ICoreWebView2DevToolsProtocolEventReceiver,
     token: i64,
@@ -127,10 +156,10 @@ struct Sample {
     registrations: RefCell<Vec<Registration>>,
     active: Cell<bool>,
     dom_nodes: Cell<Option<u16>>,
-    performance_enabled: Cell<bool>,
-    log_enabled: Cell<bool>,
-    runtime_enabled: Cell<bool>,
-    network_enabled: Cell<bool>,
+    performance: DomainLifecycle,
+    log: DomainLifecycle,
+    runtime: DomainLifecycle,
+    network: DomainLifecycle,
     request_listener: Cell<bool>,
     failed_listener: Cell<bool>,
     warnings: Cell<u16>,
@@ -142,18 +171,21 @@ struct Sample {
 fn command(core: &ICoreWebView2, method: &'static str, state: Weak<Sample>) -> bool {
     let handler =
         CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, reply| {
-            if let Some(sample) = state.upgrade() {
+            // The sample may have been stopped while the browser processed
+            // this enable. Its matching disable was already submitted at
+            // settle time; do not restart metrics or count stale events.
+            if let Some(sample) = state.upgrade().filter(|sample| sample.active.get()) {
                 let succeeded = result.is_ok() && !reply.contains("\"error\"");
                 match method {
                     "Performance.enable" => {
-                        sample.performance_enabled.set(succeeded);
+                        sample.performance.acknowledged(succeeded);
                         if succeeded {
                             request_node_metrics(&sample);
                         }
                     }
-                    "Log.enable" => sample.log_enabled.set(succeeded),
-                    "Runtime.enable" => sample.runtime_enabled.set(succeeded),
-                    "Network.enable" => sample.network_enabled.set(succeeded),
+                    "Log.enable" => sample.log.acknowledged(succeeded),
+                    "Runtime.enable" => sample.runtime.acknowledged(succeeded),
+                    "Network.enable" => sample.network.acknowledged(succeeded),
                     _ => {}
                 }
             }
@@ -210,7 +242,7 @@ fn listen_log(sample: &Rc<Sample>) -> Option<Registration> {
         // 1.8-second sample must never masquerade as the page's history.
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.log_enabled.get())
+            .filter(|state| state.active.get() && state.log.measured())
         else {
             return Ok(());
         };
@@ -252,7 +284,7 @@ fn listen_network(sample: &Rc<Sample>) -> Option<Registration> {
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.network_enabled.get())
+            .filter(|state| state.active.get() && state.network.measured())
         else {
             return Ok(());
         };
@@ -277,7 +309,7 @@ fn listen_network_failed(sample: &Rc<Sample>) -> Option<Registration> {
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.network_enabled.get())
+            .filter(|state| state.active.get() && state.network.measured())
         else {
             return Ok(());
         };
@@ -304,7 +336,7 @@ fn listen_console_api(sample: &Rc<Sample>) -> Option<Registration> {
         // events *after* the domain activation callback has completed.
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.runtime_enabled.get())
+            .filter(|state| state.active.get() && state.runtime.measured())
         else {
             return Ok(());
         };
@@ -348,7 +380,7 @@ fn listen_uncaught_exceptions(sample: &Rc<Sample>) -> Option<Registration> {
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.runtime_enabled.get())
+            .filter(|state| state.active.get() && state.runtime.measured())
         else {
             return Ok(());
         };
@@ -380,37 +412,38 @@ impl Sample {
         }
         self.registrations.borrow_mut().clear();
         self.timer.borrow_mut().take();
-        // Never disrupt an unrelated CDP debugger unless this sample actually
-        // enabled its own domain successfully.
-        if self.log_enabled.get() {
+        // Pair every accepted enable dispatch with a disable in the same STA
+        // command order, including still-pending enables. Checking only the
+        // acknowledgement can leave late-enabled CDP domains running.
+        if self.log.should_disable() {
             disable(&self.core, "Log.disable");
         }
-        if self.performance_enabled.get() {
+        if self.performance.should_disable() {
             disable(&self.core, "Performance.disable");
         }
-        if self.runtime_enabled.get() {
+        if self.runtime.should_disable() {
             disable(&self.core, "Runtime.disable");
         }
-        if self.network_enabled.get() {
+        if self.network.should_disable() {
             disable(&self.core, "Network.disable");
         }
         let counts = ZeusDiagnosticCounts {
             dom_nodes: self.dom_nodes.get(),
             // A warning could appear in both browser Log and Runtime. These
             // are severity *event counts*, not deduplicated unique errors.
-            console_warnings: (self.log_enabled.get() || self.runtime_enabled.get())
+            console_warnings: (self.log.measured() || self.runtime.measured())
                 .then_some(self.warnings.get()),
-            console_errors: (self.log_enabled.get() || self.runtime_enabled.get())
+            console_errors: (self.log.measured() || self.runtime.measured())
                 .then_some(self.errors.get()),
             // A CDP domain can be enabled even if only one receiver could
             // register. Do not return a fictitious 0 for a missing listener.
             network_requests: measured_count(
-                self.network_enabled.get(),
+                self.network.measured(),
                 self.request_listener.get(),
                 self.requests.get(),
             ),
             network_loading_failed_events: measured_count(
-                self.network_enabled.get(),
+                self.network.measured(),
                 self.failed_listener.get(),
                 self.failed_or_cancelled.get(),
             ),
@@ -442,10 +475,10 @@ pub(crate) fn snapshot(
         registrations: RefCell::new(Vec::with_capacity(5)),
         active: Cell::new(true),
         dom_nodes: Cell::new(None),
-        performance_enabled: Cell::new(false),
-        log_enabled: Cell::new(false),
-        runtime_enabled: Cell::new(false),
-        network_enabled: Cell::new(false),
+        performance: DomainLifecycle::default(),
+        log: DomainLifecycle::default(),
+        runtime: DomainLifecycle::default(),
+        network: DomainLifecycle::default(),
         request_listener: Cell::new(false),
         failed_listener: Cell::new(false),
         warnings: Cell::new(0),
@@ -456,7 +489,9 @@ pub(crate) fn snapshot(
     ACTIVE_SAMPLE.with(|active| *active.borrow_mut() = Some(Rc::downgrade(&sample)));
     if let Some(log) = listen_log(&sample) {
         sample.registrations.borrow_mut().push(log);
-        let _ = command(&sample.core, "Log.enable", Rc::downgrade(&sample));
+        sample
+            .log
+            .dispatched(command(&sample.core, "Log.enable", Rc::downgrade(&sample)));
     }
     let mut runtime_receivers = false;
     if let Some(console) = listen_console_api(&sample) {
@@ -468,7 +503,11 @@ pub(crate) fn snapshot(
         runtime_receivers = true;
     }
     if runtime_receivers {
-        let _ = command(&sample.core, "Runtime.enable", Rc::downgrade(&sample));
+        sample.runtime.dispatched(command(
+            &sample.core,
+            "Runtime.enable",
+            Rc::downgrade(&sample),
+        ));
     }
     let mut network_receivers = false;
     if let Some(network) = listen_network(&sample) {
@@ -482,9 +521,17 @@ pub(crate) fn snapshot(
         network_receivers = true;
     }
     if network_receivers {
-        let _ = command(&sample.core, "Network.enable", Rc::downgrade(&sample));
+        sample.network.dispatched(command(
+            &sample.core,
+            "Network.enable",
+            Rc::downgrade(&sample),
+        ));
     }
-    let _ = command(&sample.core, "Performance.enable", Rc::downgrade(&sample));
+    sample.performance.dispatched(command(
+        &sample.core,
+        "Performance.enable",
+        Rc::downgrade(&sample),
+    ));
     let keep = sample.clone();
     let timer = super::schedule_browser_timeout(SAMPLE_WINDOW, move || keep.finish());
     if let Some(timer) = timer {
@@ -497,6 +544,26 @@ pub(crate) fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unacknowledged_but_dispatched_enable_still_requires_cleanup() {
+        let pending = DomainLifecycle::default();
+        assert!(!pending.measured());
+        assert!(!pending.should_disable());
+        pending.dispatched(true);
+        assert!(
+            pending.should_disable(),
+            "Stop must pair even late CDP enables"
+        );
+        assert!(!pending.measured(), "pending enable is not a measured zero");
+        pending.acknowledged(true);
+        assert!(pending.measured());
+        assert!(pending.should_disable());
+
+        let rejected = DomainLifecycle::default();
+        rejected.dispatched(false);
+        assert!(!rejected.should_disable(), "no CDP request was sent");
+    }
 
     #[test]
     fn only_closed_node_metric_exits_the_page_diagnostic() {

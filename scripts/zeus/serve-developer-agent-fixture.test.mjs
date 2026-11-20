@@ -38,6 +38,9 @@ test("native QA fixture serves only deterministic local synthetic diagnostic tra
     assert.match(page.body, /console\.warn\(/);
     assert.match(page.body, /document\.createElement\("span"\)/);
     assert.match(page.body, /\/aborted\?tick=/);
+    assert.match(page.body, /const tickMs = 500;/);
+    assert.match(page.body, /const maxTicks = 180;/);
+    assert.doesNotMatch(page.body, /index\s*%\s*3/);
     assert.equal((await get("/ok?tick=12")).status, 204);
     assert.equal((await get("/unrecognized")).status, 404);
     await assert.rejects(get("/aborted?tick=3"), /socket hang up|ECONNRESET/);

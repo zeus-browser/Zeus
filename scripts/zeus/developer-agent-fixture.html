@@ -40,6 +40,12 @@
     <script>
       (() => {
         "use strict";
+        // QA only: guarantee multiple failed requests can occur inside a
+        // bounded 1800ms native sample even when the start instant is
+        // unrelated to this page's event loop. Each request stays on
+        // 127.0.0.1; no external service or credentials are involved.
+        const tickMs = 500;
+        const maxTicks = 180; // 90 seconds, as advertised by the button.
         let interval;
         let index = 0;
         const status = document.getElementById("status");
@@ -54,7 +60,7 @@
           index = 0;
           interval = setInterval(() => {
             index += 1;
-            if (index > 120) {
+            if (index > maxTicks) {
               stop();
               return;
             }
@@ -67,15 +73,15 @@
             node.textContent = "·";
             document.getElementById("qa-nodes").appendChild(node);
             fetch(`/ok?tick=${index}`, { cache: "no-store" }).catch(() => {});
-            if (index % 3 === 0) {
-              // The test HTTP server intentionally aborts this synthetic
-              // loopback response: Network.loadingFailed, not a 503 status.
-              fetch(`/aborted?tick=${index}`, { cache: "no-store" }).catch(
-                () => {},
-              );
-            }
-            status.textContent = `イベント生成中: ${index}/120`;
-          }, 750);
+            // Every tick deliberately causes a connection reset, not an
+            // HTTP 503. The previous one-in-three schedule fired only once
+            // every 2.25 seconds, longer than the 1.8-second CDP sample,
+            // and therefore frequently yielded a misleading measured 0.
+            fetch(`/aborted?tick=${index}`, { cache: "no-store" }).catch(
+              () => {},
+            );
+            status.textContent = `イベント生成中: ${index}/${maxTicks}`;
+          }, tickMs);
         });
       })();
     </script>

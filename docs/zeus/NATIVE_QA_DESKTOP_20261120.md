@@ -314,3 +314,79 @@ denial, positive network-failure measurement, Work model-side tools,
 redacted advanced diagnostics, and standalone daily-browser acceptance
 remain open. Google/YouTube login remains **owner-DEFERRED**; Codex and
 ChatGPT external MCP plugins remain future stages after the native agent.
+
+## 2026-11-20 ~10:37 JST — source-only CDP cleanup and positive-failure fixture
+
+**Permission:** This is a new continuation without fresh Desktop/Computer
+Use approval. No GUI interaction or physical WebView2 diagnosis was
+performed. Earlier Desktop QA results above remain historical evidence,
+not new acceptance of these source changes.
+
+### Narrow product changes
+
+- The old `Network.loadingFailed` fixture generated a connection reset
+  once every **three 750ms ticks**, i.e. every **2250ms**, while the native
+  diagnostic lasts only **1800ms**. A zero count was therefore possible
+  even with an otherwise working listener. The **localhost-only** fixture
+  now emits a deliberately aborted request **every 500ms tick** for 180
+  ticks (90s), alongside a successful request, Console warning/error and
+  bounded DOM mutation. This changes only the isolated QA fixture, not
+  users' websites or Zeus browsing behavior.
+- Native `zeus_diagnostics.rs` previously issued a domain
+  `*.disable` only when the asynchronous `*.enable` callback had
+  already acknowledged success. If a sample stopped during an outstanding
+  enable, cleanup could run first, and the late enable could leave the
+  CDP domain active. `DomainLifecycle` now distinguishes an accepted
+  enable **dispatch** from an acknowledged enable; a matching disable
+  is submitted for every accepted dispatch when the sample settles,
+  including a not-yet-acknowledged request. Late callbacks are ignored
+  for stopped samples and cannot start `Performance.getMetrics`.
+  Reporting still treats unacknowledged domains as **unmeasured**, never
+  a fabricated measured zero.
+- **Remaining caution:** CDP async disable completion ordering, late
+  callbacks at the native browser boundary, and interference with an
+  unrelated debugger still require physical Windows regression.
+  Source tests prove the new dispatch-vs-acknowledgement policy, not
+  externally visible WebView2 protocol correctness.
+
+### Verification and fixture identity
+
+- `node --test scripts/zeus/serve-developer-agent-fixture.test.mjs`:
+  **1/1 PASS**, including loopback aborted connection behavior and
+  source assertions for the intended 500ms / 180-tick schedule.
+- `cargo test -p zephium-engine --lib --features
+  zeus-native-document-witness --locked zeus_diagnostics::tests::`:
+  **5/5 PASS**, including new in-flight enable cleanup policy.
+- `cargo check -p zephium-desktop --features zeus-native-qa --locked`
+  with the isolated `desktop/tauri.zeus-qa.conf.json` override:
+  **PASS**. The existing live isolated QA app was **not** rebuilt,
+  overwritten, closed or used for this continuation.
+- The localhost HTTP process was found serving the *old in-memory*
+  fixture even after the file changed. Its executable and command line
+  were verified as this exact `serve-developer-agent-fixture.mjs` process;
+  **only that fixture process** was restarted. A new HTTP 200 response
+  confirmed the **500ms** fixture and absence of the old one-in-three
+  schedule. No personal-site or remote address was contacted.
+- StackMarshal bounded Run `20261120-013859-b0b66a26` started but
+  remained at `INVOCATION_CHECK`; actual `CHECKPOINT_READY` files
+  were emitted by `stackmarshal stop`. No claim of Run COMPLETE or
+  in-Run implementation activity. Direct MCP completed the changes.
+
+### Next gate
+
+With **new owner permission for a future Desktop session**, rebuild the
+isolated QA executable and explicitly verify nonzero
+`Network.loadingFailed`/FailedOrCancelled events from the new live fixture,
+followed by repeated diagnostic Stop and regrant. Do not accept a source
+test alone as native positive-event proof.
+
+For the next **Work-model integration** stage, reuse
+`crates/zephium-app/src/work_lead/tools.rs`'s `LeadToolSet` contract
+and `work_lead/registry.rs`, not a second model runtime. The existing
+Windows native UI dialog expressly promises **no AI disclosure**;
+therefore the existing local report cannot silently be fed to a model.
+Design a separately and clearly consented, ephemeral sanitized-report
+handoff through the native authority/Work approval path before enabling
+any model-facing diagnostic tool. Keep raw CDP handles, tab IDs, page
+text, URLs and credentials out of the model interface, and do not yet
+enable the external Codex/ChatGPT MCP adapters.
