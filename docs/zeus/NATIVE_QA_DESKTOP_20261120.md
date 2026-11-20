@@ -245,3 +245,72 @@ count this direct-MCP work retroactively.
   stopped with `CHECKPOINT_READY`, yielding actual checkpoint files.
   Source edits and Rust tests above happened via direct MCP; do not
   attribute them to a completed StackMarshal task graph.
+
+## 2026-11-20 09:54–10:13 JST — owner-authorized rebuilt Windows Desktop QA
+
+**Permission and scope:** The owner expressly approved a new Computer Use
+session in this chat. Only the isolated QA executable
+`%TEMP%\zeus-cargo-ascii-target\debug\zephium-desktop.exe` and a newly
+created ordinary tab at `http://127.0.0.1:18718/` were operated. No Chrome
+window, personal-site tab, account, credential, or user browsing record was
+deliberately inspected or changed. This is distinct from previous sessions.
+
+**Build identity:** clean branch `feat/zeus-ui-first-fullframe`, source
+`a782cd5` (`fix(zeus): skip native cancel when OS consent has no sample`).
+The previous QA app was closed normally via Desktop Alt+F4; no force-kill
+was used. `powershell -NoProfile -ExecutionPolicy Bypass -File
+scripts/zeus/build-native-adblock-qa.ps1` reported **main Vite PASS**,
+**onboarding Vite PASS**, and **MSVC Cargo PASS**, updating the isolated QA
+binary on 2026-11-20 at 10:00 JST. The fixture served HTTP 200.
+
+### Physical Computer Use results
+
+- **Clean selected-tab reads:** Four back-to-back consented diagnostics on
+  the **same new localhost fixture tab** each showed a separate native
+  Windows `Zeus — ページ診断` permission dialog and then a real Work
+  `診断結果` group. **4/4 consecutive clean reads PASS**. A fifth clean
+  success followed the negative tests below, not consecutively without
+  interruptions. Previously intermittent `ページを診断できませんでした`
+  was **NOT reproduced** in these clean repeat attempts.
+- **In-flight Cancel:** Accepted native permission and clicked visible
+  `キャンセル` while the bounded sample was busy. Work showed
+  `ページ診断をキャンセルしました。ページの情報は取得していません。`
+  and **no diagnostic report**. **PASS for physical visible Cancel**,
+  not independent proof that every late CDP callback was rejected.
+- **Native refusal:** On a fresh attempt selected `やめる` in the OS
+  permission dialog. No page report was displayed. A subsequent, separately
+  approved attempt on the same tab produced `診断結果` again: **PASS** for
+  refusal and recovery.
+- **Synthetic Console and Network signal:** Started the fixture's
+  `検証イベントを開始（90秒）` in Browse, returned to Work, granted native
+  consent, and obtained an actual `診断結果` with **164 DOM nodes,
+  2 warnings, 2 errors, 2 network requests, 0 failed/cancelled**
+  within its displayed 1.8-second sample window. **PASS** for positive
+  DOM/Console/Network-request observation. A repeated approved sample
+  yielded another report but **0 new events**; this does not prove a
+  90-second event generator was still active during that later sample.
+  **Positive `Network.loadingFailed` remains NOT_QUALIFIED.**
+- **Work → Browse → Work:** Used the fixed visible top-chrome toggle and
+  verified the *actual* Browse fixture controls were interactable.
+  The synthetic generator was explicitly stopped. **PASS**.
+- **Reload race:** In Work, approved a new native diagnostic and
+  immediately clicked the normal browser Reload control before the
+  sampling window settled. Work showed
+  `ページを診断できませんでした。読み込み完了後に、もう一度お試しください。`
+  **without exposing a result**; after the reload settled, a new native
+  consent and fresh diagnostic returned `診断結果`: **PASS for observed
+  fail-closed UI and successful recovery**. This is one race observation,
+  not full native receipt/revocation interleaving coverage.
+
+**End state:** Isolated QA was returned to Browse and the fixture displayed
+`停止中`. The rebuilt QA remained open, with no synthetic event generation
+running. No production release or external MCP adapter was changed.
+
+**Interpretation:** The recent focus-loss cancellation correction is
+consistent with these successful same-tab repeats, but causality is not
+proven from a small sample. Native Developer Agent is still **NOT FULLY
+QUALIFIED**: account/profile/focus/crash races, actual late-data egress
+denial, positive network-failure measurement, Work model-side tools,
+redacted advanced diagnostics, and standalone daily-browser acceptance
+remain open. Google/YouTube login remains **owner-DEFERRED**; Codex and
+ChatGPT external MCP plugins remain future stages after the native agent.
