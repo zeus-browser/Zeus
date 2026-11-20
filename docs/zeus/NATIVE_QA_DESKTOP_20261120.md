@@ -390,3 +390,101 @@ handoff through the native authority/Work approval path before enabling
 any model-facing diagnostic tool. Keep raw CDP handles, tab IDs, page
 text, URLs and credentials out of the model interface, and do not yet
 enable the external Codex/ChatGPT MCP adapters.
+
+## 2026-11-20 11:09–11:25 JST — newly authorized Windows physical QA of 6ae3771
+
+**Scope / authorization:** The owner expressly permitted a new Computer Use
+session in this conversation. The isolated
+`%TEMP%\zeus-cargo-ascii-target\debug\zephium-desktop.exe` was the
+only graphical application controlled. The existing instance was closed
+gracefully with Alt+F4; its process was confirmed exited. A fresh regular
+QA tab was created and navigated only to `http://127.0.0.1:18718/`.
+Other restored tabs, Chrome, personal accounts and credentials were **not
+selected or operated**. The localhost fixture was confirmed to be the
+new 500ms implementation (HTTP 200).
+
+**Rebuild:** `powershell -NoProfile -ExecutionPolicy Bypass -File
+scripts/zeus/build-native-adblock-qa.ps1` **PASS**, including main and
+onboarding Vite builds and Windows MSVC Cargo build. The isolated
+`zephium-desktop.exe` was rebuilt on 2026-11-20 at **11:15:56 JST**
+from source commit `6ae3771` (the source-only CDP late-enable cleanup
+and updated failure fixture).
+
+### Real WebView2 acceptance observations
+
+1. **Positive network failure collection — PASS:** Clicked
+   `検証イベントを開始（90秒）` on the localhost page, opened Work,
+   selected `このページを診断`, saw the real Windows native
+   `Zeus — ページ診断` consent and clicked `診断を許可`. Work
+   showed a real `診断結果`. The 1.8-second details reported
+   **warning events 2, error events 4, network request events 4,
+   failed-or-cancelled events 2**. This is the first observed positive
+   `Network.loadingFailed`-compatible failure-event count on this
+   isolated native QA path; the synthetic server deliberately resets its
+   own loopback connections. Console totals are severity event counts
+   and can duplicate Log/Runtime streams, not unique JS errors.
+2. **Repeatability — PARTIAL PASS:** A repeated independently approved
+   diagnostic on the same Work tab completed successfully with a real
+   report but **0 events** in the 1.8-second measurement window. A
+   subsequent Browse check found the fixture still showing an
+   `イベント生成中` counter; this does **not** prove the page was
+   generating ticks *during* that zero-count Work sample. Whether
+   background WebView2 throttling, visibility, or CDP timing caused
+   this is **unresolved**; do not label the measured zero a collector
+   failure or a full pass for continuous event observation. Restarted
+   the fixture from Browse and obtained **two additional separate
+   native-consented reports** with the same positive counts
+   (2 warning / 4 error / 4 requests / 2 failed-or-cancelled).
+   Thus three positively measured samples are evidenced; a zero-count
+   sample still needs attribution.
+3. **In-flight Cancel — PASS (visible):** A separate native-consented
+   retry was cancelled from Work while `キャンセル` was visible
+   during collection. Work showed
+   `ページ診断をキャンセルしました。ページの情報は取得していません。`
+   with no `診断結果`. A newly requested native consent after Cancel
+   produced `診断結果` again. This validates the physical UI behavior
+   and recoverability, not every hypothetical late CDP callback race.
+4. **Navigation/reload race — PASS (visible fail-closed):** Immediately
+   reloaded the fixture after approving a new diagnostic. Work showed
+   `ページを診断できませんでした。読み込み完了後に、もう一度お試しください。`
+   and **no result**. After the reload, another explicit native
+   permission yielded a new `診断結果`: recovery PASS. This does not
+   prove full atomicity under all renderer/profile transitions.
+5. **Native OS refusal — PASS (visible):** Opened the real
+   `Zeus — ページ診断` confirmation for the isolated localhost tab,
+   selected `やめる` rather than Allow, and Work returned
+   `ページ診断をキャンセルしました。ページの情報は取得していません。`
+   with no report. This refusal is independent of any earlier
+   accepted diagnostic.
+6. **Clean end state:** The isolated QA was returned to Browse;
+   the fixture was visibly `停止中`. The QA app was left open in
+   Browse; no synthetic requests were left running.
+
+**Additional zero-count probe:** To check whether Work completely freezes
+the synthetic timer, the fixture was restarted in Browse (visible
+`イベント生成中: 2/180`), Work was opened, a bounded observation interval
+passed, and Browse was reopened. The visible counter had advanced to
+`51/180`; thus it was **not permanently stalled for that interval**.
+After switching back to Work, another native-consented diagnostic again
+showed **2 warnings, 4 errors, 4 requests and 2 failed/cancelled events**.
+This does not isolate tick timing precisely within the earlier 1.8-second
+zero-count sample, and does not identify its cause. The generator was then
+explicitly stopped and its `停止中` status was observed in Browse.
+
+**StackMarshal truthfulness:** Scoped Run
+`20261120-020952-9ca894f6` launched for physical QA but remained in
+`INVOCATION_CHECK`, with no live implementation/verification task graph.
+It was stopped to actual `CHECKPOINT_READY` checkpoint files. The
+rebuild, Computer Use and recorded results above were performed directly;
+this is **not** a completed StackMarshal workflow.
+
+**Product decision:** The previous `Network.loadingFailed`
+NOT_QUALIFIED gate now has **narrow physical positive-event evidence**,
+not a broad production qualification. No additional product-code changes
+were indicated by this bounded test; do not add UI controls to hide the
+remaining gaps. Next engineering gates are the unexplained zero-count
+window, CDP debugger coexistence/late async teardown, complete
+tab/profile/crash/focus isolation, and a distinctly consented **model
+disclosure** path to the existing Work tool runtime. Existing local
+report consent continues to prohibit AI disclosure; no Codex/ChatGPT MCP,
+remote release, or Google/YouTube login work is approved by this test.
