@@ -482,6 +482,22 @@ impl WorkObserveOwner {
         false
     }
 
+    /// Tool-call teardown is scoped to the exact receipt it armed. An older
+    /// model future that finishes late must never revoke a newer local
+    /// diagnostic or another separately approved tool invocation.
+    pub(crate) fn stop_if_matching(&self, ticket: LocalLeaseExpiry) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            return true; // Poisoned native owner fails closed.
+        };
+        if state.lease.is_some_and(|lease| {
+            lease.receipt == ticket.receipt && lease.expires_at == ticket.deadline
+        }) {
+            Self::revoke(&mut state);
+            return true;
+        }
+        false
+    }
+
     /// An informational status check, not a data admission. A positive
     /// response contains no tab ID, receipt, URL or page content. A future
     /// collector MUST recheck the native document in its own delivery path.
@@ -800,7 +816,10 @@ mod tests {
     #[test]
     fn idle_or_read_only_preflight_focus_loss_cannot_cancel_a_future_sample() {
         let owner = WorkObserveOwner::default();
-        assert!(!owner.stop_on_window_focus_loss(), "idle means no CDP sample");
+        assert!(
+            !owner.stop_on_window_focus_loss(),
+            "idle means no CDP sample"
+        );
         let candidate = owner.begin_preflight().expect("read-only preflight");
         assert!(candidate.scope(shell_scope()));
         assert!(
@@ -954,6 +973,27 @@ mod tests {
         assert!(!owner.expire_if_matching(old, now + LOCAL_LEASE_LIFETIME));
         assert!(owner.0.lock().unwrap().lease.is_some());
         assert!(owner.expire_if_matching(current, now + LOCAL_LEASE_LIFETIME));
+        assert!(owner.0.lock().unwrap().lease.is_none());
+    }
+
+    #[test]
+    fn stale_model_tool_teardown_cannot_stop_a_new_diagnostic_lease() {
+        let owner = WorkObserveOwner::default();
+        let now = Instant::now();
+        let first = owner.begin_preflight().unwrap();
+        assert!(first.scope(shell_scope()));
+        let old = owner.arm_attested(&first, document(), now).unwrap();
+        drop(first);
+        assert!(owner.stop_if_matching(old));
+        assert!(owner.0.lock().unwrap().lease.is_none());
+        let second = owner.begin_preflight().unwrap();
+        assert!(second.scope(shell_scope()));
+        let new = owner.arm_attested(&second, document(), now).unwrap();
+        drop(second);
+        assert_ne!(old.receipt, new.receipt);
+        assert!(!owner.stop_if_matching(old));
+        assert!(owner.0.lock().unwrap().lease.is_some());
+        assert!(owner.stop_if_matching(new));
         assert!(owner.0.lock().unwrap().lease.is_none());
     }
 

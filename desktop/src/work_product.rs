@@ -32,6 +32,16 @@ impl WorkProductState {
         self.native_observe_engine.zeus_native_diagnostic_cancel();
     }
 
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn developer_observe_stop_matching(
+        &self,
+        ticket: super::zeus_work_observe::LocalLeaseExpiry,
+    ) {
+        if self.developer_observe.stop_if_matching(ticket) {
+            self.native_observe_engine.zeus_native_diagnostic_cancel();
+        }
+    }
+
     /// A QA-only local lease issued from the main-chrome OS consent control.
     /// The native owner checks a fresh selected browser document and holds
     /// its revocation mutex through issuance. No token reaches JS or Work AI.
@@ -180,7 +190,11 @@ pub(crate) fn install(
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     let native_observe_engine = engine.clone();
     let providers = std::sync::Arc::new(super::work_provider::WorkProviders::new(
-        engine, store, frames,
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        app.clone(),
+        engine,
+        store,
+        frames,
     ));
     {
         let app = app.clone();

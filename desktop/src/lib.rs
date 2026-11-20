@@ -165,6 +165,12 @@ mod work_website_data;
     feature = "zeus-native-qa",
     feature = "work-product"
 ))]
+mod zeus_model_diagnostics;
+#[cfg(all(
+    target_os = "windows",
+    feature = "zeus-native-qa",
+    feature = "work-product"
+))]
 mod zeus_work_observe;
 
 use std::collections::{HashMap, VecDeque};

@@ -16,9 +16,12 @@ pub(crate) struct WorkProviders {
     pub(crate) browser: zephium_work_composition::NativeWorkComposition,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     engine: Arc<zephium_engine::WebviewEngine>,
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    native_diagnostic_tool: Arc<super::zeus_model_diagnostics::NativeDiagnosticTool>,
 }
 impl WorkProviders {
     pub(crate) fn new(
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))] app: tauri::AppHandle,
         engine: Arc<zephium_engine::WebviewEngine>,
         store: Arc<zephium_store::SqliteStore>,
         frames: Option<Arc<zephium_store::WorkFrameStore>>,
@@ -55,6 +58,10 @@ impl WorkProviders {
             browser: zephium_work_composition::NativeWorkComposition::new(engine.clone(), store),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             engine,
+            #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+            native_diagnostic_tool: Arc::new(
+                super::zeus_model_diagnostics::NativeDiagnosticTool::new(app),
+            ),
         }
     }
 

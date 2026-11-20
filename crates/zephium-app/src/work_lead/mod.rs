@@ -150,6 +150,9 @@ const CONTEXT_BODY_CHARS: usize = 1_500;
 pub struct WorkLeadService {
     handle: crate::Handle,
     diagnostic: Option<fn(WorkLeadDiagnostic)>,
+    /// Additional trusted host-owned tools. Model responses cannot install
+    /// tools or choose their native implementation.
+    extra_tools: Vec<std::sync::Arc<dyn tools::LeadToolSet>>,
 }
 
 impl WorkLeadService {
@@ -157,10 +160,19 @@ impl WorkLeadService {
         Self {
             handle,
             diagnostic: None,
+            extra_tools: Vec::new(),
         }
     }
     pub fn with_diagnostic(mut self, diagnostic: fn(WorkLeadDiagnostic)) -> Self {
         self.diagnostic = Some(diagnostic);
+        self
+    }
+
+    /// A native embedding may offer a separately authorized tool without
+    /// replacing the existing Work model runtime or its registered tools.
+    /// Installing the tool is never itself a data-disclosure grant.
+    pub fn with_tool_set(mut self, tool: std::sync::Arc<dyn tools::LeadToolSet>) -> Self {
+        self.extra_tools.push(tool);
         self
     }
 
@@ -395,6 +407,7 @@ impl WorkLeadService {
             context,
             memory,
         );
+        lead.extra.extend(self.extra_tools.iter().cloned());
         lead.name_work = unnamed;
         let outcome = lead.drive().await;
         drop(lead);

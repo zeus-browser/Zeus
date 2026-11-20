@@ -190,6 +190,15 @@ remote MCP requires separate authentication, native authorization and
 redacted egress. The same note defines the Zeus UI branding boundary:
 native Zeus-owned labels should say Zeus, but do not relabel the upstream
 hosted Zephium AI account as if Zeus operated it. Preserve attribution.
+**2026-11-20 new QA-only Work model tool source milestone:** See
+`docs/zeus/NATIVE_DEVELOPER_WORK_TOOL_20261120.md`. Work can register
+the fixed native `zeus_diagnose_selected_page` model tool through
+the existing lead tool registry (not a second runtime). It requires a
+separate, explicit native OS dialog that says **numeric sanitized page
+events will be shared with the selected AI model**. This is distinct
+from the existing local-only page diagnostic consent, which still
+**never shares with AI**. Source/compile success is NOT physical Work
+model-call QA; keep external MCP adapters gated until verified.
 **2026-11-19 owner UX requirement:** judge Work/Developer Agent controls as a
 person who is *not* an engineer. Do not expose the historical multi-click
 `preflight -> 30s lease -> sample -> Stop` QA sequence as the main UX. The

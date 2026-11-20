@@ -278,6 +278,8 @@ impl WorkProviders {
         let service = WorkLeadService::new(shell).with_diagnostic(|event| {
             record_diagnostic(format_args!("work: phase=lead event={event:?}"));
         });
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        let service = service.with_tool_set(self.native_diagnostic_tool.clone());
         let local_models = models.all_free();
         let projection = service
             .run(
