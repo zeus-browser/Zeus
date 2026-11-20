@@ -8490,8 +8490,9 @@ pub fn run() {
                         // candidate synchronously before Shell notification.
                         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
                         if let Some(work) = exit_handle.try_state::<work_product::WorkProductState>() {
-                            work.developer_observe.stop_on_window_focus_loss();
-                            work.developer_observe_cancel_sample();
+                            if work.developer_observe.stop_on_window_focus_loss() {
+                                work.developer_observe_cancel_sample();
+                            }
                         }
                         resize_shell.dispatch(Command::SetWindowFocused(false));
                         voice::window_blurred(resize_window.app_handle());

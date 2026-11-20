@@ -200,3 +200,48 @@ credentials were intentionally accessed.
 `stackmarshal stop CHECKPOINT_READY` command produced its checkpoint
 files. Do not label it `COMPLETE`, or start a duplicate Run just to
 count this direct-MCP work retroactively.
+
+## 2026-11-20 follow-on source-only repeat-diagnosis repair
+
+- **Scope:** No new owner permission was given for Desktop Use in this
+  continuation; do not label the following a rebuilt Windows physical PASS.
+- **Identified causal hazard:** A Windows `Focused(false)` event from the
+  native OS consent dialog called
+  `stop_on_window_focus_loss()` (which deliberately preserved an unarmed
+  pending consent) and **also unconditionally queued a WebView2
+  `cancel_active()`**. This meant a focus event associated with a dialog
+  having no running CDP sampler could cancel a subsequently started
+  diagnostic on the same STA. The actual intermittent failure has not been
+  uniquely attributed to this race; other causes remain open.
+- **Source correction:** `WorkObserveOwner::stop_on_window_focus_loss()`
+  now returns whether a live lease needs native collector cancellation.
+  A pending OS dialog or read-only preflight has no collector to cancel;
+  preflight is still revoked on real focus loss. A live lease still revokes
+  synchronously and requests native cancellation. Poisoned state fails
+  closed. No change to the native per-document consent/receipt checks and
+  no new user-facing controls.
+- Added/extended Rust tests covering pending native consent, idle focus,
+  read-only preflight and authorized lease invalidation; no real page
+  content is accessed. The first Windows `cargo test` invocation lacked
+  its mandatory isolated `TAURI_CONFIG` and was rejected by the build
+  guard. A corrected non-`--lib` invocation was blocked from replacing
+  the still-running isolated QA executable (Windows access denied). The
+  running app was not terminated. Tests were then retried with
+  `cargo test -p zephium-desktop --lib --features zeus-native-qa`,
+  targeting a library test executable without overwriting the live app:
+  **33/33 `zeus_work_observe::tests::` PASS**, 0 failures, 386 unrelated
+  tests filtered out. This is a Rust unit pass, **not** a desktop
+  repeat-diagnosis acceptance result.
+- **Remaining QA gates:** repeat-diagnosis reliability must be measured in
+  a new authorized Computer Use turn; observe native preflight, post-dialog
+  and CDP-completion failure stages without logging URLs/content. The
+  asynchronous CDP domain enable/disable ordering is still an unverified
+  race hypothesis, not a proven root cause. Do not start the external
+  Codex/ChatGPT MCP plugins until the Native Developer Agent's live
+  admission and sampler lifecycle are qualified.
+- **StackMarshal:** A new bounded Run `20261120-002605-6c3ddffe` was
+  launched as required for Native Agent permission-related work. Its own
+  phases did not advance beyond `INVOCATION_CHECK`, so it was honestly
+  stopped with `CHECKPOINT_READY`, yielding actual checkpoint files.
+  Source edits and Rust tests above happened via direct MCP; do not
+  attribute them to a completed StackMarshal task graph.

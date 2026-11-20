@@ -258,13 +258,24 @@ impl WorkObserveOwner {
     /// There is no reader or active grant while that dialog is open; preserve
     /// its pending decision, then require a freshly focused Shell witness
     /// *after* confirmation. Active grants still revoke on focus loss.
-    pub(crate) fn stop_on_window_focus_loss(&self) {
-        if let Ok(mut state) = self.0.lock() {
-            if state.consent_dialog_pending && state.lease.is_none() && state.preflight.is_none() {
-                return;
-            }
+    /// Returns true only when a *live sample lease* needs an additional
+    /// cancellation on the WebView2 STA. A native OS consent dialog may
+    /// generate a late focus-loss event, but has not created a reader:
+    /// queuing an unconditional cancellation here could kill a *new*
+    /// diagnostic after the dialog returns.
+    pub(crate) fn stop_on_window_focus_loss(&self) -> bool {
+        let Ok(mut state) = self.0.lock() else {
+            // A poisoned authority is never usable; cancel defensively.
+            return true;
+        };
+        if state.consent_dialog_pending && state.lease.is_none() && state.preflight.is_none() {
+            return false;
+        }
+        let had_lease = state.lease.is_some();
+        if had_lease || state.preflight.is_some() || state.consent_dialog_pending {
             Self::revoke(&mut state);
         }
+        had_lease
     }
 
     fn begin_preflight(&self) -> Option<ProbeGuard<'_>> {
@@ -767,7 +778,10 @@ mod tests {
     fn dialog_native_focus_loss_is_not_a_stop_but_real_active_lease_focus_loss_is() {
         let owner = WorkObserveOwner::default();
         let gate = owner.begin_native_consent().unwrap();
-        owner.stop_on_window_focus_loss();
+        assert!(
+            !owner.stop_on_window_focus_loss(),
+            "the OS permission dialog has no sample to cancel"
+        );
         assert!(gate.current(), "the OS dialog can temporarily take focus");
         drop(gate);
 
@@ -776,8 +790,29 @@ mod tests {
         assert!(guard.scope(shell_scope()));
         assert!(owner.arm_attested(&guard, document(), now).is_some());
         drop(guard);
-        owner.stop_on_window_focus_loss();
+        assert!(
+            owner.stop_on_window_focus_loss(),
+            "an authorized live sample needs its native STA cancellation"
+        );
         assert!(owner.0.lock().unwrap().lease.is_none());
+    }
+
+    #[test]
+    fn idle_or_read_only_preflight_focus_loss_cannot_cancel_a_future_sample() {
+        let owner = WorkObserveOwner::default();
+        assert!(!owner.stop_on_window_focus_loss(), "idle means no CDP sample");
+        let candidate = owner.begin_preflight().expect("read-only preflight");
+        assert!(candidate.scope(shell_scope()));
+        assert!(
+            !owner.stop_on_window_focus_loss(),
+            "a preflight is not an active native CDP sample"
+        );
+        assert!(!candidate.current(), "the preflight must still be revoked");
+        drop(candidate);
+        assert!(
+            owner.begin_native_consent().is_some(),
+            "a fresh explicit consent remains possible"
+        );
     }
 
     #[test]
