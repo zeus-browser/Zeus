@@ -29,6 +29,7 @@ const defaults = {
   "ai.enabled": "true",
   "work.enabled": "true",
   "work.screenshots": "true",
+  "work.native-diagnostics": "ask",
   "ui.language": "system",
   "ui.density": "comfortable",
   "ui.contrast": "false",

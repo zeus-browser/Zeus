@@ -15,9 +15,38 @@ pub(crate) struct WorkProductState {
     // background window or native diagnostics worker is created.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     native_observe_engine: std::sync::Arc<zephium_engine::WebviewEngine>,
+    /// Immediately reflects an admitted Work settings choice while its
+    /// persisted store operation settles. 0=read store, 1=ask, 2=always.
+    /// Setting ask revokes in-flight model samples synchronously.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    diagnostic_auto_override: std::sync::atomic::AtomicU8,
 }
 #[cfg(feature = "work-product")]
 impl WorkProductState {
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn native_diagnostic_auto_share(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        match self.diagnostic_auto_override.load(Ordering::Acquire) {
+            1 => false,
+            2 => true,
+            _ => zephium_core::preferences::native_diagnostics_auto_share(
+                super::app_setting("work.native-diagnostics").as_deref(),
+            ),
+        }
+    }
+
+    /// The only native policy mutation comes from an admitted trusted-chrome
+    /// settings write. A downgrade revokes even an active diagnostic before
+    /// asynchronous settings persistence completes.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn native_diagnostic_policy_admitted(&self, auto: bool) {
+        use std::sync::atomic::Ordering;
+        self.diagnostic_auto_override
+            .store(if auto { 2 } else { 1 }, Ordering::Release);
+        if !auto {
+            self.developer_observe_stop();
+        }
+    }
     /// Synchronous Work-owner grant revocation followed by a queued native
     /// WebView2 STA collector cancellation. Even if the latter is delayed,
     /// no data can pass the Rust receipt check after the first operation.
@@ -241,6 +270,8 @@ pub(crate) fn install(
         developer_observe: super::zeus_work_observe::WorkObserveOwner::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         native_observe_engine,
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        diagnostic_auto_override: std::sync::atomic::AtomicU8::new(0),
     })
 }
 

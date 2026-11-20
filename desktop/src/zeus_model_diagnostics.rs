@@ -101,100 +101,117 @@ impl Drop for NativeStop<'_> {
 
 impl NativeDiagnosticTool {
     async fn diagnose(&self, context: LeadToolContext<'_>) -> LeadToolOutcome {
-        let denied = || {
+        let denied = |phase: &'static str| {
+            // Fixed QA-only phase codes. Do not log page/model content, URL,
+            // profile, attempt, receipts, API keys or raw diagnostic events.
+            super::work_provider::record_diagnostic(format_args!(
+                "zeus: native_model_diagnostic denied={phase}"
+            ));
             LeadToolOutcome::error(
-            "Zeus page diagnosis was not authorized or became unavailable. No page measurements were shared.",
-        )
+                "Zeus page diagnosis was not authorized or became unavailable. No page measurements were shared.",
+            )
         };
         if context.cancelled().await || super::shutdown_started(&self.app) {
-            return denied();
+            return denied("run_cancelled_or_shutdown");
         }
         let Some(main) = self.app.get_webview_window(super::MAIN_LABEL) else {
-            return denied();
+            return denied("main_window_absent");
         };
         // An unexpected/background model invocation cannot foreground a modal
         // over unrelated applications or act on an unseen Zeus selection.
         if !super::authorize(&main, super::CallerPolicy::Main, TOOL_NAME)
             || !main.is_focused().unwrap_or(false)
         {
-            return denied();
+            return denied("main_window_not_authorized_or_unfocused");
         }
         let Some(work) = self
             .app
             .try_state::<super::work_product::WorkProductState>()
         else {
-            return denied();
+            return denied("work_owner_absent");
         };
         let Some(shell) = self.app.try_state::<zephium_app::Handle>() else {
-            return denied();
+            return denied("shell_absent");
         };
         if !work.operations.developer_observe_preflight_allowed() {
-            return denied();
+            return denied("work_preflight_refused");
         }
         let Some(consent) = work.developer_observe.begin_native_consent() else {
-            return denied();
+            return denied("consent_gate_busy");
         };
         let Some(before) = work.developer_observe_preflight(&shell).await else {
-            return denied();
+            return denied("selected_document_preflight_refused");
         };
         // Work identity comes from the admitted native run, not from a
         // model-supplied tab or profile selector.
-        if before.profile != context.profile() || !consent.current() {
-            return denied();
+        if before.profile != context.profile()
+            || !consent.current()
+            || !main.is_focused().unwrap_or(false)
+        {
+            return denied("profile_mismatch_or_consent_revoked");
         }
-        // Transient preflight failures (e.g. the Work window was backgrounded)
-        // must not consume a user's one native confirmation opportunity.
-        // Count only requests which actually reached the modal boundary.
+        // Transient preflight failures do not consume the invocation gate.
+        // Even in auto-share mode, the same Work attempt cannot silently
+        // collect the selected page twice.
         if !self.gate.enter(context.attempt().to_string()) {
             return LeadToolOutcome::error(
                 "Zeus diagnostic already requested in this Work attempt; do not retry automatically.",
             );
         }
 
-        let (send, receive) = tokio::sync::oneshot::channel();
-        self.app
-            .dialog()
-            .message(
-                "このタブを約2秒間診断し、要素数・警告・エラー・通信イベントの件数だけを、Zeus Workで選択したAIモデル（外部サービスの場合があります）へ送ります。\n\nページ本文・URL・パスワード・Cookie・通信内容は送りません。今回だけ許可しますか？",
-            )
-            .title("Zeus — AIページ診断の許可")
-            .kind(MessageDialogKind::Info)
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                "診断と共有を許可".into(),
-                "やめる".into(),
-            ))
-            .show(move |confirmed| {
-                let _ = send.send(confirmed);
-            });
-        let approved = tokio::select! {
-            choice = tokio::time::timeout(Duration::from_secs(120), receive) =>
-                choice.ok().and_then(Result::ok).unwrap_or(false),
-            _ = async {
-                // Polling the run's cancellation fence does not disclose
-                // data, and prevents approval after an abandoned Work task.
-                loop {
-                    if context.cancelled().await { break; }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            } => false,
+        let auto = work.native_diagnostic_auto_share();
+        let approved = if auto {
+            // The user already selected "always" in trusted Zeus Work
+            // settings. This mode authorizes ONLY the bounded numeric
+            // diagnostic; it never grants Control or arbitrary page reads.
+            true
+        } else {
+            let (send, receive) = tokio::sync::oneshot::channel();
+            self.app
+                .dialog()
+                .message(
+                    "このタブを約2秒間診断し、要素数・警告・エラー・通信イベントの件数だけを、Zeus Workで選択したAIモデル（外部サービスの場合があります）へ送ります。\n\nページ本文・URL・パスワード・Cookie・通信内容は送りません。今回だけ許可しますか？\n\n毎回の確認は、Zeusの設定 → Workから変更できます。",
+                )
+                .title("Zeus — AIページ診断の許可")
+                .kind(MessageDialogKind::Info)
+                .buttons(MessageDialogButtons::OkCancelCustom(
+                    "診断と共有を許可".into(),
+                    "やめる".into(),
+                ))
+                .show(move |confirmed| {
+                    let _ = send.send(confirmed);
+                });
+            tokio::select! {
+                choice = tokio::time::timeout(Duration::from_secs(120), receive) =>
+                    choice.ok().and_then(Result::ok).unwrap_or(false),
+                _ = async {
+                    // An abandoned Work attempt can never gain permission.
+                    loop {
+                        if context.cancelled().await { break; }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                } => false,
+            }
         };
         if !approved
             || !consent.current()
             || context.cancelled().await
             || !work.operations.developer_observe_preflight_allowed()
         {
-            return denied();
+            return denied("dialog_refused_or_scope_revoked");
         }
-        // Exactly as in the local-only QA consent, a native modal temporarily
-        // steals main-window focus: regain and independently re-attest the
-        // *same* committed native document before issuing the one-tab lease.
-        let _ = main.set_focus();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if !consent.current() || context.cancelled().await {
-            return denied();
+        // Only the modal path steals focus. Auto-share keeps the existing
+        // foreground window untouched; both paths must re-attest the exact
+        // document after the authorization decision, as before.
+        if !auto {
+            let _ = main.set_focus();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !consent.current() || context.cancelled().await || !main.is_focused().unwrap_or(false) {
+            return denied("post_dialog_revoked_or_cancelled");
         }
         let Some(expiry) = work.developer_observe_arm(&shell, &consent, before).await else {
-            return denied();
+            return denied("document_reattest_or_arm_refused");
         };
         let _revoke = NativeStop(&work, expiry);
         let report = tokio::select! {
@@ -212,13 +229,18 @@ impl NativeDiagnosticTool {
         // the local authority is revoked. A report is always re-attested by
         // WorkObserveOwner immediately before it returns from native code.
         if context.cancelled().await || !consent.current() {
-            return denied();
+            return denied("post_sample_revoked_or_cancelled");
         }
         let Some(report) = report else {
-            return denied();
+            return denied("sample_unavailable");
         };
         match model_counts(&report) {
-            Some(content) => LeadToolOutcome::ok(content),
+            Some(content) => {
+                super::work_provider::record_diagnostic(format_args!(
+                    "zeus: native_model_diagnostic result=sanitized_counts"
+                ));
+                LeadToolOutcome::ok(content)
+            }
             None => LeadToolOutcome::error(
                 "Zeus diagnostic was unavailable or produced an unsupported measurement. No page measurements were shared.",
             ),

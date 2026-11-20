@@ -57,18 +57,17 @@
    reply reported DOM nodes **180** and warning/error/network failure
    events **0**. Thus real provider -> Work tool -> native observation
    -> model response reached the user-visible canvas, not just a mocked
-   protocol. **The transcript did not capture the exact approval click
-   for this first dialog; do not claim a verified denial-vs-approval
-   transition from this one attempt alone.**
+   protocol. **Owner-confirmed chronology (2026-11-20): the first
+   native permission was approved BEFORE the successful Groq result.**
+   This is a positive, user-approved real generative-model E2E PASS.
 5. **Second real provider E2E (repeatability):** Restarted the localhost
    synthetic console/network event generator from Browse. The real Groq
    model again called the same native tool and the separate OS consent
-   dialog appeared. Desktop clicked **診断と共有を許可**, but the final
-   Work response was `ページ診断結果: データなし`, stating permission or
-   data was unavailable. **FAIL for reproducible positive result.**
-   No numeric values were disclosed in this second response. Whether
-   the refusal was due to stale consent, selected-document reattestation,
-   cancelled Work run, or a sampling/visibility race is **unknown**.
+   dialog appeared. Work returned `ページ診断結果: データなし`.
+   **Owner-confirmed chronology: this response appeared BEFORE the later
+   approval click.** Thus this cannot be counted as an approved-then-failed
+   native diagnostic; it is a missed-consent timing case. No diagnostic
+   counts were disclosed by this attempt.
 6. On switching back to Browse, the synthetic generator was still
    running at **83/180** ticks despite substantially more than its
    nominal 41.5 seconds having elapsed. This is consistent with
@@ -90,8 +89,8 @@
 | Previously over-budget free request mitigated for focused QA diagnosis | PASS |
 | Real model calls `zeus_diagnose_selected_page` in Work | PASS (twice) |
 | Real OS consent modal presented on real model call | PASS (twice) |
-| Real model returns a structured Work answer with numeric DOM result | PASS (first run) |
-| Repeatable approved nonzero console+network report | **NOT PASS** |
+| Real model returns a structured Work answer with numeric DOM result after actual approval | PASS (first run, owner confirmed) |
+| Repeatable approved nonzero console+network report | NOT_TESTED (second approval occurred too late) |
 | Correct model caveat for missing/zero events | **NOT PASS** |
 | Repeatable cancellation, tab-switch/profile-switch/navigation races | NOT_TESTED |
 | Normal production Work with no QA flag | Source path unaffected; no new physical regression performed |

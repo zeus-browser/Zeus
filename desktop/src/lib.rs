@@ -5757,6 +5757,27 @@ fn setting_set(
         return rejected_operation();
     }
     if SETTING_KEYS.contains(&key.as_str()) && setting_value_allowed(&key, &value) {
+        #[cfg(all(
+            target_os = "windows",
+            feature = "zeus-native-qa",
+            feature = "work-product"
+        ))]
+        if key == "work.native-diagnostics" {
+            let result = dispatch_operation(
+                &app,
+                &shell,
+                Command::SetAppSetting {
+                    key,
+                    value: value.clone(),
+                },
+            );
+            if result.accepted {
+                if let Some(owner) = app.try_state::<work_product::WorkProductState>() {
+                    owner.native_diagnostic_policy_admitted(value == "always");
+                }
+            }
+            return result;
+        }
         #[cfg(feature = "work-product")]
         if key == "work.screenshots" {
             let Some(change) = zephium_app::work_screenshots::begin_preference(value == "true")

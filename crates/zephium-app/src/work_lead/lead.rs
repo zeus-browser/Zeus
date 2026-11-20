@@ -125,6 +125,29 @@ fn finish_reply_args(args: &Value) -> Option<Value> {
 type Answer = (usize, String, bool);
 type Pending<'f> = Pin<Box<dyn Future<Output = Vec<Answer>> + Send + 'f>>;
 
+/// Once the named native diagnostic has actually been invoked, the next
+/// model turn must be free to call finish. Until then, a model cannot turn
+/// a missing permission/result into an invented page-health verdict.
+fn focused_model_tool_choice(
+    focused: Option<&str>,
+    messages: &[WorkModelMessage],
+) -> WorkModelToolChoice {
+    let Some(name) = focused else {
+        return WorkModelToolChoice::Auto;
+    };
+    let invoked = messages.iter().any(|message| match message {
+        WorkModelMessage::Assistant(parts) => parts
+            .iter()
+            .any(|part| matches!(part, WorkModelPart::ToolCall(call) if call.name == name)),
+        _ => false,
+    });
+    if invoked {
+        WorkModelToolChoice::Auto
+    } else {
+        WorkModelToolChoice::Named(name.to_owned())
+    }
+}
+
 impl<'a, B, Fut> Lead<'a, B>
 where
     B: FnMut(WorkAttemptProbe, WorkAgentBrowseRequest) -> Fut + Send,
@@ -275,6 +298,16 @@ where
         tools
     }
 
+    /// A focused native diagnosis is not a request to guess whether to use
+    /// the tool. Require its *first* invocation; after the model called it,
+    /// allow finish (or a careful refusal response) on subsequent turns.
+    fn model_tool_choice(&self, messages: &[WorkModelMessage]) -> WorkModelToolChoice {
+        focused_model_tool_choice(
+            self.focused_tool.as_ref().map(|(name, _)| name.as_str()),
+            messages,
+        )
+    }
+
     /// Runs the conversation to its end.
     pub(crate) async fn drive(&self) -> Result<WorkAttemptStatus, WorkError> {
         let system = self.system();
@@ -349,7 +382,7 @@ where
                 }),
                 native_search: false,
                 parallel_tools: true,
-                tool_choice: WorkModelToolChoice::Auto,
+                tool_choice: self.model_tool_choice(call_messages),
                 volatile_tail: 0,
                 cache_key: Some(work_model_cache_key(call_system, call_tools)),
             };
@@ -2423,5 +2456,43 @@ mod compact_tests {
             panic!("results last");
         };
         assert_eq!(last[0].content.len(), 1_100);
+    }
+
+    #[test]
+    fn focused_native_tool_must_run_before_model_can_finish() {
+        let name = "zeus_diagnose_selected_page";
+        let mut conversation = vec![WorkModelMessage::User(vec![WorkModelPart::Text(
+            "diagnose this tab".into(),
+        )])];
+        assert_eq!(
+            focused_model_tool_choice(Some(name), &conversation),
+            WorkModelToolChoice::Named(name.into()),
+        );
+        assert_eq!(
+            focused_model_tool_choice(None, &conversation),
+            WorkModelToolChoice::Auto,
+        );
+        conversation.push(WorkModelMessage::Assistant(vec![WorkModelPart::ToolCall(
+            WorkModelToolCall {
+                id: "unrelated".into(),
+                name: "finish".into(),
+                arguments: serde_json::json!({}),
+            },
+        )]));
+        assert_eq!(
+            focused_model_tool_choice(Some(name), &conversation),
+            WorkModelToolChoice::Named(name.into()),
+        );
+        conversation.push(WorkModelMessage::Assistant(vec![WorkModelPart::ToolCall(
+            WorkModelToolCall {
+                id: "diagnosis".into(),
+                name: name.into(),
+                arguments: serde_json::json!({}),
+            },
+        )]));
+        assert_eq!(
+            focused_model_tool_choice(Some(name), &conversation),
+            WorkModelToolChoice::Auto,
+        );
     }
 }
