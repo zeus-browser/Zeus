@@ -199,6 +199,15 @@ events will be shared with the selected AI model**. This is distinct
 from the existing local-only page diagnostic consent, which still
 **never shares with AI**. Source/compile success is NOT physical Work
 model-call QA; keep external MCP adapters gated until verified.
+**2026-11-20 owner-authorized desktop follow-up (later event):**
+`docs/zeus/NATIVE_DEVELOPER_WORK_TOOL_20261120.md` now records a
+real native Work tool-call/OS consent/nonzero numeric-result **PASS
+through a deterministic localhost OpenAI-compatible model simulator**,
+and refusal returning **no numeric report**. The isolated QA profile
+had no configured genuine AI provider; the mock is **not** a real
+generative-model E2E pass. Its temporary endpoint was removed and
+its helper stopped after physical QA. Do not conflate protocol-path
+qualification with full Developer Agent or real provider qualification.
 **2026-11-19 owner UX requirement:** judge Work/Developer Agent controls as a
 person who is *not* an engineer. Do not expose the historical multi-click
 `preflight -> 30s lease -> sample -> Stop` QA sequence as the main UX. The

@@ -104,3 +104,105 @@ Developer Agent still needs correlated redacted DOM/Console/Network evidence,
 explicitly authorized Control scope and production acceptance. Codex and
 ChatGPT MCP adapters remain deferred until this shared native capability
 is qualified; Google/YouTube login remains owner-DEFERRED.
+
+## 2026-11-20 16:29–17:18 JST — owner-authorized physical Work-tool QA
+
+**Narrow acceptance: PASS for a scripted provider's real tool-call path;
+NOT_TESTED for a genuine generative model/provider.** The owner explicitly
+approved this Computer Use session. Only the isolated
+`%TEMP%\zeus-cargo-ascii-target\debug\zephium-desktop.exe` QA
+window, its native OS consent dialogs, and the loopback fixture were
+operated; neither Chrome/personal tabs nor credentials were touched.
+
+### Environment and original blocker
+
+- Rebuilt exact source `a8cd4f5` using
+  `scripts/zeus/build-native-adblock-qa.ps1` (main Vite,
+  onboarding Vite, Windows MSVC binary **PASS**). The earlier executable
+  lacked the Work lead tool; reusing that old binary would be invalid QA.
+- The first real Work request returned
+  `モデルまたはブラウザが現在利用できません。` **before a model
+  invocation**. Isolated QA profile's Settings → Models had no usable
+  model/API key, and no Ollama/LM Studio local inference service was
+  listening on its usual loopback ports. This is an environment blocker
+  to a real generative-provider E2E, **not** evidence of a broken native
+  diagnostic implementation. Never consume personal API keys without
+  separate authorization.
+- Retested the existing **local-only** `このページを診断` on
+  `127.0.0.1:18718`: OS native consent, report and scope remained
+  functional (warnings **2**, errors **4**, requests **4**, failed or
+  cancelled **2** in a 1.8-second sample). The local-only result
+  explicitly remained **not disclosed to the model**.
+
+### Real model protocol, simulated responses
+
+Added reproducible QA harness `scripts/zeus/serve-developer-agent-model-qa.mjs`,
+which binds to **127.0.0.1:18818 only** and simulates an OpenAI-compatible
+`GET /v1/models` / streaming `POST /v1/chat/completions` endpoint with
+model ID `zeus-qa-scripted-not-ai`. It is **NOT a generative AI model**:
+it deterministically returns a single
+`zeus_diagnose_selected_page({})` tool call, reads the subsequent
+`role: tool` response and submits a fixed `finish` reply to Work.
+Only aggregate event counters are available via loopback `GET /health`;
+the harness never persists or prints requests, prompts or tool payloads.
+Its syntax passed `node --check`. This requires no external API key,
+network call or extra browser/AI service and changes no production Rust.
+
+1. **Work→model→native tool→OS modal — PASS.** Set the isolated QA
+   profile's custom compatible endpoint to
+   `http://127.0.0.1:18818/v1` (blank API key), then asked the actual
+   Zeus Work composer to use the diagnostic tool. Loopback health
+   confirmed the model request offered the tool. A real Windows
+   `Zeus — AIページ診断の許可` dialog appeared, accurately stating
+   that event counts would be sent to the selected AI model, possibly an
+   external service, while excluding URL/page bodies/credentials.
+2. **Native refusal and no report egress — PASS (narrow).** Selected
+   `やめる` rather than Approve. The harness saw **0 sanitized
+   diagnostic results** in the subsequent requests; it was not possible
+   for this refusal to deliver numeric page counts to the simulated
+   provider. The very first mock lacked a `finish` response and Work
+   consequently rendered its normal incomplete-run fallback: this
+   initial unfinished canvas was a **fixture limitation**, not a
+   model-result leak. The mock was later extended to issue Work's own
+   `finish` tool and was restarted from a clean counter state.
+3. **Approved native result and Work UI — PASS.** Submitted a fresh
+   Work request, selected `診断と共有を許可` in the *real* native
+   dialog, and observed native redacted numeric JSON arrive as the
+   next `role: tool` content at the simulated model endpoint and as a
+   scripted Work reply. One first sample contained **0 measured events**
+   after the 90s synthetic event generator had elapsed; this is not a
+   positive collection sample but still verified the complete data path.
+4. **Nonzero model-visible native sample — PASS.** Restarted the
+   localhost page generator, submitted a new Work request, re-approved
+   its distinct native model-sharing consent, and verified that the
+   actual Work canvas displayed the scripted report:
+   **warnings=2, errors=4, started=4, interrupted=2**. These match
+   the local CDP QA event counts. The running scripted model's
+   `/health` showed `requests=4, tool_offers=4, tool_results=2,
+   tool_error_results=0, finish_calls=2`. Its final reply explicitly
+   said `This is NOT generative AI`. No personal pages were sampled.
+
+### Cleanup, limits, next acceptance
+
+- Stopped the localhost synthetic page generator and verified
+  `停止中`. The QA app was left open in Browse. Removed the temporary
+  custom compatible model endpoint from **only the isolated QA
+  profile** (the settings UI again showed the unconfigured custom
+  server). Verified the model QA helper's exact node process identity
+  before stopping PID 44724; the mock server was confirmed exited.
+- **This is now a physically qualified mock-provider Work-to-native
+  diagnostic handshake**, not a validated real generative AI agent.
+  The genuine AI integration is still blocked by lack of configured
+  provider in the QA identity. With a separately authorized provider or
+  a real local inference runtime, test autonomous model tool selection,
+  real provider parsing, denial, permission, nonzero counts, and final
+  answer; then test cancelled runs, modal focus, tab/profile/navigation
+  and debugger races before production qualification. Do not enable the
+  Codex/ChatGPT MCP adapters or claim the entire Developer Agent is
+  complete on the basis of a scripted model.
+
+- Scoped StackMarshal Run `20261120-073102-c7eacf6e` stayed at
+  `INVOCATION_CHECK` with no task graph and was honestly stopped to
+  `CHECKPOINT_READY`; the real build, Computer Use, synthetic model
+  protocol and verification were conducted directly. Never report the
+  StackMarshal Run as COMPLETE.
