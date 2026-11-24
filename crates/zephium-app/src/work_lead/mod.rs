@@ -59,6 +59,28 @@ impl std::fmt::Debug for SchemaPath {
     }
 }
 
+/// Closed reason codes for calls that may have been charged without an answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkLeadLostReason {
+    Timeout,
+    AfterToolError,
+    Protocol,
+    HostedAlreadySent,
+    EarlyReplyMismatch,
+}
+
+impl WorkLeadLostReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::AfterToolError => "after_tool_error",
+            Self::Protocol => "protocol",
+            Self::HostedAlreadySent => "hosted_already_sent",
+            Self::EarlyReplyMismatch => "early_reply_mismatch",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum WorkLeadDiagnostic {
     Stopped {
@@ -101,6 +123,9 @@ pub enum WorkLeadDiagnostic {
     },
     ModelRefused {
         error: zephium_core::work::model::WorkModelError,
+    },
+    ModelLost {
+        reason: WorkLeadLostReason,
     },
     PartEnded {
         helper: WorkHelperV1,

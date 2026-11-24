@@ -3127,6 +3127,9 @@ impl WorkModelClient for EarlyReplyModel {
 }
 #[tokio::test]
 async fn a_completed_reply_is_visible_before_generation_finishes_and_survives_compact_recovery() {
+    use crate::work_lead::{WorkLeadDiagnostic, WorkLeadLostReason};
+
+    static LOSSES: Mutex<Vec<WorkLeadLostReason>> = Mutex::new(Vec::new());
     for (combined, truncations) in [false, true]
         .into_iter()
         .flat_map(|combined| (0..=8).map(move |n| (combined, n)))
@@ -3158,18 +3161,33 @@ async fn a_completed_reply_is_visible_before_generation_finishes_and_survives_co
         let state = drive(
             &mut shell,
             &queue,
-            WorkLeadService::new(handle).run(
-                profile,
-                command(work, WorkRevision::INITIAL),
-                None,
-                models,
-                &Search,
-                |_, _| async { panic!("reply publication must not browse") },
-                |_| {},
-            ),
+            WorkLeadService::new(handle)
+                .with_diagnostic(|event| {
+                    if let WorkLeadDiagnostic::ModelLost { reason } = event {
+                        LOSSES.lock().unwrap().push(reason);
+                    }
+                })
+                .run(
+                    profile,
+                    command(work, WorkRevision::INITIAL),
+                    None,
+                    models,
+                    &Search,
+                    |_, _| async { panic!("reply publication must not browse") },
+                    |_| {},
+                ),
         )
         .await
         .unwrap();
+        let losses = std::mem::take(&mut *LOSSES.lock().unwrap());
+        assert_eq!(
+            losses.as_slice(),
+            match truncations {
+                3 => &[WorkLeadLostReason::AfterToolError][..],
+                4 | 5 | 7 | 8 => &[WorkLeadLostReason::EarlyReplyMismatch][..],
+                _ => &[],
+            }
+        );
         assert!(client.observed.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(
             client.calls.load(std::sync::atomic::Ordering::SeqCst),

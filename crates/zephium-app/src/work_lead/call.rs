@@ -8,6 +8,7 @@ use zephium_core::work::{model::*, runtime::*};
 use zephium_ipc::work::WorkActivityV1;
 
 use super::run::LeadRun;
+use super::{WorkLeadDiagnostic, WorkLeadLostReason};
 
 /// A resolved model and its ready client.
 #[derive(Clone)]
@@ -48,6 +49,13 @@ pub(crate) enum CallFailure {
     Lost,
     /// The run stopped or ran out of time while the call ran.
     Stopped,
+}
+
+impl CallFailure {
+    pub(super) fn lost(run: &LeadRun, reason: WorkLeadLostReason) -> Self {
+        run.report(WorkLeadDiagnostic::ModelLost { reason });
+        Self::Lost
+    }
 }
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(240);
@@ -169,7 +177,7 @@ pub(crate) async fn call(
                 return Err(if run.cancelled().await {
                     CallFailure::Stopped
                 } else {
-                    CallFailure::Lost
+                    CallFailure::lost(run, WorkLeadLostReason::Timeout)
                 })
             }
         };
@@ -177,19 +185,26 @@ pub(crate) async fn call(
         if completed.load(std::sync::atomic::Ordering::Relaxed)
             && error != WorkModelError::Cancelled
         {
-            return Err(CallFailure::Lost);
+            return Err(CallFailure::lost(run, WorkLeadLostReason::AfterToolError));
         }
         let wait = match error {
             WorkModelError::RateLimited { retry_after_ms } => rate_limit_wait(retry_after_ms),
             WorkModelError::Hosted {
                 refusal: HostedRefusal::AlreadySent,
                 ..
-            } => return Err(CallFailure::Lost),
+            } => {
+                return Err(CallFailure::lost(
+                    run,
+                    WorkLeadLostReason::HostedAlreadySent,
+                ))
+            }
             WorkModelError::Overloaded | WorkModelError::Network => {
                 Some(Duration::from_secs(2 + 3 * attempt as u64))
             }
             WorkModelError::Cancelled => return Err(CallFailure::Stopped),
-            WorkModelError::Protocol => return Err(CallFailure::Lost),
+            WorkModelError::Protocol => {
+                return Err(CallFailure::lost(run, WorkLeadLostReason::Protocol))
+            }
             _ => None,
         };
         match wait {
@@ -286,6 +301,22 @@ pub(crate) fn clip(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_reasons_have_fixed_content_free_codes() {
+        for (reason, code) in [
+            (WorkLeadLostReason::Timeout, "timeout"),
+            (WorkLeadLostReason::AfterToolError, "after_tool_error"),
+            (WorkLeadLostReason::Protocol, "protocol"),
+            (WorkLeadLostReason::HostedAlreadySent, "hosted_already_sent"),
+            (
+                WorkLeadLostReason::EarlyReplyMismatch,
+                "early_reply_mismatch",
+            ),
+        ] {
+            assert_eq!(reason.code(), code);
+        }
+    }
 
     #[test]
     fn a_rate_limit_is_waited_out_or_handed_back_never_cut_short() {

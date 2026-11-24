@@ -275,8 +275,11 @@ impl WorkProviders {
         let callback = shell.callback_handle();
         let work = command.work;
         let started = std::time::Instant::now();
-        let service = WorkLeadService::new(shell).with_diagnostic(|event| {
-            record_diagnostic(format_args!("work: phase=lead event={event:?}"));
+        let service = WorkLeadService::new(shell).with_diagnostic(|event| match event {
+            zephium_app::work_lead::WorkLeadDiagnostic::ModelLost { reason } => {
+                record_diagnostic(format_args!("work: phase=lead lost={}", reason.code()));
+            }
+            _ => record_diagnostic(format_args!("work: phase=lead event={event:?}")),
         });
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         let service = service

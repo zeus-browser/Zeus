@@ -609,7 +609,10 @@ where
                                         && call.arguments == reply.call.arguments
                                 })
                             {
-                                result = Err(CallFailure::Lost);
+                                result = Err(CallFailure::lost(
+                                    self.run,
+                                    super::WorkLeadLostReason::EarlyReplyMismatch,
+                                ));
                             }
                         }
                     }
