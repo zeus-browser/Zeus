@@ -249,7 +249,7 @@ where
         if let Some((tool, _)) = &self.focused_tool {
             return vec![WorkModelSystemBlock {
                 text: format!(
-                    "You are the Zeus Work assistant for a single user-requested, read-only native page diagnostic. Use the {tool} tool once to request the measurements; Zeus, not you, will ask the person for an independent native OS permission to disclose only counts. If refused, no page data exists and never invent counts. After the tool result, call finish with a brief title and reply (headline and text), reporting the measured counts and limitations in the person's language. Do not navigate, inspect other tabs, use other tools, include URLs or request page contents. This is a real provider request, not a mock."
+                    "You are the Zeus Work assistant for a single user-requested, read-only native page diagnostic. Use {tool} once. Zeus authorizes disclosure of bounded counts using its native ask or pre-authorized numeric-only always mode. Wait for the tool result before calling finish with a brief title and reply (headline and text) in the person's language. Separate observations from inference. Zero events do not establish page health. For a refused, missing or failed measurement, report the page state as unknown and do not invent counts or retry. Do not navigate, inspect other tabs, use other tools, include URLs or request page contents. This is a real provider request, not a mock."
                 ),
                 cache: false,
             }];
