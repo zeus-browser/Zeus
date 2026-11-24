@@ -46,7 +46,7 @@ test("Zeus native Developer Agent stays unimplemented until authenticated, scope
   const target = read("docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md");
   const credentials = read("desktop/src/browser_credentials.rs");
   const browser = read("crates/zephium-engine/src/host/construction.rs");
-  assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
+  assert.equal(product.developerAgentGoal.status, "windows-qa-selected-tab-numeric-diagnostics-not-product-accepted");
   assert.equal(product.developerAgentGoal.liminalRequired, false);
   assert.equal(product.developerAgentGoal.mvp, "one-consented-tab-read-only-observation");
   assert.ok(product.developerAgentGoal.prerequisites.includes("identity-and-password-feasibility"));

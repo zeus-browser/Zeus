@@ -1,6 +1,6 @@
 //! QA-only native Zeus Developer Agent tool for the *existing* Work lead.
-//! The model can ask for a diagnosis, but only a live, independently checked
-//! native OS consent can authorize the selected tab's bounded numeric sample.
+//! Sharing the selected tab's bounded numeric sample requires independent
+//! native authorization through per-call consent or the trusted always mode.
 //! In particular the earlier local-only consent never permits model egress.
 //! No browser-supplied strings, URLs, IDs, raw CDP or credentials are returned.
 
@@ -170,7 +170,7 @@ impl LeadToolSet for NativeDiagnosticTool {
         }
         vec![WorkModelTool {
             name: TOOL_NAME.into(),
-            description: "Diagnose the person's currently selected ordinary Zeus Browse tab only when they explicitly ask for a page diagnosis. Requires a separate native Windows confirmation explaining that bounded numeric DOM/Console/Network measurements will be sent to this Work AI. Refusal means no page data. No scripts, page text, URLs, request contents, credentials, or browser control. Never retry after a refusal in the same attempt. Treat unavailable metrics as unknown, not healthy.".into(),
+            description: "Diagnose the person's currently selected ordinary Zeus Browse tab only when explicitly requested. Zeus authorizes sharing bounded numeric DOM/Console/Network measurements with this Work AI through a native confirmation in ask mode or the user's prior numeric-only authorization in always mode. A valid native scope is required in both modes. No scripts, page text, URLs, request contents, credentials, or browser control. Never retry after a refusal in the same attempt. Treat unavailable metrics as unknown and zero observations as inconclusive about page health.".into(),
             schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             strict: false,
         }]

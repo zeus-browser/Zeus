@@ -112,7 +112,7 @@ test("QA Work has one understandable diagnosis action, native consent, one sampl
     /cookie|pageHtml|console\.log|DOMParser|document\.querySelector/,
   );
   const product = JSON.parse(read("zeus/product.json"));
-  assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
+  assert.equal(product.developerAgentGoal.status, "windows-qa-selected-tab-numeric-diagnostics-not-product-accepted");
   assert.equal(
     product.developerAgentGoal.observeUiStatus,
     "qa-one-action-native-consent-auto-sample-auto-revoke-localhost-native-pass-broader-qa-open",

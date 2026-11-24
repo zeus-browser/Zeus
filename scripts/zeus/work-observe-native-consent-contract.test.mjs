@@ -52,8 +52,8 @@ test("native consent is QA-only, reveals no document and is not collector/provid
   assert.match(arm, /cfg\(not\(all\(target_os = "windows", feature = "zeus-native-qa"\)\)\)/);
   assert.match(arm, /Ok\("unavailable"\.into\(\)\)/);
   const product = JSON.parse(read("zeus/product.json"));
-  assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
-  assert.equal(product.developerAgentGoal.nativeConsentStatus, "qa-native-os-dialog-pre-post-document-match-no-page-reader");
+  assert.equal(product.developerAgentGoal.status, "windows-qa-selected-tab-numeric-diagnostics-not-product-accepted");
+  assert.equal(product.developerAgentGoal.nativeConsentStatus, "qa-numeric-only-ask-or-always-with-native-document-recheck");
   assert.equal(product.releaseEnabled, false);
 });
 

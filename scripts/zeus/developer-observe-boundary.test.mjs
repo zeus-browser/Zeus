@@ -27,7 +27,7 @@ test("No live developer tool, CDP, WebView IPC or model token is added by the co
     "XMLHttpRequest", "eval(", "fetch(",
   ]) assert.ok(!rust.includes(forbidden), `unexpected Observe exposure: ${forbidden}`);
   assert.ok(!desktop.includes("zeus_observe::ObserveAuthority"));
-  assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
+  assert.equal(product.developerAgentGoal.status, "windows-qa-selected-tab-numeric-diagnostics-not-product-accepted");
   assert.equal(product.developerAgentGoal.mvp, "one-consented-tab-read-only-observation");
 });
 

@@ -56,6 +56,6 @@ test("every actor response is timeout bounded and Stop/invalidation revoke in-fl
   assert.match(owner, /fn work_stop_and_tab_invalidation_retire_inflight_preflight_revision\(/);
   assert.match(owner, /fn revision_overflow_permanently_refuses_future_preflight\(/);
   const product = JSON.parse(read("zeus/product.json"));
-  assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
-  assert.equal(product.developerAgentGoal.nativeWitnessStatus, "qa-work-read-only-rechecked-no-consent-or-page-collection");
+  assert.equal(product.developerAgentGoal.status, "windows-qa-selected-tab-numeric-diagnostics-not-product-accepted");
+  assert.equal(product.developerAgentGoal.nativeWitnessStatus, "qa-native-selected-scope-and-committed-document-rechecked");
 });

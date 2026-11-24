@@ -120,9 +120,10 @@ impl WorkProductState {
         valid
     }
 
-    /// Read-only CDP diagnostic sample, joined to Work's current native
-    /// 30-second consent lease. No model/provider or external MCP adapter
-    /// receives these facts; only the privileged Zeus Work UI can ask.
+    /// Read-only diagnostic sample joined to Work's current native 30-second
+    /// consent lease. The local UI path keeps the sample local. The separate
+    /// native AI tool requires its own sharing authorization and releases only
+    /// allowlisted numeric measurements. External MCP has no access.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) async fn developer_observe_snapshot(
         &self,

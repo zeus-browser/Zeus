@@ -46,7 +46,7 @@ test("explicit risky event set is native-owned and cancels on navigation, crash,
   assert.ok(blurred.indexOf("work.developer_observe.stop_on_window_focus_loss();") < blurred.indexOf("resize_shell.dispatch(Command::SetWindowFocused(false));"));
   assert.doesNotMatch(engine, /\.eval\(|Runtime.callFunctionOn|\bfetch\(|cookie|Authorization/);
   const product = JSON.parse(read("zeus/product.json"));
-  assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
+  assert.equal(product.developerAgentGoal.status, "windows-qa-selected-tab-numeric-diagnostics-not-product-accepted");
 });
 
 test("only the selected actor/engine identity can revoke after the first Shell witness", () => {

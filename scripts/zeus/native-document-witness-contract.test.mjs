@@ -81,5 +81,5 @@ test("the new QA-only local authorization lease has no page content capture or m
   assert.match(runtime, /fn arm_attested\(/);
   assert.match(runtime, /LOCAL_LEASE_LIFETIME: Duration = Duration::from_secs\(30\)/);
   assert.doesNotMatch(runtime, /EvidenceBuffer::begin\(|Runtime.callFunctionOn|\.eval\(/);
-  assert.equal(product.developerAgentGoal.status, "planned-not-implemented");
+  assert.equal(product.developerAgentGoal.status, "windows-qa-selected-tab-numeric-diagnostics-not-product-accepted");
 });
