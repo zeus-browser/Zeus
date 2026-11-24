@@ -1964,6 +1964,9 @@ impl EngineHost {
             };
             match transition {
                 NavigationTransition::Started(epoch) => {
+                    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+                    load_navigation
+                        .trace_search_stage(epoch, crate::navigation_epoch::SearchStage::Start);
                     #[cfg(target_os = "macos")]
                     if let Some(broker) = load_file_uploads.upgrade() {
                         broker.cancel();
@@ -2005,6 +2008,9 @@ impl EngineHost {
                     }
                 }
                 NavigationTransition::Committed(epoch) => {
+                    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+                    load_navigation
+                        .trace_search_stage(epoch, crate::navigation_epoch::SearchStage::Commit);
                     #[cfg(target_os = "macos")]
                     load_replay.commit();
                     #[cfg(any(target_os = "macos", target_os = "windows"))]

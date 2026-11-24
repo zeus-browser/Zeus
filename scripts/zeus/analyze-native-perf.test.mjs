@@ -75,6 +75,20 @@ test("isolates one synchronous native admission using only the process clock", (
   });
 });
 
+test("keeps native navigation spans separate and omits wall timestamps", () => {
+  const result = analyze([
+    "zeus-search-perf: native-navigation-start unix_ms=1790000000000 elapsed_ms=0",
+    "zeus-search-perf: native-navigation-commit unix_ms=1790000002700 elapsed_ms=2700",
+    "zeus-search-perf: native-presentation-begin unix_ms=1790000002990 elapsed_ms=290",
+    "zeus-search-perf: native-navigation-unknown unix_ms=1790000002990 elapsed_ms=99",
+  ].join("\n"));
+  assert.equal(result.acceptedLines, 3);
+  assert.equal(result.measuredSpanStatistics["native-navigation-commit"].medianMs, 2700);
+  assert.equal(result.measuredSpanStatistics["native-presentation-begin"].medianMs, 290);
+  assert.equal(result.singleCommandAdmission, null);
+  assert.ok(!JSON.stringify(result).includes("179000000"));
+});
+
 test("refuses to mispair admission phases in a concurrent or incomplete trace", () => {
   const interleaved = analyze(
     [

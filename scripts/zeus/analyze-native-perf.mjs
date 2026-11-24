@@ -8,7 +8,7 @@ const STARTUP = /^ZEUS_QA_STARTUP phase=([a-z-]+) elapsed_ms=(\d+)$/;
 const PHASE =
   /zeus-search-perf: phase=([a-z-]+) unix_ms=(\d+) app_elapsed_ms=(\d+)/;
 const SPAN =
-  /zeus-search-perf: (zoom-cache-miss-store-read|native-view-create|native-presentation-apply)\s+([^\r\n]*)/;
+  /zeus-search-perf: (zoom-cache-miss-store-read|native-view-create|native-presentation-apply|native-navigation-start|native-navigation-commit|native-presentation-begin)\s+([^\r\n]*)/;
 const PAINT =
   /zeus-search-perf: (paint-cover-start|paint-cover-uncovered|paint-cover)\s+([^\r\n]*)/;
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
@@ -60,6 +60,9 @@ const SPAN_NAMES = new Set([
   "zoom-cache-miss-store-read",
   "native-view-create",
   "native-presentation-apply",
+  "native-navigation-start",
+  "native-navigation-commit",
+  "native-presentation-begin",
 ]);
 // These pairs bracket one synchronous native command, not a whole search or
 // a renderer paint. Never join arbitrary phase events from a busy QA log.

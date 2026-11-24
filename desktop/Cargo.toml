@@ -13,6 +13,7 @@ zeus-native-qa = [
     "tauri/custom-protocol",
     "zephium-engine/zeus-native-site-adblock",
     "zephium-engine/zeus-blocker-qa-trace",
+    "zephium-engine/zeus-search-perf-qa",
     "zephium-app/zeus-blocker-qa-trace",
     "zephium-engine/zeus-native-fullscreen-seamless",
     "zephium-engine/zeus-native-document-witness",

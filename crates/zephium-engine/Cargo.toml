@@ -9,6 +9,7 @@ license.workspace = true
 # Zephium engine and macOS WebKit builds retain their original scriptlets.
 zeus-native-site-adblock = []
 zeus-blocker-qa-trace = []
+zeus-search-perf-qa = []
 # Zeus-only video fullscreen UX: preserve the actual WebView2 compositor
 # instead of installing the upstream fully opaque black transition popup.
 # Separate from site blockers so each change can be reverted independently.

@@ -503,6 +503,9 @@ impl EngineHost {
         if !self.navigation_is_attributed(id, source_permit, source_navigation, epoch) {
             return;
         }
+        #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+        source_navigation
+            .trace_search_stage(epoch, crate::navigation_epoch::SearchStage::PresentBegin);
         #[cfg(target_os = "windows")]
         let zeus_perf_started = std::time::Instant::now();
         // Install every stage's logical readiness while the shared physical

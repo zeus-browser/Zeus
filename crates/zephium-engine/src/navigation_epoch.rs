@@ -60,6 +60,35 @@ struct CurrentNavigation {
     // by us, so its first start may already describe a redirect target.
     adopts_first_start: bool,
     document_replaced: bool,
+    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+    search_timing: Option<SearchTiming>,
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+#[derive(Clone, Copy)]
+pub(crate) enum SearchStage {
+    Start,
+    Commit,
+    PresentBegin,
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+impl SearchStage {
+    const fn code(self) -> &'static str {
+        match self {
+            Self::Start => "native-navigation-start",
+            Self::Commit => "native-navigation-commit",
+            Self::PresentBegin => "native-presentation-begin",
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+#[derive(Clone, Copy, Debug)]
+enum SearchTiming {
+    Started(std::time::Instant),
+    Committed(std::time::Instant),
+    Presented,
 }
 
 #[derive(Clone, Debug)]
@@ -214,6 +243,8 @@ impl NavigationEpochTracker {
             previous_committed,
             adopts_first_start: false,
             document_replaced: false,
+            #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+            search_timing: None,
         });
         Some(epoch)
     }
@@ -488,8 +519,71 @@ impl NavigationEpochTracker {
             previous_committed: None,
             adopts_first_start: false,
             document_replaced: previous.document_replaced,
+            #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+            search_timing: None,
         });
         restored
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+    fn search_stage_elapsed(
+        &self,
+        epoch: NavigationEpoch,
+        stage: SearchStage,
+        now: std::time::Instant,
+    ) -> Option<u128> {
+        let mut state = self.state.lock().ok()?;
+        let current = state
+            .current
+            .as_mut()
+            .filter(|current| current.epoch == epoch)?;
+        let (next, elapsed) = match (stage, current.phase, current.search_timing) {
+            (SearchStage::Start, TrackedNavigationPhase::Started, None) => {
+                (SearchTiming::Started(now), 0)
+            }
+            (
+                SearchStage::Commit,
+                TrackedNavigationPhase::Committed,
+                Some(SearchTiming::Started(start)),
+            ) => (
+                SearchTiming::Committed(now),
+                now.checked_duration_since(start)?.as_millis(),
+            ),
+            (
+                SearchStage::PresentBegin,
+                TrackedNavigationPhase::Committed,
+                Some(SearchTiming::Committed(commit)),
+            ) => (
+                SearchTiming::Presented,
+                now.checked_duration_since(commit)?.as_millis(),
+            ),
+            _ => return None,
+        };
+        current.search_timing = Some(next);
+        Some(elapsed)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+    pub(crate) fn trace_search_stage(&self, epoch: NavigationEpoch, stage: SearchStage) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1")) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let Some(elapsed_ms) = self.search_stage_elapsed(epoch, stage, now) else {
+            return;
+        };
+        // Wall time is for approximate single-action alignment with desktop
+        // admission. Segment lengths above use the same epoch's monotonic clock.
+        let unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis());
+        let phase = stage.code();
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "zeus-search-perf: {phase} unix_ms={unix_ms} elapsed_ms={elapsed_ms}"
+        );
     }
 
     pub(crate) fn current(&self) -> Option<NavigationEpoch> {
@@ -1206,6 +1300,54 @@ mod tests {
                 "https://next.example/"
             )),
             Some(NavigationTransition::Started(requested))
+        );
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+    #[test]
+    fn qa_search_spans_accept_only_ordered_stages_of_the_current_native_epoch() {
+        use std::time::{Duration, Instant};
+        use NavigationEventPhase::{Committed, Started};
+        use SearchStage::{Commit, PresentBegin, Start};
+
+        let tracker = NavigationEpochTracker::new();
+        let url = "https://fixture.test/";
+        let start = Instant::now();
+        let later = |ms| start + Duration::from_millis(ms);
+        let retired = tracker.begin(url).unwrap();
+        tracker.observe_navigation(&event(1, Started, url));
+        assert_eq!(tracker.search_stage_elapsed(retired, Start, start), Some(0));
+        let active = tracker.begin(url).unwrap();
+        tracker.observe_navigation(&event(2, Started, url));
+        assert_eq!(
+            tracker.search_stage_elapsed(retired, Start, later(10)),
+            None
+        );
+        assert_eq!(
+            tracker.search_stage_elapsed(active, Start, later(20)),
+            Some(0)
+        );
+        assert_eq!(tracker.search_stage_elapsed(active, Start, later(21)), None);
+        assert_eq!(
+            tracker.search_stage_elapsed(active, PresentBegin, later(22)),
+            None
+        );
+        tracker.observe_navigation(&event(2, Committed, url));
+        assert_eq!(
+            tracker.search_stage_elapsed(active, Commit, later(220)),
+            Some(200)
+        );
+        assert_eq!(
+            tracker.search_stage_elapsed(active, Commit, later(221)),
+            None
+        );
+        assert_eq!(
+            tracker.search_stage_elapsed(active, PresentBegin, later(250)),
+            Some(30)
+        );
+        assert_eq!(
+            tracker.search_stage_elapsed(active, PresentBegin, later(251)),
+            None
         );
     }
 
