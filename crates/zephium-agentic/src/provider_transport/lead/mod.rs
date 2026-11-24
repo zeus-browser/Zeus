@@ -1005,9 +1005,17 @@ pub(crate) fn stream_error(code: &str) -> WorkModelError {
         | "billing_hard_limit_reached"
         | "billing_not_active"
         | "402" => WorkModelError::OverBudget,
-        "invalid_request_error" | "invalid_prompt" | "INVALID_ARGUMENT" | "400" => {
-            WorkModelError::BadRequest
-        }
+        // Groq reports a malformed model-generated tool call or JSON body in
+        // the stream as `tool_use_failed` / `json_validate_failed` (type
+        // `invalid_request_error`). Over HTTP the same refusal is a 400,
+        // which is BadRequest; in the stream it must not read as a lost
+        // answer, so the lead may ask again within its failed-call budget.
+        "invalid_request_error"
+        | "invalid_prompt"
+        | "INVALID_ARGUMENT"
+        | "400"
+        | "tool_use_failed"
+        | "json_validate_failed" => WorkModelError::BadRequest,
         _ => WorkModelError::Protocol,
     }
 }

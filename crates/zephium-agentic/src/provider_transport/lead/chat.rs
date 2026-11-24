@@ -278,9 +278,15 @@ impl Decoder {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| error["code"].as_u64().map(|code| code.to_string()))
-                .or_else(|| error["type"].as_str().map(str::to_owned))
                 .unwrap_or_default();
-            return Err(stream_error(&code));
+            // A provider-specific code unknown here still carries a standard
+            // `type`; read it before treating the stream as unintelligible.
+            return Err(match stream_error(&code) {
+                WorkModelError::Protocol => error["type"]
+                    .as_str()
+                    .map_or(WorkModelError::Protocol, stream_error),
+                known => known,
+            });
         }
         if let Some(usage) = data.get("usage").filter(|usage| !usage.is_null()) {
             self.usage.input_tokens = u64_at(usage, &["prompt_tokens"]);

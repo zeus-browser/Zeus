@@ -455,6 +455,34 @@ fn gemini_blocks_and_errors_close() {
 }
 
 #[test]
+fn groq_in_stream_tool_use_failure_is_a_refusal_not_a_lost_answer() {
+    // Groq GPT-OSS streams reasoning first, then may refuse its own
+    // malformed tool call inside the 200 stream.
+    let failed = data(&[
+        json!({"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning": "Calling the tool."}}]}),
+        json!({"error": {"message": "Failed to call a function. Please adjust your prompt.",
+            "type": "invalid_request_error", "code": "tool_use_failed",
+            "failed_generation": "{\"name\":\"finish\""}}),
+    ]);
+    assert_eq!(
+        decode(WorkModelWire::ChatCompletions, &failed).1.err(),
+        Some(WorkModelError::BadRequest)
+    );
+    // An unknown provider code falls back to the standard error type.
+    let unknown = data(&[json!({"error": {"type": "server_error", "code": "some_new_code"}})]);
+    assert_eq!(
+        decode(WorkModelWire::ChatCompletions, &unknown).1.err(),
+        Some(WorkModelError::Overloaded)
+    );
+    // Nothing recognizable still closes as a protocol fault.
+    let opaque = data(&[json!({"error": {"code": "mystery"}})]);
+    assert_eq!(
+        decode(WorkModelWire::ChatCompletions, &opaque).1.err(),
+        Some(WorkModelError::Protocol)
+    );
+}
+
+#[test]
 fn deepseek_streams_reasoning_and_parallel_calls_and_replays_reasoning() {
     let fixture = data(&[
         json!({"choices": [{"index": 0, "delta": {"role": "assistant", "reasoning_content": "Two pages "}}]}),
