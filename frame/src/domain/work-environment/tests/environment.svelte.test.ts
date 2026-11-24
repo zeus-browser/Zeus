@@ -83,6 +83,28 @@ test("reopens persisted selection without creating an objective or a second Work
   session.dispose();
 });
 
+test("a refresh that supersedes an open never leaves the canvas loading", async () => {
+  const { WorkEnvironmentSession } = await import("../environment.svelte");
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  native.call.mockImplementation(async (_profile: string, call: WorkCallV1) => {
+    if (call.kind !== "environment") throw new Error("No objective calls expected");
+    if (call.request.kind === "list") return page();
+    if (call.request.kind === "open") await held;
+    return response({ kind: "environment", reply: { kind: "snapshot", snapshot: snapshot() } });
+  });
+  const session = new WorkEnvironmentSession(profile, space);
+  const started = session.start("Untitled Work");
+  await vi.waitFor(() => expect(session.loading).toBe(true));
+  // Window focus or a native change refreshes while the open is in flight.
+  await session.refresh();
+  release();
+  await started;
+  expect(session.loading).toBe(false);
+  expect(session.snapshot?.id).toBe(id);
+  session.dispose();
+});
+
 test("creates an empty persistent environment only after a confirmed empty list", async () => {
   const { WorkEnvironmentSession } = await import("../environment.svelte");
   native.call.mockImplementation((_profile: string, call: WorkCallV1) => {

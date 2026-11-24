@@ -54,6 +54,7 @@ export class WorkEnvironmentSession {
   private launched = false;
   private generation = 0;
   private reads = 0;
+  private opens = 0;
   private listing = 0;
   private stop: (() => void) | null = null;
   private invalidation: ReturnType<typeof setTimeout> | undefined;
@@ -268,10 +269,14 @@ export class WorkEnvironmentSession {
   async open(id: string): Promise<boolean> {
     if (this.pending || !(await this.flushView())) return false;
     const request = ++this.reads;
+    const opening = ++this.opens;
     this.loading = true;
     const reply = await this.call({ kind: "open", id });
+    // A refresh (window focus, native change) may supersede this read, but it
+    // never clears `loading` itself: the latest open always does, or Send and
+    // New Work stay disabled until the canvas is closed.
+    if (opening === this.opens) this.loading = false;
     if (!this.active || request !== this.reads) return false;
-    this.loading = false;
     if (
       reply.kind === "environment" &&
       reply.reply.kind === "snapshot" &&
