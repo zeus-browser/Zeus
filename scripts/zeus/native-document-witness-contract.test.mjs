@@ -69,7 +69,7 @@ test("the Shell actor—not an untrusted Work UI ID—selects the exact ordinary
   assert.doesNotMatch(api, /\#\[tauri::command\]|\#\[specta::specta\]/);
 });
 
-test("the new QA-only local authorization lease has no page content capture or model tool", () => {
+test("the QA-only local lease arms without sampling and guards numeric evidence", () => {
   const desktop = read("desktop/src/lib.rs");
   const owner = read("desktop/src/zeus_work_observe.rs");
   const engine = read("crates/zephium-engine/src/lib.rs");
@@ -78,8 +78,35 @@ test("the new QA-only local authorization lease has no page content capture or m
   assert.ok(engine.includes("self.answer_on_host("));
   assert.ok(!desktop.includes("zeus_native_document_witness("));
   const runtime = owner.split("#[cfg(test)]")[0];
-  assert.match(runtime, /fn arm_attested\(/);
   assert.match(runtime, /LOCAL_LEASE_LIFETIME: Duration = Duration::from_secs\(30\)/);
-  assert.doesNotMatch(runtime, /EvidenceBuffer::begin\(|Runtime.callFunctionOn|\.eval\(/);
+  const armStart = runtime.indexOf("fn arm_attested(");
+  const snapshotStart = runtime.indexOf("pub(crate) async fn selected_diagnostic_snapshot(");
+  const finishStart = runtime.indexOf("fn finish_snapshot(");
+  assert.ok(armStart >= 0 && armStart < snapshotStart && snapshotStart < finishStart);
+  const arm = runtime.slice(armStart, snapshotStart);
+  assert.match(arm, /state\.authority\.start\(\s*DirectUserConsent::SelectedBrowseTab/);
+  assert.doesNotMatch(arm, /EvidenceBuffer::begin\(|zeus_native_diagnostic_snapshot\(/);
+  const snapshot = runtime.slice(snapshotStart, finishStart);
+  const before = snapshot.indexOf("if before != expected.document || !guard.current()");
+  const sample = snapshot.indexOf("engine.zeus_native_diagnostic_snapshot(");
+  const after = snapshot.indexOf("if after != expected.document || !guard.current()");
+  const finalize = snapshot.indexOf("self.finish_snapshot(expected, counts, Instant::now())");
+  assert.ok(before >= 0 && before < sample && sample < after && after < finalize);
+  const finish = runtime.slice(finishStart);
+  assert.match(finish, /counts: zephium_engine::ZeusDiagnosticCounts/);
+  const begin = finish.indexOf("let mut evidence = EvidenceBuffer::begin(");
+  assert.ok(begin >= 0);
+  const authorityCheck = finish.slice(0, begin).replace(/\s+/g, " ");
+  const refusalConditions = [
+    "lease.receipt != expected.receipt",
+    "lease.document != expected.document",
+    "now >= lease.expires_at",
+    "state.retired",
+  ].join(" || ");
+  assert.ok(authorityCheck.endsWith(`if ${refusalConditions} { return None; } `));
+  assert.equal([...runtime.matchAll(/EvidenceBuffer::begin\(/g)].length, 1);
+  const factKinds = new Set([...finish.matchAll(/SanitizedFact::(\w+)/g)].map(([, kind]) => kind));
+  assert.deepEqual(factKinds, new Set(["Dom", "Console", "Network"]));
+  assert.doesNotMatch(runtime, /Runtime\.callFunctionOn|\.eval\(/);
   assert.equal(product.developerAgentGoal.status, "windows-qa-selected-tab-numeric-diagnostics-not-product-accepted");
 });

@@ -131,15 +131,29 @@ test("bounded native source counts only events, never network event payloads, an
   assert.match(native, /fn request_node_metrics\(sample: &Rc<Sample>\)/);
   // CDP may replay historical Log/Runtime events while enabling domains;
   // these must not count as new events in the 1.8-second sampling window.
-  assert.match(native, /state\.active\.get\(\) && state\.log_enabled\.get\(\)/);
-  assert.match(native, /state\.active\.get\(\) && state\.runtime_enabled\.get\(\)/);
-  assert.match(native, /state\.active\.get\(\) && state\.network_enabled\.get\(\)/);
+  assert.match(native, /fn measured\(&self\) -> bool \{\s*self\.enable_acknowledged\.get\(\)/);
+  assert.match(native, /fn should_disable\(&self\) -> bool \{\s*self\.enable_dispatched\.get\(\)/);
+  for (const [name, domain] of [
+    ["listen_log", "log"],
+    ["listen_console_api", "runtime"],
+    ["listen_uncaught_exceptions", "runtime"],
+    ["listen_network", "network"],
+    ["listen_network_failed", "network"],
+  ]) {
+    const start = native.indexOf(`fn ${name}(`);
+    const listener = native.slice(start, native.indexOf("\n}\n", start));
+    assert.ok(start >= 0 && listener.length > 0, `missing ${name} listener`);
+    assert.ok(listener.includes(`state.active.get() && state.${domain}.measured()`));
+    if (domain === "network") {
+      assert.match(listener, /_args\|/);
+      assert.doesNotMatch(listener, /\.ParameterObjectAsJson\(/);
+    }
+  }
   assert.match(native, /Log\.entryAdded/);
   assert.match(native, /Runtime\.consoleAPICalled/);
   assert.match(native, /Runtime\.exceptionThrown/);
   assert.match(native, /Network\.requestWillBeSent/);
   assert.match(native, /Network\.loadingFailed/);
-  assert.match(native, /_args\|/);
   assert.match(native, /cancel_active\(\)/);
   assert.doesNotMatch(
     native,

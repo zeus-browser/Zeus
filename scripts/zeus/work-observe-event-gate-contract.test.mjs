@@ -9,13 +9,18 @@ const read = (file) => readFileSync(path.join(root, file), "utf8");
 
 test("native engine lifecycle invalidates candidate before dispatching Shell engine events", () => {
   const source = read("desktop/src/lib.rs");
-  const sink = source.slice(source.indexOf("let engine = Arc::new(zephium_engine::install("));
-  const cancel = sink.indexOf("zeus_work_observe::invalidates_engine_preflight(&event)");
-  const scoped = sink.indexOf("work.developer_observe.engine_event(&event);", cancel);
-  const dispatch = sink.indexOf("shell.dispatch(Command::Engine(event));", scoped);
-  assert.ok(cancel >= 0 && scoped > cancel && dispatch > scoped);
-  assert.ok(dispatch - scoped < 2000, "cancellation must happen in the same event callback");
-  assert.match(sink.slice(cancel - 150, dispatch), /feature = "zeus-native-qa"/);
+  const install = source.indexOf("let engine = Arc::new(zephium_engine::install(");
+  const start = source.indexOf("move |event| {", install);
+  const end = source.indexOf("move |reason| {", start);
+  assert.ok(install >= 0 && start > install && end > start);
+  const sink = source.slice(start, end);
+  const cancel = sink.indexOf("work.developer_observe_cancel_sample();");
+  const dispatch = sink.indexOf("shell.dispatch(Command::Engine(event));");
+  assert.ok(cancel >= 0 && dispatch > cancel, "cancel the sampler before Shell dispatch");
+  const gate = sink.indexOf("if zeus_work_observe::invalidates_engine_preflight(&event)");
+  assert.ok(gate >= 0 && gate < cancel);
+  assert.match(sink.slice(0, gate), /#\[cfg\(all\(target_os = "windows", feature = "zeus-native-qa"\)\)\]\s*$/);
+  assert.match(sink.slice(gate, dispatch), /if work\.developer_observe\.engine_event\(&event\) \{\s*work\.developer_observe_cancel_sample\(\);\s*\}/);
 });
 
 test("Shell projections invalidate the preflight before privileged UI delivery", () => {
@@ -25,7 +30,8 @@ test("Shell projections invalidate the preflight before privileged UI delivery",
   const owner = source.slice(start, end);
   assert.ok(start > 0 && end > start);
   assert.match(owner, /zeus_work_observe::invalidates_shell_preflight\(&projection\)/);
-  assert.match(owner, /work.developer_observe.shell_projection\(&projection\);/);
+  assert.match(owner, /if work\.developer_observe\.shell_projection\(&projection\) \{\s*work\.developer_observe_cancel_sample\(\);\s*\}/);
+  assert.match(source.slice(0, start), /#\[cfg\(all\(target_os = "windows", feature = "zeus-native-qa"\)\)\]\s*$/);
   assert.match(source, /let forward_emit: EmitFn = Box::new\(move \|projection\| match projection/);
   assert.match(source, /\#\[cfg\(not\(all\(target_os = "windows", feature = "zeus-native-qa"\)\)\)\]\s*let emit = forward_emit;/);
 });
