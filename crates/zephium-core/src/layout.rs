@@ -27,7 +27,7 @@ impl Default for Metrics {
             sidebar_width: 240.0,
             padding: 8.0,
             gap: 8.0,
-            // Zeus's permanent 32px tab row and 44px address/navigation
+            // Zeus's permanent 36px tab row and 40px address/navigation
             // row must be reserved in the *native* page layout. WebView2
             // content is a sibling view above chrome, so CSS spacing alone
             // would hide the toolbar behind ordinary websites.
