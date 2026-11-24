@@ -23,6 +23,83 @@ use super::EngineHost;
 /// navigation waits for its views to take the new program.
 const READY_WITHIN: Duration = Duration::from_secs(2);
 
+#[cfg(feature = "zeus-blocker-qa-trace")]
+#[derive(Clone, Copy)]
+enum InstallPhase {
+    BeforeLoad,
+    Refresh,
+}
+
+#[cfg(feature = "zeus-blocker-qa-trace")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallResult {
+    Ok,
+    NoSource,
+    Reused,
+    Pending,
+    DispatchError,
+    CallbackError,
+    Timeout,
+    TimerUnavailable,
+    Superseded,
+}
+
+#[cfg(feature = "zeus-blocker-qa-trace")]
+#[derive(Clone, Copy)]
+struct InstallTrace {
+    phase: InstallPhase,
+    generation: u64,
+    started: Instant,
+}
+
+#[cfg(feature = "zeus-blocker-qa-trace")]
+impl InstallTrace {
+    fn write(
+        self,
+        mut out: impl std::io::Write,
+        result: InstallResult,
+        elapsed_ms: u128,
+    ) -> std::io::Result<()> {
+        let phase = match self.phase {
+            InstallPhase::BeforeLoad => "before_load",
+            InstallPhase::Refresh => "refresh",
+        };
+        let result = match result {
+            InstallResult::Ok => "ok",
+            InstallResult::NoSource => "no_source",
+            InstallResult::Reused => "reused",
+            InstallResult::Pending => "pending",
+            InstallResult::DispatchError => "dispatch_error",
+            InstallResult::CallbackError => "callback_error",
+            InstallResult::Timeout => "timeout",
+            InstallResult::TimerUnavailable => "timer_unavailable",
+            InstallResult::Superseded => "superseded",
+        };
+        let generation = self.generation;
+        writeln!(
+            out,
+            "zeus: blocker phase={phase} generation={generation} scriptlet_install={result} elapsed_ms={elapsed_ms}"
+        )
+    }
+
+    fn record(self, result: InstallResult) {
+        let _ = self.write(
+            std::io::stderr().lock(),
+            result,
+            self.started.elapsed().as_millis(),
+        );
+    }
+}
+
+#[cfg(feature = "zeus-blocker-qa-trace")]
+fn unchanged_install(slot: Option<&Installed>) -> InstallResult {
+    match slot {
+        None => InstallResult::NoSource,
+        Some(slot) if slot.id.is_none() => InstallResult::Pending,
+        Some(_) => InstallResult::Reused,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Scriptlets {
     adds: u64,
@@ -108,6 +185,19 @@ fn remove(view: &wry::WebView, id: &str) {
 }
 
 impl EngineHost {
+    #[cfg(feature = "zeus-blocker-qa-trace")]
+    fn scriptlet_install_trace(&self, profile: ProfileId, phase: InstallPhase) -> InstallTrace {
+        InstallTrace {
+            phase,
+            generation: self
+                .content_policies
+                .get(&profile)
+                .and_then(|policy| policy.applied.as_ref())
+                .map_or(0, |policy| policy.generation.get()),
+            started: Instant::now(),
+        }
+    }
+
     /// Puts the profile's program on a view about to navigate, waiting for
     /// WebView2 to take it so the first document runs it.
     pub(super) fn ensure_view_scriptlets(
@@ -116,16 +206,22 @@ impl EngineHost {
         view: &wry::WebView,
         slot: &ViewScriptlet,
     ) {
+        #[cfg(feature = "zeus-blocker-qa-trace")]
+        let trace = self.scriptlet_install_trace(profile, InstallPhase::BeforeLoad);
         let source = self.scriptlet_source(profile);
         let wanted = source.as_deref().map(digest);
         let current = slot.0.borrow().as_ref().map(|installed| installed.digest);
         if wanted == current {
+            #[cfg(feature = "zeus-blocker-qa-trace")]
+            trace.record(unchanged_install(slot.0.borrow().as_ref()));
             return;
         }
         if let Some(id) = slot.0.take().and_then(|installed| installed.id) {
             remove(view, &id);
         }
         let (Some(source), Some(digest)) = (source, wanted) else {
+            #[cfg(feature = "zeus-blocker-qa-trace")]
+            trace.record(InstallResult::NoSource);
             return;
         };
         self.scriptlets.adds += 1;
@@ -169,12 +265,22 @@ impl EngineHost {
                     add,
                     id: Some(id),
                 }));
+                #[cfg(feature = "zeus-blocker-qa-trace")]
+                trace.record(InstallResult::Ok);
             }
             Some(None) => {
+                #[cfg(feature = "zeus-blocker-qa-trace")]
+                trace.record(InstallResult::CallbackError);
                 eprintln!("content blocker: the scriptlet program was not added to a view")
             }
             None => {
                 late.set(true);
+                #[cfg(feature = "zeus-blocker-qa-trace")]
+                trace.record(if started.is_ok() {
+                    InstallResult::Timeout
+                } else {
+                    InstallResult::DispatchError
+                });
                 eprintln!(
                     "content blocker: a view navigates without the scriptlet program, which WebView2 had not taken in time"
                 );
@@ -185,6 +291,8 @@ impl EngineHost {
     /// Replaces the program on every view of the profile whose program
     /// changed; true while WebView2 is still taking one.
     pub(super) fn refresh_profile_scriptlets(&mut self, profile: ProfileId) -> bool {
+        #[cfg(feature = "zeus-blocker-qa-trace")]
+        let trace = self.scriptlet_install_trace(profile, InstallPhase::Refresh);
         let source = self.scriptlet_source(profile);
         let wanted = source.as_deref().map(digest);
         let ids: Vec<ItemId> = self
@@ -200,12 +308,16 @@ impl EngineHost {
             let slot = &observed.scriptlet;
             let current = slot.0.borrow().as_ref().map(|installed| installed.digest);
             if current == wanted {
+                #[cfg(feature = "zeus-blocker-qa-trace")]
+                trace.record(unchanged_install(slot.0.borrow().as_ref()));
                 continue;
             }
             if let Some(old) = slot.0.take().and_then(|installed| installed.id) {
                 remove(&observed.view, &old);
             }
             let (Some(source), Some(digest)) = (source.as_ref(), wanted) else {
+                #[cfg(feature = "zeus-blocker-qa-trace")]
+                trace.record(InstallResult::NoSource);
                 continue;
             };
             self.scriptlets.adds += 1;
@@ -213,7 +325,16 @@ impl EngineHost {
             let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
                 move |error, script| {
                     let script = error.ok().map(|()| script);
-                    with_scriptlets(move |host| host.scriptlet_added(profile, id, add, script));
+                    with_scriptlets(move |host| {
+                        host.scriptlet_added(
+                            profile,
+                            id,
+                            add,
+                            script,
+                            #[cfg(feature = "zeus-blocker-qa-trace")]
+                            trace,
+                        )
+                    });
                     Ok(())
                 },
             ));
@@ -232,6 +353,8 @@ impl EngineHost {
                 }));
                 pending.push(add);
             } else {
+                #[cfg(feature = "zeus-blocker-qa-trace")]
+                trace.record(InstallResult::DispatchError);
                 eprintln!("content blocker: the scriptlet program could not be replaced on a view");
             }
         }
@@ -245,17 +368,48 @@ impl EngineHost {
             wait.timeout =
                 crate::platform::imp::schedule_browser_timeout(READY_WITHIN, move || {
                     with_scriptlets(move |host| {
+                        #[cfg(feature = "zeus-blocker-qa-trace")]
+                        trace.record(InstallResult::Timeout);
                         eprintln!(
                             "content blocker: the scriptlet program was not on every view in time"
                         );
                         host.release_scriptlet_wait(profile);
                     });
                 });
+            #[cfg(feature = "zeus-blocker-qa-trace")]
+            if wait.timeout.is_none() {
+                trace.record(InstallResult::TimerUnavailable);
+            }
         }
         true
     }
 
-    fn scriptlet_added(&mut self, profile: ProfileId, view: ItemId, add: u64, id: Option<String>) {
+    fn scriptlet_added(
+        &mut self,
+        profile: ProfileId,
+        view: ItemId,
+        add: u64,
+        id: Option<String>,
+        #[cfg(feature = "zeus-blocker-qa-trace")] trace: InstallTrace,
+    ) {
+        #[cfg(feature = "zeus-blocker-qa-trace")]
+        {
+            let is_current = self.views.get(&view).is_some_and(|observed| {
+                observed
+                    .scriptlet
+                    .0
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|slot| slot.add == add)
+            });
+            trace.record(if !is_current {
+                InstallResult::Superseded
+            } else if id.is_some() {
+                InstallResult::Ok
+            } else {
+                InstallResult::CallbackError
+            });
+        }
         if let Some(observed) = self.views.get(&view) {
             if let Some(stale) = settle_add(&mut observed.scriptlet.0.borrow_mut(), add, id) {
                 remove(&observed.view, &stale);
@@ -327,6 +481,39 @@ mod tests {
             add,
             id: None,
         })
+    }
+
+    #[cfg(feature = "zeus-blocker-qa-trace")]
+    #[test]
+    fn qa_scriptlet_trace_uses_only_generation_fixed_codes_and_elapsed_ms() {
+        let trace = InstallTrace {
+            phase: InstallPhase::BeforeLoad,
+            generation: 7,
+            started: Instant::now(),
+        };
+        let mut line = Vec::new();
+        trace
+            .write(&mut line, InstallResult::DispatchError, 15)
+            .unwrap();
+        assert_eq!(line, b"zeus: blocker phase=before_load generation=7 scriptlet_install=dispatch_error elapsed_ms=15\n");
+        line.clear();
+        InstallTrace {
+            phase: InstallPhase::Refresh,
+            ..trace
+        }
+        .write(&mut line, InstallResult::Timeout, 2001)
+        .unwrap();
+        assert_eq!(
+            line,
+            b"zeus: blocker phase=refresh generation=7 scriptlet_install=timeout elapsed_ms=2001\n"
+        );
+
+        let mut slot = installed(4).unwrap();
+        assert_eq!(unchanged_install(None), InstallResult::NoSource);
+        assert_eq!(unchanged_install(Some(&slot)), InstallResult::Pending);
+        // The WebView2 registration id classifies the slot and is never logged.
+        slot.id = Some("private-registration-id".into());
+        assert_eq!(unchanged_install(Some(&slot)), InstallResult::Reused);
     }
 
     #[test]

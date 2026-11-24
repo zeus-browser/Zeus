@@ -12,6 +12,8 @@ default = ["work-product", "macos-page-permission-prompts"]
 zeus-native-qa = [
     "tauri/custom-protocol",
     "zephium-engine/zeus-native-site-adblock",
+    "zephium-engine/zeus-blocker-qa-trace",
+    "zephium-app/zeus-blocker-qa-trace",
     "zephium-engine/zeus-native-fullscreen-seamless",
     "zephium-engine/zeus-native-document-witness",
     "zephium-app/zeus-observe-shell-witness",

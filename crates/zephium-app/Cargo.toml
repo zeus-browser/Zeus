@@ -19,6 +19,7 @@ work-execution-probe = ["work-execution", "zephium-agent-controller/probe-harnes
 # QA-only content-free focused ordinary Browse scope from the native Shell
 # actor; cannot issue Observe grants or read pages.
 zeus-observe-shell-witness = []
+zeus-blocker-qa-trace = []
 # Browser-owned camera/microphone prompts for foreground macOS tabs.
 macos-page-permission-prompts = []
 

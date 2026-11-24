@@ -2580,13 +2580,20 @@ impl Shell {
         if requested != desired {
             return;
         }
-        let attempted_catalog_revision = self
+        let attempted_catalog = self
             .blocker
             .profiles
             .get(&profile)
             .and_then(|entry| entry.compiling_catalog)
             .filter(|attempt| attempt.generation == desired)
-            .map(|attempt| attempt.installed.revision);
+            .map(|attempt| attempt.installed);
+        let attempted_catalog_revision = attempted_catalog.map(|installed| installed.revision);
+        #[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+        let matching_provenance = attempted_catalog
+            .filter(|installed| {
+                catalog_installed_identity(self.blocker.catalog) == Ok(Some(*installed))
+            })
+            .map(|installed| installed.provenance);
         if let Some(entry) = self.blocker.profiles.get_mut(&profile) {
             entry.compiling_catalog = None;
         }
@@ -2622,6 +2629,19 @@ impl Shell {
                             entry.pending_catalog_revision = None;
                         }
                         entry.state = BlockerProfileState::Ready { applied: desired };
+                        #[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+                        {
+                            use std::io::Write;
+                            let blocker_source = qa_blocker_source(
+                                entry.desired_config.enabled,
+                                matching_provenance,
+                            );
+                            let generation = desired.get();
+                            let _ = writeln!(
+                                std::io::stderr().lock(),
+                                "zeus: blocker phase=policy_settled generation={generation} blocker_source={blocker_source}"
+                            );
+                        }
                     } else {
                         entry.applied_config = None;
                         entry.applied_coverage = None;
@@ -3240,6 +3260,31 @@ fn catalog_package_identity(
         }
         _ => Err(()),
     }
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+fn qa_blocker_source(enabled: bool, provenance: Option<BlockerCatalogProvenance>) -> &'static str {
+    if !enabled {
+        return "disabled";
+    }
+    match provenance {
+        Some(BlockerCatalogProvenance::ReleaseBundle) => "seed",
+        Some(BlockerCatalogProvenance::OfficialHttps | BlockerCatalogProvenance::TufRepository) => {
+            "updated"
+        }
+        None => "unknown",
+    }
+}
+
+#[cfg(all(test, target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+#[test]
+fn qa_blocker_source_labels_only_known_catalog_authority() {
+    use BlockerCatalogProvenance::*;
+    assert_eq!(qa_blocker_source(true, Some(ReleaseBundle)), "seed");
+    assert_eq!(qa_blocker_source(true, Some(OfficialHttps)), "updated");
+    assert_eq!(qa_blocker_source(true, Some(TufRepository)), "updated");
+    assert_eq!(qa_blocker_source(true, None), "unknown");
+    assert_eq!(qa_blocker_source(false, Some(ReleaseBundle)), "disabled");
 }
 
 fn catalog_installed_identity(

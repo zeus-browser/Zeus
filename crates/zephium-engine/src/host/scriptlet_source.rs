@@ -10,14 +10,36 @@ impl EngineHost {
     /// govern document-start scripts, including bundled Windows site adapters.
     /// None without an applied cosmetic policy or site preferences.
     pub(super) fn scriptlet_source(&self, profile: ProfileId) -> Option<String> {
-        let sites = self.blocker_sites.get(&profile)?.borrow().clone()?;
-        let cosmetics = self
+        let sites = self
+            .blocker_sites
+            .get(&profile)
+            .and_then(|sites| sites.borrow().clone());
+        let applied = self
             .content_policies
-            .get(&profile)?
-            .applied
-            .as_ref()?
-            .cosmetics
-            .as_ref()?;
+            .get(&profile)
+            .and_then(|policy| policy.applied.as_ref());
+        #[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+        {
+            let generation = applied.map_or(0, |policy| policy.generation.get());
+            let state = if sites.is_none() {
+                "site_settings_missing"
+            } else if let Some(applied) = applied {
+                match applied.cosmetics.as_ref() {
+                    Some(cosmetics) if cosmetics.scriptlet_program().is_some() => "filter_program",
+                    Some(_) => "no_filter_program",
+                    None => "cosmetics_missing",
+                }
+            } else {
+                "policy_missing"
+            };
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "zeus: blocker phase=scriptlet_source generation={generation} state={state}"
+            );
+        }
+        let sites = sites?;
+        let cosmetics = applied?.cosmetics.as_ref()?;
         #[cfg(all(target_os = "windows", feature = "zeus-native-site-adblock"))]
         {
             let scriptlets = cosmetics.scriptlet_program();
