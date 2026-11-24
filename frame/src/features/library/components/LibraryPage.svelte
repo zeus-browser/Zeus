@@ -7,7 +7,7 @@
   import IconButton from "$shared/ui/IconButton";
   import { ArrowLeft02Icon } from "@hugeicons/core-free-icons";
   import { Zap } from "@lucide/svelte";
-  import "$app/zeus/native-internal.css";
+  import "$styles/zeus/native-internal.css";
   let { kind }: { kind: "downloads" } = $props();
 </script>
 

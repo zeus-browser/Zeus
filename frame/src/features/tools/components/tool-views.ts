@@ -1,6 +1,6 @@
 import type { ToolKind } from "$shared/ipc/bindings";
 import * as m from "$shared/i18n/messages";
-import { zeusBrandLabel } from "$app/zeus/brand";
+import { zeusBrandLabel } from "$shared/brand/zeus";
 import {
   Note01Icon,
   CheckListIcon,

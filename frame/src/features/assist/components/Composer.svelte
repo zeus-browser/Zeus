@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import * as m from "$shared/i18n/messages";
-  import { zeusBrandLabel } from "$app/zeus/brand";
+  import { zeusBrandLabel } from "$shared/brand/zeus";
   import { tabs } from "$domain/tabs";
   import { favicons } from "$domain/favicons";
   import { loadModelPicker, loadVoice } from "$features/work";

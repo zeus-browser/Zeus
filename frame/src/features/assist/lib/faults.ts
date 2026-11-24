@@ -1,5 +1,5 @@
 import * as m from "$shared/i18n/messages";
-import { zeusBrandLabel } from "$app/zeus/brand";
+import { zeusBrandLabel } from "$shared/brand/zeus";
 import type { PageAssistAvailabilityV1, PageAssistFaultV1 } from "$shared/ipc/bindings";
 
 type FaultFix = { label: string; command: string };

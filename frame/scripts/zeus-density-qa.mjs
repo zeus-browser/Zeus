@@ -99,7 +99,8 @@ try {
     results.push({ viewport: `${width}x${height}`, minTab: small.tab.height, defaultTab: normal.tab.height, maxTab: large.tab.height, minRail: small.rail.width, maxRail: large.rail.width, saveReload: true, reset: true, noOverflow: true, darkMotion: true });
     await context.close();
   }
-  console.log(JSON.stringify({ passed: true, results, screenshots: output }, null, 2));
+  const result = { passed: true, results, screenshots: output };
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 } finally {
   await browser.close();
 }

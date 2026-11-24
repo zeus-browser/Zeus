@@ -14,7 +14,7 @@
   import * as m from "$shared/i18n/messages";
   import { historySession } from "../lib/history-session.svelte";
   import { Zap } from "@lucide/svelte";
-  import "$app/zeus/native-internal.css";
+  import "$styles/zeus/native-internal.css";
   import HistoryList from "./HistoryList.svelte";
 
   let profile = $derived(tabs.profile()?.id ?? "unbound");

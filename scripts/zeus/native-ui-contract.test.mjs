@@ -8,7 +8,7 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const source = (file) => readFileSync(path.join(root, file), "utf8");
 const shell = source("frame/src/app/browser/Shell.svelte");
 const home = source("frame/src/app/zeus/ZeusNativeHome.svelte");
-const appearance = source("frame/src/app/zeus/native-appearance.svelte.ts");
+const appearance = source("frame/src/domain/native-appearance/native-appearance.svelte.ts");
 const nativeCss = source("frame/src/styles/zeus/native.css");
 const homeCss = source("frame/src/app/zeus/native-home.css");
 

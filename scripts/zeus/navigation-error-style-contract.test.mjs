@@ -10,7 +10,7 @@ const source = readFileSync(
   "utf8",
 );
 const css = readFileSync(
-  new URL("../../frame/src/app/zeus/navigation-error.css", import.meta.url),
+  new URL("../../frame/src/styles/zeus/navigation-error.css", import.meta.url),
   "utf8",
 );
 const shell = readFileSync(
@@ -19,7 +19,7 @@ const shell = readFileSync(
 );
 
 test("error visual layer is lazy and only targets v1.5 trusted Shell failures", () => {
-  assert.ok(source.includes('import "$app/zeus/navigation-error.css";'));
+  assert.ok(source.includes('import "$styles/zeus/navigation-error.css";'));
   assert.ok(shell.includes("loader={loadNavigationError}"));
   assert.doesNotMatch(shell, /import\s+["'].*navigation-error\.css/);
   assert.match(css, /\.shell\[data-zeus-native="v1\.5"\] \.failed-page/);

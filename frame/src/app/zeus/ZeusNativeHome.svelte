@@ -15,7 +15,7 @@
   import { commands } from "$shared/ipc/bindings";
   import { surface as browserPage } from "$domain/surface";
   import { preferences } from "$domain/preferences";
-  import { zeusNativeAppearance as appearance } from "./native-appearance.svelte";
+  import { zeusNativeAppearance as appearance } from "$domain/native-appearance";
   import ZeusKineticField from "./ZeusKineticField.svelte";
   import "./native-home.css";
 

@@ -10,7 +10,7 @@ import {
 } from "@hugeicons/core-free-icons";
 import type { IconSvgElement } from "@hugeicons/svelte";
 import type { ToolKind } from "$session/tools.svelte";
-import { zeusBrandLabel } from "$app/zeus/brand";
+import { zeusBrandLabel } from "$shared/brand/zeus";
 
 /**
  * How a tool is drawn. The art matches the tool panel's own header, so a

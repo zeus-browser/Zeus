@@ -1,6 +1,6 @@
 <script lang="ts">
   // Loaded with this trusted, lazy sidebar tool; never injected into site WebViews.
-  import "$app/zeus/bookmarks-native.css";
+  import "$styles/zeus/bookmarks-native.css";
   import { untrack } from "svelte";
   import {
     ArrowLeft01Icon,

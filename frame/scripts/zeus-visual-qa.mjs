@@ -110,7 +110,19 @@ try {
   await compact.screenshot({ path: path.join(dir, "zeus-light-1672x941.png") });
   await compact.close();
   assert.deepEqual(pageErrors, []);
-  console.log(JSON.stringify({ passed: true, viewport: "1920x1080, 1672x941, 1366x768", frameSizes, animationGroups: first.animations, orbitChanged: true, boltOnly: true, reducedMotion: true, reloadPersistence: true, compactOverflow: overflow.content, outputDir: dir }, null, 2));
+  const result = {
+    passed: true,
+    viewport: "1920x1080, 1672x941, 1366x768",
+    frameSizes,
+    animationGroups: first.animations,
+    orbitChanged: true,
+    boltOnly: true,
+    reducedMotion: true,
+    reloadPersistence: true,
+    compactOverflow: overflow.content,
+    outputDir: dir,
+  };
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 } finally {
   await browser.close();
 }

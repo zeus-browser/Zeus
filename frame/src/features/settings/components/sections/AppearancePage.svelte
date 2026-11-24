@@ -18,7 +18,7 @@
   import SettingsRow from "$shared/ui/SettingsRow";
   import { onDestroy, onMount } from "svelte";
   import { IS_WINDOWS } from "$shared/platform";
-  import { zeusNativeAppearance as zeusNative } from "$app/zeus/native-appearance.svelte";
+  import { zeusNativeAppearance as zeusNative } from "$domain/native-appearance";
 
   const editor = createThemeEditor();
   onDestroy(() => editor.dispose());

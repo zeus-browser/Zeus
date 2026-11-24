@@ -15,7 +15,7 @@
   import SkyLight from "./SkyLight.svelte";
   import ZeusTopChrome from "../zeus/ZeusTopChrome.svelte";
   const loadZeusNativeHome = () => import("../zeus/ZeusNativeHome.svelte");
-  import { zeusNativeAppearance } from "../zeus/native-appearance.svelte";
+  import { zeusNativeAppearance } from "$domain/native-appearance";
   import { ZEUS_UI_CONTEXT } from "$shared/lib/zeus-ui-context";
   import RenderBoundary from "$shared/ui/RenderBoundary";
   import { loadClearSiteData, loadSettings } from "$features/settings";

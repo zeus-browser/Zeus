@@ -13,7 +13,7 @@
   import NewTabPage from "./sections/NewTabPage.svelte";
   import Icon from "$shared/ui/Icon";
   import { ArrowRight01Icon, Search01Icon } from "@hugeicons/core-free-icons";
-  import "$app/zeus/native-internal.css";
+  import "$styles/zeus/native-internal.css";
   import EmptyState from "$shared/ui/EmptyState";
   import Button from "$shared/ui/Button";
   const loaders = {

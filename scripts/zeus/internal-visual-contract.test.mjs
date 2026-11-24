@@ -8,14 +8,14 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const read = (path) => readFileSync(join(root, path), "utf8");
 
 test("History, Downloads and Settings get lazy Zeus style without replacing their native functionality", () => {
-  const css = read("frame/src/app/zeus/native-internal.css");
+  const css = read("frame/src/styles/zeus/native-internal.css");
   const files = [
     "frame/src/features/history/components/HistoryPage.svelte",
     "frame/src/features/library/components/LibraryPage.svelte",
     "frame/src/features/settings/components/Settings.svelte",
   ];
   for (const path of files) {
-    assert.ok(read(path).includes('import "$app/zeus/native-internal.css"'), path);
+    assert.ok(read(path).includes('import "$styles/zeus/native-internal.css"'), path);
   }
   assert.ok(css.includes('.shell[data-zeus-native="v1.5"]'));
   assert.ok(css.includes(':root[data-theme="dark"]'));
@@ -40,8 +40,8 @@ test("Downloads offers the same full-page action as History without duplicating 
 test("Extension manager inherits Zeus internal-page identity without changing its permission actions", () => {
   const page = read("frame/src/features/webext/components/WebExtensionManager.svelte");
   const row = read("frame/src/features/webext/components/ExtensionRow.svelte");
-  const css = read("frame/src/app/zeus/native-internal.css");
-  assert.ok(page.includes('import "$app/zeus/native-internal.css"'));
+  const css = read("frame/src/styles/zeus/native-internal.css");
+  assert.ok(page.includes('import "$styles/zeus/native-internal.css"'));
   assert.ok(page.includes('class="library-shell zeus-webext-library"'));
   assert.ok(page.includes('class="zeus-internal-heading"'));
   assert.ok(css.includes('.shell[data-zeus-native="v1.5"] .zeus-webext-library .card'));

@@ -90,7 +90,8 @@ try {
     results.push({ viewport: `${width}x${height}`, lightDarkOnOff: true, baselineIdenticalLayout: true, persisted: true, motionCount: moving, fixedCrest: true, sliderMax: true, noOverflow: true });
     await context.close();
   }
-  console.log(JSON.stringify({ passed: true, results, captures: folder }, null, 2));
+  const result = { passed: true, results, captures: folder };
+  process.stdout.write(JSON.stringify(result, null, 2) + "\n");
 } finally {
   await browser.close();
 }

@@ -6,7 +6,7 @@
   import { commands } from "$shared/ipc/bindings";
   import { IS_WINDOWS } from "$shared/platform";
   import { Zap } from "@lucide/svelte";
-  import "$app/zeus/native-internal.css";
+  import "$styles/zeus/native-internal.css";
   import EmptyState from "$shared/ui/EmptyState";
   import Icon from "$shared/ui/Icon";
   import IconButton from "$shared/ui/IconButton";

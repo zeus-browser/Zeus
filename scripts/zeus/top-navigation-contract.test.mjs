@@ -98,7 +98,7 @@ test("everyday destinations are operable from the top even when a site covers th
 });
 
 test("Zeus-owned ask labels do not display upstream brand", () => {
-  const brand = read("frame/src/app/zeus/brand.ts");
+  const brand = read("frame/src/shared/brand/zeus.ts");
   const tools = read("frame/src/features/dock/lib/dock-tools.ts");
   const composer = read("frame/src/features/assist/components/Composer.svelte");
   const views = read("frame/src/features/tools/components/tool-views.ts");
