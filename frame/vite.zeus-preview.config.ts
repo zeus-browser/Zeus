@@ -11,7 +11,8 @@ export default defineConfig({
   preview: { host: "127.0.0.1", port: 1429, strictPort: true },
   build: {
     target: "es2022",
-    outDir: "dist-zeus-preview",
+    // Keep generated preview bundles outside the frame source checks.
+    outDir: fileURLToPath(new URL("../dist/zeus-preview/", import.meta.url)),
     emptyOutDir: true,
     rollupOptions: {
       input: fileURLToPath(new URL("./zeus-preview.html", import.meta.url)),

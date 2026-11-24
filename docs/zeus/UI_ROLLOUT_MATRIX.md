@@ -101,3 +101,8 @@ fully migrated native browser. The first **real native QA implementation**
 now lives in `ZeusNativeHome.svelte`, scoped Shell CSS, and
 `tauri.zeus-qa.conf.json`. It was visually inspected in Windows, but still
 requires comparison/acceptance of exact fidelity before Stable.
+
+`pnpm --dir frame run zeus:preview:build` writes to the ignored
+`dist/zeus-preview/` directory at the repository root. If an older checkout
+left an ignored `frame/dist-zeus-preview/` directory, archive that output
+outside `frame/` before running the frame checks.
