@@ -1,9 +1,9 @@
 //! Narrow, read-only QA diagnostics against an existing WebView2 instance.
 //!
-//! CDP `Performance.getMetrics` obtains node counts without evaluating page
-//! scripts. A strictly bounded, consented two-second window also subscribes
-//! to browser Log, JavaScript Console/uncaught exceptions and counts
-//! Network.requestWillBeSent events.
+//! CDP `Performance.getMetrics` obtains a closed set of numeric metrics
+//! without evaluating page scripts. The consented window counts browser Log,
+//! JavaScript console/uncaught exceptions, network CDP events, and native
+//! response status classes without correlating requests or documents.
 //! **No request or response payload is read**, and page text/URLs/headers are
 //! never recorded. The event receiver is unregistered at the deadline.
 //! `None` for a category means its WebView2 CDP domain was unavailable;
@@ -11,15 +11,16 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2, ICoreWebView2DevToolsProtocolEventReceiver,
+    ICoreWebView2, ICoreWebView2DevToolsProtocolEventReceiver, ICoreWebView2_2,
 };
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
+    WebResourceResponseReceivedEventHandler,
 };
-use windows_core::{HSTRING, PWSTR};
+use windows_core::{Interface, HSTRING, PWSTR};
 use wry::WebViewExtWindows;
 
 use crate::ZeusDiagnosticCounts;
@@ -27,8 +28,12 @@ use crate::ZeusDiagnosticCounts;
 const MAX_METRICS_BYTES: usize = 24 * 1024;
 const MAX_LOG_EVENT_BYTES: usize = 12 * 1024;
 const MAX_RUNTIME_EVENT_BYTES: usize = 12 * 1024;
-const MAX_COUNT: u64 = 1024;
+const MAX_COUNT: u16 = 1024;
+const MAX_NAVIGATION_DURATION_MS: u16 = 60_000;
+const MAX_SAMPLE_DURATION_MS: u16 = 1800;
 const SAMPLE_WINDOW: Duration = Duration::from_millis(1_800);
+// Leave time to receive the second CDP reply before the sample settles.
+const SECOND_METRICS_READ: Duration = Duration::from_millis(1_400);
 
 thread_local! {
     // Only one QA Work observation may run; Stop/navigation can cancel it
@@ -36,9 +41,18 @@ thread_local! {
     static ACTIVE_SAMPLE: RefCell<Option<Weak<Sample>>> = const { RefCell::new(None) };
 }
 
-/// Only allowed numeric facts survive decoding. CDP may add fields carrying
-/// renderer details; the JSON is never saved, logged, or forwarded.
-pub(super) fn read_node_count(response: &str) -> Option<u16> {
+/// Private CDP readings. Raw monotonic timestamps and cumulative counters
+/// stay in this sampler. Only duration differences leave it.
+#[derive(Clone, Copy, Default)]
+struct MetricSnapshot {
+    nodes: Option<u16>,
+    navigation_start: Option<f64>,
+    dom_content_loaded: Option<f64>,
+    task_duration: Option<f64>,
+    script_duration: Option<f64>,
+}
+
+fn read_metrics(response: &str) -> Option<MetricSnapshot> {
     if response.len() > MAX_METRICS_BYTES {
         return None;
     }
@@ -50,22 +64,84 @@ pub(super) fn read_node_count(response: &str) -> Option<u16> {
     if metrics.len() > 96 {
         return None;
     }
-    let nodes = metrics
-        .iter()
-        .find(|item| item.get("name").and_then(|name| name.as_str()) == Some("Nodes"))?;
-    let number = nodes.get("value")?.as_f64()?;
-    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 {
-        return None;
+    // Unknown metrics are never stored. A duplicate known metric makes
+    // the reply ambiguous and is refused, even when its value matches.
+    let mut numbers = [None; 5];
+    for item in metrics {
+        let index = match item.get("name").and_then(|name| name.as_str()) {
+            Some("Nodes") => 0,
+            Some("NavigationStart") => 1,
+            Some("DomContentLoaded") => 2,
+            Some("TaskDuration") => 3,
+            Some("ScriptDuration") => 4,
+            _ => continue,
+        };
+        let number = item
+            .get("value")
+            .and_then(|number| number.as_f64())
+            .filter(|number| number.is_finite() && *number >= 0.0);
+        if numbers[index].replace(number).is_some() {
+            return None;
+        }
     }
     // The fact vocabulary's maximum is 1024. This is a saturated count,
     // never an exact count when the real document exceeds that threshold.
-    Some((number.min(MAX_COUNT as f64)) as u16)
+    let [nodes, navigation_start, dom_content_loaded, task_duration, script_duration] =
+        numbers.map(Option::flatten);
+    Some(MetricSnapshot {
+        nodes: nodes
+            .filter(|number| number.fract() == 0.0)
+            .map(|number| number.min(f64::from(MAX_COUNT)) as u16),
+        navigation_start: navigation_start.filter(|number| *number > 0.0),
+        dom_content_loaded: dom_content_loaded.filter(|number| *number > 0.0),
+        task_duration,
+        script_duration,
+    })
+}
+
+fn duration_ms(start: Option<f64>, end: Option<f64>, limit: u16) -> Option<u16> {
+    let elapsed = (end? - start?) * 1000.0;
+    (elapsed.is_finite() && elapsed >= 0.0 && elapsed <= f64::from(limit))
+        .then(|| elapsed.round() as u16)
+}
+
+impl MetricSnapshot {
+    fn same_navigation(self, last: Self) -> Option<bool> {
+        Some(self.navigation_start? == last.navigation_start?)
+    }
+
+    fn dom_content_loaded_ms(self) -> Option<u16> {
+        duration_ms(
+            self.navigation_start,
+            self.dom_content_loaded,
+            MAX_NAVIGATION_DURATION_MS,
+        )
+    }
+
+    fn sample_deltas(self, last: Self) -> (Option<u16>, Option<u16>) {
+        if self.same_navigation(last) != Some(true) {
+            return (None, None);
+        }
+        (
+            duration_ms(
+                self.task_duration,
+                last.task_duration,
+                MAX_SAMPLE_DURATION_MS,
+            ),
+            duration_ms(
+                self.script_duration,
+                last.script_duration,
+                MAX_SAMPLE_DURATION_MS,
+            ),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LogLevel {
     Warning,
     Error,
+    Assertion,
 }
 
 fn log_level(event: &str) -> Option<LogLevel> {
@@ -93,7 +169,8 @@ fn console_api_level(event: &str) -> Option<LogLevel> {
     let event: serde_json::Value = serde_json::from_str(event).ok()?;
     match event.get("type")?.as_str()? {
         "warning" => Some(LogLevel::Warning),
-        "error" | "assert" => Some(LogLevel::Error),
+        "error" => Some(LogLevel::Error),
+        "assert" => Some(LogLevel::Assertion),
         _ => None,
     }
 }
@@ -147,25 +224,68 @@ impl Drop for Registration {
     }
 }
 
+struct HttpResponseRegistration {
+    core: ICoreWebView2_2,
+    token: i64,
+}
+
+impl Drop for HttpResponseRegistration {
+    fn drop(&mut self) {
+        // SAFETY: unregister the token on the exact STA-bound view that issued it.
+        let _ = unsafe { self.core.remove_WebResourceResponseReceived(self.token) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HttpErrorClass {
+    Client,
+    Server,
+}
+
+fn http_error_class(status: i32) -> Option<HttpErrorClass> {
+    match status {
+        400..=499 => Some(HttpErrorClass::Client),
+        500..=599 => Some(HttpErrorClass::Server),
+        _ => None,
+    }
+}
+
+fn increment(counter: &Cell<u16>) {
+    counter.set(counter.get().saturating_add(1).min(MAX_COUNT));
+}
+
 type Done = Box<dyn FnOnce(Option<ZeusDiagnosticCounts>)>;
 
 struct Sample {
     core: ICoreWebView2,
     done: RefCell<Option<Done>>,
     timer: RefCell<Option<super::ContentPolicyTimeout>>,
+    metrics_timer: RefCell<Option<super::ContentPolicyTimeout>>,
     registrations: RefCell<Vec<Registration>>,
+    http_responses: RefCell<Option<HttpResponseRegistration>>,
     active: Cell<bool>,
-    dom_nodes: Cell<Option<u16>>,
+    started: Instant,
+    initial_metrics: Cell<Option<MetricSnapshot>>,
+    final_metrics: Cell<Option<MetricSnapshot>>,
     performance: DomainLifecycle,
     log: DomainLifecycle,
     runtime: DomainLifecycle,
     network: DomainLifecycle,
     request_listener: Cell<bool>,
     failed_listener: Cell<bool>,
+    console_listener: Cell<bool>,
+    exception_listener: Cell<bool>,
     warnings: Cell<u16>,
     errors: Cell<u16>,
+    browser_log_errors: Cell<u16>,
+    javascript_errors: Cell<u16>,
+    javascript_assertions: Cell<u16>,
+    uncaught_exceptions: Cell<u16>,
     requests: Cell<u16>,
     failed_or_cancelled: Cell<u16>,
+    http_4xx: Cell<u16>,
+    http_5xx: Cell<u16>,
+    http_status_read_failed: Cell<bool>,
 }
 
 fn command(core: &ICoreWebView2, method: &'static str, state: Weak<Sample>) -> bool {
@@ -174,7 +294,7 @@ fn command(core: &ICoreWebView2, method: &'static str, state: Weak<Sample>) -> b
             // The sample may have been stopped while the browser processed
             // this enable. Its matching disable was already submitted at
             // settle time; do not restart metrics or count stale events.
-            if let Some(sample) = state.upgrade().filter(|sample| sample.active.get()) {
+            if let Some(sample) = state.upgrade().filter(|sample| sample.within_window()) {
                 let succeeded = result.is_ok() && !reply.contains("\"error\"");
                 match method {
                     "Performance.enable" => {
@@ -211,13 +331,20 @@ fn disable(core: &ICoreWebView2, method: &'static str) {
 /// Starting it before enabling the CDP domain returns an empty metrics list
 /// on some WebView2 engines, incorrectly presenting an unread DOM as zero.
 fn request_node_metrics(sample: &Rc<Sample>) {
+    request_metrics(sample, false);
+}
+
+fn request_metrics(sample: &Rc<Sample>, final_read: bool) {
     let weak = Rc::downgrade(sample);
     let handler =
         CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, data| {
-            if let Some(sample) = weak.upgrade().filter(|sample| sample.active.get()) {
-                sample
-                    .dom_nodes
-                    .set(result.is_ok().then(|| read_node_count(&data)).flatten());
+            if let Some(sample) = weak.upgrade().filter(|sample| sample.within_window()) {
+                let target = if final_read {
+                    &sample.final_metrics
+                } else {
+                    &sample.initial_metrics
+                };
+                target.set(result.is_ok().then(|| read_metrics(&data)).flatten());
             }
             Ok(())
         }));
@@ -242,7 +369,7 @@ fn listen_log(sample: &Rc<Sample>) -> Option<Registration> {
         // 1.8-second sample must never masquerade as the page's history.
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.log.measured())
+            .filter(|state| state.within_window() && state.log.measured())
         else {
             return Ok(());
         };
@@ -259,13 +386,12 @@ fn listen_log(sample: &Rc<Sample>) -> Option<Registration> {
             return Ok(());
         };
         match log_level(&event) {
-            Some(LogLevel::Warning) => sample
-                .warnings
-                .set(sample.warnings.get().saturating_add(1).min(1024)),
-            Some(LogLevel::Error) => sample
-                .errors
-                .set(sample.errors.get().saturating_add(1).min(1024)),
-            None => {}
+            Some(LogLevel::Warning) => increment(&sample.warnings),
+            Some(LogLevel::Error) => {
+                increment(&sample.errors);
+                increment(&sample.browser_log_errors);
+            }
+            Some(LogLevel::Assertion) | None => {}
         }
         Ok(())
     }));
@@ -284,15 +410,13 @@ fn listen_network(sample: &Rc<Sample>) -> Option<Registration> {
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.network.measured())
+            .filter(|state| state.within_window() && state.network.measured())
         else {
             return Ok(());
         };
         // This event can carry full request URLs and headers. Deliberately do
         // not call ParameterObjectAsJson: count the event and nothing else.
-        sample
-            .requests
-            .set(sample.requests.get().saturating_add(1).min(1024));
+        increment(&sample.requests);
         Ok(())
     }));
     let mut token = 0;
@@ -309,21 +433,58 @@ fn listen_network_failed(sample: &Rc<Sample>) -> Option<Registration> {
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.network.measured())
+            .filter(|state| state.within_window() && state.network.measured())
         else {
             return Ok(());
         };
         // Includes cancellation. No event JSON, URL, failed URL, headers,
         // request ID or errorText is ever read by the diagnostics collector.
-        sample
-            .failed_or_cancelled
-            .set(sample.failed_or_cancelled.get().saturating_add(1).min(1024));
+        increment(&sample.failed_or_cancelled);
         Ok(())
     }));
     let mut token = 0;
     // SAFETY: pair the receiver with its native token for bounded deregistration.
     unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.ok()?;
     Some(Registration { receiver, token })
+}
+
+fn listen_http_response(sample: &Rc<Sample>) -> Option<HttpResponseRegistration> {
+    // This is the exact selected view's CoreWebView2, not a profile-wide
+    // observer. Replies may be for subresources or in-flight prior requests,
+    // so publish response event counts, not top-document request outcomes.
+    let core = sample.core.cast::<ICoreWebView2_2>().ok()?;
+    let weak = Rc::downgrade(sample);
+    let handler = WebResourceResponseReceivedEventHandler::create(Box::new(move |_, args| {
+        let Some(sample) = weak.upgrade().filter(|state| state.within_window()) else {
+            return Ok(());
+        };
+        if sample.http_status_read_failed.get()
+            || (sample.http_4xx.get() == MAX_COUNT && sample.http_5xx.get() == MAX_COUNT)
+        {
+            return Ok(());
+        }
+        let mut status = 0;
+        // SAFETY: callback args are live on the view's STA. The response
+        // status is an integer. Do not inspect the Request, headers, reason
+        // phrase or content, and do not retain the response COM object.
+        let measured = args
+            .and_then(|args| unsafe { args.Response() }.ok())
+            .is_some_and(|response| unsafe { response.StatusCode(&mut status) }.is_ok());
+        if !measured {
+            sample.http_status_read_failed.set(true);
+            return Ok(());
+        }
+        match http_error_class(status) {
+            Some(HttpErrorClass::Client) => increment(&sample.http_4xx),
+            Some(HttpErrorClass::Server) => increment(&sample.http_5xx),
+            None => {}
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: handler/token are paired on this native STA-owned view.
+    unsafe { core.add_WebResourceResponseReceived(&handler, &mut token) }.ok()?;
+    Some(HttpResponseRegistration { core, token })
 }
 
 fn listen_console_api(sample: &Rc<Sample>) -> Option<Registration> {
@@ -336,7 +497,7 @@ fn listen_console_api(sample: &Rc<Sample>) -> Option<Registration> {
         // events *after* the domain activation callback has completed.
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.runtime.measured())
+            .filter(|state| state.within_window() && state.runtime.measured())
         else {
             return Ok(());
         };
@@ -355,12 +516,15 @@ fn listen_console_api(sample: &Rc<Sample>) -> Option<Registration> {
             return Ok(());
         };
         match console_api_level(&event) {
-            Some(LogLevel::Warning) => sample
-                .warnings
-                .set(sample.warnings.get().saturating_add(1).min(1024)),
-            Some(LogLevel::Error) => sample
-                .errors
-                .set(sample.errors.get().saturating_add(1).min(1024)),
+            Some(LogLevel::Warning) => increment(&sample.warnings),
+            Some(LogLevel::Error) => {
+                increment(&sample.errors);
+                increment(&sample.javascript_errors);
+            }
+            Some(LogLevel::Assertion) => {
+                increment(&sample.errors);
+                increment(&sample.javascript_assertions);
+            }
             None => {}
         }
         Ok(())
@@ -380,15 +544,14 @@ fn listen_uncaught_exceptions(sample: &Rc<Sample>) -> Option<Registration> {
     let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, _args| {
         let Some(sample) = weak
             .upgrade()
-            .filter(|state| state.active.get() && state.runtime.measured())
+            .filter(|state| state.within_window() && state.runtime.measured())
         else {
             return Ok(());
         };
         // An exception event contains stack text and page URLs. Never even
         // request its JSON: arrival is the only fact we need to count.
-        sample
-            .errors
-            .set(sample.errors.get().saturating_add(1).min(1024));
+        increment(&sample.errors);
+        increment(&sample.uncaught_exceptions);
         Ok(())
     }));
     let mut token = 0;
@@ -398,6 +561,10 @@ fn listen_uncaught_exceptions(sample: &Rc<Sample>) -> Option<Registration> {
 }
 
 impl Sample {
+    fn within_window(&self) -> bool {
+        self.active.get() && self.started.elapsed() < SAMPLE_WINDOW
+    }
+
     fn cancel(&self) {
         self.settle(false);
     }
@@ -411,6 +578,9 @@ impl Sample {
             return;
         }
         self.registrations.borrow_mut().clear();
+        let http_measured = self.http_responses.borrow_mut().take().is_some()
+            && !self.http_status_read_failed.get();
+        self.metrics_timer.borrow_mut().take();
         self.timer.borrow_mut().take();
         // Pair every accepted enable dispatch with a disable in the same STA
         // command order, including still-pending enables. Checking only the
@@ -427,14 +597,44 @@ impl Sample {
         if self.network.should_disable() {
             disable(&self.core, "Network.disable");
         }
+        let initial = self.initial_metrics.take();
+        let last = self.final_metrics.take();
+        let paired_metrics = initial.zip(last);
+        // CDP is an additional rejection signal. Do not deliver even the
+        // event counts if the target switched navigations during sampling.
+        let inconsistent_navigation =
+            paired_metrics.is_some_and(|(first, last)| first.same_navigation(last) == Some(false));
+        let (main_thread_task_ms, main_thread_script_ms) =
+            paired_metrics.map_or((None, None), |(first, last)| first.sample_deltas(last));
         let counts = ZeusDiagnosticCounts {
-            dom_nodes: self.dom_nodes.get(),
+            dom_nodes: initial.and_then(|metrics| metrics.nodes),
+            dom_content_loaded_ms: last
+                .and_then(MetricSnapshot::dom_content_loaded_ms)
+                .or_else(|| initial.and_then(MetricSnapshot::dom_content_loaded_ms)),
+            main_thread_task_ms,
+            main_thread_script_ms,
             // A warning could appear in both browser Log and Runtime. These
             // are severity *event counts*, not deduplicated unique errors.
             console_warnings: (self.log.measured() || self.runtime.measured())
                 .then_some(self.warnings.get()),
             console_errors: (self.log.measured() || self.runtime.measured())
                 .then_some(self.errors.get()),
+            browser_log_errors: self.log.measured().then_some(self.browser_log_errors.get()),
+            javascript_console_errors: measured_count(
+                self.runtime.measured(),
+                self.console_listener.get(),
+                self.javascript_errors.get(),
+            ),
+            javascript_console_assertions: measured_count(
+                self.runtime.measured(),
+                self.console_listener.get(),
+                self.javascript_assertions.get(),
+            ),
+            uncaught_exceptions: measured_count(
+                self.runtime.measured(),
+                self.exception_listener.get(),
+                self.uncaught_exceptions.get(),
+            ),
             // A CDP domain can be enabled even if only one receiver could
             // register. Do not return a fictitious 0 for a missing listener.
             network_requests: measured_count(
@@ -447,9 +647,11 @@ impl Sample {
                 self.failed_listener.get(),
                 self.failed_or_cancelled.get(),
             ),
+            network_http_4xx_responses: http_measured.then_some(self.http_4xx.get()),
+            network_http_5xx_responses: http_measured.then_some(self.http_5xx.get()),
         };
         if let Some(done) = self.done.borrow_mut().take() {
-            done(deliver.then_some(counts));
+            done((deliver && !inconsistent_navigation).then_some(counts));
         }
     }
 }
@@ -472,21 +674,35 @@ pub(crate) fn snapshot(
         core: view.webview().clone(),
         done: RefCell::new(Some(Box::new(done))),
         timer: RefCell::new(None),
+        metrics_timer: RefCell::new(None),
         registrations: RefCell::new(Vec::with_capacity(5)),
+        http_responses: RefCell::new(None),
         active: Cell::new(true),
-        dom_nodes: Cell::new(None),
+        started: Instant::now(),
+        initial_metrics: Cell::new(None),
+        final_metrics: Cell::new(None),
         performance: DomainLifecycle::default(),
         log: DomainLifecycle::default(),
         runtime: DomainLifecycle::default(),
         network: DomainLifecycle::default(),
         request_listener: Cell::new(false),
         failed_listener: Cell::new(false),
+        console_listener: Cell::new(false),
+        exception_listener: Cell::new(false),
         warnings: Cell::new(0),
         errors: Cell::new(0),
+        browser_log_errors: Cell::new(0),
+        javascript_errors: Cell::new(0),
+        javascript_assertions: Cell::new(0),
+        uncaught_exceptions: Cell::new(0),
         requests: Cell::new(0),
         failed_or_cancelled: Cell::new(0),
+        http_4xx: Cell::new(0),
+        http_5xx: Cell::new(0),
+        http_status_read_failed: Cell::new(false),
     });
     ACTIVE_SAMPLE.with(|active| *active.borrow_mut() = Some(Rc::downgrade(&sample)));
+    *sample.http_responses.borrow_mut() = listen_http_response(&sample);
     if let Some(log) = listen_log(&sample) {
         sample.registrations.borrow_mut().push(log);
         sample
@@ -496,10 +712,12 @@ pub(crate) fn snapshot(
     let mut runtime_receivers = false;
     if let Some(console) = listen_console_api(&sample) {
         sample.registrations.borrow_mut().push(console);
+        sample.console_listener.set(true);
         runtime_receivers = true;
     }
     if let Some(exceptions) = listen_uncaught_exceptions(&sample) {
         sample.registrations.borrow_mut().push(exceptions);
+        sample.exception_listener.set(true);
         runtime_receivers = true;
     }
     if runtime_receivers {
@@ -532,12 +750,23 @@ pub(crate) fn snapshot(
         "Performance.enable",
         Rc::downgrade(&sample),
     ));
+    let weak = Rc::downgrade(&sample);
+    *sample.metrics_timer.borrow_mut() =
+        super::schedule_browser_timeout(SECOND_METRICS_READ, move || {
+            if let Some(sample) = weak.upgrade().filter(|sample| {
+                sample.within_window()
+                    && sample.performance.measured()
+                    && sample.initial_metrics.get().is_some()
+            }) {
+                request_metrics(&sample, true);
+            }
+        });
     let keep = sample.clone();
     let timer = super::schedule_browser_timeout(SAMPLE_WINDOW, move || keep.finish());
     if let Some(timer) = timer {
         *sample.timer.borrow_mut() = Some(timer);
     } else {
-        sample.finish();
+        sample.cancel();
     }
 }
 
@@ -566,7 +795,8 @@ mod tests {
     }
 
     #[test]
-    fn only_closed_node_metric_exits_the_page_diagnostic() {
+    fn only_allowlisted_metrics_exit_the_parser() {
+        let read_node_count = |response| read_metrics(response).and_then(|metrics| metrics.nodes);
         assert_eq!(
             read_node_count(
                 r#"{"metrics":[{"name":"Documents","value":1},{"name":"Nodes","value":57},
@@ -587,6 +817,55 @@ mod tests {
         ] {
             assert_eq!(read_node_count(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn performance_metrics_are_relative_bounded_and_joined_to_same_navigation() {
+        let start = read_metrics(
+            r#"{"metrics":[
+            {"name":"NavigationStart","value":900.0},{"name":"DomContentLoaded","value":900.25},
+            {"name":"TaskDuration","value":1000.0},{"name":"ScriptDuration","value":500.0},
+            {"name":"AbsoluteSecret","value":"https://private.example/cookie"}]}"#,
+        )
+        .unwrap();
+        let end = read_metrics(
+            r#"{"metrics":[
+            {"name":"NavigationStart","value":900.0},
+            {"name":"TaskDuration","value":1000.012},{"name":"ScriptDuration","value":500.004}]}"#,
+        )
+        .unwrap();
+        assert_eq!(start.dom_content_loaded_ms(), Some(250));
+        assert_eq!(start.sample_deltas(end), (Some(12), Some(4)));
+        let switched = MetricSnapshot {
+            navigation_start: Some(999.0),
+            ..end
+        };
+        assert_eq!(start.same_navigation(end), Some(true));
+        assert_eq!(start.same_navigation(switched), Some(false));
+        assert_eq!(start.sample_deltas(switched), (None, None));
+        assert_eq!(
+            start.sample_deltas(MetricSnapshot {
+                task_duration: Some(1002.0),
+                script_duration: Some(499.0),
+                ..end
+            }),
+            (None, None)
+        );
+        assert_eq!(
+            MetricSnapshot {
+                dom_content_loaded: Some(1000.0),
+                ..start
+            }
+            .dom_content_loaded_ms(),
+            None
+        );
+        assert!(read_metrics(
+            r#"{"metrics":[
+            {"name":"TaskDuration","value":"untrusted"},
+            {"name":"TaskDuration","value":1}]}"#
+        )
+        .is_none());
+        assert!(read_metrics(&"x".repeat(MAX_METRICS_BYTES + 1)).is_none());
     }
 
     #[test]
@@ -620,6 +899,10 @@ mod tests {
             Some(LogLevel::Warning)
         );
         assert_eq!(
+            console_api_level(r#"{"type":"assert","args":[{"value":"Authorization: secret"}]}"#),
+            Some(LogLevel::Assertion)
+        );
+        assert_eq!(
             console_api_level(r#"{"type":"info","args":[{"value":"secret"}]}"#),
             None
         );
@@ -629,6 +912,23 @@ mod tests {
             console_api_level(&"A".repeat(MAX_RUNTIME_EVENT_BYTES + 1)),
             None
         );
+    }
+
+    #[test]
+    fn http_status_class_is_closed_and_counts_saturate() {
+        for status in [400, 418, 499] {
+            assert_eq!(http_error_class(status), Some(HttpErrorClass::Client));
+        }
+        for status in [500, 503, 599] {
+            assert_eq!(http_error_class(status), Some(HttpErrorClass::Server));
+        }
+        for status in [-1, 0, 200, 399, 600] {
+            assert_eq!(http_error_class(status), None);
+        }
+        let count = Cell::new(MAX_COUNT - 1);
+        increment(&count);
+        increment(&count);
+        assert_eq!(count.get(), MAX_COUNT);
     }
 
     #[test]

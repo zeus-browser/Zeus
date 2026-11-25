@@ -106,7 +106,7 @@ test("the QA-only local lease arms without sampling and guards numeric evidence"
   assert.ok(authorityCheck.endsWith(`if ${refusalConditions} { return None; } `));
   assert.equal([...runtime.matchAll(/EvidenceBuffer::begin\(/g)].length, 1);
   const factKinds = new Set([...finish.matchAll(/SanitizedFact::(\w+)/g)].map(([, kind]) => kind));
-  assert.deepEqual(factKinds, new Set(["Dom", "Console", "Network"]));
+  assert.deepEqual(factKinds, new Set(["Dom", "Console", "ConsoleError", "Performance", "Network"]));
   assert.doesNotMatch(runtime, /Runtime\.callFunctionOn|\.eval\(/);
   assert.equal(product.developerAgentGoal.status, "windows-qa-selected-tab-numeric-diagnostics-not-product-accepted");
 });

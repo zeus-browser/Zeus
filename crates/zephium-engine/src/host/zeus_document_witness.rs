@@ -1,5 +1,6 @@
 //! Zeus QA-only main-thread read of an already existing browser view.
-//! No navigation, page script, DOM, page URL, credentials or CDP invocation.
+//! The witness does not invoke CDP. The gated diagnostics path delegates to
+//! the fixed native sampler without navigation, scripts, URLs or credentials.
 use std::sync::atomic::Ordering;
 
 use zephium_core::ids::{ItemId, ProfileId};

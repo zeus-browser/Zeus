@@ -1,6 +1,7 @@
 //! Zeus Native QA's Work-owned observation lifetime. A fixed, consented
-//! WebView2 CDP **numeric** sampler is now connected to the Work UI; no
-//! arbitrary page reader, model/provider tool or external port is exposed.
+//! WebView2 **numeric** sampler serves local Work QA and, after separate
+//! disclosure authorization, the existing Work diagnosis tool. It exposes
+//! no arbitrary page reader or external port.
 //!
 //! Work owns this controller, not a page, extension or Svelte component.
 //! Until a native Shell actor can attest an actual selected regular tab and
@@ -13,8 +14,8 @@ use std::time::{Duration, Instant};
 use zephium_app::ZeusSelectedBrowseScope;
 use zephium_core::ports::engine::EngineEvent;
 use zephium_core::zeus_evidence::{
-    ConsoleSeverity, DomCategory, EvidenceBuffer, LatencyBucket, NetworkOutcome,
-    NetworkResourceKind, SafeReport, SanitizedFact,
+    ConsoleErrorKind, ConsoleSeverity, DomCategory, EvidenceBuffer, LatencyBucket, NetworkOutcome,
+    NetworkResourceKind, PerformanceMetric, SafeReport, SanitizedFact,
 };
 use zephium_core::zeus_observe::{
     BrowseDocument, BrowseSource, DirectUserConsent, ObserveAuthority, ObserveReceipt,
@@ -613,37 +614,92 @@ impl WorkObserveOwner {
                     .ok()?;
             }
         }
-        if let Some(count) = counts.network_requests {
-            // Counting Network.requestWillBeSent did not read its URL or
-            // headers. No outcome, resource subtype or timing was observed.
-            evidence
-                .record(
-                    &mut state.authority,
-                    Some(lease.document),
-                    now,
-                    SanitizedFact::Network {
-                        resource: NetworkResourceKind::Other,
-                        outcome: NetworkOutcome::Unknown,
-                        latency: LatencyBucket::Unavailable,
-                        count,
-                    },
-                )
-                .ok()?;
+        for (kind, count) in [
+            (ConsoleErrorKind::BrowserLog, counts.browser_log_errors),
+            (
+                ConsoleErrorKind::JavaScriptError,
+                counts.javascript_console_errors,
+            ),
+            (
+                ConsoleErrorKind::JavaScriptAssertion,
+                counts.javascript_console_assertions,
+            ),
+            (
+                ConsoleErrorKind::UncaughtException,
+                counts.uncaught_exceptions,
+            ),
+        ] {
+            if let Some(count) = count {
+                evidence
+                    .record(
+                        &mut state.authority,
+                        Some(lease.document),
+                        now,
+                        SanitizedFact::ConsoleError { kind, count },
+                    )
+                    .ok()?;
+            }
         }
-        if let Some(count) = counts.network_loading_failed_events {
-            evidence
-                .record(
-                    &mut state.authority,
-                    Some(lease.document),
-                    now,
-                    SanitizedFact::Network {
-                        resource: NetworkResourceKind::Other,
-                        outcome: NetworkOutcome::FailedOrCancelled,
-                        latency: LatencyBucket::Unavailable,
-                        count,
-                    },
-                )
-                .ok()?;
+        for (metric, milliseconds) in [
+            (
+                PerformanceMetric::DomContentLoaded,
+                counts.dom_content_loaded_ms,
+            ),
+            (
+                PerformanceMetric::MainThreadTask,
+                counts.main_thread_task_ms,
+            ),
+            (
+                PerformanceMetric::MainThreadScript,
+                counts.main_thread_script_ms,
+            ),
+        ] {
+            if let Some(milliseconds) = milliseconds {
+                evidence
+                    .record(
+                        &mut state.authority,
+                        Some(lease.document),
+                        now,
+                        SanitizedFact::Performance {
+                            metric,
+                            milliseconds,
+                        },
+                    )
+                    .ok()?;
+            }
+        }
+        // These are separate event totals with no resource subtype, request
+        // identity or latency. In particular HTTP errors aren't loadingFailed.
+        for (outcome, count) in [
+            (NetworkOutcome::Unknown, counts.network_requests),
+            (
+                NetworkOutcome::FailedOrCancelled,
+                counts.network_loading_failed_events,
+            ),
+            (
+                NetworkOutcome::ClientError,
+                counts.network_http_4xx_responses,
+            ),
+            (
+                NetworkOutcome::ServerError,
+                counts.network_http_5xx_responses,
+            ),
+        ] {
+            if let Some(count) = count {
+                evidence
+                    .record(
+                        &mut state.authority,
+                        Some(lease.document),
+                        now,
+                        SanitizedFact::Network {
+                            resource: NetworkResourceKind::Other,
+                            outcome,
+                            latency: LatencyBucket::Unavailable,
+                            count,
+                        },
+                    )
+                    .ok()?;
+            }
         }
         evidence
             .finish(&mut state.authority, Some(lease.document), now)
@@ -848,14 +904,18 @@ mod tests {
         let counts = zephium_engine::ZeusDiagnosticCounts {
             dom_nodes: Some(83),
             console_warnings: Some(2),
-            console_errors: Some(0),
+            console_errors: Some(1),
+            uncaught_exceptions: Some(1),
+            main_thread_task_ms: Some(37),
             network_requests: Some(17),
             network_loading_failed_events: Some(3),
+            network_http_4xx_responses: Some(1),
+            ..Default::default()
         };
         let report = owner
             .finish_snapshot(lease, counts, now + Duration::from_millis(30))
             .expect("same native receipt and document");
-        assert_eq!(report.events.len(), 5);
+        assert_eq!(report.events.len(), 8);
         assert_eq!(
             report.events[0].fact,
             SanitizedFact::Dom {
@@ -874,11 +934,25 @@ mod tests {
             report.events[2].fact,
             SanitizedFact::Console {
                 severity: ConsoleSeverity::Error,
-                count: 0
+                count: 1
             }
         );
         assert_eq!(
             report.events[3].fact,
+            SanitizedFact::ConsoleError {
+                kind: ConsoleErrorKind::UncaughtException,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            report.events[4].fact,
+            SanitizedFact::Performance {
+                metric: PerformanceMetric::MainThreadTask,
+                milliseconds: 37,
+            }
+        );
+        assert_eq!(
+            report.events[5].fact,
             SanitizedFact::Network {
                 resource: NetworkResourceKind::Other,
                 outcome: NetworkOutcome::Unknown,
@@ -887,12 +961,21 @@ mod tests {
             }
         );
         assert_eq!(
-            report.events[4].fact,
+            report.events[6].fact,
             SanitizedFact::Network {
                 resource: NetworkResourceKind::Other,
                 outcome: NetworkOutcome::FailedOrCancelled,
                 latency: LatencyBucket::Unavailable,
                 count: 3,
+            }
+        );
+        assert_eq!(
+            report.events[7].fact,
+            SanitizedFact::Network {
+                resource: NetworkResourceKind::Other,
+                outcome: NetworkOutcome::ClientError,
+                latency: LatencyBucket::Unavailable,
+                count: 1,
             }
         );
         owner.stop();

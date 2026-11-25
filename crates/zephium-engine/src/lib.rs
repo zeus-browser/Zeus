@@ -72,12 +72,21 @@ pub struct ZeusNativeDocumentWitness {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ZeusDiagnosticCounts {
     pub dom_nodes: Option<u16>,
+    pub dom_content_loaded_ms: Option<u16>,
+    pub main_thread_task_ms: Option<u16>,
+    pub main_thread_script_ms: Option<u16>,
     pub console_warnings: Option<u16>,
     pub console_errors: Option<u16>,
+    pub browser_log_errors: Option<u16>,
+    pub javascript_console_errors: Option<u16>,
+    pub javascript_console_assertions: Option<u16>,
+    pub uncaught_exceptions: Option<u16>,
     pub network_requests: Option<u16>,
     /// Includes cancellations as well as connection failures. Unavailable
     /// when the native Network domain could not be armed.
     pub network_loading_failed_events: Option<u16>,
+    pub network_http_4xx_responses: Option<u16>,
+    pub network_http_5xx_responses: Option<u16>,
 }
 
 #[cfg(all(target_os = "windows", feature = "agentic-browser"))]

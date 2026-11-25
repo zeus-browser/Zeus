@@ -119,7 +119,7 @@ test("QA Work has one understandable diagnosis action, native consent, one sampl
   );
 });
 
-test("bounded native source counts only events, never network event payloads, and stop cancels the native sampler", () => {
+test("bounded native source reads response status classes, never network payloads, and stop cancels the native sampler", () => {
   const native = read(
     "crates/zephium-engine/src/platform/windows/zeus_diagnostics.rs",
   );
@@ -143,12 +143,23 @@ test("bounded native source counts only events, never network event payloads, an
     const start = native.indexOf(`fn ${name}(`);
     const listener = native.slice(start, native.indexOf("\n}\n", start));
     assert.ok(start >= 0 && listener.length > 0, `missing ${name} listener`);
-    assert.ok(listener.includes(`state.active.get() && state.${domain}.measured()`));
+    assert.ok(listener.includes(`state.within_window() && state.${domain}.measured()`));
     if (domain === "network") {
       assert.match(listener, /_args\|/);
       assert.doesNotMatch(listener, /\.ParameterObjectAsJson\(/);
     }
   }
+  assert.match(native, /fn within_window\(&self\) -> bool \{\s*self\.active\.get\(\) && self\.started\.elapsed\(\) < SAMPLE_WINDOW/);
+  const httpStart = native.indexOf("fn listen_http_response(");
+  const http = native.slice(httpStart, native.indexOf("\n}\n", httpStart));
+  assert.match(http, /sample\.core\.cast::<ICoreWebView2_2>\(\)/);
+  assert.match(http, /state\.within_window\(\)/);
+  assert.match(http, /response\.StatusCode\(&mut status\)/);
+  assert.doesNotMatch(http, /\.(?:Request|Uri|Headers|GetContent|ReasonPhrase|ParameterObjectAsJson)\(/);
+  assert.match(native, /remove_WebResourceResponseReceived\(self\.token\)/);
+  assert.match(native, /self\.http_responses\.borrow_mut\(\)\.take\(\)/);
+  assert.match(native, /else\s*\{\s*sample\.cancel\(\);/);
+  assert.match(native, /done\(\(deliver && !inconsistent_navigation\)\.then_some\(counts\)\)/);
   assert.match(native, /Log\.entryAdded/);
   assert.match(native, /Runtime\.consoleAPICalled/);
   assert.match(native, /Runtime\.exceptionThrown/);

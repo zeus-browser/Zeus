@@ -1,10 +1,10 @@
-//! A no-secrets-by-construction evidence vocabulary for the future Zeus
-//! Native Developer Agent. This is **not** a WebView2/CDP implementation.
+//! A no-secrets-by-construction evidence vocabulary for the Zeus Native
+//! Developer Agent. This is **not** a WebView2/CDP implementation.
 //!
 //! No strings, URLs, selectors, attributes, page titles, text, raw messages,
 //! request/response bodies, headers, cookie values, profile IDs or tab IDs
 //! can enter a [`SanitizedFact`] or be exported from [`SafeReport`].
-//! A future native collector must first validate origin/profile/tab/epoch,
+//! The native collector must first validate origin/profile/tab/epoch,
 //! reduce untrusted web data to these *allowed* classifications, and recheck
 //! the same receipt immediately before transferring the result to Work.
 
@@ -12,8 +12,8 @@ use std::time::Instant;
 
 use crate::zeus_observe::{BrowseDocument, ObserveAuthority, ObserveReceipt};
 
-const MAX_FACTS: usize = 48;
-const MAX_EVENT_COUNT: u16 = 1024;
+pub const MAX_FACTS: usize = 48;
+pub const MAX_EVENT_COUNT: u16 = 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DomCategory {
@@ -29,6 +29,32 @@ pub enum DomCategory {
 pub enum ConsoleSeverity {
     Warning,
     Error,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConsoleErrorKind {
+    BrowserLog,
+    JavaScriptError,
+    JavaScriptAssertion,
+    UncaughtException,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PerformanceMetric {
+    DomContentLoaded,
+    MainThreadTask,
+    MainThreadScript,
+}
+
+impl PerformanceMetric {
+    pub fn max_milliseconds(self) -> u16 {
+        match self {
+            // A duration since this document's navigation start can precede authorization.
+            Self::DomContentLoaded => 60_000,
+            // These deltas span a subset of the authorized 1.8-second window.
+            Self::MainThreadTask | Self::MainThreadScript => 1800,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -76,6 +102,14 @@ pub enum SanitizedFact {
         severity: ConsoleSeverity,
         count: u16,
     },
+    ConsoleError {
+        kind: ConsoleErrorKind,
+        count: u16,
+    },
+    Performance {
+        metric: PerformanceMetric,
+        milliseconds: u16,
+    },
     Network {
         resource: NetworkResourceKind,
         outcome: NetworkOutcome,
@@ -87,9 +121,14 @@ pub enum SanitizedFact {
 impl SanitizedFact {
     fn bounded(self) -> bool {
         let count = match self {
-            Self::Dom { count, .. } | Self::Console { count, .. } | Self::Network { count, .. } => {
-                count
-            }
+            Self::Dom { count, .. }
+            | Self::Console { count, .. }
+            | Self::ConsoleError { count, .. }
+            | Self::Network { count, .. } => count,
+            Self::Performance {
+                metric,
+                milliseconds,
+            } => return milliseconds <= metric.max_milliseconds(),
         };
         count <= MAX_EVENT_COUNT
     }
@@ -436,6 +475,42 @@ mod tests {
             Err(EvidenceRefusal::InvalidCount)
         );
         assert!(buffer.events.is_empty());
+    }
+
+    #[test]
+    fn new_metric_bounds_reject_an_out_of_window_or_over_capacity_fact() {
+        let (mut authority, _, mut buffer, now) = started();
+        for fact in [
+            SanitizedFact::ConsoleError {
+                kind: ConsoleErrorKind::UncaughtException,
+                count: MAX_EVENT_COUNT + 1,
+            },
+            SanitizedFact::Performance {
+                metric: PerformanceMetric::DomContentLoaded,
+                milliseconds: 60_001,
+            },
+            SanitizedFact::Performance {
+                metric: PerformanceMetric::MainThreadTask,
+                milliseconds: 1801,
+            },
+        ] {
+            assert_eq!(
+                buffer.record(&mut authority, Some(document()), now, fact),
+                Err(EvidenceRefusal::InvalidCount)
+            );
+        }
+        assert!(buffer.events.is_empty());
+        assert!(buffer
+            .record(
+                &mut authority,
+                Some(document()),
+                now,
+                SanitizedFact::Performance {
+                    metric: PerformanceMetric::MainThreadScript,
+                    milliseconds: 1800,
+                },
+            )
+            .is_ok());
     }
 
     #[test]

@@ -15,8 +15,8 @@ use zephium_app::work_lead::tools::{
 };
 use zephium_core::work::model::{WorkModelTool, WorkModelToolCall};
 use zephium_core::zeus_evidence::{
-    ConsoleSeverity, DomCategory, LatencyBucket, NetworkOutcome, NetworkResourceKind, SafeReport,
-    SanitizedFact,
+    ConsoleErrorKind, ConsoleSeverity, DomCategory, LatencyBucket, NetworkOutcome,
+    NetworkResourceKind, PerformanceMetric, SafeReport, SanitizedFact, MAX_EVENT_COUNT, MAX_FACTS,
 };
 
 const TOOL_NAME: &str = "zeus_diagnose_selected_page";
@@ -170,7 +170,7 @@ impl LeadToolSet for NativeDiagnosticTool {
         }
         vec![WorkModelTool {
             name: TOOL_NAME.into(),
-            description: "Diagnose the person's currently selected ordinary Zeus Browse tab only when explicitly requested. Zeus authorizes sharing bounded numeric DOM/Console/Network measurements with this Work AI through a native confirmation in ask mode or the user's prior numeric-only authorization in always mode. A valid native scope is required in both modes. No scripts, page text, URLs, request contents, credentials, or browser control. Never retry after a refusal in the same attempt. Treat unavailable metrics as unknown and zero observations as inconclusive about page health.".into(),
+            description: "Diagnose the person's currently selected ordinary Zeus Browse tab only when explicitly requested. Zeus authorizes sharing bounded numeric DOM, performance, console, and network measurements with this Work AI through a native confirmation in ask mode or the user's prior numeric-only authorization in always mode. A valid native scope is required in both modes. No scripts, page text, URLs, request contents, credentials, or browser control. Never retry after a refusal in the same attempt. Treat unavailable metrics as unknown and zero observations as inconclusive about page health.".into(),
             schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             strict: false,
         }]
@@ -260,7 +260,7 @@ impl NativeDiagnosticTool {
             self.app
                 .dialog()
                 .message(
-                    "このタブを約2秒間診断し、要素数・警告・エラー・通信イベントの件数だけを、Zeus Workで選択したAIモデル（外部サービスの場合があります）へ送ります。\n\nページ本文・URL・パスワード・Cookie・通信内容は送りません。今回だけ許可しますか？\n\n毎回の確認は、Zeusの設定 → Workから変更できます。",
+                    "このタブを約2秒間診断し、DOMノード数、読み込みや処理にかかった時間、警告・エラー・通信イベントの件数を、Zeus Workで選択したAIモデル（外部サービスの場合があります）へ送ります。\n\nページ本文・URL・パスワード・Cookie・通信内容は送りません。今回だけ許可しますか？\n\n毎回の確認は、Zeusの設定 → Workから変更できます。",
                 )
                 .title("Zeus — AIページ診断の許可")
                 .kind(MessageDialogKind::Info)
@@ -343,7 +343,10 @@ impl NativeDiagnosticTool {
 /// unexpected category or duplicate is rejected instead of generalized into
 /// arbitrary JSON. No untrusted page strings can enter the model response.
 fn model_counts(report: &SafeReport) -> Option<String> {
-    if report.events.len() > 48 || report.dropped_at_capacity != 0 {
+    if report.events.is_empty()
+        || report.events.len() > MAX_FACTS
+        || report.dropped_at_capacity != 0
+    {
         return None;
     }
     let mut nodes = None;
@@ -351,8 +354,17 @@ fn model_counts(report: &SafeReport) -> Option<String> {
     let mut errors = None;
     let mut requests = None;
     let mut failed = None;
-    fn put(target: &mut Option<u16>, value: u16) -> Option<()> {
-        if target.is_some() || value > 1024 {
+    let mut dom_content_loaded_ms = None;
+    let mut main_thread_task_ms = None;
+    let mut main_thread_script_ms = None;
+    let mut browser_log_errors = None;
+    let mut javascript_errors = None;
+    let mut javascript_assertions = None;
+    let mut uncaught_exceptions = None;
+    let mut http_4xx = None;
+    let mut http_5xx = None;
+    fn put(target: &mut Option<u16>, value: u16, limit: u16) -> Option<()> {
+        if target.is_some() || value > limit {
             return None;
         }
         *target = Some(value);
@@ -363,46 +375,72 @@ fn model_counts(report: &SafeReport) -> Option<String> {
             SanitizedFact::Dom {
                 category: DomCategory::NodeCount,
                 count,
-            } => put(&mut nodes, count)?,
+            } => put(&mut nodes, count, MAX_EVENT_COUNT)?,
             SanitizedFact::Console {
                 severity: ConsoleSeverity::Warning,
                 count,
-            } => put(&mut warnings, count)?,
+            } => put(&mut warnings, count, MAX_EVENT_COUNT)?,
             SanitizedFact::Console {
                 severity: ConsoleSeverity::Error,
                 count,
-            } => put(&mut errors, count)?,
+            } => put(&mut errors, count, MAX_EVENT_COUNT)?,
+            SanitizedFact::ConsoleError { kind, count } => {
+                let target = match kind {
+                    ConsoleErrorKind::BrowserLog => &mut browser_log_errors,
+                    ConsoleErrorKind::JavaScriptError => &mut javascript_errors,
+                    ConsoleErrorKind::JavaScriptAssertion => &mut javascript_assertions,
+                    ConsoleErrorKind::UncaughtException => &mut uncaught_exceptions,
+                };
+                put(target, count, MAX_EVENT_COUNT)?;
+            }
+            SanitizedFact::Performance {
+                metric,
+                milliseconds,
+            } => {
+                let target = match metric {
+                    PerformanceMetric::DomContentLoaded => &mut dom_content_loaded_ms,
+                    PerformanceMetric::MainThreadTask => &mut main_thread_task_ms,
+                    PerformanceMetric::MainThreadScript => &mut main_thread_script_ms,
+                };
+                put(target, milliseconds, metric.max_milliseconds())?;
+            }
             SanitizedFact::Network {
                 resource: NetworkResourceKind::Other,
-                outcome: NetworkOutcome::Unknown,
+                outcome,
                 latency: LatencyBucket::Unavailable,
                 count,
-            } => put(&mut requests, count)?,
-            SanitizedFact::Network {
-                resource: NetworkResourceKind::Other,
-                outcome: NetworkOutcome::FailedOrCancelled,
-                latency: LatencyBucket::Unavailable,
-                count,
-            } => put(&mut failed, count)?,
+            } => {
+                let target = match outcome {
+                    NetworkOutcome::Unknown => &mut requests,
+                    NetworkOutcome::FailedOrCancelled => &mut failed,
+                    NetworkOutcome::ClientError => &mut http_4xx,
+                    NetworkOutcome::ServerError => &mut http_5xx,
+                    _ => return None,
+                };
+                put(target, count, MAX_EVENT_COUNT)?;
+            }
             _ => return None,
         }
-    }
-    if [nodes, warnings, errors, requests, failed]
-        .into_iter()
-        .all(|value| value.is_none())
-    {
-        return None;
     }
     Some(
         json!({
             "source": "zeus_native_webview2",
             "sample_window_ms": 1800,
             "dom_nodes": nodes,
+            "dom_content_loaded_since_navigation_ms": dom_content_loaded_ms,
+            "sampled_main_thread_task_duration_ms": main_thread_task_ms,
+            "sampled_main_thread_script_duration_ms": main_thread_script_ms,
             "console_warning_events": warnings,
             "console_error_events": errors,
+            "browser_log_error_events": browser_log_errors,
+            "javascript_console_error_events": javascript_errors,
+            "javascript_console_assertion_events": javascript_assertions,
+            "javascript_uncaught_exception_events": uncaught_exceptions,
             "network_request_events": requests,
             "network_failed_or_cancelled_events": failed,
-            "measurement_note": "This is an approximately two-second sample of observed events only. Zero observations do not establish that the page is healthy. Background tabs may have throttled timers. Null means unavailable, not zero; browser Log and Runtime events may overlap; network failures include cancellations; the node count saturates at 1024.",
+            "network_http_4xx_response_events": http_4xx,
+            "network_http_5xx_response_events": http_5xx,
+            "measurement_note": "This is an approximately two-second sample of observed events only. Zero observations do not establish that the page is healthy. Background tabs may have throttled timers. Null means unavailable, not zero. Counts saturate at 1024; Log and Runtime may overlap. HTTP status classes count responses observed on the view, including subresources and earlier in-flight requests. These are separate from failed-or-cancelled loading events. DOMContentLoaded is relative to document navigation and may precede the sample. Main-thread task/script times are renderer-target deltas between two measurements within the sample, not long-task metrics.",
             "model_disclosure": "user_authorized_numeric_diagnostics"
         })
         .to_string(),
@@ -544,6 +582,36 @@ mod tests {
                         count: 2,
                     },
                 },
+                SafeEvent {
+                    elapsed_ms: 1100,
+                    fact: SanitizedFact::Performance {
+                        metric: PerformanceMetric::DomContentLoaded,
+                        milliseconds: 350,
+                    },
+                },
+                SafeEvent {
+                    elapsed_ms: 1100,
+                    fact: SanitizedFact::Performance {
+                        metric: PerformanceMetric::MainThreadTask,
+                        milliseconds: 80,
+                    },
+                },
+                SafeEvent {
+                    elapsed_ms: 1100,
+                    fact: SanitizedFact::ConsoleError {
+                        kind: ConsoleErrorKind::UncaughtException,
+                        count: 1,
+                    },
+                },
+                SafeEvent {
+                    elapsed_ms: 1100,
+                    fact: SanitizedFact::Network {
+                        resource: NetworkResourceKind::Other,
+                        outcome: NetworkOutcome::ClientError,
+                        latency: LatencyBucket::Unavailable,
+                        count: 0,
+                    },
+                },
             ],
             dropped_at_capacity: 0,
         };
@@ -551,6 +619,12 @@ mod tests {
         assert_eq!(value["dom_nodes"], 41);
         assert_eq!(value["network_failed_or_cancelled_events"], 2);
         assert!(value["console_warning_events"].is_null());
+        assert_eq!(value["dom_content_loaded_since_navigation_ms"], 350);
+        assert_eq!(value["sampled_main_thread_task_duration_ms"], 80);
+        assert!(value["sampled_main_thread_script_duration_ms"].is_null());
+        assert_eq!(value["javascript_uncaught_exception_events"], 1);
+        assert_eq!(value["network_http_4xx_response_events"], 0);
+        assert!(value["network_http_5xx_response_events"].is_null());
         assert_eq!(
             value["model_disclosure"],
             "user_authorized_numeric_diagnostics"
@@ -559,7 +633,17 @@ mod tests {
         assert!(note.contains("approximately two-second"));
         assert!(note.contains("Zero observations do not establish that the page is healthy"));
         assert!(note.contains("Background tabs may have throttled timers"));
-        assert!(!value.to_string().contains("http"));
+        for (key, field) in value.as_object().unwrap() {
+            if !["source", "model_disclosure", "measurement_note"].contains(&key.as_str()) {
+                assert!(
+                    field.is_null() || field.is_u64(),
+                    "unexpected payload at {key}"
+                );
+            }
+        }
+        for secret in ["https://", "cookie=", "Authorization:", "private.example"] {
+            assert!(!value.to_string().contains(secret));
+        }
     }
 
     #[test]
@@ -591,5 +675,41 @@ mod tests {
         report.events.truncate(1);
         report.dropped_at_capacity = 1;
         assert!(model_counts(&report).is_none());
+    }
+
+    #[test]
+    fn unsupported_phase_two_facts_and_capacity_overflow_are_rejected() {
+        let event = SafeEvent {
+            elapsed_ms: 10,
+            fact: SanitizedFact::Performance {
+                metric: PerformanceMetric::MainThreadScript,
+                milliseconds: 30,
+            },
+        };
+        let mut report = SafeReport {
+            events: vec![event; MAX_FACTS + 1],
+            dropped_at_capacity: 0,
+        };
+        assert!(model_counts(&report).is_none());
+        report.events.truncate(1);
+        for fact in [
+            SanitizedFact::Network {
+                resource: NetworkResourceKind::Other,
+                outcome: NetworkOutcome::ConnectionFailure,
+                latency: LatencyBucket::Unavailable,
+                count: 1,
+            },
+            SanitizedFact::Performance {
+                metric: PerformanceMetric::MainThreadScript,
+                milliseconds: 1801,
+            },
+            SanitizedFact::ConsoleError {
+                kind: ConsoleErrorKind::JavaScriptAssertion,
+                count: MAX_EVENT_COUNT + 1,
+            },
+        ] {
+            report.events[0].fact = fact;
+            assert!(model_counts(&report).is_none());
+        }
     }
 }
