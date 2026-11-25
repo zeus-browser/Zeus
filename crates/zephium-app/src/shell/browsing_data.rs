@@ -188,9 +188,7 @@ impl Shell {
                                 }
                             }
                             EngineDataReply::Failed(why) => error(failure(why)),
-                            EngineDataReply::Cleared | EngineDataReply::PartlyCleared => {
-                                error(BrowsingDataError::Failed)
-                            }
+                            _ => error(BrowsingDataError::Failed),
                         })
                     }),
                 );
@@ -203,7 +201,43 @@ impl Shell {
                 };
                 self.forget_site(partition, site_of_host(&host), Some(origin), done);
             }
+            BrowsingDataCall::ReadPasswordAutosave {} => {
+                self.password_data_call(partition, EngineDataCall::ReadPasswordAutosave, done);
+            }
+            BrowsingDataCall::SetPasswordAutosave { enabled } => {
+                self.password_data_call(
+                    partition,
+                    EngineDataCall::SetPasswordAutosave { enabled },
+                    done,
+                );
+            }
+            BrowsingDataCall::ClearSavedPasswords { .. } => {
+                self.password_data_call(partition, EngineDataCall::ClearSavedPasswords, done);
+            }
         }
+    }
+
+    fn password_data_call(
+        &self,
+        partition: Partition,
+        call: EngineDataCall,
+        done: BrowsingDataCompletion,
+    ) {
+        let clearing = call == EngineDataCall::ClearSavedPasswords;
+        self.engine.browsing_data_call(
+            partition,
+            call,
+            EngineDataCompletion::new(move |reply| {
+                done.finish(match reply {
+                    EngineDataReply::PasswordAutosave { requested, native } if !clearing => {
+                        BrowsingDataResponse::PasswordAutosave { requested, native }
+                    }
+                    EngineDataReply::Cleared if clearing => BrowsingDataResponse::Cleared,
+                    EngineDataReply::Failed(why) => error(failure(why)),
+                    _ => error(BrowsingDataError::Failed),
+                })
+            }),
+        );
     }
 
     fn forget_site(
@@ -249,7 +283,8 @@ impl Shell {
                                 Part::PartlyCleared
                             }
                             EngineDataReply::Failed(why) => Part::Failed(failure(why)),
-                            EngineDataReply::Sites { .. } => {
+                            EngineDataReply::Sites { .. }
+                            | EngineDataReply::PasswordAutosave { .. } => {
                                 Part::Failed(BrowsingDataError::Failed)
                             }
                         },

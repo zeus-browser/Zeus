@@ -2416,8 +2416,16 @@ impl EngineHost {
             // profile-wide native postcondition, not just setter success.
             // No credential values are read or logged in this path.
             if !matches!(partition, Partition::Ephemeral(_)) {
-                let verified =
-                    crate::platform::windows::enable_persistent_human_autofill(&view).is_ok();
+                let requested =
+                    super::browsing_data::password_autosave_requested(&expected_user_data_folder);
+                // A corrupt or unreadable durable preference must not enable
+                // password autosave. The independent general form flag is
+                // preserved for ordinary human views.
+                let configured = crate::platform::windows::configure_persistent_human_autofill(
+                    &view,
+                    requested.as_ref().copied().unwrap_or(false),
+                );
+                let verified = configured.is_ok() && requested.is_ok();
                 // Optional QA trace reports only a native capability result,
                 // never tab/profile identity, origin, or credential contents.
                 #[cfg(feature = "zeus-native-document-witness")]

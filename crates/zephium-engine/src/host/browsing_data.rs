@@ -16,6 +16,14 @@ use zephium_core::ports::engine::Partition;
 use super::profiles::{bind_profile_persistence_class, ProfilePersistenceClass};
 use super::EngineHost;
 
+#[cfg(any(target_os = "windows", test))]
+mod password_autosave;
+
+#[cfg(target_os = "windows")]
+pub(super) fn password_autosave_requested(directory: &std::path::Path) -> std::io::Result<bool> {
+    password_autosave::requested(directory)
+}
+
 /// The profile a data call may act on, or why none.
 pub(super) fn admitted_profile(
     partition: Partition,
@@ -63,12 +71,41 @@ impl EngineHost {
                 }
                 EngineDataCall::Sites => native::sites(profile, done),
                 EngineDataCall::ForgetSite { site, .. } => native::forget_site(profile, site, done),
+                EngineDataCall::ReadPasswordAutosave
+                | EngineDataCall::SetPasswordAutosave { .. }
+                | EngineDataCall::ClearSavedPasswords => {
+                    done.finish(EngineDataReply::Failed(EngineDataFailure::Unsupported));
+                }
             }
         }
         #[cfg(target_os = "windows")]
         {
+            use crate::platform::imp::browsing_data as native;
             let _ = profile;
-            self.windows_browsing_data(partition, call, done);
+            match call {
+                EngineDataCall::ReadPasswordAutosave => {
+                    self.windows_password_autosave(partition, None, done);
+                }
+                EngineDataCall::SetPasswordAutosave { enabled } => {
+                    self.windows_password_autosave(partition, Some(enabled), done);
+                }
+                EngineDataCall::Clear { kinds, since } => {
+                    self.windows_browsing_data(partition, done, |target, done| {
+                        native::clear(target, kinds, since, done);
+                    });
+                }
+                EngineDataCall::Sites => {
+                    self.windows_browsing_data(partition, done, native::sites);
+                }
+                EngineDataCall::ForgetSite { site, origins } => {
+                    self.windows_browsing_data(partition, done, |target, done| {
+                        native::forget_site(target, site, origins, done);
+                    });
+                }
+                EngineDataCall::ClearSavedPasswords => {
+                    self.windows_browsing_data(partition, done, native::clear_saved_passwords);
+                }
+            }
         }
     }
 }
@@ -78,8 +115,8 @@ impl EngineHost {
     fn windows_browsing_data(
         &mut self,
         partition: Partition,
-        call: EngineDataCall,
         done: EngineDataCompletion,
+        apply: impl FnOnce(&crate::platform::imp::browsing_data::DataTarget, EngineDataCompletion),
     ) {
         use crate::platform::imp::browsing_data as native;
         let reached =
@@ -96,13 +133,44 @@ impl EngineHost {
             }),
             None => done,
         };
-        match call {
-            EngineDataCall::Clear { kinds, since } => native::clear(&target, kinds, since, done),
-            EngineDataCall::Sites => native::sites(&target, done),
-            EngineDataCall::ForgetSite { site, origins } => {
-                native::forget_site(&target, site, origins, done)
-            }
+        apply(&target, done);
+    }
+
+    fn windows_password_autosave(
+        &mut self,
+        partition: Partition,
+        enabled: Option<bool>,
+        done: EngineDataCompletion,
+    ) {
+        let Ok(directory) =
+            crate::erasure::prepare_profile_directory(&self.profiles_root, partition.profile())
+        else {
+            done.finish(EngineDataReply::Failed(EngineDataFailure::Unavailable));
+            return;
+        };
+        let reached = self.reach_durable_profile(partition, |view| {
+            crate::platform::windows::human_password_profile(view).ok()
+        });
+        if enabled.is_some() && reached.is_none() {
+            done.finish(EngineDataReply::Failed(EngineDataFailure::Unavailable));
+            return;
         }
+        let requested = match enabled {
+            Some(enabled) => password_autosave::set(&directory, enabled),
+            None => password_autosave::requested(&directory),
+        };
+        let Ok(requested) = requested else {
+            done.finish(EngineDataReply::Failed(EngineDataFailure::Failed));
+            return;
+        };
+        let native = reached.as_ref().and_then(|(profile, _page)| {
+            match enabled {
+                Some(_) => crate::platform::windows::apply_password_autosave(profile, requested),
+                None => crate::platform::windows::read_password_autosave(profile),
+            }
+            .ok()
+        });
+        done.finish(EngineDataReply::PasswordAutosave { requested, native });
     }
 }
 

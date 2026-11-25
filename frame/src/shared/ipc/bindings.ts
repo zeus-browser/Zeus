@@ -22,6 +22,44 @@ export const commands = {
 	workRunning: () => __TAURI_INVOKE<boolean>("work_running"),
 	/**  Manifest preview for the composer. Bodies never cross this boundary. */
 	workContextPreview: (expectedProfile: string, purpose: WorkContextPurpose, selection: WorkContextSelectionV1_Deserialize) => __TAURI_INVOKE<WorkContextPreviewV1_Serialize>("work_context_preview", { expectedProfile, purpose, selection }),
+	/**
+	 *  In production these three registered endpoints are inert: Specta's
+	 *  collect_commands! does not support per-entry cfg attributes. The only
+	 *  implementation with native access is the isolated Windows Zeus QA build.
+	 *  No selected IDs, URLs, page content or model messages cross this IPC.
+	 */
+	zeusObserveQaSupported: () => __TAURI_INVOKE<boolean>("zeus_observe_qa_supported"),
+	/**
+	 *  Explicit Work UI **readiness check**, NOT Observe Start. It never issues
+	 *  an ObserveReceipt, reads page data or invokes a provider. Return values
+	 *  are fixed status codes without any tab/profile/URL/document identifiers.
+	 */
+	zeusObserveQaPrepare: () => typedError<string, string>(__TAURI_INVOKE("zeus_observe_qa_prepare")),
+	/**
+	 *  Privileged QA **local lease only**: no page data, no reader, no provider.
+	 *  The operating system shows a native confirmation before this exact
+	 *  preflight may arm its lease. A later collector needs its own gate.
+	 */
+	zeusObserveQaArm: () => typedError<string, string>(__TAURI_INVOKE("zeus_observe_qa_arm")),
+	/**
+	 *  Boolean UI status only; a fresh Shell + native witness must still match
+	 *  the held lease and expiry. The opaque receipt never reaches this API.
+	 */
+	zeusObserveQaStatus: () => typedError<boolean, string>(__TAURI_INVOKE("zeus_observe_qa_status")),
+	/**
+	 *  Explicit **read-only** native diagnostic snapshot in Zeus QA. It does
+	 *  not start or extend a lease and never discloses site text, URLs, origin,
+	 *  cookies, network bodies, credentials, tab/profile IDs or a receipt.
+	 *  An unavailable CDP event subscription is reported as "not_instrumented",
+	 *  never an invented zero. Counts cover only a 1.8s post-click sample, not a
+	 *  page's entire history. No AI provider sees this report.
+	 */
+	zeusObserveQaSnapshot: () => typedError<ZeusQaSnapshotResponse, string>(__TAURI_INVOKE("zeus_observe_qa_snapshot")),
+	/**
+	 *  Idempotent immediate native Stop and buffer revocation; normal product
+	 *  builds return false without touching any Work/browser state.
+	 */
+	zeusObserveQaStop: () => __TAURI_INVOKE<boolean>("zeus_observe_qa_stop"),
 	mediaImport: (expectedProfile: string) => typedError<MediaImportV1_Serialize, null>(__TAURI_INVOKE("media_import", { expectedProfile })),
 	/**
 	 *  Opens a non-image asset with the OS default application. The blob is the
@@ -1258,7 +1296,14 @@ export type BrowsingDataCall =
  *  Everything stored for the site of one page, named by its origin
  *  (`https://host[:port]`), for a command on the page in front.
  */
-{ kind: "forget_page"; origin: string };
+{ kind: "forget_page"; origin: string } |
+/**  Reads the focused profile's desired and effective password autosave. */
+{ kind: "read_password_autosave" } | { kind: "set_password_autosave"; enabled: boolean } |
+/**
+ *  Irreversible profile-wide password erasure. Trusted chrome must
+ *  confirm the operation with the user before invoking it.
+ */
+{ kind: "clear_saved_passwords"; confirmed: boolean };
 
 export type BrowsingDataError = "invalid" | "unavailable" | "capacity" |
 /**  The engine took the request and did not complete it. */
@@ -1279,7 +1324,9 @@ export type BrowsingDataResponse = { kind: "cleared" } |
  *  The engine can only name sites by some of what it holds: sites
  *  with only storage and no cookies are missing from the list.
  */
-partial: boolean } | { kind: "error"; error: BrowsingDataError };
+partial: boolean } | { kind: "password_autosave"; requested: boolean;
+/**  Effective native state when readback was available. */
+native: boolean | null } | { kind: "error"; error: BrowsingDataError };
 
 export type CaptureDeviceStateView = "none" | "active" | "muted";
 
@@ -7741,6 +7788,34 @@ export type WorkUsage = {
 export type WorkUsageAccounting = "exact" | "conservative_reservation";
 
 export type WorkUserEdit = { kind: "set_objective"; objective: string } | { kind: "open_question"; prompt: string; options: string[] } | { kind: "answer_question"; id: WorkQuestionId; answer: string } | { kind: "dismiss_question"; id: WorkQuestionId } | { kind: "replace_draft"; proposal: WorkPlanProposal } | { kind: "archive" } | { kind: "restore" } | { kind: "compact_history" };
+
+export type ZeusQaConsoleCounts = {
+	status: string,
+	warnings: number | null,
+	errors: number | null,
+};
+
+export type ZeusQaDomCount = {
+	nodes: number | null,
+	max_reported: number,
+};
+
+export type ZeusQaNetworkCounts = {
+	status: string,
+	requests: number | null,
+	failed_or_cancelled: number | null,
+};
+
+export type ZeusQaSnapshotResponse = {
+	status: string,
+	source: string,
+	dom: ZeusQaDomCount | null,
+	console: ZeusQaConsoleCounts,
+	network: ZeusQaNetworkCounts,
+	sample_window_ms: number,
+	provenance: string,
+	disclosed_to_model: boolean,
+};
 
 export type ZoomCall =
 /**  The sites the profile zoomed, by name. */

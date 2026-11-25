@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2CookieList, ICoreWebView2CookieManager, ICoreWebView2Profile2,
     ICoreWebView2_2, COREWEBVIEW2_BROWSING_DATA_KINDS,
+    COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE,
 };
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, ClearBrowsingDataCompletedHandler,
@@ -76,6 +77,32 @@ pub(crate) fn clear(
         done.finish(EngineDataReply::Cleared);
         return;
     }
+    clear_kinds(target, COREWEBVIEW2_BROWSING_DATA_KINDS(bits), since, done);
+}
+
+/// Explicit profile-wide removal of saved passwords only. There is no
+/// database access, credential enumeration or unrelated site-data clearing.
+pub(crate) fn clear_saved_passwords(target: &DataTarget, done: EngineDataCompletion) {
+    let mut private = windows_core::BOOL::default();
+    if unsafe { target.profile.IsInPrivateModeEnabled(&mut private) }.is_err() || private.as_bool()
+    {
+        done.finish(EngineDataReply::Failed(EngineDataFailure::Unavailable));
+        return;
+    }
+    clear_kinds(
+        target,
+        COREWEBVIEW2_BROWSING_DATA_KINDS_PASSWORD_AUTOSAVE,
+        None,
+        done,
+    );
+}
+
+fn clear_kinds(
+    target: &DataTarget,
+    kinds: COREWEBVIEW2_BROWSING_DATA_KINDS,
+    since: Option<i64>,
+    done: EngineDataCompletion,
+) {
     let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
         done.finish(if result.is_ok() {
             EngineDataReply::Cleared
@@ -84,7 +111,6 @@ pub(crate) fn clear(
         });
         Ok(())
     }));
-    let kinds = COREWEBVIEW2_BROWSING_DATA_KINDS(bits);
     // SAFETY: the STA-owned live profile and handler are reference counted;
     // a refused call drops the handler, which answers `Unavailable`.
     let _ = unsafe {

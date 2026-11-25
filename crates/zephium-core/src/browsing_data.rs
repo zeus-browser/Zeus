@@ -38,7 +38,15 @@ pub enum EngineDataCall {
     /// `origins` are page origins on `site` that Zephium knows of (the page
     /// the request came from, open tabs, history), for engines that can only
     /// reach storage origin by origin.
-    ForgetSite { site: String, origins: Vec<String> },
+    ForgetSite {
+        site: String,
+        origins: Vec<String>,
+    },
+    ReadPasswordAutosave,
+    SetPasswordAutosave {
+        enabled: bool,
+    },
+    ClearSavedPasswords,
 }
 
 /// A host the engine holds data for.
@@ -69,6 +77,11 @@ pub enum EngineDataReply {
         sites: Vec<EngineSite>,
         /// The engine can only name sites by some of what it holds.
         partial: bool,
+    },
+    PasswordAutosave {
+        requested: bool,
+        /// None means the current native setting could not be read.
+        native: Option<bool>,
     },
     Failed(EngineDataFailure),
 }

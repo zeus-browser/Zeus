@@ -1,8 +1,9 @@
 //! On-demand browser credential capability projection.
 //!
 //! Password AutoFill remains owned by the native web engine. This module owns
-//! only the privileged-chrome visibility boundary for browser-level passkey
-//! authorization and never enumerates credentials or relying parties.
+//! only the privileged-chrome visibility boundary for system credential
+//! integration and browser-level passkey authorization. Windows WebView2
+//! autosave is exposed separately by the focused-profile browsing-data IPC.
 
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -235,6 +235,9 @@ fn another_profile_is_never_addressed() {
         BrowsingDataCall::ForgetPage {
             origin: "https://example.com".into(),
         },
+        BrowsingDataCall::ReadPasswordAutosave {},
+        BrowsingDataCall::SetPasswordAutosave { enabled: false },
+        BrowsingDataCall::ClearSavedPasswords { confirmed: true },
     ] {
         let answer = dispatch(&mut shell, other, call);
         assert_eq!(
@@ -267,6 +270,9 @@ fn a_private_window_has_nothing_to_clear_and_reaches_no_store() {
         BrowsingDataCall::ForgetPage {
             origin: "https://example.com".into(),
         },
+        BrowsingDataCall::ReadPasswordAutosave {},
+        BrowsingDataCall::SetPasswordAutosave { enabled: true },
+        BrowsingDataCall::ClearSavedPasswords { confirmed: true },
     ] {
         let answer = dispatch(&mut shell, private, call);
         assert_eq!(
@@ -280,6 +286,79 @@ fn a_private_window_has_nothing_to_clear_and_reaches_no_store() {
     assert!(fake.data_calls.lock().unwrap().is_empty());
     assert!(fake.download_calls.lock().unwrap().is_empty());
     assert!(store.backup_clears.lock().unwrap().is_empty());
+}
+
+#[test]
+fn password_autosave_projects_requested_and_native_states() {
+    let (mut shell, engine, _screen, _queue) = browsed(Arc::new(FakeStore::default()));
+    let profile = focused_profile(&shell);
+    for (call, expected_call, requested, native) in [
+        (
+            BrowsingDataCall::SetPasswordAutosave { enabled: false },
+            EngineDataCall::SetPasswordAutosave { enabled: false },
+            false,
+            Some(true),
+        ),
+        (
+            BrowsingDataCall::ReadPasswordAutosave {},
+            EngineDataCall::ReadPasswordAutosave,
+            false,
+            None,
+        ),
+        (
+            BrowsingDataCall::SetPasswordAutosave { enabled: true },
+            EngineDataCall::SetPasswordAutosave { enabled: true },
+            true,
+            Some(true),
+        ),
+    ] {
+        set_reply(
+            &engine,
+            EngineDataReply::PasswordAutosave { requested, native },
+        );
+        let answer = dispatch(&mut shell, profile, call);
+        assert_eq!(
+            answered(&answer),
+            BrowsingDataResponse::PasswordAutosave { requested, native }
+        );
+        assert_eq!(
+            engine.data_calls.lock().unwrap().pop(),
+            Some((Partition::Default(profile), expected_call))
+        );
+    }
+}
+
+#[test]
+fn clearing_passwords_requires_confirmation_and_dispatches_only_password_erasure() {
+    let (mut shell, engine, _screen, _queue) = browsed(Arc::new(FakeStore::default()));
+    let profile = focused_profile(&shell);
+    let answer = dispatch(
+        &mut shell,
+        profile,
+        BrowsingDataCall::ClearSavedPasswords { confirmed: false },
+    );
+    assert_eq!(
+        answered(&answer),
+        BrowsingDataResponse::Error {
+            error: BrowsingDataError::Invalid
+        }
+    );
+    assert!(engine.data_calls.lock().unwrap().is_empty());
+
+    set_reply(&engine, EngineDataReply::Cleared);
+    let answer = dispatch(
+        &mut shell,
+        profile,
+        BrowsingDataCall::ClearSavedPasswords { confirmed: true },
+    );
+    assert_eq!(answered(&answer), BrowsingDataResponse::Cleared);
+    assert_eq!(
+        engine.data_calls.lock().unwrap().as_slice(),
+        [(
+            Partition::Default(profile),
+            EngineDataCall::ClearSavedPasswords
+        )]
+    );
 }
 
 #[test]

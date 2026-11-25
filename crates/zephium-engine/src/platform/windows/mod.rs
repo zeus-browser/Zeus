@@ -292,12 +292,11 @@ pub fn configure(
     )
 }
 
-/// Enable WebView2's own profile-scoped credential prompts and autofill on a
-/// verified *non-private human content* view only. This API never reads any
-/// saved password, cookies, form values or origin. Settings4 writes are shared
-/// by every controller in the same native profile, so verify the native
-/// Profile6 result rather than treating a successful COM setter as proof.
-pub(crate) fn enable_persistent_human_autofill(webview: &wry::WebView) -> windows_core::Result<()> {
+/// The profile's own setting interface is reachable only through a verified
+/// non-private human view. This never reads any saved credential data.
+pub(crate) fn human_password_profile(
+    webview: &wry::WebView,
+) -> windows_core::Result<ICoreWebView2Profile6> {
     let core = webview.webview();
     let profile = unsafe { core.cast::<ICoreWebView2_13>()?.Profile()? };
     let mut in_private = windows_core::BOOL::default();
@@ -307,19 +306,42 @@ pub(crate) fn enable_persistent_human_autofill(webview: &wry::WebView) -> window
             windows::Win32::Foundation::E_ACCESSDENIED,
         ));
     }
-    let settings = unsafe { core.Settings()? }.cast::<ICoreWebView2Settings4>()?;
-    let profile6 = profile.cast::<ICoreWebView2Profile6>()?;
-    unsafe {
-        settings.SetIsPasswordAutosaveEnabled(true)?;
-        settings.SetIsGeneralAutofillEnabled(true)?;
-    }
+    profile.cast()
+}
+
+pub(crate) fn read_password_autosave(
+    profile: &ICoreWebView2Profile6,
+) -> windows_core::Result<bool> {
     let mut password_enabled = windows_core::BOOL::default();
+    unsafe { profile.IsPasswordAutosaveEnabled(&mut password_enabled)? };
+    Ok(password_enabled.as_bool())
+}
+
+pub(crate) fn apply_password_autosave(
+    profile: &ICoreWebView2Profile6,
+    enabled: bool,
+) -> windows_core::Result<bool> {
+    // A setter failure can leave an effective state that the independent
+    // getter can still report. The caller compares that observation with
+    // the requested policy and never treats setter settlement as proof.
+    let _ = unsafe { profile.SetIsPasswordAutosaveEnabled(enabled) };
+    read_password_autosave(profile)
+}
+
+/// Apply the browser-owned autosave preference before human navigation.
+/// General form autofill remains independent and retains its prior setting.
+pub(crate) fn configure_persistent_human_autofill(
+    webview: &wry::WebView,
+    password_autosave: bool,
+) -> windows_core::Result<()> {
+    let profile = human_password_profile(webview)?;
+    let password_enabled = apply_password_autosave(&profile, password_autosave)?;
     let mut general_enabled = windows_core::BOOL::default();
     unsafe {
-        profile6.IsPasswordAutosaveEnabled(&mut password_enabled)?;
-        profile6.IsGeneralAutofillEnabled(&mut general_enabled)?;
+        profile.SetIsGeneralAutofillEnabled(true)?;
+        profile.IsGeneralAutofillEnabled(&mut general_enabled)?;
     }
-    if !password_enabled.as_bool() || !general_enabled.as_bool() {
+    if password_enabled != password_autosave || !general_enabled.as_bool() {
         return Err(windows_core::Error::from_hresult(
             windows::Win32::Foundation::E_ACCESSDENIED,
         ));

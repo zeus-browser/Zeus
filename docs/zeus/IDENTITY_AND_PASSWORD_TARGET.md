@@ -119,6 +119,25 @@ credentials. A blocked OAuth policy is not repaired by implementing a native
 password manager. Do not change the engine architecture without the owner's
 decision.
 
+## 2026-11-25 native password autosave settings foundation
+
+- The existing main-chrome `browsing_data_call` admits typed password
+  autosave reads, writes and separately confirmed password erasure for
+  the focused durable profile. Private and nonfocused profiles are refused.
+  Windows stores a single durable autosave preference under the app-owned
+  profile root. The default for existing profiles remains enabled.
+- Password saves use WebView2 Profile6 and return the requested preference
+  alongside the effective native readback, if available. The legacy
+  `system_password_autofill` field still projects system integration
+  capability and is independent of this profile-level state.
+- Profile6 disabling autosave suppresses saving and prompts. Previously
+  saved passwords can still fill. General form autofill excludes passwords.
+  The separate erasure uses the password-only WebView2 browsing-data mask
+  after trusted chrome expressly confirms the request. It does not enumerate
+  or return any credentials. Individual credential listing, editing, and
+  erasure have no supported WebView2 interface in this path.
+- The settings view and all Windows live behavior remain **NOT_TESTED**.
+
 ## Acceptance gate
 
 Native Windows cases: login, restart persistence, logout, multiple

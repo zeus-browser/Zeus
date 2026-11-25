@@ -1007,10 +1007,24 @@ pub enum BrowsingDataCall {
     /// The sites the profile holds cookies and site data for.
     Sites,
     /// Everything stored for one site, named as `Sites` names it.
-    ForgetSite { site: String },
+    ForgetSite {
+        site: String,
+    },
     /// Everything stored for the site of one page, named by its origin
     /// (`https://host[:port]`), for a command on the page in front.
-    ForgetPage { origin: String },
+    ForgetPage {
+        origin: String,
+    },
+    /// Reads the focused profile's desired and effective password autosave.
+    ReadPasswordAutosave {},
+    SetPasswordAutosave {
+        enabled: bool,
+    },
+    /// Irreversible profile-wide password erasure. Trusted chrome must
+    /// confirm the operation with the user before invoking it.
+    ClearSavedPasswords {
+        confirmed: bool,
+    },
 }
 
 impl BrowsingDataCall {
@@ -1023,7 +1037,8 @@ impl BrowsingDataCall {
                 downloads,
                 ..
             } => *history || *cookies || *cache || *downloads,
-            Self::Sites => true,
+            Self::Sites | Self::ReadPasswordAutosave {} | Self::SetPasswordAutosave { .. } => true,
+            Self::ClearSavedPasswords { confirmed } => *confirmed,
             Self::ForgetSite { site } => zephium_core::browsing_data::is_site_name(site),
             Self::ForgetPage { origin } => zephium_core::browsing_data::page_origin_host(origin)
                 .is_some_and(|host| zephium_core::browsing_data::is_site_name(&host)),
@@ -1051,6 +1066,11 @@ pub enum BrowsingDataResponse {
         /// The engine can only name sites by some of what it holds: sites
         /// with only storage and no cookies are missing from the list.
         partial: bool,
+    },
+    PasswordAutosave {
+        requested: bool,
+        /// Effective native state when readback was available.
+        native: Option<bool>,
     },
     Error {
         error: BrowsingDataError,
@@ -1943,6 +1963,20 @@ mod browsing_data_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn password_settings_refuse_untyped_fields_and_unconfirmed_erasure() {
+        for payload in [
+            r#"{"kind":"set_password_autosave","enabled":"false"}"#,
+            r#"{"kind":"set_password_autosave","enabled":false,"password":"unexpected"}"#,
+            r#"{"kind":"read_password_autosave","profile":"unexpected"}"#,
+            r#"{"kind":"clear_saved_passwords"}"#,
+        ] {
+            assert!(serde_json::from_str::<BrowsingDataCall>(payload).is_err());
+        }
+        assert!(!BrowsingDataCall::ClearSavedPasswords { confirmed: false }.validate());
+        assert!(BrowsingDataCall::ClearSavedPasswords { confirmed: true }.validate());
     }
 }
 
