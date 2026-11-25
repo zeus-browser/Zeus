@@ -87,7 +87,9 @@
   onMount(() => {
     const interval = window.setInterval(() => (currentDate = new Date()), 60_000);
     const media = window.matchMedia("(prefers-reduced-motion: reduce)");
-    const syncPreference = () => { reducedMotion = media.matches; };
+    const syncPreference = () => {
+      reducedMotion = media.matches;
+    };
     syncPreference();
     media.addEventListener("change", syncPreference);
     try {
@@ -112,12 +114,20 @@
 
   function setTheme(next: "light" | "dark") {
     theme = next;
-    try { window.localStorage.setItem("zeus.preview.theme", next); } catch { /* optional */ }
+    try {
+      window.localStorage.setItem("zeus.preview.theme", next);
+    } catch {
+      /* optional */
+    }
   }
 
   function setMotion(next: boolean) {
     motionEnabled = next;
-    try { window.localStorage.setItem("zeus.preview.motion", next ? "on" : "off"); } catch { /* optional */ }
+    try {
+      window.localStorage.setItem("zeus.preview.motion", next ? "on" : "off");
+    } catch {
+      /* optional */
+    }
   }
 
   function setMajesticDetails(next: boolean) {
@@ -183,7 +193,14 @@
   <meta name="description" content="Zeus Browser geometric soft futurism user interface preview." />
 </svelte:head>
 
-<div class="zeus-chrome" data-zeus-ui data-theme={theme} data-motion={effectiveMotion ? "on" : "off"} data-majesty={majesticDetails ? "on" : "off"} style:--zeus-ui-scale={controlScale}>
+<div
+  class="zeus-chrome"
+  data-zeus-ui
+  data-theme={theme}
+  data-motion={effectiveMotion ? "on" : "off"}
+  data-majesty={majesticDetails ? "on" : "off"}
+  style:--zeus-ui-scale={controlScale}
+>
   <div class="zeus-backdrop" aria-hidden="true"></div>
   <ZeusKineticField />
   <header class="zeus-windowbar" aria-label="ブラウザ上部">
@@ -300,7 +317,10 @@
         aria-pressed={theme === "dark"}
         onclick={() => setTheme(theme === "light" ? "dark" : "light")}
       >
-        {#if theme === "light"}<Moon size={22} strokeWidth={1.45}/>{:else}<Sun size={22} strokeWidth={1.45}/>{/if}
+        {#if theme === "light"}<Moon size={22} strokeWidth={1.45} />{:else}<Sun
+            size={22}
+            strokeWidth={1.45}
+          />{/if}
       </button>
       <button
         type="button"
@@ -308,8 +328,8 @@
         aria-label="背景アニメーション"
         title={reducedMotion ? "OSの視差効果を減らす設定で停止中" : "背景アニメーション"}
         aria-pressed={motionEnabled}
-        onclick={() => setMotion(!motionEnabled)}
-      ><Sparkles size={21} strokeWidth={1.4}/></button>
+        onclick={() => setMotion(!motionEnabled)}><Sparkles size={21} strokeWidth={1.4} /></button
+      >
       <button
         type="button"
         aria-label="プライバシー保護"
@@ -367,8 +387,21 @@
                 ></defs
               >
               <circle cx="115" cy="94" r="78" stroke="white" stroke-width="1.1" opacity=".67" />
-              <circle cx="115" cy="94" r="89" stroke="white" stroke-width=".6" opacity=".32" stroke-dasharray="12 9 1 13"/>
-              <path d="M115 4v10m0 161v12M25 94h12m154 0h12M52 31l9 9m105 105 9 9M179 31l-9 9M62 145l-9 9" stroke="white" stroke-opacity=".52" stroke-width=".7"/>
+              <circle
+                cx="115"
+                cy="94"
+                r="89"
+                stroke="white"
+                stroke-width=".6"
+                opacity=".32"
+                stroke-dasharray="12 9 1 13"
+              />
+              <path
+                d="M115 4v10m0 161v12M25 94h12m154 0h12M52 31l9 9m105 105 9 9M179 31l-9 9M62 145l-9 9"
+                stroke="white"
+                stroke-opacity=".52"
+                stroke-width=".7"
+              />
               <path
                 d="M116 4C64 8 29 44 27 97c-3 46 25 77 72 89"
                 stroke="white"
@@ -564,44 +597,58 @@
           <p>Zeusの外観を調整できます。変更はこのブラウザのプレビュー内に保存されます。</p>
           <div class="zeus-appearance-controls" aria-label="外観の設定">
             <div class="zeus-setting-row">
-              <div><strong>ダークモード</strong><small>深い藍と紫の夜空、柔らかな光の幾何学</small></div>
+              <div>
+                <strong>ダークモード</strong><small>深い藍と紫の夜空、柔らかな光の幾何学</small>
+              </div>
               <button
                 type="button"
                 class="zeus-switch"
                 role="switch"
                 aria-label="ダークモード"
                 aria-checked={theme === "dark"}
-                onclick={() => setTheme(theme === "light" ? "dark" : "light")}
-              ><span></span></button>
+                onclick={() => setTheme(theme === "light" ? "dark" : "light")}><span></span></button
+              >
             </div>
             <div class="zeus-setting-row">
-              <div><strong>浮遊アニメーション</strong><small>稲妻と星図をゆっくり浮遊させます</small></div>
+              <div>
+                <strong>浮遊アニメーション</strong><small>稲妻と星図をゆっくり浮遊させます</small>
+              </div>
               <button
                 type="button"
                 class="zeus-switch"
                 role="switch"
                 aria-label="浮遊アニメーション"
                 aria-checked={motionEnabled}
-                onclick={() => setMotion(!motionEnabled)}
-              ><span></span></button>
+                onclick={() => setMotion(!motionEnabled)}><span></span></button
+              >
             </div>
             <div class="zeus-setting-row">
-              <div><strong>荘厳な意匠</strong><small>神殿を思わせる金属光沢と静かな儀式的ディテール</small></div>
+              <div>
+                <strong>荘厳な意匠</strong><small
+                  >神殿を思わせる金属光沢と静かな儀式的ディテール</small
+                >
+              </div>
               <button
                 type="button"
                 class="zeus-switch"
                 role="switch"
                 aria-label="荘厳な意匠"
                 aria-checked={majesticDetails}
-                onclick={() => setMajesticDetails(!majesticDetails)}
-              ><span></span></button>
+                onclick={() => setMajesticDetails(!majesticDetails)}><span></span></button
+              >
             </div>
             {#if reducedMotion && motionEnabled}
-              <p class="zeus-motion-note" role="status">OSの動きを減らす設定を優先し、アニメーションは停止しています。</p>
+              <p class="zeus-motion-note" role="status">
+                OSの動きを減らす設定を優先し、アニメーションは停止しています。
+              </p>
             {/if}
             <div class="zeus-setting-row zeus-control-scale-row">
               <div class="zeus-control-scale-header">
-                <label for="zeus-control-scale"><strong>操作UIの大きさ</strong><small>タブ・ボタン・サイドバー・ショートカット</small></label>
+                <label for="zeus-control-scale"
+                  ><strong>操作UIの大きさ</strong><small
+                    >タブ・ボタン・サイドバー・ショートカット</small
+                  ></label
+                >
                 <output for="zeus-control-scale">{Math.round(controlScale * 100)}%</output>
               </div>
               <input
@@ -615,7 +662,9 @@
               />
               <div class="zeus-control-scale-footer">
                 <span>小さく 80%</span>
-                <button type="button" class="zeus-scale-reset" onclick={() => setControlScale(1)}>標準に戻す</button>
+                <button type="button" class="zeus-scale-reset" onclick={() => setControlScale(1)}
+                  >標準に戻す</button
+                >
                 <span>大きく 125%</span>
               </div>
             </div>

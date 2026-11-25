@@ -13,7 +13,10 @@ await mkdir(folder, { recursive: true });
 const browser = await chromium.launch({ headless: true });
 const results = [];
 try {
-  for (const [width, height] of [[1920, 1080], [1366, 768]]) {
+  for (const [width, height] of [
+    [1920, 1080],
+    [1366, 768],
+  ]) {
     const context = await browser.newContext({
       viewport: { width, height },
       deviceScaleFactor: 1,
@@ -25,20 +28,25 @@ try {
     await page.goto(url, { waitUntil: "networkidle" });
     await page.evaluate(() => document.fonts.ready);
 
-    const measure = () => page.evaluate(() => {
-      const rect = (selector) => {
-        const bounds = document.querySelector(selector).getBoundingClientRect();
-        return { x: bounds.x, y: bounds.y, w: bounds.width, h: bounds.height };
-      };
-      return {
-        tab: rect(".zeus-tab"),
-        ring: rect(".zeus-brandmark svg circle"),
-        crestDisplay: getComputedStyle(document.querySelector(".zeus-majestic-crest")).display,
-        backdrop: getComputedStyle(document.querySelector(".zeus-chrome")).backgroundImage,
-        scale: Number(getComputedStyle(document.querySelector(".zeus-chrome")).getPropertyValue("--zeus-ui-scale")),
-        overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      };
-    });
+    const measure = () =>
+      page.evaluate(() => {
+        const rect = (selector) => {
+          const bounds = document.querySelector(selector).getBoundingClientRect();
+          return { x: bounds.x, y: bounds.y, w: bounds.width, h: bounds.height };
+        };
+        return {
+          tab: rect(".zeus-tab"),
+          ring: rect(".zeus-brandmark svg circle"),
+          crestDisplay: getComputedStyle(document.querySelector(".zeus-majestic-crest")).display,
+          backdrop: getComputedStyle(document.querySelector(".zeus-chrome")).backgroundImage,
+          scale: Number(
+            getComputedStyle(document.querySelector(".zeus-chrome")).getPropertyValue(
+              "--zeus-ui-scale",
+            ),
+          ),
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      });
     const ceremonial = await measure();
     assert.equal(await page.locator(".zeus-chrome").getAttribute("data-majesty"), "on");
     assert.equal(ceremonial.crestDisplay, "block");
@@ -79,15 +87,29 @@ try {
     assert.equal(await page.locator(".zeus-chrome").getAttribute("data-motion"), "on");
     const moving = await page.locator(".zeus-parametric-orbit").count();
     assert.equal(moving, 18);
-    assert.equal(await page.locator(".zeus-majestic-crest").evaluate((el) => getComputedStyle(el).animationName), "none");
+    assert.equal(
+      await page
+        .locator(".zeus-majestic-crest")
+        .evaluate((el) => getComputedStyle(el).animationName),
+      "none",
+    );
     await page.getByRole("button", { name: "設定", exact: true }).click();
     const size = page.getByRole("slider", { name: /操作UIの大きさ/ });
     await size.focus();
     await size.press("End");
     await page.getByRole("button", { name: "新しいタブへ戻る" }).click();
-    assert.ok(Math.abs((await measure()).tab.h - 40) < .1);
+    assert.ok(Math.abs((await measure()).tab.h - 40) < 0.1);
     assert.deepEqual(errors, []);
-    results.push({ viewport: `${width}x${height}`, lightDarkOnOff: true, baselineIdenticalLayout: true, persisted: true, motionCount: moving, fixedCrest: true, sliderMax: true, noOverflow: true });
+    results.push({
+      viewport: `${width}x${height}`,
+      lightDarkOnOff: true,
+      baselineIdenticalLayout: true,
+      persisted: true,
+      motionCount: moving,
+      fixedCrest: true,
+      sliderMax: true,
+      noOverflow: true,
+    });
     await context.close();
   }
   const result = { passed: true, results, captures: folder };

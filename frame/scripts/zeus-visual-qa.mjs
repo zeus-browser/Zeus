@@ -47,18 +47,22 @@ try {
 
   await page.getByRole("button", { name: "背景アニメーション" }).click();
   assert.equal(await page.locator(".zeus-chrome").getAttribute("data-motion"), "on");
-  const readMotion = () => page.evaluate(() => {
-    const ring = document.querySelector(".zeus-brandmark svg circle").getBoundingClientRect();
-    const bolt = document.querySelector(".zeus-brand-bolt").getBoundingClientRect();
-    const orbiters = [...document.querySelectorAll(".zeus-parametric-orbit")];
-    return {
-      ring: { x: ring.x, y: ring.y },
-      bolt: { x: bolt.x, y: bolt.y },
-      orbiters: orbiters.map((el) => getComputedStyle(el).transform),
-      animations: orbiters.filter((el) => getComputedStyle(el).animationName === "zeus-parametric-orbit").length,
-      ringAnimation: getComputedStyle(document.querySelector(".zeus-brandmark svg circle")).animationName,
-    };
-  });
+  const readMotion = () =>
+    page.evaluate(() => {
+      const ring = document.querySelector(".zeus-brandmark svg circle").getBoundingClientRect();
+      const bolt = document.querySelector(".zeus-brand-bolt").getBoundingClientRect();
+      const orbiters = [...document.querySelectorAll(".zeus-parametric-orbit")];
+      return {
+        ring: { x: ring.x, y: ring.y },
+        bolt: { x: bolt.x, y: bolt.y },
+        orbiters: orbiters.map((el) => getComputedStyle(el).transform),
+        animations: orbiters.filter(
+          (el) => getComputedStyle(el).animationName === "zeus-parametric-orbit",
+        ).length,
+        ringAnimation: getComputedStyle(document.querySelector(".zeus-brandmark svg circle"))
+          .animationName,
+      };
+    });
   const first = await readMotion();
   await page.waitForTimeout(1450);
   const second = await readMotion();
@@ -78,7 +82,13 @@ try {
   assert.equal(await page.locator(".zeus-chrome").getAttribute("data-motion"), "on");
   await page.getByRole("button", { name: "背景アニメーション" }).click();
   assert.equal(await page.locator(".zeus-chrome").getAttribute("data-motion"), "off");
-  const off = await page.evaluate(() => [...document.querySelectorAll(".zeus-parametric-orbit, .zeus-parametric-turn, .zeus-brand-bolt")].every((el) => getComputedStyle(el).animationName === "none"));
+  const off = await page.evaluate(() =>
+    [
+      ...document.querySelectorAll(
+        ".zeus-parametric-orbit, .zeus-parametric-turn, .zeus-brand-bolt",
+      ),
+    ].every((el) => getComputedStyle(el).animationName === "none"),
+  );
   assert.ok(off, "animations must stop when OFF");
   await page.screenshot({ path: path.join(dir, "zeus-dark-1920x1080.png") });
 

@@ -2,18 +2,150 @@
   // Deterministic, browser-owned decorative geometry: no timers, randomness,
   // page-script access or JavaScript animation loop.
   const glyphs = [
-    { id: "west-north", x: 192, y: 121, radius: 58, rx: 12, ry: 8, period: 11, phase: 2, spin: 42, opacity: 0.53 },
-    { id: "west-mid", x: 355, y: 252, radius: 42, rx: -9, ry: 15, period: 13, phase: 6, spin: -49, opacity: 0.40 },
-    { id: "west-upper", x: 485, y: 75, radius: 28, rx: 8, ry: -11, period: 10, phase: 4, spin: 37, opacity: 0.46 },
-    { id: "west-lower", x: 143, y: 472, radius: 44, rx: 13, ry: -8, period: 14, phase: 7, spin: -44, opacity: 0.47 },
-    { id: "west-floor", x: 328, y: 688, radius: 64, rx: -10, ry: 12, period: 15, phase: 3, spin: 55, opacity: 0.48 },
-    { id: "west-edge", x: 53, y: 744, radius: 32, rx: 8, ry: 9, period: 12, phase: 9, spin: -36, opacity: 0.40 },
-    { id: "east-north", x: 1317, y: 136, radius: 51, rx: -14, ry: 10, period: 12, phase: 8, spin: -51, opacity: 0.53 },
-    { id: "east-upper", x: 1520, y: 113, radius: 36, rx: 9, ry: -10, period: 10, phase: 5, spin: 38, opacity: 0.49 },
-    { id: "east-mid", x: 1445, y: 357, radius: 63, rx: -12, ry: -13, period: 16, phase: 11, spin: 57, opacity: 0.42 },
-    { id: "east-lower", x: 1550, y: 599, radius: 48, rx: 11, ry: 12, period: 14, phase: 4, spin: -49, opacity: 0.52 },
-    { id: "east-floor", x: 1352, y: 742, radius: 40, rx: -10, ry: 9, period: 12, phase: 10, spin: 41, opacity: 0.43 },
-    { id: "east-edge", x: 1640, y: 746, radius: 30, rx: 9, ry: -11, period: 11, phase: 1, spin: -40, opacity: 0.49 },
+    {
+      id: "west-north",
+      x: 192,
+      y: 121,
+      radius: 58,
+      rx: 12,
+      ry: 8,
+      period: 11,
+      phase: 2,
+      spin: 42,
+      opacity: 0.53,
+    },
+    {
+      id: "west-mid",
+      x: 355,
+      y: 252,
+      radius: 42,
+      rx: -9,
+      ry: 15,
+      period: 13,
+      phase: 6,
+      spin: -49,
+      opacity: 0.4,
+    },
+    {
+      id: "west-upper",
+      x: 485,
+      y: 75,
+      radius: 28,
+      rx: 8,
+      ry: -11,
+      period: 10,
+      phase: 4,
+      spin: 37,
+      opacity: 0.46,
+    },
+    {
+      id: "west-lower",
+      x: 143,
+      y: 472,
+      radius: 44,
+      rx: 13,
+      ry: -8,
+      period: 14,
+      phase: 7,
+      spin: -44,
+      opacity: 0.47,
+    },
+    {
+      id: "west-floor",
+      x: 328,
+      y: 688,
+      radius: 64,
+      rx: -10,
+      ry: 12,
+      period: 15,
+      phase: 3,
+      spin: 55,
+      opacity: 0.48,
+    },
+    {
+      id: "west-edge",
+      x: 53,
+      y: 744,
+      radius: 32,
+      rx: 8,
+      ry: 9,
+      period: 12,
+      phase: 9,
+      spin: -36,
+      opacity: 0.4,
+    },
+    {
+      id: "east-north",
+      x: 1317,
+      y: 136,
+      radius: 51,
+      rx: -14,
+      ry: 10,
+      period: 12,
+      phase: 8,
+      spin: -51,
+      opacity: 0.53,
+    },
+    {
+      id: "east-upper",
+      x: 1520,
+      y: 113,
+      radius: 36,
+      rx: 9,
+      ry: -10,
+      period: 10,
+      phase: 5,
+      spin: 38,
+      opacity: 0.49,
+    },
+    {
+      id: "east-mid",
+      x: 1445,
+      y: 357,
+      radius: 63,
+      rx: -12,
+      ry: -13,
+      period: 16,
+      phase: 11,
+      spin: 57,
+      opacity: 0.42,
+    },
+    {
+      id: "east-lower",
+      x: 1550,
+      y: 599,
+      radius: 48,
+      rx: 11,
+      ry: 12,
+      period: 14,
+      phase: 4,
+      spin: -49,
+      opacity: 0.52,
+    },
+    {
+      id: "east-floor",
+      x: 1352,
+      y: 742,
+      radius: 40,
+      rx: -10,
+      ry: 9,
+      period: 12,
+      phase: 10,
+      spin: 41,
+      opacity: 0.43,
+    },
+    {
+      id: "east-edge",
+      x: 1640,
+      y: 746,
+      radius: 30,
+      rx: 9,
+      ry: -11,
+      period: 11,
+      phase: 1,
+      spin: -40,
+      opacity: 0.49,
+    },
   ] as const;
 
   const nodes = [
@@ -48,7 +180,10 @@
         class="zeus-parametric-orbit"
         style={`--orbit-x:${glyph.rx}px;--orbit-y:${glyph.ry}px;--orbit-period:${glyph.period}s;--orbit-phase:-${glyph.phase}s`}
       >
-        <g class="zeus-parametric-turn" style={`--spin-period:${Math.abs(glyph.spin)}s;--spin-sign:${glyph.spin < 0 ? "-1" : "1"}`}>
+        <g
+          class="zeus-parametric-turn"
+          style={`--spin-period:${Math.abs(glyph.spin)}s;--spin-sign:${glyph.spin < 0 ? "-1" : "1"}`}
+        >
           <polygon points={polygonPoints(glyph.radius, 6)} stroke="white" stroke-width=".9" />
           <polygon
             points={polygonPoints(glyph.radius * 0.74, 6, 0)}
@@ -56,7 +191,13 @@
             stroke-opacity=".63"
             stroke-width=".66"
           />
-          <circle r={glyph.radius * 0.42} stroke="#F1E4FF" stroke-opacity=".6" stroke-width=".75" stroke-dasharray="3 8" />
+          <circle
+            r={glyph.radius * 0.42}
+            stroke="#F1E4FF"
+            stroke-opacity=".6"
+            stroke-width=".75"
+            stroke-dasharray="3 8"
+          />
           <path
             d={`M ${-glyph.radius} 0 H ${glyph.radius} M 0 ${-glyph.radius} V ${glyph.radius}`}
             stroke="white"

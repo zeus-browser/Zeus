@@ -9,6 +9,6 @@ export function enterGlassSurface(element: HTMLElement) {
   return animate(
     element,
     { opacity: [0, 1], transform: ["translateY(4px)", "translateY(0px)"] },
-    { duration: 0.16, ease: "easeOut" }
+    { duration: 0.16, ease: "easeOut" },
   );
 }
