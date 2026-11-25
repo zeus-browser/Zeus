@@ -40,19 +40,16 @@
     gap: var(--zeus-space-2);
     min-height: 42px;
     padding: 0 var(--zeus-space-4);
-    border: 1px solid rgb(255 255 255 / 64%);
+    border: 1px solid var(--zeus-preview-button-edge);
     border-radius: var(--zeus-radius-lg);
     color: var(--zeus-text-primary);
     background: color-mix(in srgb, var(--zeus-surface-glass) 78%, transparent);
-    box-shadow: 0 4px 16px rgb(65 82 128 / 10%);
+    box-shadow: 0 4px 16px var(--zeus-preview-button-shadow);
     font: 400 14px/1.25 var(--zeus-font-ui);
     cursor: pointer;
-    transition: background-color var(--zeus-motion-fast) ease,
+    transition:
+      background-color var(--zeus-motion-fast) ease,
       box-shadow var(--zeus-motion-fast) ease;
-  }
-
-  .zeus-glass-button:hover:not(:disabled) {
-    background: var(--zeus-surface-raised);
   }
 
   .zeus-glass-button[data-variant="quiet"] {
@@ -74,6 +71,10 @@
   .zeus-glass-button:disabled {
     opacity: 0.55;
     cursor: not-allowed;
+  }
+
+  .zeus-glass-button:hover:not(:disabled) {
+    background: var(--zeus-surface-raised);
   }
 
   @media (prefers-reduced-motion: reduce) {

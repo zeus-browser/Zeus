@@ -142,6 +142,7 @@
     gap: 16px;
     padding: 16px;
   }
+
   /* The sign-in scene, or the person's own name, is the page's heading: the
      section's title stays only for assistive technology. */
   :global(.settings-view:has(:is(.account-gate, .account-identity)) > .settings-page-heading) {

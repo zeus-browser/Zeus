@@ -333,10 +333,14 @@
     place-items: center;
     inline-size: 88px;
     block-size: 88px;
-    border: 1px solid rgb(232 208 164 / 52%);
-    border-radius: 22px;
-    background: linear-gradient(135deg, rgb(239 234 217 / 23%), rgb(68 95 157 / 25%));
-    color: #d8bd89;
+    border: 1px solid var(--zeus-identity-crest-edge);
+    border-radius: var(--zeus-radius-identity-crest);
+    background: linear-gradient(
+      135deg,
+      var(--zeus-identity-crest-start),
+      var(--zeus-identity-crest-end)
+    );
+    color: var(--zeus-identity-crest-ink);
   }
 
   .zeus-wordmark {

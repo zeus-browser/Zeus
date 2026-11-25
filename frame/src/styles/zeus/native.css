@@ -236,7 +236,7 @@
 
 /* The native Tools popup also lists History/Downloads. When the window is
    narrow, prioritize a usable address field without restoring the left rail. */
-@media (max-width: 620px) {
+@media (width <= 620px) {
   .zeus-top-utility-secondary {
     display: none;
   }

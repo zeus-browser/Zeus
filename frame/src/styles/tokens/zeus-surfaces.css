@@ -1,0 +1,22 @@
+:root {
+  --zeus-sky-deep: #899cc2;
+  --zeus-mist-blue: #a7b2d9;
+  --zeus-ice-blue: #b3c3e6;
+  --zeus-crystal: #c6d1ed;
+  --zeus-lavender: #d1d6fd;
+  --zeus-frost: #d6dcf4;
+  --zeus-ink: #24365e;
+  --zeus-ink-muted: #485e89;
+  --zeus-preview-glass-edge: rgb(255 255 255 / 56%);
+  --zeus-preview-glass-highlight: rgb(255 255 255 / 44%);
+  --zeus-preview-glass-shadow: rgb(65 82 128 / 12%);
+  --zeus-preview-button-edge: rgb(255 255 255 / 64%);
+  --zeus-preview-button-shadow: rgb(65 82 128 / 10%);
+  --zeus-identity-crest-edge: rgb(232 208 164 / 52%);
+  --zeus-identity-crest-start: rgb(239 234 217 / 23%);
+  --zeus-identity-crest-end: rgb(68 95 157 / 25%);
+  --zeus-identity-crest-ink: #d8bd89;
+  --zeus-radius-identity-crest: 22px;
+  --zeus-radius-compact-control: 9px;
+  --zeus-radius-diagnostic-panel: 12px;
+}

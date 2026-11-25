@@ -276,22 +276,25 @@
   .slider {
     width: 240px;
   }
+
   .zeus-native-scale {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
     gap: 8px;
   }
+
   .zeus-native-scale input {
     width: 125px;
     accent-color: var(--color-accent);
   }
+
   .zeus-native-scale button {
     cursor: pointer;
     color: var(--color-text);
     background: var(--color-raised);
     border: 1px solid var(--color-border);
-    border-radius: 9px;
+    border-radius: var(--zeus-radius-compact-control);
     padding: 5px 9px;
   }
 </style>
