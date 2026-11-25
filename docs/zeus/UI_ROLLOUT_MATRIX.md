@@ -16,12 +16,26 @@ surfaces, line icons, typography, focus states and geometric framing.
 | Bookmarks | Crisp list density, coherent glass accents | CODE_AND_TEST_PASS — v1.5 scoped, separate lazy stylesheet, 16/16 focused component tests; screenshots and drag/drop native QA outstanding |
 | Downloads | Progress and safety status readable without color alone | NATIVE_PARTIAL — empty full-page v1.5 pass, actual transfer row outstanding |
 | Extension manager | Glass cards and readable permissions/failure states | CODE_AND_TEST_PASS — v1.5 lazy styling, build and component flow passed; native screenshots and a real install/permission review outstanding |
-| Dialogs and context menus | Same tokens, keyboard focus, opaque fallback | NOT_MIGRATED |
+| Dialogs and context menus | Same tokens, keyboard focus, opaque fallback | PARTIAL — Clear Browsing Data dialog CODE_AND_TEST_PASS with scoped Frost Light, Mystic Night and forced colors; other dialogs and context menus outstanding; native visuals/keyboard NOT_TESTED |
 | Private/Error/Empty states | Same brand and geometry with functional priority | PARTIAL — native navigation errors use lazy v1.5 CSS with dark/forced-color support; certificate controls unchanged, private/other empty states still upstream, screenshots pending |
 | Work canvas | Native workflow and task interfaces with Zeus visual vocabulary | FUNCTIONAL_UI_PASS, VISUAL_PARTIAL — v1.5 lazy workspace surface/background and navigation error styles; underlying canvas/cards unchanged; native visual QA outstanding |
 | AI models/account | Zeus-owned provider-key workflow and honest account limits; no unsupported Zephium hosted AI sign-in advertised as Zeus AI | SOURCE_IMPLEMENTED — Zeus-shell context hides upstream hosted offer on AI Settings/Work picker and shows QA account limitation, native QA screenshot needed. Real provider names preserved |
 
 **One screen migrated** does not imply the whole browser has migrated.
+
+### Dialog, menu, private and empty-state inventory (2026-11-24)
+
+Paths below are relative to `frame/src/` unless prefixed with `desktop/`.
+
+| Region | Source and current treatment |
+| --- | --- |
+| Settings · Clear Browsing Data | `features/settings/components/ClearBrowsingData.svelte` uses a Bits UI portal. The v1.5 layer loads with the Privacy settings section through `features/settings/components/zeus-clear-browsing-data-dialog.css` and `styles/tokens/zeus-dialog.css`. |
+| Other settings and browser dialogs | `features/settings/components/{SiteData,FeatureSwitch}.svelte`, `profiles/ProfileSheet.svelte` and `account/{AccountDialog,AccountDelete}.svelte` under the same components directory; shared browser CSS in `styles/browser.css`. The development-only Site Exceptions path uses `{SiteExceptions,PreviewDialog}.svelte`. Separate permission prompts use `features/permissions/components/{PagePermissionPrompt,SidebarPagePermission}.svelte`. |
+| Context menus | DOM menus use `shared/ui/Menu/{Menu,MenuStep}.svelte` and `shared/ui/Menu/{surface,popover}.css`; callers include bookmarks, Work and extensions. Native chrome and tab menus use `shared/lib/chrome-menu.ts`, `app/zeus/ZeusTopChrome.svelte` and `features/tabs/components/{TabRow,TabRail,TabList,SpaceSwitcher,SplitGroupRow}.svelte` with desktop IPC in `desktop/src/lib.rs`. |
+| Private browsing | `app/browser/Shell.svelte` selects the private path of `features/newtab/components/NewTab.svelte`; private navigation chrome uses `features/sidebar/components/{PrivateBar,PrivateReturn}.svelte`. |
+| Navigation errors | `features/tabs/components/NavigationError.svelte` and `styles/zeus/navigation-error.css` already have the lazy v1.5 layer. |
+| Empty states | Shared `shared/ui/EmptyState/EmptyState.svelte` serves downloads, history, bookmarks, site data, extensions, Tasks and Time. Separate surfaces include `features/tabs/components/SpaceEmpty.svelte`, `features/essentials/components/EssentialsEmpty.svelte` and `features/assist/components/Empty.svelte`. Downloads already has a targeted visual pass. |
+
 **2026-11-19 branding audit:** the attached owner screenshot showed the
 upstream hosted-model sign-in row in Zeus AI Settings. That is not a Zeus
 service. Source-level Zeus Shell context now separates first-party branding
@@ -73,8 +87,9 @@ DESIGN_AMENDMENT_V1_4.md. The initial native scale slider is implemented;
 full component coverage remains under migration.
 
 **v1.5 approved Olympian Poise default:** restrained ceremonial crest,
-deeper static layered surfaces and stronger edge treatment. Owner can
-compare v1.4 vs v1.5 via the independent persisted Settings toggle.
+deeper static layered surfaces and stronger edge treatment. The isolated
+Zeus preview has an independent persisted toggle for the v1.4/v1.5
+comparison. The native Shell applies the v1.5 scope directly.
 Native integration is scoped to trusted UI, never websites or DRM.
 See DESIGN_AMENDMENT_V1_5.md and
 [NATIVE_UI_MIGRATION_V1_5_20261113.md](NATIVE_UI_MIGRATION_V1_5_20261113.md).

@@ -1,0 +1,34 @@
+@import "../../../styles/tokens/zeus-dialog.css";
+
+/* Bits UI portals this dialog to the document body, outside the native Shell. */
+:root:has(.shell[data-zeus-native="v1.5"]) .zeus-clear-browsing-data-dialog {
+  color: var(--zeus-dialog-text);
+  background-color: var(--zeus-dialog-surface);
+  background-image: linear-gradient(
+    145deg,
+    color-mix(in srgb, var(--zeus-dialog-raised) 35%, var(--zeus-dialog-surface)),
+    transparent 65%
+  );
+  border-color: color-mix(in srgb, var(--zeus-dialog-edge) 55%, var(--zeus-dialog-surface));
+  border-radius: var(--zeus-radius-xl);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--zeus-dialog-edge) 45%, transparent),
+    var(--shadow-overlay);
+}
+
+:root:has(.shell[data-zeus-native="v1.5"])
+  .zeus-clear-browsing-data-dialog
+  .settings-dialog-description {
+  color: var(--zeus-dialog-muted);
+}
+
+@media (forced-colors: active) {
+  :root:has(.shell[data-zeus-native="v1.5"]) .zeus-clear-browsing-data-dialog {
+    --zeus-dialog-text: CanvasText;
+    --zeus-dialog-muted: CanvasText;
+
+    background: Canvas;
+    border-color: CanvasText;
+    box-shadow: none;
+  }
+}

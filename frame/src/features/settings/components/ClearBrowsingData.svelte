@@ -9,6 +9,7 @@
   import Select from "$shared/ui/Select";
   import SettingsRow from "$shared/ui/SettingsRow";
   import { fields } from "../lib/catalog";
+  import "./zeus-clear-browsing-data-dialog.css";
 
   const field = fields["privacy.clear"];
   const ranges: ReadonlyArray<{ value: BrowsingDataRange; label: () => string }> = [
@@ -73,7 +74,7 @@
   <Dialog.Portal>
     <Dialog.Overlay class="settings-dialog-overlay" />
     <Dialog.Content
-      class="settings-dialog"
+      class="settings-dialog zeus-clear-browsing-data-dialog"
       onCloseAutoFocus={(event) => {
         if (opener?.isConnected) {
           event.preventDefault();
