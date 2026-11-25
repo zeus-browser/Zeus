@@ -2,6 +2,9 @@
 
 /* Bits UI portals this dialog to the document body, outside the native Shell. */
 :root:has(.shell[data-zeus-native="v1.5"]) .zeus-clear-browsing-data-dialog {
+  --color-muted: var(--zeus-dialog-muted);
+  --zeus-dialog-alert: color-mix(in srgb, var(--color-danger) 60%, var(--zeus-dialog-text));
+
   color: var(--zeus-dialog-text);
   background-color: var(--zeus-dialog-surface);
   background-image: linear-gradient(
@@ -16,16 +19,15 @@
     var(--shadow-overlay);
 }
 
-:root:has(.shell[data-zeus-native="v1.5"])
-  .zeus-clear-browsing-data-dialog
-  .settings-dialog-description {
-  color: var(--zeus-dialog-muted);
+:root:has(.shell[data-zeus-native="v1.5"]) .zeus-clear-browsing-data-dialog [role="alert"] {
+  color: var(--zeus-dialog-alert);
 }
 
 @media (forced-colors: active) {
   :root:has(.shell[data-zeus-native="v1.5"]) .zeus-clear-browsing-data-dialog {
     --zeus-dialog-text: CanvasText;
     --zeus-dialog-muted: CanvasText;
+    --zeus-dialog-alert: CanvasText;
 
     background: Canvas;
     border-color: CanvasText;

@@ -25,6 +25,11 @@ test("clear browsing data styling targets the portaled dialog in the native v1.5
     );
   }
   assert.match(css, /background-color: var\(--zeus-dialog-surface\)/);
+  assert.match(css, /--color-muted: var\(--zeus-dialog-muted\)/);
+  assert.match(
+    css,
+    /\[role="alert"\]\s*\{\s*color: var\(--zeus-dialog-alert\)/,
+  );
   assert.match(
     css,
     /@media \(forced-colors: active\)[\s\S]*background: Canvas;[\s\S]*box-shadow: none;/,
