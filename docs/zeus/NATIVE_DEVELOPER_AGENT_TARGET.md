@@ -1,16 +1,39 @@
 # Zeus Native Developer Agent — Work-integrated general-purpose diagnostics
 
-**2026-11-19 new milestone:** [QA-only real WebView2 CDP numeric
-DOM/Console/Network sampler](NATIVE_DEVELOPER_READER_20261119.md) connects
-the existing one-tab native 30s consent/lease to a local Work report.
-Earlier historical no-reader status paragraphs below are superseded by
-this new bounded source. It is **NOT** a complete Developer Agent or a
-native Windows acceptance PASS: detailed DOM/errors/requests, real model
-tooling, authorized control, native QA and external MCP remain unavailable.
+## 2026-11-26 source status
 
-**Status:** Owner-requested product objective, **not implemented or native
-verified**. Source: user-supplied
-`ZEUS_WORK_DEVELOPER_AGENT_PROPOSAL_V2_20261113.md` (2026-11-13, v2).
+- **Phases 1–2 implemented for Windows Native QA.** The one-tab native
+  sampler produces bounded numeric DOM, Performance, Console and Network
+  evidence. The existing Work lead can receive the authorized numeric
+  summary under its separate `work.native-diagnostics=ask|always` policy.
+  The local QA snapshot and model disclosure remain separate paths.
+- **Phase 3 initial Control slice implemented for Windows Native QA.**
+  `zeus_scroll_selected_page` performs one bounded vertical scroll on the
+  selected ordinary tab's dedicated loopback fixture. The independent
+  `work.native-control` preference defaults to OFF. The enabled value
+  `confirm` takes effect on QA app restart and requires native confirmation
+  within 30 seconds for each operation. Setting `off` revokes immediately.
+  The fixture accepts exactly `http://127.0.0.1:18718/control-scroll` or
+  `http://localhost:18718/control-scroll`. The tool accepts one nonzero
+  signed vertical delta of at most 480 pixels.
+  Stop, cancellation, application focus loss and document changes retire
+  pending authority. Recovery can restore the captured position only when
+  the original native document and fixture token still match and the
+  scroll position still reflects that operation.
+- **Native behavior NOT_TESTED for Phase 3.** Offline contracts and unit
+  tests exercise refusal and rollback conditions. Further Control actions,
+  arbitrary script/selector input and external MCP are outside this slice.
+
+## Historical source checkpoints
+
+The following dated records describe their implementation stage. The
+current source status above supersedes their earlier capability statements.
+
+**2026-11-19 milestone:** [QA-only numeric WebView2 sampler](NATIVE_DEVELOPER_READER_20261119.md)
+connected the existing one-tab native 30-second lease to a local Work report.
+
+**Original product proposal:** `ZEUS_WORK_DEVELOPER_AGENT_PROPOSAL_V2_20261113.md`
+(2026-11-13, v2).
 **Phase 0 source audit (2026-11-16):**
 [Windows Work reuse, existing admission and identity blockers](WORK_DEVELOPER_AGENT_PHASE0_20261116.md).
 Source inventory and static tests are available; the Developer Agent and
@@ -162,8 +185,10 @@ redaction, generation validity and local diagnostic export. No actions.
 Performance correlations and Work-readable report against an ordinary
 test Web app. Compare to independently collected browser evidence.
 
-**Phase 3: Approved replay.** Separate Control scope for reload/navigation/
-selection, time-limited, audit log, independent post-effect verification.
+**Phase 3: Approved Control.** The first source slice is the QA-only
+loopback scroll above. Any future reload, navigation or selection requires
+its own scope review, time limit, audit and independent post-effect
+verification.
 
 **Phase 4: Optional additions.** Advanced isolated labs, external MCP,
 media inspection and opt-in adapter events (including Liminal if useful).
