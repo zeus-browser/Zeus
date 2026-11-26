@@ -12,6 +12,9 @@ const LINUX_APP_ID: &str = "app.zephium";
 const DEVELOPMENT_IDENTIFIER: &str = "app.zephium.dev";
 const ZEUS_NATIVE_QA_IDENTIFIER: &str = "app.zeus.native-qa";
 const ZEUS_NATIVE_QA_NAME: &str = "Zeus Native QA";
+const ZEUS_STABLE_IDENTIFIER: &str = "app.zeus";
+const ZEUS_STABLE_PATCH: &str = include_str!("tauri.zeus-release.conf.json");
+const ZEUS_PRODUCT_POLICY: &str = include_str!("../zeus/product.json");
 const PROTECTION_QA_PROFILE: &str = "protection-qa";
 const LINUX_DESKTOP_TEMPLATE: &str = "linux/zephium.desktop.hbs";
 const PACKAGE_LICENSE: &str = "MPL-2.0 AND CC-BY-SA-3.0 AND GPL-3.0-only";
@@ -128,6 +131,19 @@ fn validate_privileged_window_ownership() -> Result<(), Box<dyn Error>> {
         Err(error) => return Err(Box::new(error)),
     };
     let zeus_native_qa = env::var_os("CARGO_FEATURE_ZEUS_NATIVE_QA").is_some();
+    let zeus_stable = env::var_os("CARGO_FEATURE_ZEUS_NATIVE_PRODUCT").is_some();
+    let stable_identity_requested = config_override.as_ref().is_some_and(claims_zeus_stable);
+    if zeus_stable {
+        if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+            || env::var("PROFILE").as_deref() != Ok("debug")
+            || zeus_native_qa
+            || config_override.as_ref() != Some(&serde_json::from_str(ZEUS_STABLE_PATCH)?)
+        {
+            return Err("Zeus Stable source qualification requires the exact Windows debug configuration and excludes Native QA".into());
+        }
+    } else if stable_identity_requested {
+        return Err("Zeus Stable identity requires the zeus-native-product feature".into());
+    }
     let is_zeus_identity = config_override
         .as_ref()
         .and_then(|config| config.get("identifier"))
@@ -208,6 +224,11 @@ fn validate_privileged_window_ownership() -> Result<(), Box<dyn Error>> {
         return Err(
             "Zeus native QA cannot be combined with other specialized QA identities".into(),
         );
+    }
+    if zeus_stable
+        && (webext_qa || isolated_ui_qa || adblock_qa || rendering_probe || navigation_probe)
+    {
+        return Err("Zeus Stable source qualification cannot use a specialized QA identity".into());
     }
     if webext_qa {
         let config = config_override
@@ -297,12 +318,20 @@ fn validate_privileged_window_ownership() -> Result<(), Box<dyn Error>> {
         }
         validate_target_window(target, "repository", &config)?;
         validate_legal_resources("repository", &config, &root)?;
+        if claims_zeus_stable(&config) {
+            return Err(
+                "Zeus Stable identity is reserved for the dedicated configuration override".into(),
+            );
+        }
         if matches!(target, Target::Linux) {
             validate_linux_identity("repository", &config, &root)?;
         }
         if let Some(config_override) = &config_override {
             // Keep this identical to tauri-build's TAURI_CONFIG merge order.
             json_patch::merge(&mut config, config_override);
+            if zeus_stable && matches!(target, Target::Windows) {
+                validate_zeus_stable_config(&config)?;
+            }
             validate_target_window(target, "effective", &config)?;
             validate_legal_resources("effective", &config, &root)?;
             // The override is supplied for the current build target. A Windows
@@ -320,6 +349,66 @@ fn validate_privileged_window_ownership() -> Result<(), Box<dyn Error>> {
                 validate_linux_identity("effective", &config, &root)?;
             }
         }
+    }
+    Ok(())
+}
+
+fn claims_zeus_stable(config: &Value) -> bool {
+    [
+        ("identifier", ZEUS_STABLE_IDENTIFIER),
+        ("productName", "Zeus"),
+        ("mainBinaryName", "zeus"),
+    ]
+    .into_iter()
+    .any(|(key, reserved)| {
+        config[key]
+            .as_str()
+            .is_some_and(|value| value.eq_ignore_ascii_case(reserved))
+    })
+}
+
+fn validate_zeus_stable_config(config: &Value) -> Result<(), Box<dyn Error>> {
+    let product: Value = serde_json::from_str(ZEUS_PRODUCT_POLICY)?;
+    if product["releaseEnabled"] != false
+        || config["identifier"] != ZEUS_STABLE_IDENTIFIER
+        || config["productName"] != "Zeus"
+        || config["mainBinaryName"] != "zeus"
+        || config
+            .pointer("/app/windows/0/title")
+            .and_then(Value::as_str)
+            != Some("Zeus")
+        || config.pointer("/build/devUrl").is_some()
+        || config.pointer("/plugins/updater").is_some()
+        || config.pointer("/bundle/active").and_then(Value::as_bool) != Some(false)
+        || config
+            .pointer("/bundle/createUpdaterArtifacts")
+            .and_then(Value::as_bool)
+            != Some(false)
+        || !config
+            .pointer("/bundle/targets")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        || !config
+            .pointer("/bundle/icon")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        || config.pointer("/bundle/publisher").is_some()
+        || config.pointer("/bundle/homepage").is_some()
+        || config.pointer("/bundle/copyright").is_some()
+        || config.pointer("/bundle/windows/nsis/headerImage").is_some()
+        || config
+            .pointer("/bundle/windows/nsis/sidebarImage")
+            .is_some()
+        || config
+            .pointer("/bundle/windows/nsis/installMode")
+            .and_then(Value::as_str)
+            != Some("currentUser")
+        || config
+            .pointer("/bundle/windows/nsis/installerHooks")
+            .and_then(Value::as_str)
+            != Some("windows/zeus-stable-installer-hooks.nsh")
+    {
+        return Err("Zeus Stable configuration must preserve the isolated identity and disable distribution and updating".into());
     }
     Ok(())
 }

@@ -7,6 +7,8 @@ license.workspace = true
 
 [features]
 default = ["work-product", "macos-page-permission-prompts"]
+# Windows-only source qualification. This identity cannot launch or bundle.
+zeus-native-product = ["tauri/custom-protocol"]
 # Windows-only debug QA identity for native Zeus chrome migration. Prevents
 # ordinary Zephium profiles from being touched during visual/behavior testing.
 zeus-native-qa = [

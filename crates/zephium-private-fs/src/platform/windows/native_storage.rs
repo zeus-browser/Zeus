@@ -51,6 +51,8 @@ pub enum NativeApplication {
     WorkRenderingProbe,
     /// Zeus-owned native visual QA, separately rooted from all Zephium identities.
     ZeusNativeQa,
+    /// Zeus Stable, with a separate native root from both QA and Zephium.
+    ZeusStable,
 }
 
 impl NativeApplication {
@@ -67,6 +69,7 @@ impl NativeApplication {
             Self::WorkNavigationProbe => "app.zephium.work-navigation-probe",
             Self::WorkRenderingProbe => "app.zephium.work-rendering-probe",
             Self::ZeusNativeQa => "app.zeus.native-qa",
+            Self::ZeusStable => "app.zeus",
         }
     }
 }

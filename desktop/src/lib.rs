@@ -3354,7 +3354,7 @@ fn trusted_web_url(url: &str) -> bool {
         })
 }
 
-/// In production these three registered endpoints are inert: Specta's
+/// In production these six registered endpoints are inert: Specta's
 /// collect_commands! does not support per-entry cfg attributes. The only
 /// implementation with native access is the isolated Windows Zeus QA build.
 /// No selected IDs, URLs, page content or model messages cross this IPC.
@@ -7304,6 +7304,10 @@ fn install_async_runtime() {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if cfg!(feature = "zeus-native-product") {
+        diagnostic!("Zeus Stable is available for source qualification only.");
+        return;
+    }
     if cfg!(all(unix, not(target_os = "macos"))) {
         diagnostic!(
             "Zephium isn't available on Linux yet. We're working on it; follow https://zephium.app for news."
@@ -7380,8 +7384,10 @@ pub fn run() {
         .manage(tab_switcher::Switcher::default())
         .register_asynchronous_uri_scheme_protocol(tab_previews::SCHEME, tab_previews::serve)
         .register_asynchronous_uri_scheme_protocol(media::SCHEME, media::serve)
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+    #[cfg(not(feature = "zeus-native-product"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let builder = builder
         // Must register first: a second launch (file association, dock, a
         // stale instance holding the global hotkey and the profile dbs)
         // focuses the running window and exits.

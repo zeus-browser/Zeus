@@ -14,6 +14,7 @@ fn application_selection_is_closed_and_sessions_do_not_alias_product() {
         "app.zephium.work-navigation-probe",
         "app.zephium.work-rendering-probe",
         "app.zeus.native-qa",
+        "app.zeus",
     ] {
         assert!(WindowsWorkStorage::for_application(identifier, None).is_ok());
         assert_eq!(

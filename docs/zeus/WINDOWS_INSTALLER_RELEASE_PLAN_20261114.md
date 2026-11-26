@@ -25,6 +25,37 @@ credential use or system-default-browser changes have been authorized.
 | `desktop/Cargo.toml` and engine features | Current native Liminal adapters are selected by `zeus-native-qa` through `zeus-native-site-adblock`. A distinct production Zeus build feature/identity is required before distribution, so ordinary Zephium builds and QA remain isolated. |
 | `.github/RELEASE.md` and release workflow | The signed/notarized upstream pipeline currently targets Zephium; it does not constitute Zeus signing, updater provenance or publishing authority. |
 
+## 2026-11-26 Stable source qualification
+
+The Windows debug-only `zeus-native-product` feature requires the exact
+`desktop/tauri.zeus-release.conf.json` override. It reserves `app.zeus`,
+`Zeus`, and the prospective binary name `zeus`. Tauri resolves application
+data beneath that identifier and raw browser data beneath its `web-content`
+directory. Protected Work storage maps the same identifier to its own closed
+native application entry. The intended per-user registration is `Zeus` /
+`ZeusURL`; the separate uninstall hook only removes the corresponding owned
+registration. Existing Zephium and Zeus Native QA roots remain distinct.
+
+Tauri merge-patch removes the entire upstream updater object, including the
+public key and endpoints. The Stable feature omits the runtime updater plugin.
+Bundling and updater artifacts are disabled, and the entry point returns
+before application setup. These are source-level restrictions for qualification.
+The product's release gate remains disabled. Independent publisher, notices,
+homepage, artwork and Windows installation qualification are still pending.
+Tauri's Windows context generator can fall back to the repository's
+default icon when compiling. The Stable bundle declares no icons and
+remains disabled pending Zeus-owned assets.
+
+To check the source configuration on Windows without compiling an installer:
+
+```powershell
+$env:TAURI_CONFIG = Get-Content -Raw -Encoding UTF8 desktop/tauri.zeus-release.conf.json
+cargo check -p zephium-desktop --features zeus-native-product --locked
+```
+
+Use a dedicated shell for this override. The ordinary development and isolated
+Native QA configurations keep their existing checks.
+
 ## Installer design
 
 1. **NSIS `.exe` per-user installer as initial Windows target.** Use the

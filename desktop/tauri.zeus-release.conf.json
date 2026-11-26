@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Zeus",
+  "identifier": "app.zeus",
+  "mainBinaryName": "zeus",
+  "build": { "devUrl": null, "beforeDevCommand": null },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "create": false,
+        "title": "Zeus",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 680,
+        "minHeight": 480,
+        "decorations": false,
+        "shadow": true,
+        "transparent": true
+      }
+    ]
+  },
+  "bundle": {
+    "active": false,
+    "targets": [],
+    "createUpdaterArtifacts": false,
+    "publisher": null,
+    "copyright": null,
+    "homepage": null,
+    "icon": [],
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/zeus-stable-installer-hooks.nsh",
+        "installMode": "currentUser",
+        "headerImage": null,
+        "sidebarImage": null
+      }
+    }
+  },
+  "plugins": { "updater": null }
+}
