@@ -11,6 +11,8 @@ pub(crate) struct WorkProductState {
     providers: std::sync::Arc<super::work_provider::WorkProviders>,
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) developer_observe: super::zeus_work_observe::WorkObserveOwner,
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) developer_control: super::zeus_model_control::WorkControlOwner,
     // Borrow the SAME engine as Work providers; no second WebView, profile,
     // background window or native diagnostics worker is created.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
@@ -219,6 +221,10 @@ pub(crate) fn install(
     let work_enabled = store.app_setting("work.enabled").as_deref() != Some("false");
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     let native_observe_engine = engine.clone();
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    let native_control_enabled = zephium_core::preferences::native_control_enabled(
+        store.app_setting("work.native-control").as_deref(),
+    );
     let providers = std::sync::Arc::new(super::work_provider::WorkProviders::new(
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         app.clone(),
@@ -269,6 +275,11 @@ pub(crate) fn install(
         providers,
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         developer_observe: super::zeus_work_observe::WorkObserveOwner::default(),
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        developer_control: super::zeus_model_control::WorkControlOwner::new(
+            native_observe_engine.clone(),
+            native_control_enabled,
+        ),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         native_observe_engine,
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
@@ -694,6 +705,21 @@ pub(crate) async fn work_call(
     }
     if !super::resource_close::touch(&app, caller.label()) {
         return failed(WorkError::Unavailable);
+    }
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    if let WorkCallV1::Execute { command } = &call {
+        use zephium_core::work::runtime::WorkRuntimeIntent;
+        let Some(owner) = app.try_state::<WorkProductState>() else {
+            return failed(WorkError::Unavailable);
+        };
+        if command.version == 1 {
+            if let WorkRuntimeIntent::Cancel { execution, .. } = &command.intent {
+                // Fence a matching native action before the durable cancel waits.
+                owner
+                    .developer_control
+                    .stop_run(profile, command.work, *execution);
+            }
+        }
     }
     let shell = app.state::<zephium_app::Handle>();
     let name = call_name(&call);

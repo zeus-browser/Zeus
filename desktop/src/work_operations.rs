@@ -86,6 +86,11 @@ impl WorkOperations {
     /// required; this predicate itself conveys no browsing authority.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) fn developer_observe_preflight_allowed(&self) -> bool {
+        self.native_developer_operations_available()
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn native_developer_operations_available(&self) -> bool {
         self.0.lock().is_ok_and(|registry| {
             !registry.closing
                 && registry.preference.is_none()

@@ -94,6 +94,8 @@ mod work_session_presence;
 mod work_windows;
 #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
 mod zeus_document_witness;
+#[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+pub(crate) mod zeus_scroll;
 #[cfg(all(
     feature = "agentic-browser",
     any(target_os = "macos", target_os = "windows")

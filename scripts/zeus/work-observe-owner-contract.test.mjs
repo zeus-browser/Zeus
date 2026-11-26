@@ -41,7 +41,7 @@ test("accepted Work/AI disable revokes immediately, even while persistence is pe
   assert.ok(start > 0 && end > start);
   const branch = desktop.slice(start, end);
   assert.match(branch, /let result = owner[\s\S]*\.operations\s*\.preference\(/);
-  assert.match(branch, /#\[cfg\(all\(target_os = "windows", feature = "zeus-native-qa"\)\)\]\s*if result\.accepted && value == "false" \{\s*owner\.developer_observe_stop\(\);\s*\}/);
+  assert.match(branch, /#\[cfg\(all\(target_os = "windows", feature = "zeus-native-qa"\)\)\]\s*if result\.accepted && value == "false" \{\s*owner\.developer_control\.stop\(\);\s*owner\.developer_observe_stop\(\);\s*\}/);
 });
 
 test("Work pane hiding and desktop shutdown terminate observations before cleanup", () => {

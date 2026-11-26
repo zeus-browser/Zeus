@@ -165,6 +165,12 @@ mod work_website_data;
     feature = "zeus-native-qa",
     feature = "work-product"
 ))]
+mod zeus_model_control;
+#[cfg(all(
+    target_os = "windows",
+    feature = "zeus-native-qa",
+    feature = "work-product"
+))]
 mod zeus_model_diagnostics;
 #[cfg(all(
     target_os = "windows",
@@ -1099,7 +1105,10 @@ impl ShutdownCoordinator {
         #[cfg(feature = "work-product")]
         if let Some(work) = app.try_state::<work_product::WorkProductState>() {
             #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
-            work.developer_observe_stop();
+            {
+                work.developer_control.stop();
+                work.developer_observe_stop();
+            }
             let operations = work.operations.clone();
             let coordinator = self.clone();
             tauri::async_runtime::spawn(async move {
@@ -3701,6 +3710,7 @@ fn zeus_observe_qa_stop(caller: WebviewWindow) -> bool {
         else {
             return false;
         };
+        work.developer_control.stop();
         work.developer_observe_stop();
         true
     }
@@ -3786,6 +3796,7 @@ fn work_pane_hide(
         .app_handle()
         .try_state::<work_product::WorkProductState>()
     {
+        owner.developer_control.stop();
         owner.developer_observe_stop();
     }
     work_product::release_human_presentations(caller.app_handle());
@@ -5757,6 +5768,31 @@ fn setting_set(
         return rejected_operation();
     }
     if SETTING_KEYS.contains(&key.as_str()) && setting_value_allowed(&key, &value) {
+        if key == "work.native-control" {
+            #[cfg(all(
+                target_os = "windows",
+                feature = "zeus-native-qa",
+                feature = "work-product"
+            ))]
+            {
+                let Some(owner) = app.try_state::<work_product::WorkProductState>() else {
+                    return rejected_operation();
+                };
+                let disabling = value == "off";
+                let result =
+                    dispatch_operation(&app, &shell, Command::SetAppSetting { key, value });
+                if result.accepted && disabling {
+                    owner.developer_control.disable();
+                }
+                return result;
+            }
+            #[cfg(not(all(
+                target_os = "windows",
+                feature = "zeus-native-qa",
+                feature = "work-product"
+            )))]
+            return rejected_operation();
+        }
         #[cfg(all(
             target_os = "windows",
             feature = "zeus-native-qa",
@@ -5810,6 +5846,7 @@ fn setting_set(
             // still be required; no receipt silently reactivates.
             #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
             if result.accepted && value == "false" {
+                owner.developer_control.stop();
                 owner.developer_observe_stop();
             }
             return result;
@@ -7838,6 +7875,7 @@ pub fn run() {
                     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
                     if zeus_work_observe::invalidates_engine_preflight(&event) {
                         if let Some(work) = sink_app.try_state::<work_product::WorkProductState>() {
+                            work.developer_control.engine_event(&event);
                             if work.developer_observe.engine_event(&event) {
                                 work.developer_observe_cancel_sample();
                             }
@@ -8178,6 +8216,7 @@ pub fn run() {
                     if let Some(work) = observe_revocation_app
                         .try_state::<work_product::WorkProductState>()
                     {
+                        work.developer_control.shell_projection(&projection);
                         if work.developer_observe.shell_projection(&projection) {
                             work.developer_observe_cancel_sample();
                         }
@@ -8523,6 +8562,7 @@ pub fn run() {
                         // candidate synchronously before Shell notification.
                         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
                         if let Some(work) = exit_handle.try_state::<work_product::WorkProductState>() {
+                            work.developer_control.focus_lost();
                             if work.developer_observe.stop_on_window_focus_loss() {
                                 work.developer_observe_cancel_sample();
                             }

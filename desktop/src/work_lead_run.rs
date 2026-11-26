@@ -284,7 +284,10 @@ impl WorkProviders {
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         let service = service
             .with_tool_set(self.native_diagnostic_tool.clone())
+            .with_tool_set(self.native_control_tool.clone())
             .with_focused_tool("zeus_diagnose_selected_page", 1_024);
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        let mut control_run = self.native_control_tool.watch_run(profile, work);
         let local_models = models.all_free();
         let projection = service
             .run(
@@ -338,9 +341,17 @@ impl WorkProviders {
                         result
                     }
                 },
-                |observer| self.activity.track(observer),
+                |observer| {
+                    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+                    control_run.observe(&observer);
+                    self.activity.track(observer);
+                },
             )
             .await;
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        if let Ok(projection) = &projection {
+            control_run.settled(projection);
+        }
         match &projection {
             Ok(projection) => {
                 if let Some(fact) = projection.executions.last() {

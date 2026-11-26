@@ -27,6 +27,7 @@ pub const KEYS: &[&str] = &[
     "work.enabled",
     "work.screenshots",
     "work.native-diagnostics",
+    "work.native-control",
     "ui.language",
     "ui.density",
     "ui.text-size",
@@ -204,6 +205,11 @@ pub fn native_diagnostics_auto_share(value: Option<&str>) -> bool {
     value == Some("always")
 }
 
+/// Enables offering QA Control. Each operation still requires native consent.
+pub fn native_control_enabled(value: Option<&str>) -> bool {
+    value == Some("confirm")
+}
+
 pub fn value_allowed(key: &str, value: &str) -> bool {
     match key {
         "search.shortcuts" => crate::search::ShortcutRegistry::from_setting(value).is_some(),
@@ -279,6 +285,7 @@ pub fn value_allowed(key: &str, value: &str) -> bool {
         // finishes it, or asks for it again to replay.
         "onboarding" => matches!(value, "pending" | "done"),
         "work.native-diagnostics" => matches!(value, "ask" | "always"),
+        "work.native-control" => matches!(value, "off" | "confirm"),
         "time.retention" => matches!(value, "30" | "90" | "365"),
         "focus.minutes" => value.parse::<u16>().is_ok_and(|minutes| {
             value == minutes.to_string()
@@ -366,6 +373,20 @@ mod tests {
         assert!(value_allowed("work.native-diagnostics", "ask"));
         assert!(value_allowed("work.native-diagnostics", "always"));
         assert!(!value_allowed("work.native-diagnostics", "true"));
+    }
+
+    #[test]
+    fn native_control_defaults_off_and_requires_its_own_confirm_preference() {
+        assert!(!native_control_enabled(None));
+        for value in ["off", "always", "ask", "true", "CONFIRM"] {
+            assert!(!native_control_enabled(Some(value)));
+        }
+        assert!(native_control_enabled(Some("confirm")));
+        assert!(native_diagnostics_auto_share(Some("always")));
+        assert!(!value_allowed("work.native-control", "always"));
+        assert!(!value_allowed("work.native-diagnostics", "confirm"));
+        assert!(value_allowed("work.native-control", "off"));
+        assert!(value_allowed("work.native-control", "confirm"));
     }
     #[test]
     fn newtab_customization_accepts_only_local_images_and_closed_choices() {

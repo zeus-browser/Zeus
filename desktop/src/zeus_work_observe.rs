@@ -77,6 +77,26 @@ enum ProbeScope {
     Selected(ZeusSelectedBrowseScope),
 }
 
+pub(crate) fn engine_scope_affected(
+    event: &EngineEvent,
+    selected: Option<ZeusSelectedBrowseScope>,
+) -> bool {
+    engine_event_affects(
+        event,
+        selected.map_or(ProbeScope::Unknown, ProbeScope::Selected),
+    )
+}
+
+pub(crate) fn shell_scope_affected(
+    projection: &Projection,
+    selected: Option<ZeusSelectedBrowseScope>,
+) -> bool {
+    shell_event_affects(
+        projection,
+        selected.map_or(ProbeScope::Unknown, ProbeScope::Selected),
+    )
+}
+
 /// A native-engine event may affect one tab, one profile, one window or the
 /// entire engine. The event is never forwarded or logged to the Work model.
 fn engine_event_affects(event: &EngineEvent, scope: ProbeScope) -> bool {
@@ -765,7 +785,7 @@ impl WorkObserveOwner {
     }
 }
 
-async fn query_shell(shell: &zephium_app::Handle) -> Option<ZeusSelectedBrowseScope> {
+pub(crate) async fn query_shell(shell: &zephium_app::Handle) -> Option<ZeusSelectedBrowseScope> {
     let receive = shell.zeus_selected_browse_scope();
     tauri::async_runtime::spawn_blocking(move || receive.recv_timeout(PROBE_WAIT).ok().flatten())
         .await
@@ -773,7 +793,7 @@ async fn query_shell(shell: &zephium_app::Handle) -> Option<ZeusSelectedBrowseSc
         .flatten()
 }
 
-async fn query_engine(
+pub(crate) async fn query_engine(
     engine: &zephium_engine::WebviewEngine,
     scope: ZeusSelectedBrowseScope,
 ) -> Option<ZeusNativeDocumentWitness> {

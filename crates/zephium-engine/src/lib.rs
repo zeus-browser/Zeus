@@ -55,6 +55,9 @@ mod work_website_data;
 
 pub use haptics::{haptic, Haptic};
 
+#[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+pub use host::zeus_scroll::{ZeusScrollResult, ZeusScrollTarget};
+
 /// Exact, content-free native main-frame identity for a QA diagnostic
 /// preflight. This is not a capability, consent, or a selected-tab proof.
 #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
@@ -1866,6 +1869,56 @@ impl WebviewEngine {
             done,
             |done| done(None),
             move |host, done| done(host.zeus_native_document_witness(id, profile)),
+        );
+    }
+
+    /// Probe only the admitted local fixture. The opaque result is not a
+    /// grant; the Work owner must separately obtain per-operation consent.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    pub fn zeus_native_scroll_prepare(
+        &self,
+        id: zephium_core::ids::ItemId,
+        profile: zephium_core::ids::ProfileId,
+        epoch: u64,
+        done: impl FnOnce(Option<ZeusScrollTarget>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| host.zeus_scroll_prepare(id, profile, epoch, done),
+        );
+    }
+
+    /// One fixed vertical movement under the Work owner's short, revocable
+    /// authorization. The renderer receives no caller-supplied script.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    pub fn zeus_native_scroll_apply(
+        &self,
+        target: ZeusScrollTarget,
+        delta_px: i32,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<ZeusScrollResult>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| host.zeus_scroll_apply(target, delta_px, revoked, deadline, done),
+        );
+    }
+
+    /// Retire this operation and restore its actual pre-scroll position only
+    /// in the exact same still-resident fixture document.
+    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    pub fn zeus_native_scroll_rollback(
+        &self,
+        target: ZeusScrollTarget,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(false),
+            move |host, done| host.zeus_scroll_rollback(target, done),
         );
     }
 

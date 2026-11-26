@@ -1,0 +1,746 @@
+//! Isolated, one-shot Work Control for the inert Windows QA scroll fixture.
+//! Use the shared selected-document witnesses without an Observe grant.
+
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde_json::json;
+use tauri::{AppHandle, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use zephium_app::work_lead::tools::{
+    LeadRunView, LeadScope, LeadToolContext, LeadToolFuture, LeadToolOutcome, LeadToolSet,
+};
+use zephium_app::{Handle, ZeusSelectedBrowseScope};
+use zephium_core::ids::ProfileId;
+use zephium_core::work::model::{WorkModelTool, WorkModelToolCall};
+use zephium_core::work::runtime::{WorkExecutionStatus, WorkRuntimeProjection};
+use zephium_core::work::{WorkAttemptId, WorkExecutionId, WorkId};
+use zephium_engine::{WebviewEngine, ZeusNativeDocumentWitness, ZeusScrollTarget};
+
+use super::zeus_work_observe::{query_engine, query_shell};
+mod focus;
+use focus::{main_foreground, FocusWatch};
+
+const TOOL_NAME: &str = "zeus_scroll_selected_page";
+const DIALOG_TITLE: &str = "Zeus QA — スクロールの確認";
+const MAX_DELTA_PX: i32 = 480;
+const MAX_ATTEMPTS: usize = 256;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+const CONSENT_TIMEOUT: Duration = Duration::from_secs(30);
+const APPLY_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ScrollArguments {
+    delta_px: i32,
+}
+
+fn valid_delta(value: i32) -> bool {
+    value != 0 && (-MAX_DELTA_PX..=MAX_DELTA_PX).contains(&value)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkScope {
+    profile: ProfileId,
+    work: WorkId,
+    execution: WorkExecutionId,
+    attempt: WorkAttemptId,
+}
+
+impl From<LeadToolContext<'_>> for WorkScope {
+    fn from(context: LeadToolContext<'_>) -> Self {
+        Self {
+            profile: context.profile(),
+            work: context.work(),
+            execution: context.execution(),
+            attempt: context.attempt(),
+        }
+    }
+}
+
+struct Pending {
+    run: WorkScope,
+    revoked: Arc<AtomicBool>,
+    selected: Option<ZeusSelectedBrowseScope>,
+    modal_pending: bool,
+    undo: Option<ZeusScrollTarget>,
+}
+
+struct ControlState {
+    enabled: bool,
+    prompted: Vec<WorkScope>,
+    pending: Option<Pending>,
+    dialog_open: bool,
+    recovery: Option<(Arc<AtomicBool>, Instant)>,
+}
+
+impl ControlState {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            prompted: Vec::new(),
+            pending: None,
+            dialog_open: false,
+            recovery: None,
+        }
+    }
+
+    fn begin(&mut self, run: WorkScope) -> Option<Arc<AtomicBool>> {
+        if !self.enabled
+            || self
+                .recovery
+                .as_ref()
+                .is_some_and(|(_, until)| Instant::now() < *until)
+            || self.dialog_open
+            || self.pending.is_some()
+            || self.prompted.contains(&run)
+            || self.prompted.len() == MAX_ATTEMPTS
+        {
+            return None;
+        }
+        self.recovery = None;
+        let revoked = Arc::new(AtomicBool::new(false));
+        self.pending = Some(Pending {
+            run,
+            revoked: revoked.clone(),
+            selected: None,
+            modal_pending: false,
+            undo: None,
+        });
+        Some(revoked)
+    }
+
+    fn action(&mut self, revoked: &Arc<AtomicBool>) -> Option<&mut Pending> {
+        self.pending.as_mut().filter(|action| {
+            Arc::ptr_eq(&action.revoked, revoked) && !revoked.load(Ordering::Acquire)
+        })
+    }
+
+    fn revoke_if(
+        &mut self,
+        predicate: impl FnOnce(&Pending) -> bool,
+    ) -> Option<(ZeusScrollTarget, Arc<AtomicBool>)> {
+        if !self.pending.as_ref().is_some_and(predicate) {
+            return None;
+        }
+        let action = self.pending.take()?;
+        // This fence is synchronous, even when the native host queue is busy.
+        action.revoked.store(true, Ordering::Release);
+        let target = action.undo?;
+        // A vanished renderer may never acknowledge rollback. Give the old
+        // apply's deadline time to pass. Later renderer sequences also reject
+        // an old rollback, even if the native queue delivers it afterward.
+        self.recovery = Some((action.revoked.clone(), Instant::now() + APPLY_TIMEOUT));
+        Some((target, action.revoked))
+    }
+
+    fn finish_recovery(&mut self, revoked: &Arc<AtomicBool>) {
+        if self
+            .recovery
+            .as_ref()
+            .is_some_and(|(active, _)| Arc::ptr_eq(active, revoked))
+        {
+            self.recovery = None;
+        }
+    }
+}
+
+pub(crate) struct WorkControlOwner {
+    engine: Arc<WebviewEngine>,
+    state: Arc<Mutex<ControlState>>,
+}
+
+impl WorkControlOwner {
+    pub(crate) fn new(engine: Arc<WebviewEngine>, enabled: bool) -> Self {
+        Self {
+            engine,
+            state: Arc::new(Mutex::new(ControlState::new(enabled))),
+        }
+    }
+
+    fn begin(&self, run: WorkScope) -> Option<ControlCall<'_>> {
+        let revoked = self.state.lock().ok()?.begin(run)?;
+        Some(ControlCall {
+            owner: self,
+            revoked,
+            retain_undo: false,
+        })
+    }
+
+    fn enabled(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.enabled)
+    }
+
+    /// Enabling uses the persisted setting on application restart. Disabling
+    /// revokes immediately even if a Store write is still settling.
+    pub(crate) fn disable(&self) {
+        self.revoke(|_| true, true);
+    }
+
+    pub(crate) fn stop(&self) {
+        self.revoke(|_| true, false);
+    }
+
+    pub(crate) fn stop_run(&self, profile: ProfileId, work: WorkId, execution: WorkExecutionId) {
+        self.revoke(
+            |action| {
+                action.run.profile == profile
+                    && action.run.work == work
+                    && action.run.execution == execution
+            },
+            false,
+        );
+    }
+
+    fn finish_run(&self, scope: WorkScope, retain_undo: bool) {
+        if !retain_undo {
+            self.revoke(|action| action.run == scope, false);
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.prompted.retain(|prompted| *prompted != scope);
+        }
+    }
+
+    pub(crate) fn engine_event(&self, event: &zephium_core::ports::engine::EngineEvent) {
+        self.revoke(
+            |action| super::zeus_work_observe::engine_scope_affected(event, action.selected),
+            false,
+        );
+    }
+
+    pub(crate) fn shell_projection(&self, projection: &zephium_ipc::Projection) {
+        self.revoke(
+            |action| super::zeus_work_observe::shell_scope_affected(projection, action.selected),
+            false,
+        );
+    }
+
+    pub(crate) fn focus_lost(&self) {
+        // An already-attached WinEvent watcher judges each foreground event
+        // while consent transitions between the main window and its modal.
+        self.revoke(|action| !action.modal_pending, false);
+    }
+
+    fn revoke(&self, predicate: impl FnOnce(&Pending) -> bool, disable: bool) {
+        let target = self.state.lock().ok().and_then(|mut state| {
+            if disable {
+                state.enabled = false;
+            }
+            state.revoke_if(predicate)
+        });
+        if let Some((target, revoked)) = target {
+            let state = self.state.clone();
+            // The native host validates the same UUID and native epoch. The
+            // target is retained before dispatch, even if apply never replies.
+            self.engine.zeus_native_scroll_rollback(target, move |_| {
+                if let Ok(mut state) = state.lock() {
+                    state.finish_recovery(&revoked);
+                }
+            });
+        }
+    }
+}
+
+struct ControlCall<'a> {
+    owner: &'a WorkControlOwner,
+    revoked: Arc<AtomicBool>,
+    retain_undo: bool,
+}
+
+/// The OS can keep an already-revoked dialog open until it receives a reply.
+/// Preserve the modal slot until the callback releases it.
+struct ControlDialog(Arc<Mutex<ControlState>>);
+
+impl Drop for ControlDialog {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.dialog_open = false;
+        }
+    }
+}
+
+impl ControlCall<'_> {
+    fn current(&self) -> bool {
+        !self.revoked.load(Ordering::Acquire)
+    }
+
+    fn select(&self, scope: ZeusSelectedBrowseScope) -> Option<()> {
+        self.owner
+            .state
+            .lock()
+            .ok()?
+            .action(&self.revoked)?
+            .selected = Some(scope);
+        Some(())
+    }
+
+    fn begin_prompt(&self, run: WorkScope) -> Option<ControlDialog> {
+        let mut state = self.owner.state.lock().ok()?;
+        if state.dialog_open
+            || state.prompted.len() >= MAX_ATTEMPTS
+            || state.prompted.contains(&run)
+        {
+            return None;
+        }
+        state.action(&self.revoked)?.modal_pending = true;
+        state.prompted.push(run);
+        state.dialog_open = true;
+        Some(ControlDialog(self.owner.state.clone()))
+    }
+
+    fn finish_prompt(&self) -> Option<()> {
+        self.owner
+            .state
+            .lock()
+            .ok()?
+            .action(&self.revoked)?
+            .modal_pending = false;
+        Some(())
+    }
+
+    fn admit_rollback(&self, target: ZeusScrollTarget) -> Option<()> {
+        let mut state = self.owner.state.lock().ok()?;
+        let action = state.action(&self.revoked)?;
+        if action.modal_pending || action.undo.is_some() {
+            return None;
+        }
+        action.undo = Some(target);
+        Some(())
+    }
+}
+
+impl Drop for ControlCall<'_> {
+    fn drop(&mut self) {
+        if !self.retain_undo {
+            self.owner
+                .revoke(|action| Arc::ptr_eq(&action.revoked, &self.revoked), false);
+        }
+    }
+}
+
+pub(crate) struct NativeControlTool(AppHandle);
+
+impl NativeControlTool {
+    pub(crate) fn new(app: AppHandle) -> Self {
+        Self(app)
+    }
+
+    pub(crate) fn watch_run(&self, profile: ProfileId, work: WorkId) -> ControlRun<'_> {
+        ControlRun {
+            app: &self.0,
+            profile,
+            work,
+            scope: None,
+            keep_undo: false,
+        }
+    }
+}
+
+/// Tied to the existing Work lead future, so an aborted lead also revokes
+/// an action that already returned a result. Successful Work keeps one undo.
+pub(crate) struct ControlRun<'a> {
+    app: &'a AppHandle,
+    profile: ProfileId,
+    work: WorkId,
+    scope: Option<WorkScope>,
+    keep_undo: bool,
+}
+
+impl ControlRun<'_> {
+    pub(crate) fn observe(&mut self, observer: &zephium_app::work_runtime::WorkAttemptObserver) {
+        self.scope = Some(WorkScope {
+            profile: self.profile,
+            work: self.work,
+            execution: observer.execution(),
+            attempt: observer.attempt(),
+        });
+    }
+
+    pub(crate) fn settled(&mut self, projection: &WorkRuntimeProjection) {
+        self.keep_undo = self.scope.is_some_and(|scope| {
+            projection.executions.iter().any(|execution| {
+                execution.id == scope.execution
+                    && matches!(
+                        execution.status,
+                        WorkExecutionStatus::Completed | WorkExecutionStatus::NeedsReview
+                    )
+            })
+        });
+    }
+}
+
+impl Drop for ControlRun<'_> {
+    fn drop(&mut self) {
+        if let (Some(scope), Some(owner)) = (
+            self.scope,
+            self.app
+                .try_state::<super::work_product::WorkProductState>(),
+        ) {
+            owner.developer_control.finish_run(scope, self.keep_undo);
+        }
+    }
+}
+
+impl LeadToolSet for NativeControlTool {
+    fn tools(&self, scope: LeadScope, run: &LeadRunView<'_>) -> Vec<WorkModelTool> {
+        if scope != LeadScope::Lead
+            || run.private()
+            || !self
+                .0
+                .try_state::<super::work_product::WorkProductState>()
+                .is_some_and(|work| work.developer_control.enabled())
+        {
+            return Vec::new();
+        }
+        vec![WorkModelTool {
+            name: TOOL_NAME.into(),
+            description: "On the selected Zeus native QA local scroll fixture only, propose one bounded vertical scroll when the person asks to reproduce a scroll. Each call requires a native confirmation. Returns numeric vertical positions or a fixed refusal. Do not retry after refusal or ask to bypass consent.".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "delta_px": {
+                        "type": "integer", "minimum": -MAX_DELTA_PX, "maximum": MAX_DELTA_PX,
+                        "description": "Nonzero signed vertical pixels. Positive scrolls down."
+                    }
+                },
+                "required": ["delta_px"],
+                "additionalProperties": false
+            }),
+            strict: false,
+        }]
+    }
+
+    fn call<'a>(
+        &'a self,
+        context: LeadToolContext<'a>,
+        call: WorkModelToolCall,
+    ) -> LeadToolFuture<'a> {
+        Box::pin(async move {
+            if call.name != TOOL_NAME || context.part().is_some() {
+                return denied("invalid_arguments");
+            }
+            let Ok(arguments) = serde_json::from_value::<ScrollArguments>(call.arguments) else {
+                return denied("invalid_arguments");
+            };
+            if !valid_delta(arguments.delta_px) {
+                return denied("invalid_arguments");
+            }
+            self.scroll(context, arguments.delta_px).await
+        })
+    }
+}
+
+fn denied(category: &'static str) -> LeadToolOutcome {
+    LeadToolOutcome::error(json!({"status": "refused", "category": category}).to_string())
+}
+
+async fn witness(
+    engine: &WebviewEngine,
+    scope: ZeusSelectedBrowseScope,
+) -> Option<ZeusNativeDocumentWitness> {
+    let identity = query_engine(engine, scope).await?;
+    (identity.profile == scope.profile
+        && identity.tab == scope.tab
+        && identity.committed_epoch != 0
+        && identity.committed_epoch == identity.committed_generation)
+        .then_some(identity)
+}
+
+async fn matches_scope(
+    shell: &Handle,
+    engine: &WebviewEngine,
+    scope: ZeusSelectedBrowseScope,
+    identity: ZeusNativeDocumentWitness,
+) -> bool {
+    query_shell(shell).await == Some(scope)
+        && witness(engine, scope).await == Some(identity)
+        && query_shell(shell).await == Some(scope)
+}
+
+async fn wait_approval(
+    receive: tokio::sync::oneshot::Receiver<bool>,
+    deadline: Instant,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = cancelled => false,
+        approved = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), receive) => {
+           Instant::now() < deadline && matches!(approved, Ok(Ok(true)))
+        }
+    }
+}
+
+impl NativeControlTool {
+    async fn scroll(&self, context: LeadToolContext<'_>, delta_px: i32) -> LeadToolOutcome {
+        if context.cancelled().await || super::shutdown_started(&self.0) {
+            return denied("cancelled");
+        }
+        let Some(main) = self.0.get_webview_window(super::MAIN_LABEL) else {
+            return denied("unavailable");
+        };
+        if !super::authorize(&main, super::CallerPolicy::Main, TOOL_NAME) || !main_foreground(&main)
+        {
+            return denied("scope_changed");
+        }
+        let Some(work) = self.0.try_state::<super::work_product::WorkProductState>() else {
+            return denied("unavailable");
+        };
+        let Some(shell) = self.0.try_state::<Handle>() else {
+            return denied("unavailable");
+        };
+        let owner = &work.developer_control;
+        if !work.operations.native_developer_operations_available() || !owner.enabled() {
+            return denied("not_enabled");
+        }
+        let run = WorkScope::from(context);
+        let Some(mut call) = owner.begin(run) else {
+            return denied("unavailable");
+        };
+        let Some(scope) = query_shell(&shell)
+            .await
+            .filter(|scope| scope.profile == run.profile)
+        else {
+            return denied("scope_changed");
+        };
+        if call.select(scope).is_none() {
+            return denied("cancelled");
+        }
+        let Some(identity) = witness(&owner.engine, scope).await else {
+            return denied("scope_changed");
+        };
+        let (send, receive) = tokio::sync::oneshot::channel();
+        owner.engine.zeus_native_scroll_prepare(
+            scope.tab,
+            scope.profile,
+            identity.committed_epoch,
+            move |target| {
+                let _ = send.send(target);
+            },
+        );
+        let Ok(Ok(Some(target))) = tokio::time::timeout(PROBE_TIMEOUT, receive).await else {
+            return denied("scope_changed");
+        };
+        if context.cancelled().await
+            || !matches_scope(&shell, &owner.engine, scope, identity).await
+            || !main_foreground(&main)
+            || !work.operations.native_developer_operations_available()
+        {
+            return denied("scope_changed");
+        }
+        let Some(_focus_watch) = FocusWatch::attach(&main, call.revoked.clone()).await else {
+            return denied("unavailable");
+        };
+        let Some(dialog) = call.begin_prompt(run) else {
+            return denied("cancelled");
+        };
+        if !call.current() {
+            return denied("cancelled");
+        }
+        let deadline = Instant::now() + CONSENT_TIMEOUT;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let direction = if delta_px > 0 { "下" } else { "上" };
+        self.0.dialog()
+            .message(format!("選択中の Zeus QA ローカル検証ページを{direction}に {} ピクセル、一度だけスクロールします。移動前後の数値を Work のモデルに返します。今回の操作を許可しますか？", delta_px.unsigned_abs()))
+            .title(DIALOG_TITLE)
+            .kind(MessageDialogKind::Info)
+            .buttons(MessageDialogButtons::OkCancel)
+            .parent(&main)
+            .show(move |confirmed| {
+                drop(dialog);
+                let _ = send.send(confirmed);
+            });
+        let (revoked, window) = (&call.revoked, &main);
+        let cancelled = |during_dialog: bool| async move {
+            let loses_foreground = async {
+                while !revoked.load(Ordering::Acquire) && (during_dialog || main_foreground(window))
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            };
+            tokio::select! {
+                _ = loses_foreground => {},
+                _ = context.probe().wait_cancelled() => {},
+            }
+        };
+        if !wait_approval(receive, deadline, cancelled(true)).await {
+            return denied("not_approved");
+        }
+        // Native dialogs may deliver their response before the parent has
+        // regained focus. Do not force focus or extend the consent deadline.
+        let focus_deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
+        while !main_foreground(&main) && call.current() && Instant::now() < focus_deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        if call.finish_prompt().is_none()
+            || !main_foreground(&main)
+            || !matches_scope(&shell, &owner.engine, scope, identity).await
+            || context.cancelled().await
+            || Instant::now() >= deadline
+            || !main_foreground(&main)
+            || !work.operations.native_developer_operations_available()
+            || call.admit_rollback(target.clone()).is_none()
+        {
+            return denied("scope_changed");
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let action_deadline = deadline.min(Instant::now() + APPLY_TIMEOUT);
+        owner.engine.zeus_native_scroll_apply(
+            target,
+            delta_px,
+            call.revoked.clone(),
+            action_deadline,
+            move |result| {
+                let _ = send.send(result);
+            },
+        );
+        let result = tokio::select! {
+            biased;
+            _ = cancelled(false) => None,
+            result = tokio::time::timeout_at(tokio::time::Instant::from_std(action_deadline), receive) => {
+                result.ok().and_then(Result::ok).flatten()
+            }
+        };
+        let Some(result) = result else {
+            return denied("unavailable");
+        };
+        if !matches_scope(&shell, &owner.engine, scope, identity).await
+            || context.cancelled().await
+            || !work.operations.native_developer_operations_available()
+            || !main_foreground(&main)
+            || !call.current()
+            || Instant::now() >= action_deadline
+        {
+            return denied("scope_changed");
+        }
+        // A successful action keeps exactly one target for native Stop.
+        call.retain_undo = true;
+        LeadToolOutcome::ok(
+            json!({
+                "status": "scrolled",
+                "before_px": result.before_px,
+                "after_px": result.after_px
+            })
+            .to_string(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scope() -> WorkScope {
+        WorkScope {
+            profile: ProfileId::generate(),
+            work: WorkId::generate(),
+            execution: WorkExecutionId::generate(),
+            attempt: WorkAttemptId::generate(),
+        }
+    }
+
+    #[test]
+    fn default_off_and_diagnostics_always_are_independent() {
+        use zephium_core::preferences::{native_control_enabled, native_diagnostics_auto_share};
+        assert!(native_diagnostics_auto_share(Some("always")));
+        for saved in [None, Some("off"), Some("always")] {
+            assert!(ControlState::new(native_control_enabled(saved))
+                .begin(scope())
+                .is_none());
+        }
+        assert!(ControlState::new(native_control_enabled(Some("confirm")))
+            .begin(scope())
+            .is_some());
+    }
+
+    #[test]
+    fn stop_revokes_pending_and_old_identity_cannot_revoke_new_work() {
+        let mut state = ControlState::new(true);
+        let a = scope();
+        let old = state.begin(a).unwrap();
+        state.prompted.push(a);
+        assert!(state.begin(scope()).is_none());
+        state.revoke_if(|_| true);
+        assert!(old.load(Ordering::Acquire));
+        assert!(state.action(&old).is_none());
+        assert!(state.begin(a).is_none());
+        let live = state.begin(scope()).unwrap();
+        state.revoke_if(|action| Arc::ptr_eq(&action.revoked, &old));
+        assert!(!live.load(Ordering::Acquire));
+        live.store(true, Ordering::Release);
+        assert!(
+            state.action(&live).is_none(),
+            "the WinEvent fence refuses a late approval"
+        );
+    }
+
+    #[test]
+    fn lost_rollback_callback_cannot_block_control_or_clear_newer_recovery() {
+        let now = Instant::now();
+        let expired = Arc::new(AtomicBool::new(true));
+        let active = Arc::new(AtomicBool::new(true));
+        let mut state = ControlState::new(true);
+        state.recovery = Some((expired.clone(), now - Duration::from_millis(1)));
+        assert!(state.begin(scope()).is_some());
+        state.revoke_if(|_| true);
+        state.recovery = Some((active.clone(), now + Duration::from_secs(60)));
+        state.finish_recovery(&expired);
+        assert!(state.begin(scope()).is_none());
+        state.finish_recovery(&active);
+        assert!(state.begin(scope()).is_some());
+    }
+
+    #[test]
+    fn delta_shape_and_bounds_are_closed() {
+        for arguments in [
+            json!({}),
+            json!({"delta_px": 1, "script": "ignored"}),
+            json!({"delta_px": "1"}),
+            json!({"delta_px": 1.0}),
+        ] {
+            assert!(serde_json::from_value::<ScrollArguments>(arguments).is_err());
+        }
+        for value in [i32::MIN, -481, 0, 481, i32::MAX] {
+            assert!(!valid_delta(value));
+        }
+        assert!(valid_delta(-480) && valid_delta(480));
+    }
+
+    #[tokio::test]
+    async fn approval_after_deadline_or_stop_never_admits() {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        send.send(true).unwrap();
+        assert!(
+            !wait_approval(
+                receive,
+                Instant::now() - Duration::from_millis(1),
+                std::future::pending()
+            )
+            .await
+        );
+        let (send, receive) = tokio::sync::oneshot::channel();
+        send.send(true).unwrap();
+        assert!(
+            !wait_approval(
+                receive,
+                Instant::now() + Duration::from_secs(1),
+                std::future::ready(())
+            )
+            .await
+        );
+        let (send, receive) = tokio::sync::oneshot::channel();
+        send.send(true).unwrap();
+        assert!(
+            wait_approval(
+                receive,
+                Instant::now() + Duration::from_secs(1),
+                std::future::pending()
+            )
+            .await
+        );
+    }
+}
