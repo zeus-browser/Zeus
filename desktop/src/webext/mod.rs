@@ -19,6 +19,13 @@ use zephium_core::ids::ProfileId;
 
 use crate::{authorize, shutdown_started, CallerPolicy};
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows", test)),
+    allow(dead_code)
+)]
+mod mv3_compatibility;
+use mv3_compatibility::WebExtensionMv3Report;
+
 pub(crate) struct WebExtensions {
     #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     root: PathBuf,
@@ -123,6 +130,8 @@ pub(crate) struct WebExtensionReview {
     warnings: Vec<String>,
     /// What this browser can't do for the extension, apart from its access.
     limitations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_mv3_compatibility: Option<WebExtensionMv3Report>,
     icon: Option<String>,
     update: bool,
     /// Installed from a file, so not checked against the Web Store.
@@ -144,6 +153,8 @@ pub(crate) struct WebExtensionView {
     error: Option<String>,
     warnings: Vec<String>,
     limitations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_mv3_compatibility: Option<WebExtensionMv3Report>,
     /// `all`, `click` or `sites`; meaningful only when `site_scoped`.
     access: String,
     sites: Vec<String>,

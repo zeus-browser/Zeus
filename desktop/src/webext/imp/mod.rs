@@ -21,6 +21,7 @@ use zephium_webext::limits::{self, Platform};
 use zephium_webext::manifest::Manifest;
 use zephium_webext::{archive, crx, permissions, ExtensionId};
 
+use super::mv3_compatibility::{self, WebExtensionMv3Source};
 use super::{Access, Entry, Original, Registry, WebExtensionView, WebExtensions};
 
 // Publication, registry joins and pruning share one process-wide lease,
@@ -736,6 +737,13 @@ pub(in crate::webext) async fn list(
                 error,
                 warnings,
                 limitations,
+                windows_mv3_compatibility: manifest.as_ref().and_then(|manifest| {
+                    mv3_compatibility::report(
+                        manifest,
+                        platform(),
+                        WebExtensionMv3Source::InstalledPreparedManifest,
+                    )
+                }),
                 access: access.to_owned(),
                 sites,
                 site_scoped: !entry.hosts.is_empty(),

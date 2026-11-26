@@ -359,7 +359,7 @@ export const commands = {
 	 *  Downloads and verifies the extension on the active store page, and
 	 *  returns what the user is asked to approve.
 	 */
-	webExtensionPrepare: (tabId: string) => typedError<WebExtensionReview, string>(__TAURI_INVOKE("web_extension_prepare", { tabId })),
+	webExtensionPrepare: (tabId: string) => typedError<WebExtensionReview_Serialize, string>(__TAURI_INVOKE("web_extension_prepare", { tabId })),
 	/**
 	 *  What the install button on the Web Store listing in `tab_id` shows. A
 	 *  click on it arrives as `zephium:web-extension-store-click`.
@@ -367,7 +367,7 @@ export const commands = {
 	webExtensionStoreButton: (tabId: string, extensionId: string, state: WebExtensionStoreButtonState, label: string) => __TAURI_INVOKE<boolean>("web_extension_store_button", { tabId, extensionId, state, label }),
 	webExtensionConfirm: (id: string, reviewId: string) => typedError<null, string>(__TAURI_INVOKE("web_extension_confirm", { id, reviewId })),
 	webExtensionCancel: (reviewId: string) => __TAURI_INVOKE<void>("web_extension_cancel", { reviewId }),
-	webExtensionList: () => typedError<WebExtensionView[], string>(__TAURI_INVOKE("web_extension_list")),
+	webExtensionList: () => typedError<WebExtensionView_Serialize[], string>(__TAURI_INVOKE("web_extension_list")),
 	webExtensionSetEnabled: (id: string, enabled: boolean) => typedError<null, string>(__TAURI_INVOKE("web_extension_set_enabled", { id, enabled })),
 	/**  Puts the extension's button in the address field, or back in the tray. */
 	webExtensionSetPinned: (id: string, pinned: boolean) => typedError<null, string>(__TAURI_INVOKE("web_extension_set_pinned", { id, pinned })),
@@ -400,18 +400,19 @@ export const commands = {
 	warnings: string[],
 	/**  What this browser can't do for the extension, apart from its access. */
 	limitations: string[],
+	windows_mv3_compatibility?: WebExtensionMv3Report | null,
 	icon: string | null,
 	update: boolean,
 	/**  Installed from a file, so not checked against the Web Store. */
 	from_file: boolean,
 } | null, string>(__TAURI_INVOKE("web_extension_choose_file", { folder })),
 	/**  Reviews an extension file dropped on the browser. */
-	webExtensionPrepareFile: (path: string) => typedError<WebExtensionReview, string>(__TAURI_INVOKE("web_extension_prepare_file", { path })),
+	webExtensionPrepareFile: (path: string) => typedError<WebExtensionReview_Serialize, string>(__TAURI_INVOKE("web_extension_prepare_file", { path })),
 	/**
 	 *  Reviews the newest store version of an extension whose update waits for
 	 *  the user's approval.
 	 */
-	webExtensionReviewUpdate: (id: string) => typedError<WebExtensionReview, string>(__TAURI_INVOKE("web_extension_review_update", { id })),
+	webExtensionReviewUpdate: (id: string) => typedError<WebExtensionReview_Serialize, string>(__TAURI_INVOKE("web_extension_review_update", { id })),
 	/**
 	 *  Reads only platform capability state. It never enumerates credentials,
 	 *  relying parties, or extension-owned vault data and never opens native UI.
@@ -3671,7 +3672,29 @@ export type WebExtensionAccessRequestView = {
 
 export type WebExtensionAccessRequested = WebExtensionAccessRequestView;
 
-export type WebExtensionReview = {
+export type WebExtensionMv3Declaration = "manifest_key" | "required_permission" | "optional_permission";
+
+export type WebExtensionMv3Feature = { kind: "side_panel" } | { kind: "dev_tools_panel" } | { kind: "new_tab_override" } | { kind: "history_override" } | { kind: "bookmarks_override" } | { kind: "native_messaging" } | { kind: "declarative_net_request" } | { kind: "declarative_net_request_with_host_access" } | { kind: "active_tab" } | { kind: "classic_service_worker" } | { kind: "module_service_worker" } | { kind: "other_permission"; permission: string };
+
+export type WebExtensionMv3Finding = {
+	feature: WebExtensionMv3Feature,
+	declaration: WebExtensionMv3Declaration,
+	status: WebExtensionMv3Status,
+};
+
+export type WebExtensionMv3Report = {
+	/**  A prepared manifest can reflect narrower grants than the reviewed source. */
+	source: WebExtensionMv3Source,
+	findings: WebExtensionMv3Finding[],
+};
+
+export type WebExtensionMv3Source = "reviewed_manifest" | "installed_prepared_manifest";
+
+export type WebExtensionMv3Status = "known_unsupported" | "source_prepared_not_tested" | "not_tested";
+
+export type WebExtensionReview = WebExtensionReview_Serialize | WebExtensionReview_Deserialize;
+
+export type WebExtensionReview_Deserialize = {
 	/**  Identifies the package/profile shown by this particular review. */
 	review_id: string,
 	id: string,
@@ -3681,6 +3704,24 @@ export type WebExtensionReview = {
 	warnings: string[],
 	/**  What this browser can't do for the extension, apart from its access. */
 	limitations: string[],
+	windows_mv3_compatibility?: WebExtensionMv3Report | null,
+	icon: string | null,
+	update: boolean,
+	/**  Installed from a file, so not checked against the Web Store. */
+	from_file: boolean,
+};
+
+export type WebExtensionReview_Serialize = {
+	/**  Identifies the package/profile shown by this particular review. */
+	review_id: string,
+	id: string,
+	name: string,
+	version: string,
+	description: string,
+	warnings: string[],
+	/**  What this browser can't do for the extension, apart from its access. */
+	limitations: string[],
+	windows_mv3_compatibility?: WebExtensionMv3Report | null,
 	icon: string | null,
 	update: boolean,
 	/**  Installed from a file, so not checked against the Web Store. */
@@ -3700,7 +3741,9 @@ export type WebExtensionStoreClickView = {
 
 export type WebExtensionStoreClicked = WebExtensionStoreClickView;
 
-export type WebExtensionView = {
+export type WebExtensionView = WebExtensionView_Serialize | WebExtensionView_Deserialize;
+
+export type WebExtensionView_Deserialize = {
 	profile_id: string,
 	install_id: string,
 	id: string,
@@ -3714,6 +3757,33 @@ export type WebExtensionView = {
 	error: string | null,
 	warnings: string[],
 	limitations: string[],
+	windows_mv3_compatibility?: WebExtensionMv3Report | null,
+	/**  `all`, `click` or `sites`; meaningful only when `site_scoped`. */
+	access: string,
+	sites: string[],
+	/**  Whether the extension asked for access to websites at all. */
+	site_scoped: boolean,
+	has_options: boolean,
+	held_update: string | null,
+	sideloaded: boolean,
+	pinned: boolean,
+};
+
+export type WebExtensionView_Serialize = {
+	profile_id: string,
+	install_id: string,
+	id: string,
+	name: string,
+	version: string,
+	description: string,
+	enabled: boolean,
+	icon: string | null,
+	/**  `running`, `starting`, `failed` or `off`. */
+	state: string,
+	error: string | null,
+	warnings: string[],
+	limitations: string[],
+	windows_mv3_compatibility?: WebExtensionMv3Report | null,
 	/**  `all`, `click` or `sites`; meaningful only when `site_scoped`. */
 	access: string,
 	sites: string[],

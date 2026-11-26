@@ -10,6 +10,7 @@ use zephium_webext::manifest::Manifest;
 use zephium_webext::{archive, crx, limits, permissions, store, ExtensionId};
 
 use super::{compat_revision, platform, prepare_package, target, MAX_PACKAGE_BYTES};
+use crate::webext::mv3_compatibility::{self, WebExtensionMv3Source};
 use crate::webext::{Entry, Original, Pending, WebExtensionReview, WebExtensions};
 
 /// A client that talks only to Google's update and download hosts, where
@@ -315,6 +316,11 @@ pub(super) fn stage(
                 description,
                 warnings,
                 limitations,
+                windows_mv3_compatibility: mv3_compatibility::report(
+                    &manifest,
+                    platform(),
+                    WebExtensionMv3Source::ReviewedManifest,
+                ),
                 icon,
                 update: existing.is_some(),
                 from_file,
@@ -1103,6 +1109,41 @@ mod tests {
                 .exists());
             assert_eq!(entry.install, registry.extensions[0].install);
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_mv3_ipc_review_uses_the_reviewed_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("developer");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(
+            source.join("manifest.json"),
+            r#"{"manifest_version":3,"name":"Fixture","version":"1.0","key":"Zml4dHVyZQ==","permissions":["nativeMessaging"],"optional_permissions":["activeTab"]}"#,
+        )
+        .unwrap();
+        let staged = stage(
+            root.path(),
+            Source::File(source),
+            ProfileId::generate(),
+            &[],
+        )
+        .unwrap();
+        let review = serde_json::to_value(staged.review).unwrap();
+        assert_eq!(
+            review["windows_mv3_compatibility"],
+            serde_json::json!({
+                "source": "reviewed_manifest",
+                "findings": [
+                    { "feature": { "kind": "native_messaging" }, "declaration": "required_permission", "status": "known_unsupported" },
+                    { "feature": { "kind": "active_tab" }, "declaration": "optional_permission", "status": "source_prepared_not_tested" }
+                ]
+            })
+        );
+        assert_eq!(
+            review["limitations"],
+            serde_json::json!(["Can't talk to apps on your computer (native messaging)"])
+        );
     }
 
     #[tokio::test]
