@@ -1,5 +1,6 @@
 //! Manifest host-access narrowing for native WebView2 packages.
 //! This never implements extension APIs; Chromium enforces the resulting grants.
+use crate::manifest::{Background, Manifest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -13,10 +14,17 @@ pub const POPUP_TARGET_SCRIPT: &str = include_str!("windows/popup-target.js");
 pub const POPUP_SIZE_SCRIPT: &str = include_str!("windows/popup-size.js");
 
 pub fn prepare(dir: &Path, sites: Option<&[String]>) -> Result<(), String> {
-    let manifest = crate::manifest::Manifest::load(dir).map_err(|e| e.to_string())?;
+    let manifest = Manifest::load(dir).map_err(|e| e.to_string())?;
     if manifest.manifest_version() != 3 {
         return Err("Windows currently supports Manifest V3 extensions.".into());
     }
+    let worker = match manifest.background() {
+        Some(Background::ServiceWorker { path, module }) => Some((path, module)),
+        _ if manifest.raw()["background"].get("service_worker").is_some() => {
+            return Err("Invalid worker path".into());
+        }
+        _ => None,
+    };
     let mut raw = manifest.raw().clone();
     if let Some(sites) = sites {
         narrow_hosts(&mut raw, sites)?;
@@ -34,8 +42,7 @@ pub fn prepare(dir: &Path, sites: Option<&[String]>) -> Result<(), String> {
         "<!doctype html><meta charset=utf-8><script src=host.js></script>",
     )
     .map_err(|e| e.to_string())?;
-    if let Some(crate::manifest::Background::ServiceWorker { path, module }) = manifest.background()
-    {
+    if let Some((path, module)) = worker {
         let worker = dir.join(path.split(['?', '#']).next().ok_or("Invalid worker path")?);
         let source = fs::read(&worker).map_err(|e| e.to_string())?;
         fs::write(
@@ -104,7 +111,9 @@ pub fn is_prepared(dir: &Path, revision: &str) -> bool {
 
 pub fn access_revision(sites: Option<&[String]>) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"zephium-windows-manifest-v1");
+    // Rebuild older prepared packages so a previously accepted invalid
+    // worker declaration cannot bypass validation during restore.
+    hash.update(b"zephium-windows-manifest-v2");
     hash.update(OBSERVER);
     hash.update(WORKER_COMPAT);
     hash.update(HOST_SCRIPT);
@@ -315,6 +324,95 @@ mod tests {
         assert!(fs::read_to_string(dir.join("worker.js"))
             .unwrap()
             .contains("observer.js"));
+    }
+
+    #[test]
+    fn restricted_preparation_and_worker_mode_are_preserved_through_public_entry() {
+        for (worker_type, source, expected) in [
+            (
+                "classic",
+                "'use strict';\nself.fixture = true;",
+                concat!(
+                    "'use strict';typeof importScripts===\"function\"&&",
+                    "importScripts(\"/zephium-windows-host/observer.js\");\nself.fixture = true;"
+                ),
+            ),
+            (
+                "module",
+                "export const fixture = true;",
+                "import \"/zephium-windows-host/observer.js\";export const fixture = true;",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path();
+            let mut background = json!({"service_worker": "/worker.js"});
+            if worker_type == "module" {
+                background["type"] = json!("module");
+            }
+            let manifest = json!({
+                "manifest_version": 3,
+                "background": background,
+                "permissions": ["declarativeNetRequest", "activeTab", "storage"],
+                "optional_permissions": ["activeTab", "declarativeNetRequest", "alarms"],
+                "host_permissions": ["https://api.example.test/private/*", "https://other.test/*"],
+                "optional_host_permissions": ["<all_urls>"]
+            });
+            fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+            fs::write(dir.join("worker.js"), source).unwrap();
+
+            let sites = ["example.test".to_owned()];
+            prepare(dir, Some(&sites)).unwrap();
+            assert!(is_prepared(dir, &access_revision(Some(&sites))));
+
+            let prepared = Manifest::load(dir).unwrap();
+            assert_eq!(prepared.raw()["background"], manifest["background"]);
+            assert_eq!(
+                prepared.permissions(),
+                ["declarativeNetRequestWithHostAccess", "storage"]
+            );
+            assert_eq!(
+                prepared.optional_permissions(),
+                ["declarativeNetRequestWithHostAccess", "alarms"]
+            );
+            assert_eq!(
+                prepared.host_permissions(),
+                ["https://api.example.test/private/*"]
+            );
+            assert_eq!(
+                prepared.optional_host_permissions(),
+                ["*://*.example.test/*"]
+            );
+            assert_eq!(fs::read_to_string(dir.join("worker.js")).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn an_invalid_worker_declaration_is_not_marked_prepared() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let manifest = json!({
+            "manifest_version": 3,
+            "background": {"service_worker": "../worker.js"}
+        });
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+
+        assert_eq!(prepare(dir, None), Err("Invalid worker path".into()));
+        assert!(!is_prepared(dir, &access_revision(None)));
+        assert!(!dir.join(HOST_DIRECTORY).exists());
+
+        let mut legacy = Sha256::new();
+        for input in [
+            "zephium-windows-manifest-v1",
+            OBSERVER,
+            WORKER_COMPAT,
+            HOST_SCRIPT,
+            "null",
+        ] {
+            legacy.update(input);
+        }
+        let legacy = format!("windows-{:x}", legacy.finalize());
+        fs::write(dir.join(READY_FILE), &legacy[..40]).unwrap();
+        assert!(!is_prepared(dir, &access_revision(None)));
     }
 }
 

@@ -33,3 +33,16 @@ security isolation. Label **PASS/FAIL/UNSUPPORTED/NOT_TESTED**.
 Full Chrome Web Store parity is an **aspiration**, not a currently
 proven acceptance claim. Do not silently widen native IPC access
 to make extensions "work."
+
+## Windows MV3 source findings (2026-11-26)
+
+`zephium_webext::limits::windows_mv3_compatibility` distinguishes required
+permissions, optional permissions and manifest entries. Its statuses are
+`KnownUnsupported`, `SourcePreparedNotTested` and `NotTested`.
+`SourcePreparedNotTested` describes the local package transformation.
+For restricted site access this includes permission narrowing and the
+removal of `activeTab`. It does not establish native API availability.
+The existing installation warnings still use required declarations.
+An invalid declared service worker fails preparation. Windows rebuilds
+older prepared packages from their recorded originals when it revalidates
+the preparation revision.
