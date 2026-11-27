@@ -5,7 +5,30 @@
 //! search, answers only when that page cannot be used, a few times a run.
 use super::*;
 use zephium_app::work_lead::{LeadModel, WorkLeadModels, WorkLeadService};
+use zephium_app::{AgentWorkProfileBinding, AgentWorkProfileReadiness};
 use zephium_core::work::model::WorkModelRole;
+
+fn checked_lead_binding(
+    expected_profile: ProfileId,
+    readiness: Option<AgentWorkProfileReadiness>,
+) -> Result<AgentWorkProfileBinding, (&'static str, WorkError)> {
+    use AgentWorkProfileReadiness as Readiness;
+    let reason = match readiness {
+        None => return Err(("query_timeout", WorkError::Unavailable)),
+        Some(Readiness::Ready(binding)) if binding.profile() == expected_profile => {
+            return Ok(binding);
+        }
+        Some(Readiness::PolicyPending(binding)) if binding.profile() == expected_profile => {
+            "policy_pending"
+        }
+        Some(Readiness::Ready(_) | Readiness::PolicyPending(_)) => "profile_mismatch",
+        Some(Readiness::ProfileMissing) => "profile_missing",
+        Some(Readiness::PolicyMissing) => "policy_missing",
+        Some(Readiness::PolicyFailed) => "policy_failed",
+        Some(Readiness::Unavailable) => "query_unavailable",
+    };
+    Err((reason, WorkError::ProfileUnavailable))
+}
 
 /// The models for each role; a helper role without its own model uses the
 /// lead's. `None` when no lead model resolves, and the run is refused.
@@ -242,8 +265,9 @@ impl WorkProviders {
         ) {
             return Err(WorkError::Invalid);
         }
+        let binding_started = std::time::Instant::now();
         let binding_request = shell.work_profile_binding();
-        let binding = tokio::time::timeout(std::time::Duration::from_secs(8), async move {
+        let readiness = tokio::time::timeout(std::time::Duration::from_secs(8), async move {
             loop {
                 if let Some(binding) = binding_request.try_recv() {
                     break binding;
@@ -252,13 +276,14 @@ impl WorkProviders {
             }
         })
         .await
-        .map_err(|_| WorkError::Unavailable)?;
-        let zephium_app::AgentWorkProfileReadiness::Ready(binding) = binding else {
-            return Err(WorkError::ProfileUnavailable);
-        };
-        if binding.profile() != profile {
-            return Err(WorkError::ProfileUnavailable);
-        }
+        .ok();
+        let binding = checked_lead_binding(profile, readiness).map_err(|(reason, error)| {
+            record_diagnostic(format_args!(
+                "work: phase=lead stage=profile_binding refused={reason} elapsed_ms={}",
+                binding_started.elapsed().as_millis()
+            ));
+            error
+        })?;
         let search = search_backend(profile, &models).await?;
         record_diagnostic(format_args!(
             "work: phase=lead state=models lead={} page={} light={}",
@@ -396,6 +421,27 @@ fn decisions_for_models(
 #[cfg(test)]
 mod local_decision_tests {
     use super::*;
+
+    #[test]
+    fn lead_profile_refusal_keeps_closed_stage_and_existing_work_error() {
+        use AgentWorkProfileReadiness as Readiness;
+        let expected = ProfileId::generate();
+        for (readiness, expected_reason) in [
+            (Readiness::ProfileMissing, "profile_missing"),
+            (Readiness::PolicyMissing, "policy_missing"),
+            (Readiness::PolicyFailed, "policy_failed"),
+            (Readiness::Unavailable, "query_unavailable"),
+        ] {
+            assert!(matches!(
+                checked_lead_binding(expected, Some(readiness)),
+                Err((reason, WorkError::ProfileUnavailable)) if reason == expected_reason
+            ));
+        }
+        assert!(matches!(
+            checked_lead_binding(expected, None),
+            Err(("query_timeout", WorkError::Unavailable))
+        ));
+    }
     use zephium_work_composition::durable_runtime::WorkDecisionPreference as Preference;
 
     struct Unused;
