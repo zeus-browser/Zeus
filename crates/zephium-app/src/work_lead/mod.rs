@@ -181,7 +181,27 @@ pub struct WorkLeadService {
     /// Embedding opt-in: a narrowly requested, fixed native tool can use a
     /// small provider request without offering the entire Work toolbox.
     /// This is an efficiency policy, NOT permission to read any browser data.
-    focused_tool: Option<(String, u32)>,
+    focused_tools: Vec<FocusedTool>,
+}
+
+struct FocusedTool {
+    name: String,
+    output_cap: u32,
+    instructions: &'static str,
+}
+
+impl FocusedTool {
+    fn requested_by(&self, objective: &str) -> bool {
+        // An explicit tool name is a complete identifier. Non-ASCII prose
+        // may adjoin an ASCII tool name without whitespace.
+        objective
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word == self.name)
+    }
+
+    fn allows(&self, name: &str) -> bool {
+        name == self.name || name == "finish"
+    }
 }
 
 impl WorkLeadService {
@@ -190,7 +210,7 @@ impl WorkLeadService {
             handle,
             diagnostic: None,
             extra_tools: Vec::new(),
-            focused_tool: None,
+            focused_tools: Vec::new(),
         }
     }
     pub fn with_diagnostic(mut self, diagnostic: fn(WorkLeadDiagnostic)) -> Self {
@@ -208,11 +228,21 @@ impl WorkLeadService {
 
     /// Restrict a run explicitly requesting `tool_name` to that native
     /// capability and `finish`. In particular, this supports QA on free
-    /// providers with a small TPM allowance. No matching request is changed.
+    /// providers with a small TPM allowance. With no match, the normal Work
+    /// envelope applies. Registration order resolves competing explicit names.
     /// The host must separately inject the tool and enforce its authority.
-    pub fn with_focused_tool(mut self, tool_name: &str, output_cap: u32) -> Self {
+    pub fn with_focused_tool(
+        mut self,
+        tool_name: &str,
+        output_cap: u32,
+        instructions: &'static str,
+    ) -> Self {
         if (256..=4_096).contains(&output_cap) && !tool_name.is_empty() && tool_name.len() <= 128 {
-            self.focused_tool = Some((tool_name.to_owned(), output_cap));
+            self.focused_tools.push(FocusedTool {
+                name: tool_name.to_owned(),
+                output_cap,
+                instructions,
+            });
         }
         self
     }
@@ -449,8 +479,8 @@ impl WorkLeadService {
             memory,
         );
         lead.extra.extend(self.extra_tools.iter().cloned());
-        if let Some((name, output_cap)) = &self.focused_tool {
-            if lead.objective.contains(name)
+        lead.focused_tool = self.focused_tools.iter().find(|focus| {
+            focus.requested_by(&lead.objective)
                 && lead.extra.iter().any(|set| {
                     set.tools(
                         tools::LeadScope::Lead,
@@ -460,12 +490,9 @@ impl WorkLeadService {
                         },
                     )
                     .iter()
-                    .any(|tool| tool.name == *name)
+                    .any(|tool| tool.name == focus.name)
                 })
-            {
-                lead.focused_tool = Some((name.clone(), *output_cap));
-            }
-        }
+        });
         lead.name_work = unnamed;
         let outcome = lead.drive().await;
         drop(lead);

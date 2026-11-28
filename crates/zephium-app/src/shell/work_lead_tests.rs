@@ -3,13 +3,215 @@
 //! reply, and a follow-up that revises instead of adding.
 use super::work_planning_tests::{drive, fixture};
 use crate::work_agent::{WorkAgentBrowseRequest, WorkBrowserOutcome};
-use crate::work_lead::{LeadModel, WorkLeadModels, WorkLeadService};
+use crate::work_lead::{
+    tools::{
+        LeadRunView, LeadScope, LeadToolContext, LeadToolFuture, LeadToolOutcome, LeadToolSet,
+    },
+    LeadModel, WorkLeadModels, WorkLeadService,
+};
 use crate::work_runtime::WorkArtifactDraft;
 use crate::WorkIntent;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use zephium_core::work::{artifact::*, model::*, parts::*, runtime::*, search::*, *};
 use zephium_ipc::work::WorkCommandV1;
+
+const FOCUSED_SCROLL: &str = "zeus_scroll_selected_page";
+const FOCUSED_DIAGNOSE: &str = "zeus_diagnose_selected_page";
+const SCROLL_INSTRUCTIONS: &str = "One native-confirmed fixture scroll.";
+const DIAGNOSE_INSTRUCTIONS: &str = "One read-only numeric diagnosis.";
+
+struct TestNativeTools {
+    control_enabled: bool,
+}
+
+impl LeadToolSet for TestNativeTools {
+    fn tools(&self, scope: LeadScope, _: &LeadRunView<'_>) -> Vec<WorkModelTool> {
+        if scope != LeadScope::Lead {
+            return Vec::new();
+        }
+        [FOCUSED_DIAGNOSE, FOCUSED_SCROLL]
+            .into_iter()
+            .filter(|name| *name != FOCUSED_SCROLL || self.control_enabled)
+            .map(|name| WorkModelTool {
+                name: name.into(),
+                description: "Synthetic native QA fixture".into(),
+                schema: json!({"type": "object"}),
+                strict: false,
+            })
+            .collect()
+    }
+
+    fn call<'a>(&'a self, _: LeadToolContext<'a>, call: WorkModelToolCall) -> LeadToolFuture<'a> {
+        Box::pin(async move { LeadToolOutcome::ok(format!("Synthetic receipt: {}", call.name)) })
+    }
+}
+
+struct FocusModel {
+    expected: Option<&'static str>,
+    control_enabled: bool,
+    calls: AtomicUsize,
+}
+
+impl WorkModelClient for FocusModel {
+    fn call<'a>(
+        &'a self,
+        request: WorkModelRequest,
+        _: &'a (dyn Fn(WorkModelEvent) + Send + Sync),
+    ) -> WorkModelFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let seen = results(&request);
+            let tools: Vec<&str> = request
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect();
+            let mut assistant = Vec::new();
+            if let Some(expected) = self.expected {
+                assert_eq!(tools, ["finish", expected]);
+                assert_eq!(request.max_output_tokens, 1_024);
+                assert_eq!(request.system.len(), 1);
+                assert_eq!(
+                    request.system[0].text,
+                    if expected == FOCUSED_SCROLL {
+                        SCROLL_INSTRUCTIONS
+                    } else {
+                        DIAGNOSE_INSTRUCTIONS
+                    }
+                );
+                if seen.is_empty() {
+                    assert_eq!(
+                        request.tool_choice,
+                        WorkModelToolChoice::Named(expected.into())
+                    );
+                    assistant.push(call("native", expected, json!({})));
+                    let unrelated = if expected == FOCUSED_SCROLL {
+                        FOCUSED_DIAGNOSE
+                    } else {
+                        FOCUSED_SCROLL
+                    };
+                    assistant.push(call("unrelated", unrelated, json!({})));
+                } else {
+                    assert_eq!(request.tool_choice, WorkModelToolChoice::Auto);
+                    assert!(seen.contains(&format!("Synthetic receipt: {expected}")));
+                    assert!(seen.contains("This tool is outside the focused Work request."));
+                }
+            } else {
+                assert!(tools.contains(&"web_search"));
+                assert_eq!(tools.contains(&FOCUSED_SCROLL), self.control_enabled);
+                assert_eq!(request.max_output_tokens, 8_000);
+                assert_eq!(request.tool_choice, WorkModelToolChoice::Auto);
+            }
+            if assistant.is_empty() {
+                assistant.push(call(
+                    "finish",
+                    "finish",
+                    json!({"title": "QA done", "reply": {"headline": "Complete", "text": "Done."}}),
+                ));
+            }
+            Ok(WorkModelOutcome {
+                stop: WorkModelStop::ToolUse,
+                assistant,
+                usage: WorkModelUsage {
+                    input_tokens: 100,
+                    cached_input_tokens: 0,
+                    cache_write_input_tokens: 0,
+                    output_tokens: 10,
+                    reasoning_tokens: 0,
+                    cost_micros: None,
+                },
+            })
+        })
+    }
+}
+
+async fn run_focused_request(
+    objective: &str,
+    expected: Option<&'static str>,
+    control_enabled: bool,
+) {
+    let store = Arc::new(zephium_store::SqliteStore::in_memory().unwrap());
+    let (mut shell, queue, handle, profile) = fixture(store);
+    let create = handle
+        .work_document(WorkIntent::Create {
+            objective: objective.into(),
+        })
+        .unwrap();
+    let work = create.work_id().unwrap();
+    drive(&mut shell, &queue, create).await.unwrap();
+    let client = Arc::new(FocusModel {
+        expected,
+        control_enabled,
+        calls: AtomicUsize::new(0),
+    });
+    let lead = model(client.clone());
+    let models = WorkLeadModels {
+        lead: lead.clone(),
+        page: lead.clone(),
+        light: lead,
+    };
+    let service = WorkLeadService::new(handle)
+        .with_tool_set(Arc::new(TestNativeTools { control_enabled }))
+        .with_focused_tool(FOCUSED_DIAGNOSE, 1_024, DIAGNOSE_INSTRUCTIONS)
+        .with_focused_tool(FOCUSED_SCROLL, 1_024, SCROLL_INSTRUCTIONS);
+    let projection = drive(
+        &mut shell,
+        &queue,
+        service.run(
+            profile,
+            command(work, WorkRevision::INITIAL),
+            None,
+            models,
+            &Search,
+            |_, _| async { panic!("focused model fixture does not browse") },
+            |_| {},
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        client.calls.load(Ordering::Relaxed),
+        if expected.is_some() { 2 } else { 1 }
+    );
+    // The mock submits an ordinary reply, which remains reviewable.
+    assert_eq!(
+        projection.executions[0].status,
+        WorkExecutionStatus::NeedsReview
+    );
+}
+
+#[tokio::test]
+async fn focused_tool_scroll_uses_a_single_tool_plus_finish_with_a_1024_cap() {
+    run_focused_request(
+        "zeus_scroll_selected_pageを使って下に動かす",
+        Some(FOCUSED_SCROLL),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn focused_tool_diagnosis_still_uses_its_distinct_policy() {
+    run_focused_request(
+        "Use `zeus_diagnose_selected_page` once",
+        Some(FOCUSED_DIAGNOSE),
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn focused_tool_does_not_change_ordinary_requests() {
+    run_focused_request("Summarize this plan", None, true).await;
+    run_focused_request("Use zeus_scroll_selected_page_next", None, true).await;
+}
+
+#[tokio::test]
+async fn focused_tool_does_not_offer_disabled_control() {
+    run_focused_request("Use zeus_scroll_selected_page", None, false).await;
+}
 
 struct Script {
     calls: Mutex<Vec<String>>,

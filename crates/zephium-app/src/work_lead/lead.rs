@@ -84,7 +84,7 @@ pub(crate) struct Lead<'a, B> {
     /// When the user explicitly requests one trusted host tool, the host may
     /// keep its Work model envelope bounded. Tool authority still remains in
     /// that tool's native implementation and is never model-granted.
-    pub focused_tool: Option<(String, u32)>,
+    pub(super) focused_tool: Option<&'a super::FocusedTool>,
     pub helpers: Vec<Arc<dyn LeadHelper>>,
     pub objective: String,
     pub context: String,
@@ -246,11 +246,9 @@ where
     }
 
     fn system(&self) -> Vec<WorkModelSystemBlock> {
-        if let Some((tool, _)) = &self.focused_tool {
+        if let Some(focus) = self.focused_tool {
             return vec![WorkModelSystemBlock {
-                text: format!(
-                    "You are the Zeus Work assistant for a single user-requested, read-only native page diagnostic. Use {tool} once. Zeus authorizes disclosure of bounded counts using its native ask or pre-authorized numeric-only always mode. Wait for the tool result before calling finish with a brief title and reply (headline and text) in the person's language. Separate observations from inference. Zero events do not establish page health. For a refused, missing or failed measurement, report the page state as unknown and do not invent counts or retry. Do not navigate, inspect other tabs, use other tools, include URLs or request page contents. This is a real provider request, not a mock."
-                ),
+                text: focus.instructions.to_owned(),
                 cache: false,
             }];
         }
@@ -292,20 +290,16 @@ where
                 }
             }
         }
-        if let Some((focused, _)) = &self.focused_tool {
-            tools.retain(|tool| tool.name == "finish" || tool.name == *focused);
+        if let Some(focus) = self.focused_tool {
+            tools.retain(|tool| focus.allows(&tool.name));
         }
         tools
     }
 
-    /// A focused native diagnosis is not a request to guess whether to use
-    /// the tool. Require its *first* invocation; after the model called it,
-    /// allow finish (or a careful refusal response) on subsequent turns.
+    /// Require the focused tool on the first request, then permit the model
+    /// to finish after it can read the tool result.
     fn model_tool_choice(&self, messages: &[WorkModelMessage]) -> WorkModelToolChoice {
-        focused_model_tool_choice(
-            self.focused_tool.as_ref().map(|(name, _)| name.as_str()),
-            messages,
-        )
+        focused_model_tool_choice(self.focused_tool.map(|focus| focus.name.as_str()), messages)
     }
 
     /// Runs the conversation to its end.
@@ -363,7 +357,7 @@ where
                 system: call_system.clone(),
                 tools: call_tools.clone(),
                 messages: call_messages.clone(),
-                max_output_tokens: self.focused_tool.as_ref().map_or_else(
+                max_output_tokens: self.focused_tool.map_or_else(
                     || {
                         if ran_long {
                             model.entry.max_output.min(2_048)
@@ -371,7 +365,7 @@ where
                             model.entry.max_output.clamp(4_096, LEAD_TURN_OUTPUT)
                         }
                     },
-                    |(_, cap)| model.entry.max_output.min(*cap),
+                    |focus| model.entry.max_output.min(focus.output_cap),
                 ),
                 reasoning: effort.map(|effort| {
                     if ran_long || self.focused_tool.is_some() {
@@ -542,7 +536,10 @@ where
         let (send, mut receive) = tokio::sync::mpsc::channel(1);
         let offered = std::sync::atomic::AtomicBool::new(false);
         let completed = |tool: WorkModelToolCall| {
-            if early_reply_args(&tool).is_some()
+            if self
+                .focused_tool
+                .is_none_or(|focus| focus.allows(&tool.name))
+                && early_reply_args(&tool).is_some()
                 && !offered.swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 let _ = send.try_send(tool);
@@ -737,6 +734,16 @@ where
         let mut finish_at = None;
         let mut ran = vec![false; calls.len()];
         for (index, tool_call) in calls.iter().enumerate() {
+            if self
+                .focused_tool
+                .is_some_and(|focus| !focus.allows(&tool_call.name))
+            {
+                answers[index] = Some((
+                    "This tool is outside the focused Work request.".into(),
+                    true,
+                ));
+                continue;
+            }
             if let Some(reply) = early_reply.filter(|reply| reply.call.id == tool_call.id) {
                 if tool_call.name == "finish"
                     && reply.call.name == tool_call.name

@@ -310,7 +310,28 @@ impl WorkProviders {
         let service = service
             .with_tool_set(self.native_diagnostic_tool.clone())
             .with_tool_set(self.native_control_tool.clone())
-            .with_focused_tool("zeus_diagnose_selected_page", 1_024);
+            .with_focused_tool(
+                "zeus_diagnose_selected_page",
+                1_024,
+                concat!(
+                    "You are the Zeus Work assistant for a single user-requested, read-only native page diagnostic. ",
+                    "Use zeus_diagnose_selected_page once. Zeus authorizes disclosure of bounded counts using its native ask or pre-authorized numeric-only always mode. ",
+                    "Wait for the tool result before calling finish with a brief title and reply (headline and text) in the person's language. ",
+                    "Separate observations from inference. Zero events do not establish page health. ",
+                    "For a refused, missing or failed measurement, report the page state as unknown and do not invent counts or retry. ",
+                    "Do not navigate, inspect other tabs, use other tools, include URLs or request page contents. This is a real provider request, not a mock."
+                ),
+            )
+            .with_focused_tool(
+                "zeus_scroll_selected_page",
+                1_024,
+                concat!(
+                    "Use zeus_scroll_selected_page once on the selected local Zeus QA fixture. ",
+                    "Use only the requested bounded vertical distance. The app checks the selected document and requires native confirmation for this operation. ",
+                    "Wait for its result before calling finish with a brief title and reply in the person's language. ",
+                    "Report only the returned positions or the refusal. Do not infer movement, retry, or use other tools."
+                ),
+            );
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         let mut control_run = self.native_control_tool.watch_run(profile, work);
         let local_models = models.all_free();
