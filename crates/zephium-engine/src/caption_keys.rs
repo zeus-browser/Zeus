@@ -3,6 +3,7 @@
 
 const VK_SPACE: u32 = 0x20;
 const VK_F10: u32 = 0x79;
+const VK_F11: u32 = 0x7a;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CaptionKey {
@@ -18,6 +19,10 @@ pub(crate) fn classify(key: u32, ctrl: bool, shift: bool, alt: bool) -> Option<C
         VK_SPACE if alt && !ctrl && !shift => Some(CaptionKey::SystemMenu),
         _ => None,
     }
+}
+
+pub(crate) fn is_bare_f11(key: u32, ctrl: bool, shift: bool, alt: bool, meta: bool) -> bool {
+    key == VK_F11 && !(ctrl || shift || alt || meta)
 }
 
 #[cfg(test)]
@@ -46,5 +51,21 @@ mod tests {
         assert_eq!(classify(VK_SPACE, true, false, true), None);
         assert_eq!(classify(VK_SPACE, false, true, true), None);
         assert_eq!(classify(0x41, false, false, true), None);
+    }
+
+    #[test]
+    fn chrome_forwarding_matches_only_unmodified_f11() {
+        assert!(is_bare_f11(VK_F11, false, false, false, false));
+        for (ctrl, shift, alt, meta) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            assert!(!is_bare_f11(VK_F11, ctrl, shift, alt, meta));
+        }
+        for key in [VK_F10, VK_SPACE, 0x0d, 0x1b, 0x4c] {
+            assert!(!is_bare_f11(key, false, false, false, false));
+        }
     }
 }

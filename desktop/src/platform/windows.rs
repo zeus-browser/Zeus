@@ -155,9 +155,9 @@ pub fn init(
     if !menus::install(window) {
         crate::write_diagnostic(format_args!("chrome: using system menu rendering"));
     }
-    if caption::install(window) {
-        bridge_caption_keys(window);
-    } else {
+    let caption_installed = caption::install(window);
+    bridge_chrome_keys(window, caption_installed);
+    if !caption_installed {
         // A visual enhancement must never remove access to window controls.
         let _ = window.set_decorations(true);
     }
@@ -166,19 +166,29 @@ pub fn init(
     hardened
 }
 
-/// F10 and Alt+Space typed into the chrome WebView never reach the window, so
-/// the caption hears them from the WebView's accelerator hook instead.
-fn bridge_caption_keys(window: &WebviewWindow) {
-    let scheduled = window.with_webview(|webview| {
-        if let Err(error) = zephium_engine::bridge_caption_keys(&webview.controller()) {
-            crate::write_diagnostic(format_args!(
-                "caption: keyboard bridge unavailable: {error}"
-            ));
+fn bridge_chrome_keys(window: &WebviewWindow, caption_installed: bool) {
+    let app = window.app_handle().clone();
+    let scheduled = window.with_webview(move |webview| {
+        let replay_f11 = move || {
+            let app = app.clone();
+            // Leave the WebView2 callback before asking its controller to
+            // relay the key. Tauri executes run_on_main_thread inline if
+            // already on that thread, so hand off through its async runtime.
+            tauri::async_runtime::spawn(async move {
+                if let Some(window) = app.get_webview_window(crate::MAIN_LABEL) {
+                    let _ = window.eval(include_str!("windows_chrome_f11.js"));
+                }
+            });
+        };
+        if let Err(error) =
+            zephium_engine::bridge_chrome_keys(&webview.controller(), caption_installed, replay_f11)
+        {
+            crate::write_diagnostic(format_args!("chrome: keyboard bridge unavailable: {error}"));
         }
     });
     if scheduled.is_err() {
         crate::write_diagnostic(format_args!(
-            "caption: keyboard bridge could not be scheduled"
+            "chrome: keyboard bridge could not be scheduled"
         ));
     }
 }

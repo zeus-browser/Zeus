@@ -46,7 +46,7 @@ mod pane_geometry;
 mod platform;
 #[cfg(target_os = "windows")]
 pub use platform::windows::{
-    bridge_caption_keys, forget_window_caption_offset, set_window_caption_offset,
+    bridge_chrome_keys, forget_window_caption_offset, set_window_caption_offset,
 };
 #[cfg(all(feature = "agentic-browser", any(target_os = "windows", test)))]
 mod work_site_session;

@@ -2179,9 +2179,16 @@ fn forward_caption_key(
     }
 }
 
-/// Lets the caption hear its keys from a WebView that is not one of the
-/// engine's own, such as the browser chrome. Lives as long as the controller.
-pub fn bridge_caption_keys(controller: &ICoreWebView2Controller) -> windows_core::Result<()> {
+/// Forwards reserved keys from the privileged chrome WebView2. The callback
+/// relays F11 to the chrome keymap. The caption receives its own keys only
+/// while it is installed. The registration lives as long as the controller.
+pub fn bridge_chrome_keys(
+    controller: &ICoreWebView2Controller,
+    caption_installed: bool,
+    replay_f11: impl Fn() + 'static,
+) -> windows_core::Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LWIN, VK_RWIN};
+
     let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |controller, args| {
         let Some(args) = args else {
             return Ok(());
@@ -2196,12 +2203,25 @@ pub fn bridge_caption_keys(controller: &ICoreWebView2Controller) -> windows_core
         let mut key = 0u32;
         unsafe { args.VirtualKey(&mut key)? };
         let down = |vk: i32| unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 };
-        let modifiers = (
-            down(VK_CONTROL.0 as i32),
-            down(VK_SHIFT.0 as i32),
-            down(VK_MENU.0 as i32),
-        );
-        forward_caption_key(controller.as_ref(), &args, key, modifiers)
+        let ctrl = down(VK_CONTROL.0 as i32);
+        let shift = down(VK_SHIFT.0 as i32);
+        let alt = down(VK_MENU.0 as i32);
+        let meta = down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32);
+        if crate::caption_keys::is_bare_f11(key, ctrl, shift, alt, meta) {
+            let mut lparam = 0;
+            unsafe {
+                args.KeyEventLParam(&mut lparam)?;
+                // Claim the physical event before replay stops it from also
+                // reaching the document on runtimes that deliver it there.
+                args.SetHandled(true)?;
+            }
+            if lparam & (1 << 30) == 0 {
+                replay_f11();
+            }
+        } else if caption_installed {
+            forward_caption_key(controller.as_ref(), &args, key, (ctrl, shift, alt))?;
+        }
+        Ok(())
     }));
     let mut token = Default::default();
     unsafe { controller.add_AcceleratorKeyPressed(&handler, &mut token) }

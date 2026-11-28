@@ -1,5 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
 import type { KeymapEntry } from "$shared/ipc/bindings";
+import { acceleratorFrom } from "$shared/lib/accelerator";
+
+const nativeF11 = readFileSync(
+  new URL("../../../../../desktop/src/platform/windows_chrome_f11.js", import.meta.url),
+  "utf8",
+);
 
 const native = vi.hoisted(() => ({
   entries: vi.fn(),
@@ -159,6 +167,44 @@ describe("keymap", () => {
     expect(keymap.commandFor(press({}), false, "Ctrl+Shift+Space")).toBeNull();
     expect(keymap.commandFor(press({ repeat: true }), false, "Ctrl+KeyT")).toBeNull();
     expect(keymap.commandFor(press({ isComposing: true }), false, "Ctrl+KeyT")).toBeNull();
+  });
+
+  it("relays Windows F11 through the focused address field to the resolved chrome keymap", async () => {
+    const keymap = await import("../keymap.svelte");
+    native.entries.mockResolvedValue([entry("window.fullscreen", "F11", "keys")]);
+    await keymap.init();
+
+    const commands: (string | null)[] = [];
+    const address = {
+      dispatchEvent: vi.fn((event: KeyboardEvent) => {
+        const pressed = acceleratorFrom(event, false);
+        commands.push(pressed && keymap.commandFor(event, false, pressed));
+      }),
+    };
+    const document = { activeElement: address, hasFocus: () => true };
+    const KeyboardEvent = class {
+      constructor(type: string, init: KeyboardEventInit) {
+        Object.assign(this, { type }, init);
+      }
+    };
+    const replay = () => runInNewContext(nativeF11, { document, KeyboardEvent });
+
+    replay();
+    expect(address.dispatchEvent).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: "keydown", key: "F11", code: "F11", bubbles: true }),
+    );
+    expect(document.activeElement).toBe(address);
+    expect(commands).toEqual(["window.fullscreen"]);
+
+    native.entries.mockResolvedValue([entry("window.fullscreen", "Ctrl+F11", "keys")]);
+    native.listener?.();
+    await vi.waitFor(() => expect(keymap.all()[0]?.accelerator).toBe("Ctrl+F11"));
+    replay();
+    expect(commands).toEqual(["window.fullscreen", null]);
+
+    document.hasFocus = () => false;
+    replay();
+    expect(address.dispatchEvent).toHaveBeenCalledTimes(2);
   });
 
   it("reads the keymap again when native says it changed", async () => {
