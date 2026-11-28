@@ -91,12 +91,9 @@ pub(super) struct BlockerProfile {
     /// A locally constructed allow-all is being installed before the enabled
     /// startup target. This never changes the durable preference.
     startup_provisional: bool,
-    /// Views keep waiting past the provisional allow-all for the enabled
-    /// policy, until it is installed or the startup deadline with this token.
+    /// Views wait for the requested policy to settle. The token also
+    /// identifies the one-shot check for pending startup results.
     startup_hold: Option<u64>,
-    /// The startup deadline passed first: views open behind the provisional
-    /// allow-all until a real policy is applied.
-    startup_unprotected: bool,
 }
 
 pub(super) struct RuntimePolicyObserver {
@@ -254,9 +251,6 @@ pub(super) struct BlockerCoordinator {
     last_projected_degraded: Cell<bool>,
     /// Live views whose native filters left them unprotected while resumed.
     degraded_views: HashSet<ItemId>,
-    /// Views that opened before their profile's enabled policy was installed
-    /// because the startup deadline passed first.
-    pub(super) startup_unprotected_views: u64,
 }
 
 impl BlockerCoordinator {
@@ -284,7 +278,6 @@ impl BlockerCoordinator {
             last_projected_site: RefCell::new(None),
             last_projected_degraded: Cell::new(false),
             degraded_views: HashSet::new(),
-            startup_unprotected_views: 0,
         }
     }
 
@@ -505,7 +498,6 @@ impl BlockerCoordinator {
                     applied_catalog_revision: None,
                     startup_provisional: false,
                     startup_hold: None,
-                    startup_unprotected: false,
                 },
             );
         }
@@ -543,7 +535,6 @@ impl BlockerCoordinator {
                 applied_catalog_revision: None,
                 startup_provisional: false,
                 startup_hold: None,
-                startup_unprotected: false,
             },
         );
         true
@@ -557,10 +548,9 @@ impl BlockerCoordinator {
             return true;
         }
         let target = entry.config.config;
-        // Browsing must not wait for source parsing or native compilation.
-        // Deliver an explicit, allocation-small allow-all artifact locally,
-        // then use the ordinary exact native settlement before starting the
-        // enabled target. No compiler queue, JSON or native rule list is used.
+        // Initialize the native profile without waiting for the compiler.
+        // For an enabled target this allow-all is provisional: only the
+        // requested policy's settlement releases waiting navigation.
         let Some(generation) = self.allocate_generation() else {
             return false;
         };
@@ -2192,7 +2182,7 @@ impl Shell {
                 if !target.enabled && entry.desired_config != target => {}
             BlockerProfileState::Compiling { desired, .. }
             | BlockerProfileState::Installing { desired, .. } => {
-                if entry.desired_config == target {
+                if !entry.startup_provisional && entry.desired_config == target {
                     if let Some(pending) = self
                         .blocker
                         .profiles
@@ -2207,7 +2197,8 @@ impl Shell {
                 return;
             }
             BlockerProfileState::Ready { applied: _ }
-                if entry.applied_config == Some(target)
+                if !entry.startup_provisional
+                    && entry.applied_config == Some(target)
                     && entry.desired_config == target
                     && (!target.enabled || entry.pending_catalog_revision.is_none()) =>
             {
@@ -2685,9 +2676,6 @@ impl Shell {
                 // The provisional allow-all keeps views waiting; the policy
                 // that follows it, enabled or deliberately disabled, ends it.
                 if let Some(entry) = self.blocker.profiles.get_mut(&profile) {
-                    if !entry.startup_provisional {
-                        entry.startup_unprotected = false;
-                    }
                     if !entry.startup_provisional && entry.startup_hold.take().is_some() {
                         if let Some(queue) = &self.self_queue {
                             queue.cancel_blocker_startup_deadline(profile);
@@ -2783,31 +2771,14 @@ impl Shell {
     }
 
     pub(super) fn on_blocker_startup_deadline(&mut self, profile: ProfileId, token: u64) {
-        let Some(entry) = self.blocker.profiles.get_mut(&profile) else {
-            return;
-        };
-        if entry.startup_hold != Some(token) {
+        if self.blocker.startup_hold(profile) != Some(token) {
             return;
         }
-        entry.startup_hold = None;
-        entry.startup_unprotected = true;
-        let waiting = entry
-            .held_effects
-            .iter()
-            .filter(|effect| matches!(effect, Effect::CreateView { .. }))
-            .count();
-        // The gate counts each view as it opens behind the allow-all.
-        if self.blocker.native_policy_available(profile) {
-            self.release_held_blocker_effects(profile);
-        }
-        // Nothing waited, so nothing opened unprotected: the deadline only
-        // ends the hold.
-        if waiting > 0 {
-            crate::diagnostic!(
-                "content blocker: startup protection was not ready in time; views_waiting={waiting} opened_unprotected_total={}",
-                self.blocker.startup_unprotected_views
-            );
-        }
+        // Check for results already published, without starting a document
+        // under allow-all. A later scriptlet refresh cannot cover a document
+        // that has already passed document-start.
+        self.consume_blocker_site_result(profile);
+        self.consume_blocker_compile_result(profile);
     }
 
     fn release_held_blocker_effects(&mut self, profile: ProfileId) {
@@ -2861,12 +2832,6 @@ impl Shell {
             if self.blocker.native_policy_available(profile)
                 && self.blocker.startup_hold(profile).is_none()
             {
-                if matches!(effect, Effect::CreateView { .. })
-                    && self.blocker.profiles[&profile].startup_unprotected
-                {
-                    self.blocker.startup_unprotected_views =
-                        self.blocker.startup_unprotected_views.saturating_add(1);
-                }
                 admitted.push(effect);
             } else if self.blocker.hold_effect(profile, effect) {
                 native.scheduled = true;

@@ -1801,17 +1801,28 @@ fn restored_enabled_profile_holds_views_for_its_enabled_policy() {
         BlockerProtection::Active
     );
     assert!(created(&engine), "{:?}", engine.calls());
-    assert_eq!(shell.blocker.startup_unprotected_views, 0);
     assert!(shell.blocker.profiles[&profile].config.config.enabled);
 }
 
 #[test]
-fn startup_deadline_opens_held_views_unprotected_and_counts_them() {
+fn startup_deadline_keeps_regular_and_private_pages_held_until_protection_settles() {
+    for private in [false, true] {
+        assert_startup_keeps_pages_held(private);
+    }
+}
+
+fn assert_startup_keeps_pages_held(private: bool) {
     let (mut shell, engine, compiler, store, screen) = controlled_shell();
-    store.saved.lock().unwrap().take();
-    store.blocker_configs.lock().unwrap().take();
+    if !private {
+        store.saved.lock().unwrap().take();
+        store.blocker_configs.lock().unwrap().take();
+    }
     shell.handle(Command::Bootstrap);
+    if private {
+        shell.handle(Command::Run("window.newPrivate".into()));
+    }
     let profile = shell.windows.focused().unwrap().profile;
+    assert_eq!(shell.incognito_profile(profile), private);
     let provisional = initial_installation(&shell, profile);
     shell.handle(Command::Engine(EngineEvent::ContentRulesSettled {
         profile,
@@ -1847,20 +1858,24 @@ fn startup_deadline_opens_held_views_unprotected_and_counts_them() {
         profile,
         token: provisional.get(),
     });
-    assert_eq!(created(&engine), 1, "{:?}", engine.calls());
-    assert_eq!(shell.blocker.startup_unprotected_views, 1);
+    assert_eq!(
+        created(&engine),
+        0,
+        "the deadline must not open a page under the provisional policy"
+    );
     shell.handle(Command::OpenUrl {
         input: "https://late-protection.example/second".into(),
         new_tab: true,
     });
-    assert_eq!(created(&engine), 2, "{:?}", engine.calls());
-    assert_eq!(
-        shell.blocker.startup_unprotected_views, 2,
-        "a view opened after the deadline is counted too"
-    );
+    assert_eq!(created(&engine), 0, "further navigation must wait too");
 
     let generation = compiler.complete_next(enabled_rules());
     shell.handle(Command::BlockerReady(profile));
+    assert_eq!(
+        created(&engine),
+        0,
+        "compilation alone must not release views"
+    );
     shell.handle(Command::Engine(EngineEvent::ContentRulesSettled {
         profile,
         requested: generation,
@@ -1871,13 +1886,50 @@ fn startup_deadline_opens_held_views_unprotected_and_counts_them() {
         BlockerProtection::Active
     );
     assert_eq!(created(&engine), 2);
-    assert_eq!(shell.blocker.startup_unprotected_views, 2);
     shell.handle(Command::OpenUrl {
         input: "https://late-protection.example/third".into(),
         new_tab: true,
     });
     assert_eq!(created(&engine), 3);
-    assert_eq!(shell.blocker.startup_unprotected_views, 2);
+}
+
+#[test]
+fn opting_out_during_provisional_install_releases_views_on_disabled_settlement() {
+    let (mut shell, engine, compiler, store, _screen) = controlled_shell();
+    store.saved.lock().unwrap().take();
+    store.blocker_configs.lock().unwrap().take();
+    shell.handle(Command::Bootstrap);
+    let profile = shell.windows.focused().unwrap().profile;
+    let provisional = initial_installation(&shell, profile);
+    shell.handle(Command::OpenUrl {
+        input: "https://opt-out.example/".into(),
+        new_tab: true,
+    });
+    let created = || {
+        engine
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("create ") && call.contains("opt-out.example"))
+    };
+    shell.handle(blocker_operation("disable", false));
+    shell.handle(Command::Engine(EngineEvent::ContentRulesSettled {
+        profile,
+        requested: provisional,
+        settlement: ContentRuleSettlement::Applied {
+            generation: provisional,
+        },
+    }));
+    assert!(!created());
+    assert!(!compiler.request(0).2.enabled);
+    let generation = compiler.complete_next(allow_all());
+    assert!(generation > provisional);
+    shell.handle(Command::BlockerReady(profile));
+    shell.handle(Command::Engine(EngineEvent::ContentRulesSettled {
+        profile,
+        requested: generation,
+        settlement: ContentRuleSettlement::Applied { generation },
+    }));
+    assert!(created());
 }
 
 #[test]
