@@ -1215,6 +1215,28 @@ impl Shell {
         let site = self.focused_blocker_site_view();
         let degraded = self.focused_view_degraded();
         if self.blocker.should_project(status, &site, degraded) {
+            #[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+            if let FocusedBlockerStatus::Found {
+                status:
+                    ProfileContentPolicyStatus {
+                        desired_config: BlockerConfig { enabled: true },
+                        state:
+                            BlockerProfileState::Failed {
+                                desired, failure, ..
+                            },
+                        ..
+                    },
+                ..
+            } = status
+            {
+                use std::io::Write;
+                let generation = desired.get();
+                let failure = blocker_failure_view(failure);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "zeus: blocker phase=policy_failed generation={generation} failure={failure:?}"
+                );
+            }
             let mut view = blocker_status_view(
                 status,
                 self.focused_runtime_policy_diagnostics(),
@@ -2634,6 +2656,7 @@ impl Shell {
                             use std::io::Write;
                             let blocker_source = qa_blocker_source(
                                 entry.desired_config.enabled,
+                                entry.startup_provisional,
                                 matching_provenance,
                             );
                             let generation = desired.get();
@@ -3263,9 +3286,17 @@ fn catalog_package_identity(
 }
 
 #[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
-fn qa_blocker_source(enabled: bool, provenance: Option<BlockerCatalogProvenance>) -> &'static str {
+fn qa_blocker_source(
+    enabled: bool,
+    startup_provisional: bool,
+    provenance: Option<BlockerCatalogProvenance>,
+) -> &'static str {
     if !enabled {
-        return "disabled";
+        return if startup_provisional {
+            "provisional"
+        } else {
+            "disabled"
+        };
     }
     match provenance {
         Some(BlockerCatalogProvenance::ReleaseBundle) => "seed",
@@ -3280,11 +3311,23 @@ fn qa_blocker_source(enabled: bool, provenance: Option<BlockerCatalogProvenance>
 #[test]
 fn qa_blocker_source_labels_only_known_catalog_authority() {
     use BlockerCatalogProvenance::*;
-    assert_eq!(qa_blocker_source(true, Some(ReleaseBundle)), "seed");
-    assert_eq!(qa_blocker_source(true, Some(OfficialHttps)), "updated");
-    assert_eq!(qa_blocker_source(true, Some(TufRepository)), "updated");
-    assert_eq!(qa_blocker_source(true, None), "unknown");
-    assert_eq!(qa_blocker_source(false, Some(ReleaseBundle)), "disabled");
+    assert_eq!(qa_blocker_source(true, false, Some(ReleaseBundle)), "seed");
+    assert_eq!(
+        qa_blocker_source(true, false, Some(OfficialHttps)),
+        "updated"
+    );
+    assert_eq!(
+        qa_blocker_source(true, false, Some(TufRepository)),
+        "updated"
+    );
+    assert_eq!(qa_blocker_source(true, false, None), "unknown");
+}
+
+#[cfg(all(test, target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+#[test]
+fn qa_blocker_source_distinguishes_provisional_allow_all_from_disabled() {
+    assert_eq!(qa_blocker_source(false, true, None), "provisional");
+    assert_eq!(qa_blocker_source(false, false, None), "disabled");
 }
 
 fn catalog_installed_identity(
