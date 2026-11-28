@@ -1,5 +1,27 @@
 # Engineering instructions
 
+## Codex worker delegation — owner decision 2026-11-28
+
+The owner explicitly authorized Antigravity (Neon / Opus) to invoke the local
+OpenAI Codex CLI directly via the installed `codex-worker` skill
+(`~/.gemini/config/skills/codex-worker`, using `codex exec` with
+`--sandbox workspace-write` or `read-only`) inside `Zeusproject`. This
+supersedes the historical parent-workspace `AGENTS.md` "no autonomous Codex
+CLI" restriction **for Zeusproject only** (Liminal rules in the parent repo
+remain unchanged).
+
+- **Role split:** Antigravity (Neon) owns architecture, review, anti-bloat
+  control, and UI/design/UX; Codex CLI owns scoped feature/Rust/IPC/test
+  implementation.
+- **Anti-bloat guardrails:** Keep every delegated spec minimal (YAGNI). Do not
+  delegate "add logs only", "audit only", or unsolicited new `.md` /
+  `*-contract.test.mjs` proliferation; require minimal regression tests in
+  existing test files and review `git diff` independently.
+- **Safety boundaries:** Run bounded single tasks (at most 2 automatic rework
+  rounds, no unbounded loops). Never grant `danger-full-access`, `git push`,
+  destructive git resets, signing, release publishing, or API-key access.
+  Desktop/Computer Use still requires a fresh explicit owner grant per session.
+
 ## StackMarshal orchestration — owner decision 2026-11-18
 
 Use **StackMarshal automatically for substantial Zeus work**, then carry out
