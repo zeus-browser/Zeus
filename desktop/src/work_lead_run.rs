@@ -4,9 +4,14 @@
 //! it with no model; the chosen models' own search, or the OpenAI public
 //! search, answers only when that page cannot be used, a few times a run.
 use super::*;
+use std::time::Duration;
+use tokio::time::Instant;
 use zephium_app::work_lead::{LeadModel, WorkLeadModels, WorkLeadService};
 use zephium_app::{AgentWorkProfileBinding, AgentWorkProfileReadiness};
 use zephium_core::work::model::WorkModelRole;
+
+const QUERY_TIMEOUT: (&str, WorkError) = ("query_timeout", WorkError::Unavailable);
+const POLICY_PENDING: (&str, WorkError) = ("policy_pending", WorkError::ProfileUnavailable);
 
 fn checked_lead_binding(
     expected_profile: ProfileId,
@@ -14,12 +19,12 @@ fn checked_lead_binding(
 ) -> Result<AgentWorkProfileBinding, (&'static str, WorkError)> {
     use AgentWorkProfileReadiness as Readiness;
     let reason = match readiness {
-        None => return Err(("query_timeout", WorkError::Unavailable)),
+        None => return Err(QUERY_TIMEOUT),
         Some(Readiness::Ready(binding)) if binding.profile() == expected_profile => {
             return Ok(binding);
         }
         Some(Readiness::PolicyPending(binding)) if binding.profile() == expected_profile => {
-            "policy_pending"
+            return Err(POLICY_PENDING);
         }
         Some(Readiness::Ready(_) | Readiness::PolicyPending(_)) => "profile_mismatch",
         Some(Readiness::ProfileMissing) => "profile_missing",
@@ -28,6 +33,33 @@ fn checked_lead_binding(
         Some(Readiness::Unavailable) => "query_unavailable",
     };
     Err((reason, WorkError::ProfileUnavailable))
+}
+
+async fn wait_for_lead_binding<T, F>(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut fetch_checked: impl FnMut() -> F,
+) -> Result<T, (&'static str, WorkError)>
+where
+    F: std::future::Future<Output = Result<T, (&'static str, WorkError)>>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut deadline_error = QUERY_TIMEOUT;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(deadline_error);
+        }
+        let result = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => return Err(deadline_error),
+            result = async { fetch_checked().await } => result,
+        };
+        match result {
+            Err(POLICY_PENDING) => deadline_error = POLICY_PENDING,
+            result => return result,
+        }
+        tokio::time::sleep_until((Instant::now() + poll_interval).min(deadline)).await;
+    }
 }
 
 /// The models for each role; a helper role without its own model uses the
@@ -266,18 +298,21 @@ impl WorkProviders {
             return Err(WorkError::Invalid);
         }
         let binding_started = std::time::Instant::now();
-        let binding_request = shell.work_profile_binding();
-        let readiness = tokio::time::timeout(std::time::Duration::from_secs(8), async move {
-            loop {
-                if let Some(binding) = binding_request.try_recv() {
-                    break binding;
+        let binding = wait_for_lead_binding(
+            Duration::from_secs(8),
+            Duration::from_millis(50),
+            || async {
+                let request = shell.work_profile_binding();
+                loop {
+                    if let Some(readiness) = request.try_recv() {
+                        return checked_lead_binding(profile, Some(readiness));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
+            },
+        )
         .await
-        .ok();
-        let binding = checked_lead_binding(profile, readiness).map_err(|(reason, error)| {
+        .map_err(|(reason, error)| {
             record_diagnostic(format_args!(
                 "work: phase=lead stage=profile_binding refused={reason} elapsed_ms={}",
                 binding_started.elapsed().as_millis()
@@ -442,6 +477,60 @@ fn decisions_for_models(
 #[cfg(test)]
 mod local_decision_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn lead_binding_retries_pending_until_ready() {
+        let mut checked = [
+            Err(("policy_pending", WorkError::ProfileUnavailable)),
+            Ok(ProfileId::generate()),
+        ]
+        .into_iter();
+        let result =
+            wait_for_lead_binding(Duration::from_secs(1), Duration::from_millis(1), || {
+                std::future::ready(checked.next().unwrap())
+            })
+            .await;
+        assert!(result.is_ok());
+        assert!(checked.next().is_none());
+    }
+
+    #[tokio::test]
+    async fn lead_binding_times_out_with_pending_refusal() {
+        let timeout = Duration::from_millis(20);
+        let started = Instant::now();
+        let result = wait_for_lead_binding(timeout, Duration::from_millis(1), || {
+            std::future::ready(Err::<(), _>((
+                "policy_pending",
+                WorkError::ProfileUnavailable,
+            )))
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(("policy_pending", WorkError::ProfileUnavailable))
+        ));
+        assert!(started.elapsed() >= timeout);
+    }
+
+    #[tokio::test]
+    async fn lead_binding_returns_terminal_refusal_without_retrying() {
+        let expected = ProfileId::generate();
+        let mut checked = Some(checked_lead_binding(
+            expected,
+            Some(AgentWorkProfileReadiness::PolicyFailed),
+        ));
+        let result = tokio::select! {
+            biased;
+            result = wait_for_lead_binding(Duration::from_secs(1), Duration::from_millis(50), || {
+                std::future::ready(checked.take().unwrap())
+            }) => result,
+            () = std::future::ready(()) => panic!("terminal refusal must return immediately"),
+        };
+        assert!(matches!(
+            result,
+            Err(("policy_failed", WorkError::ProfileUnavailable))
+        ));
+    }
 
     #[test]
     fn lead_profile_refusal_keeps_closed_stage_and_existing_work_error() {
