@@ -55,12 +55,12 @@ mod work_website_data;
 
 pub use haptics::{haptic, Haptic};
 
-#[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+#[cfg(all(target_os = "windows", feature = "zeus"))]
 pub use host::zeus_scroll::{ZeusScrollResult, ZeusScrollTarget};
 
 /// Exact, content-free native main-frame identity for a QA diagnostic
 /// preflight. This is not a capability, consent, or a selected-tab proof.
-#[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+#[cfg(all(target_os = "windows", feature = "zeus"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZeusNativeDocumentWitness {
     pub profile: zephium_core::ids::ProfileId,
@@ -71,7 +71,7 @@ pub struct ZeusNativeDocumentWitness {
 
 /// Coarse numeric facts obtained inside the Windows native WebView2 host.
 /// A `None` field means **not observed**, not zero. No page data or identity.
-#[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+#[cfg(all(target_os = "windows", feature = "zeus"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ZeusDiagnosticCounts {
     pub dom_nodes: Option<u16>,
@@ -1857,7 +1857,7 @@ impl WebviewEngine {
     /// prove selected Shell scope and the direct human consent gesture.
     /// Returns `None` on host/binding/presentation/refusal. The callback
     /// returns no page content and neither starts nor renews an Observe grant.
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     #[doc(hidden)]
     pub fn zeus_native_document_witness(
         &self,
@@ -1874,7 +1874,7 @@ impl WebviewEngine {
 
     /// Probe only the admitted local fixture. The opaque result is not a
     /// grant; the Work owner must separately obtain per-operation consent.
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     pub fn zeus_native_scroll_prepare(
         &self,
         id: zephium_core::ids::ItemId,
@@ -1891,7 +1891,7 @@ impl WebviewEngine {
 
     /// One fixed vertical movement under the Work owner's short, revocable
     /// authorization. The renderer receives no caller-supplied script.
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     pub fn zeus_native_scroll_apply(
         &self,
         target: ZeusScrollTarget,
@@ -1909,7 +1909,7 @@ impl WebviewEngine {
 
     /// Retire this operation and restore its actual pre-scroll position only
     /// in the exact same still-resident fixture document.
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     pub fn zeus_native_scroll_rollback(
         &self,
         target: ZeusScrollTarget,
@@ -1925,7 +1925,7 @@ impl WebviewEngine {
     /// One native, read-only CDP sample of the *already committed* ordinary
     /// tab. This is a data source, not an Observe grant: the Work authority
     /// must independently validate consent before and after invoking it.
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     pub fn zeus_native_diagnostic_snapshot(
         &self,
         id: zephium_core::ids::ItemId,
@@ -1942,7 +1942,7 @@ impl WebviewEngine {
 
     /// Revokes an in-flight Zeus QA CDP collection on its host STA. No
     /// credentials, IDs, sample contents, or result cross this command.
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     pub fn zeus_native_diagnostic_cancel(&self) {
         let _ = self.run(move || {
             let _ = host::try_with(|_| {

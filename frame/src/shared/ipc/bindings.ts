@@ -22,12 +22,7 @@ export const commands = {
 	workRunning: () => __TAURI_INVOKE<boolean>("work_running"),
 	/**  Manifest preview for the composer. Bodies never cross this boundary. */
 	workContextPreview: (expectedProfile: string, purpose: WorkContextPurpose, selection: WorkContextSelectionV1_Deserialize) => __TAURI_INVOKE<WorkContextPreviewV1_Serialize>("work_context_preview", { expectedProfile, purpose, selection }),
-	/**
-	 *  In production these six registered endpoints are inert: Specta's
-	 *  collect_commands! does not support per-entry cfg attributes. The only
-	 *  implementation with native access is the isolated Windows Zeus QA build.
-	 *  No selected IDs, URLs, page content or model messages cross this IPC.
-	 */
+	/**  No selected IDs, URLs, page content or model messages cross this IPC. */
 	zeusObserveQaSupported: () => __TAURI_INVOKE<boolean>("zeus_observe_qa_supported"),
 	/**
 	 *  Explicit Work UI **readiness check**, NOT Observe Start. It never issues
@@ -55,10 +50,7 @@ export const commands = {
 	 *  page's entire history. No AI provider sees this report.
 	 */
 	zeusObserveQaSnapshot: () => typedError<ZeusQaSnapshotResponse, string>(__TAURI_INVOKE("zeus_observe_qa_snapshot")),
-	/**
-	 *  Idempotent immediate native Stop and buffer revocation; normal product
-	 *  builds return false without touching any Work/browser state.
-	 */
+	/**  Idempotent immediate native Stop and buffer revocation. */
 	zeusObserveQaStop: () => __TAURI_INVOKE<boolean>("zeus_observe_qa_stop"),
 	mediaImport: (expectedProfile: string) => typedError<MediaImportV1_Serialize, null>(__TAURI_INVOKE("media_import", { expectedProfile })),
 	/**

@@ -1793,9 +1793,11 @@ fn record_and_deliver_operation(
     true
 }
 
-fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
-    tauri_specta::Builder::<tauri::Wry>::new()
-        .commands(collect_commands![
+fn specta_builder(#[cfg(test)] export_bindings: bool) -> tauri_specta::Builder<tauri::Wry> {
+    // Specta's collector cannot apply cfg attributes to individual commands.
+    macro_rules! desktop_commands {
+        ($($qa_command:ident),* $(,)?) => {
+        collect_commands![
             work_product::work_call,
             work_product::work_save_calendar,
             work_product::work_edit_draft,
@@ -1803,12 +1805,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             work_product::work_operation_status,
             work_product::work_running,
             work_product::work_context_preview,
-            zeus_observe_qa_supported,
-            zeus_observe_qa_prepare,
-            zeus_observe_qa_arm,
-            zeus_observe_qa_status,
-            zeus_observe_qa_snapshot,
-            zeus_observe_qa_stop,
+            $($qa_command,)*
             media::media_import,
             media::media_open,
             media::media_admit_remote,
@@ -2077,7 +2074,40 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
             divider_drag,
             divider_release,
             swipe::swipe_region
-        ])
+        ]
+        };
+    }
+    #[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
+    let with_qa = || {
+        desktop_commands![
+            zeus_observe_qa_supported,
+            zeus_observe_qa_prepare,
+            zeus_observe_qa_arm,
+            zeus_observe_qa_status,
+            zeus_observe_qa_snapshot,
+            zeus_observe_qa_stop,
+        ]
+    };
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    let commands = {
+        #[cfg(test)]
+        let _ = export_bindings;
+        with_qa()
+    };
+    #[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+    let commands = {
+        // Include declarations in the platform-independent binding export.
+        #[cfg(test)]
+        if export_bindings {
+            with_qa()
+        } else {
+            desktop_commands![]
+        }
+        #[cfg(not(test))]
+        desktop_commands![]
+    };
+    tauri_specta::Builder::<tauri::Wry>::new()
+        .commands(commands)
         .events(collect_events![
             keymap::KeymapChanged,
             browser_import::ImportJobView,
@@ -3363,10 +3393,8 @@ fn trusted_web_url(url: &str) -> bool {
         })
 }
 
-/// In production these six registered endpoints are inert: Specta's
-/// collect_commands! does not support per-entry cfg attributes. The only
-/// implementation with native access is the isolated Windows Zeus QA build.
 /// No selected IDs, URLs, page content or model messages cross this IPC.
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[tauri::command]
 #[specta::specta]
 fn zeus_observe_qa_supported(caller: WebviewWindow) -> bool {
@@ -3389,6 +3417,7 @@ fn zeus_observe_qa_supported(caller: WebviewWindow) -> bool {
 /// Explicit Work UI **readiness check**, NOT Observe Start. It never issues
 /// an ObserveReceipt, reads page data or invokes a provider. Return values
 /// are fixed status codes without any tab/profile/URL/document identifiers.
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[tauri::command]
 #[specta::specta]
 async fn zeus_observe_qa_prepare(
@@ -3425,6 +3454,7 @@ async fn zeus_observe_qa_prepare(
 /// Privileged QA **local lease only**: no page data, no reader, no provider.
 /// The operating system shows a native confirmation before this exact
 /// preflight may arm its lease. A later collector needs its own gate.
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[tauri::command]
 #[specta::specta]
 async fn zeus_observe_qa_arm(
@@ -3520,6 +3550,7 @@ async fn zeus_observe_qa_arm(
 
 /// Boolean UI status only; a fresh Shell + native witness must still match
 /// the held lease and expiry. The opaque receipt never reaches this API.
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[tauri::command]
 #[specta::specta]
 async fn zeus_observe_qa_status(
@@ -3546,12 +3577,14 @@ async fn zeus_observe_qa_status(
     }
 }
 
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[derive(Clone, Debug, Serialize, specta::Type)]
 struct ZeusQaDomCount {
     nodes: Option<u16>,
     max_reported: u16,
 }
 
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[derive(Clone, Debug, Serialize, specta::Type)]
 struct ZeusQaConsoleCounts {
     status: String,
@@ -3559,6 +3592,7 @@ struct ZeusQaConsoleCounts {
     errors: Option<u16>,
 }
 
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[derive(Clone, Debug, Serialize, specta::Type)]
 struct ZeusQaNetworkCounts {
     status: String,
@@ -3566,6 +3600,7 @@ struct ZeusQaNetworkCounts {
     failed_or_cancelled: Option<u16>,
 }
 
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[derive(Clone, Debug, Serialize, specta::Type)]
 struct ZeusQaSnapshotResponse {
     status: String,
@@ -3578,6 +3613,7 @@ struct ZeusQaSnapshotResponse {
     disclosed_to_model: bool,
 }
 
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 impl ZeusQaSnapshotResponse {
     fn unavailable(status: &str) -> Self {
         Self {
@@ -3607,6 +3643,7 @@ impl ZeusQaSnapshotResponse {
 /// An unavailable CDP event subscription is reported as "not_instrumented",
 /// never an invented zero. Counts cover only a 1.8s post-click sample, not a
 /// page's entire history. No AI provider sees this report.
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[tauri::command]
 #[specta::specta]
 async fn zeus_observe_qa_snapshot(
@@ -3694,8 +3731,8 @@ async fn zeus_observe_qa_snapshot(
     }
 }
 
-/// Idempotent immediate native Stop and buffer revocation; normal product
-/// builds return false without touching any Work/browser state.
+/// Idempotent immediate native Stop and buffer revocation.
+#[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[tauri::command]
 #[specta::specta]
 fn zeus_observe_qa_stop(caller: WebviewWindow) -> bool {
@@ -4866,6 +4903,7 @@ fn newtab_run(
 /// The app-local monotonic clock allows ordering within this process, while
 /// unix_ms provides a coarse cross-layer alignment to the page-cover tracer.
 /// Never log query text, URL, tab ID, profile, account or search-context IDs.
+#[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
 fn zeus_search_perf_trace(phase: &'static str) {
     if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() != Ok("1") {
         return;
@@ -4880,6 +4918,9 @@ fn zeus_search_perf_trace(phase: &'static str) {
         "zeus-search-perf: phase={phase} unix_ms={unix_ms} app_elapsed_ms={app_elapsed_ms}"
     );
 }
+
+#[cfg(not(all(target_os = "windows", feature = "zeus-native-qa")))]
+fn zeus_search_perf_trace(_phase: &'static str) {}
 
 #[tauri::command]
 #[specta::specta]
@@ -7408,7 +7449,10 @@ pub fn run() {
         }
     };
 
-    let specta = specta_builder();
+    let specta = specta_builder(
+        #[cfg(test)]
+        false,
+    );
     zeus_startup_trace("runtime-floor-checked");
     #[cfg(target_os = "windows")]
     let attempted_privileged_environments = Arc::new(AtomicU8::new(0));
@@ -9215,7 +9259,7 @@ mod tests {
 
     #[test]
     fn export_typescript_bindings() {
-        super::specta_builder()
+        super::specta_builder(true)
             .export(
                 specta_typescript::Typescript::default(),
                 "../frame/src/shared/ipc/bindings.ts",

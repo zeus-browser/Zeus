@@ -1380,7 +1380,7 @@ fn command_is_critical(command: &Command) -> bool {
 }
 
 fn command_is_observational_query(command: &Command) -> bool {
-    #[cfg(feature = "zeus-observe-shell-witness")]
+    #[cfg(feature = "zeus")]
     if matches!(command, Command::ZeusSelectedBrowseScope { .. }) {
         return true;
     }

@@ -30,9 +30,9 @@ struct NavigationEpochState {
     // callback runs before native navigation is admitted, rather than
     // waiting for the engine's later lifecycle event sink. Every policy
     // entry invalidates the last committed witness, including denied loads.
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     policy_generation: u64,
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     committed_policy_generation: Option<u64>,
     revoked: bool,
     // Provider redirects may advance epochs. Explicit browser actions and
@@ -60,11 +60,11 @@ struct CurrentNavigation {
     // by us, so its first start may already describe a redirect target.
     adopts_first_start: bool,
     document_replaced: bool,
-    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
     search_timing: Option<SearchTiming>,
 }
 
-#[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 #[derive(Clone, Copy)]
 pub(crate) enum SearchStage {
     Start,
@@ -72,7 +72,7 @@ pub(crate) enum SearchStage {
     PresentBegin,
 }
 
-#[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 impl SearchStage {
     const fn code(self) -> &'static str {
         match self {
@@ -83,7 +83,7 @@ impl SearchStage {
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 #[derive(Clone, Copy, Debug)]
 enum SearchTiming {
     Started(std::time::Instant),
@@ -137,9 +137,9 @@ impl NavigationEpochTracker {
             state: Arc::new(Mutex::new(NavigationEpochState {
                 current: None,
                 activity: None,
-                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                #[cfg(all(target_os = "windows", feature = "zeus"))]
                 policy_generation: 0,
-                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                #[cfg(all(target_os = "windows", feature = "zeus"))]
                 committed_policy_generation: None,
                 revoked: false,
                 auth_cleanup_owned: true,
@@ -195,7 +195,7 @@ impl NavigationEpochTracker {
         if state.revoked {
             return None;
         }
-        #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
         {
             state.committed_policy_generation = None;
         }
@@ -243,7 +243,7 @@ impl NavigationEpochTracker {
             previous_committed,
             adopts_first_start: false,
             document_replaced: false,
-            #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+            #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
             search_timing: None,
         });
         Some(epoch)
@@ -326,7 +326,7 @@ impl NavigationEpochTracker {
     /// one-way invalidation, NOT proof of URL identity, commit or consent.
     /// Even a denied navigation keeps the previous Observe witness fenced
     /// until a fresh native committed document is verified.
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     pub(crate) fn zeus_note_main_frame_policy_entry(&self) {
         let mut state = self
             .state
@@ -381,7 +381,7 @@ impl NavigationEpochTracker {
 
         match event.phase {
             NavigationEventPhase::Started => {
-                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                #[cfg(all(target_os = "windows", feature = "zeus"))]
                 {
                     state.committed_policy_generation = None;
                 }
@@ -455,7 +455,7 @@ impl NavigationEpochTracker {
                 current.phase = TrackedNavigationPhase::Committed;
                 current.request = None;
                 let epoch = current.epoch;
-                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                #[cfg(all(target_os = "windows", feature = "zeus"))]
                 {
                     state.committed_policy_generation = Some(state.policy_generation);
                 }
@@ -519,13 +519,13 @@ impl NavigationEpochTracker {
             previous_committed: None,
             adopts_first_start: false,
             document_replaced: previous.document_replaced,
-            #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+            #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
             search_timing: None,
         });
         restored
     }
 
-    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
     fn search_stage_elapsed(
         &self,
         epoch: NavigationEpoch,
@@ -563,7 +563,7 @@ impl NavigationEpochTracker {
         Some(elapsed)
     }
 
-    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
     pub(crate) fn trace_search_stage(&self, epoch: NavigationEpoch, stage: SearchStage) {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1")) {
@@ -711,7 +711,7 @@ impl NavigationEpochTracker {
     /// restores the prior document, or if an error page replaced it. Unlike
     /// a visible resident document, `activity` records every attempted
     /// navigation and cannot roll back to an old epoch after a failure.
-    #[cfg(feature = "zeus-native-document-witness")]
+    #[cfg(feature = "zeus")]
     pub(crate) fn zeus_observe_committed_epoch(&self) -> Option<u64> {
         let state = self
             .state
@@ -902,7 +902,7 @@ fn same_document_origin(current: &str, observed: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     #[test]
     fn zeus_policy_entry_fences_prior_document_before_later_observer_event() {
         let tracker = NavigationEpochTracker::new();
@@ -930,7 +930,7 @@ mod tests {
         assert_eq!(tracker.zeus_observe_committed_epoch(), Some(fresh.0));
     }
 
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     #[test]
     fn zeus_policy_start_failed_navigation_does_not_resurrect_old_committed_epoch() {
         let tracker = NavigationEpochTracker::new();
@@ -965,7 +965,7 @@ mod tests {
         assert_eq!(tracker.zeus_observe_committed_epoch(), None);
     }
 
-    #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     #[test]
     fn zeus_policy_fence_overflow_permanently_refuses_stale_witness() {
         let tracker = NavigationEpochTracker::new();
@@ -983,7 +983,7 @@ mod tests {
         assert_eq!(tracker.zeus_observe_committed_epoch(), None);
     }
 
-    #[cfg(feature = "zeus-native-document-witness")]
+    #[cfg(feature = "zeus")]
     #[test]
     fn zeus_witness_requires_a_fresh_committed_http_document() {
         let tracker = NavigationEpochTracker::new();
@@ -1002,7 +1002,7 @@ mod tests {
         assert_eq!(tracker.zeus_observe_committed_epoch(), None);
     }
 
-    #[cfg(feature = "zeus-native-document-witness")]
+    #[cfg(feature = "zeus")]
     #[test]
     fn zeus_witness_rejects_pending_and_failed_navigation_that_restores_old_page() {
         let tracker = NavigationEpochTracker::new();
@@ -1049,7 +1049,7 @@ mod tests {
         assert_eq!(tracker.zeus_observe_committed_epoch(), Some(fresh.0));
     }
 
-    #[cfg(feature = "zeus-native-document-witness")]
+    #[cfg(feature = "zeus")]
     #[test]
     fn zeus_witness_refuses_error_documents_and_nonweb_origins() {
         let tracker = NavigationEpochTracker::new();
@@ -1303,7 +1303,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
     #[test]
     fn qa_search_spans_accept_only_ordered_stages_of_the_current_native_epoch() {
         use std::time::{Duration, Instant};

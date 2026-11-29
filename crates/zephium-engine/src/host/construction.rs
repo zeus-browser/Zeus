@@ -99,7 +99,7 @@ impl EngineHost {
         bounds: Rect,
         event_token: Arc<AtomicBool>,
     ) {
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
         let zeus_perf_started = std::time::Instant::now();
         if !event_token.load(Ordering::Acquire) {
             // This closure may have waited in the reentrant host queue after
@@ -316,7 +316,7 @@ impl EngineHost {
             self.partitions.insert(id, partition);
             self.views.insert(id, spare.view);
             self.finish_new_view_insertion(id, &event_token);
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
             if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
                 eprintln!(
                     "zeus-search-perf: native-view-create branch=spare elapsed_ms={}",
@@ -344,7 +344,7 @@ impl EngineHost {
             self.partitions.insert(id, partition);
             self.views.insert(id, view);
             self.finish_new_view_insertion(id, &event_token);
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
             if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
                 eprintln!(
                     "zeus-search-perf: native-view-create branch=fresh outcome=admitted elapsed_ms={}",
@@ -353,7 +353,7 @@ impl EngineHost {
             }
         } else {
             eprintln!("view-create: native build returned no view");
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
             if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
                 eprintln!(
                     "zeus-search-perf: native-view-create branch=fresh outcome=failed elapsed_ms={}",
@@ -1248,7 +1248,7 @@ impl EngineHost {
                 // Sync policy-boundary invalidation precedes all decisions,
                 // including blocked navigations. It is not URL identity or
                 // an Observe grant, and does not wait for Shell event delivery.
-                #[cfg(all(target_os = "windows", feature = "zeus-native-document-witness"))]
+                #[cfg(all(target_os = "windows", feature = "zeus"))]
                 policy_navigation.zeus_note_main_frame_policy_entry();
                 zephium_core::blocker::PageActivity::shared().note_navigation();
                 let admitted = navigation_permit.allows_navigation(&target)
@@ -1964,7 +1964,7 @@ impl EngineHost {
             };
             match transition {
                 NavigationTransition::Started(epoch) => {
-                    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+                    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
                     load_navigation
                         .trace_search_stage(epoch, crate::navigation_epoch::SearchStage::Start);
                     #[cfg(target_os = "macos")]
@@ -2008,7 +2008,7 @@ impl EngineHost {
                     }
                 }
                 NavigationTransition::Committed(epoch) => {
-                    #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+                    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
                     load_navigation
                         .trace_search_stage(epoch, crate::navigation_epoch::SearchStage::Commit);
                     #[cfg(target_os = "macos")]
@@ -2428,7 +2428,7 @@ impl EngineHost {
                 let verified = configured.is_ok() && requested.is_ok();
                 // Optional QA trace reports only a native capability result,
                 // never tab/profile identity, origin, or credential contents.
-                #[cfg(feature = "zeus-native-document-witness")]
+                #[cfg(feature = "zeus-qa-trace")]
                 if std::env::var("ZEUS_CREDENTIAL_QA_TRACE").as_deref() == Ok("1") {
                     eprintln!("zeus-credential-qa: human-profile-autofill-verified={verified}");
                 }

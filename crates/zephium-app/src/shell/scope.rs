@@ -7,7 +7,7 @@ impl Shell {
     /// bytes, URL, navigation identity, consent or model-visible output.
     /// An engine native witness must independently prove the exact committed
     /// document, and a privileged UI action must independently prove consent.
-    #[cfg(feature = "zeus-observe-shell-witness")]
+    #[cfg(feature = "zeus")]
     pub(super) fn zeus_selected_browse_scope(&self) -> Option<crate::ZeusSelectedBrowseScope> {
         if !self.window_visible
             || !self.window_focused

@@ -203,9 +203,9 @@ pub struct TabMetadata {
     pub url: Option<String>,
 }
 
-/// QA-only, content-free Shell actor witness of a focused ordinary Browse
+/// Content-free Zeus Shell actor witness of a focused ordinary Browse
 /// tab. No native document generation, human consent or page-read ability.
-#[cfg(feature = "zeus-observe-shell-witness")]
+#[cfg(feature = "zeus")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZeusSelectedBrowseScope {
     pub profile: ProfileId,
@@ -799,7 +799,7 @@ pub enum Command {
     },
     /// Internal Shell-owned context query. No caller-supplied tab ID and no
     /// implied permission to read the returned tab or send it to a model.
-    #[cfg(feature = "zeus-observe-shell-witness")]
+    #[cfg(feature = "zeus")]
     ZeusSelectedBrowseScope {
         reply: SyncSender<Option<ZeusSelectedBrowseScope>>,
     },

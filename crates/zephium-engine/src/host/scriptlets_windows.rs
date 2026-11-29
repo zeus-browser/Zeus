@@ -23,14 +23,14 @@ use super::EngineHost;
 /// navigation waits for its views to take the new program.
 const READY_WITHIN: Duration = Duration::from_secs(2);
 
-#[cfg(feature = "zeus-blocker-qa-trace")]
+#[cfg(feature = "zeus-qa-trace")]
 #[derive(Clone, Copy)]
 enum InstallPhase {
     BeforeLoad,
     Refresh,
 }
 
-#[cfg(feature = "zeus-blocker-qa-trace")]
+#[cfg(feature = "zeus-qa-trace")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InstallResult {
     Ok,
@@ -44,7 +44,7 @@ enum InstallResult {
     Superseded,
 }
 
-#[cfg(feature = "zeus-blocker-qa-trace")]
+#[cfg(feature = "zeus-qa-trace")]
 #[derive(Clone, Copy)]
 struct InstallTrace {
     phase: InstallPhase,
@@ -52,7 +52,7 @@ struct InstallTrace {
     started: Instant,
 }
 
-#[cfg(feature = "zeus-blocker-qa-trace")]
+#[cfg(feature = "zeus-qa-trace")]
 impl InstallTrace {
     fn write(
         self,
@@ -91,7 +91,7 @@ impl InstallTrace {
     }
 }
 
-#[cfg(feature = "zeus-blocker-qa-trace")]
+#[cfg(feature = "zeus-qa-trace")]
 fn unchanged_install(slot: Option<&Installed>) -> InstallResult {
     match slot {
         None => InstallResult::NoSource,
@@ -185,7 +185,7 @@ fn remove(view: &wry::WebView, id: &str) {
 }
 
 impl EngineHost {
-    #[cfg(feature = "zeus-blocker-qa-trace")]
+    #[cfg(feature = "zeus-qa-trace")]
     fn scriptlet_install_trace(&self, profile: ProfileId, phase: InstallPhase) -> InstallTrace {
         InstallTrace {
             phase,
@@ -206,13 +206,13 @@ impl EngineHost {
         view: &wry::WebView,
         slot: &ViewScriptlet,
     ) {
-        #[cfg(feature = "zeus-blocker-qa-trace")]
+        #[cfg(feature = "zeus-qa-trace")]
         let trace = self.scriptlet_install_trace(profile, InstallPhase::BeforeLoad);
         let source = self.scriptlet_source(profile);
         let wanted = source.as_deref().map(digest);
         let current = slot.0.borrow().as_ref().map(|installed| installed.digest);
         if wanted == current {
-            #[cfg(feature = "zeus-blocker-qa-trace")]
+            #[cfg(feature = "zeus-qa-trace")]
             trace.record(unchanged_install(slot.0.borrow().as_ref()));
             return;
         }
@@ -220,7 +220,7 @@ impl EngineHost {
             remove(view, &id);
         }
         let (Some(source), Some(digest)) = (source, wanted) else {
-            #[cfg(feature = "zeus-blocker-qa-trace")]
+            #[cfg(feature = "zeus-qa-trace")]
             trace.record(InstallResult::NoSource);
             return;
         };
@@ -265,17 +265,17 @@ impl EngineHost {
                     add,
                     id: Some(id),
                 }));
-                #[cfg(feature = "zeus-blocker-qa-trace")]
+                #[cfg(feature = "zeus-qa-trace")]
                 trace.record(InstallResult::Ok);
             }
             Some(None) => {
-                #[cfg(feature = "zeus-blocker-qa-trace")]
+                #[cfg(feature = "zeus-qa-trace")]
                 trace.record(InstallResult::CallbackError);
                 eprintln!("content blocker: the scriptlet program was not added to a view")
             }
             None => {
                 late.set(true);
-                #[cfg(feature = "zeus-blocker-qa-trace")]
+                #[cfg(feature = "zeus-qa-trace")]
                 trace.record(if started.is_ok() {
                     InstallResult::Timeout
                 } else {
@@ -291,7 +291,7 @@ impl EngineHost {
     /// Replaces the program on every view of the profile whose program
     /// changed; true while WebView2 is still taking one.
     pub(super) fn refresh_profile_scriptlets(&mut self, profile: ProfileId) -> bool {
-        #[cfg(feature = "zeus-blocker-qa-trace")]
+        #[cfg(feature = "zeus-qa-trace")]
         let trace = self.scriptlet_install_trace(profile, InstallPhase::Refresh);
         let source = self.scriptlet_source(profile);
         let wanted = source.as_deref().map(digest);
@@ -308,7 +308,7 @@ impl EngineHost {
             let slot = &observed.scriptlet;
             let current = slot.0.borrow().as_ref().map(|installed| installed.digest);
             if current == wanted {
-                #[cfg(feature = "zeus-blocker-qa-trace")]
+                #[cfg(feature = "zeus-qa-trace")]
                 trace.record(unchanged_install(slot.0.borrow().as_ref()));
                 continue;
             }
@@ -316,7 +316,7 @@ impl EngineHost {
                 remove(&observed.view, &old);
             }
             let (Some(source), Some(digest)) = (source.as_ref(), wanted) else {
-                #[cfg(feature = "zeus-blocker-qa-trace")]
+                #[cfg(feature = "zeus-qa-trace")]
                 trace.record(InstallResult::NoSource);
                 continue;
             };
@@ -331,7 +331,7 @@ impl EngineHost {
                             id,
                             add,
                             script,
-                            #[cfg(feature = "zeus-blocker-qa-trace")]
+                            #[cfg(feature = "zeus-qa-trace")]
                             trace,
                         )
                     });
@@ -353,7 +353,7 @@ impl EngineHost {
                 }));
                 pending.push(add);
             } else {
-                #[cfg(feature = "zeus-blocker-qa-trace")]
+                #[cfg(feature = "zeus-qa-trace")]
                 trace.record(InstallResult::DispatchError);
                 eprintln!("content blocker: the scriptlet program could not be replaced on a view");
             }
@@ -368,7 +368,7 @@ impl EngineHost {
             wait.timeout =
                 crate::platform::imp::schedule_browser_timeout(READY_WITHIN, move || {
                     with_scriptlets(move |host| {
-                        #[cfg(feature = "zeus-blocker-qa-trace")]
+                        #[cfg(feature = "zeus-qa-trace")]
                         trace.record(InstallResult::Timeout);
                         eprintln!(
                             "content blocker: the scriptlet program was not on every view in time"
@@ -376,7 +376,7 @@ impl EngineHost {
                         host.release_scriptlet_wait(profile);
                     });
                 });
-            #[cfg(feature = "zeus-blocker-qa-trace")]
+            #[cfg(feature = "zeus-qa-trace")]
             if wait.timeout.is_none() {
                 trace.record(InstallResult::TimerUnavailable);
             }
@@ -390,9 +390,9 @@ impl EngineHost {
         view: ItemId,
         add: u64,
         id: Option<String>,
-        #[cfg(feature = "zeus-blocker-qa-trace")] trace: InstallTrace,
+        #[cfg(feature = "zeus-qa-trace")] trace: InstallTrace,
     ) {
-        #[cfg(feature = "zeus-blocker-qa-trace")]
+        #[cfg(feature = "zeus-qa-trace")]
         {
             let is_current = self.views.get(&view).is_some_and(|observed| {
                 observed
@@ -483,7 +483,7 @@ mod tests {
         })
     }
 
-    #[cfg(feature = "zeus-blocker-qa-trace")]
+    #[cfg(feature = "zeus-qa-trace")]
     #[test]
     fn qa_scriptlet_trace_uses_only_generation_fixed_codes_and_elapsed_ms() {
         let trace = InstallTrace {

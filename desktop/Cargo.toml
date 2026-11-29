@@ -8,19 +8,21 @@ license.workspace = true
 [features]
 default = ["work-product", "macos-page-permission-prompts"]
 # Windows-only source qualification. This identity cannot launch or bundle.
-zeus-native-product = ["tauri/custom-protocol"]
+zeus-native-product = [
+    "tauri/custom-protocol",
+    "zephium-core/zeus",
+    "zephium-app/zeus",
+    "zephium-engine/zeus",
+]
 # Windows-only debug QA identity for native Zeus chrome migration. Prevents
 # ordinary Zephium profiles from being touched during visual/behavior testing.
 zeus-native-qa = [
     "tauri/custom-protocol",
-    "zephium-engine/zeus-native-site-adblock",
-    "zephium-engine/zeus-blocker-qa-trace",
-    "zephium-engine/zeus-search-perf-qa",
-    "zephium-app/zeus-blocker-qa-trace",
-    "zephium-engine/zeus-native-fullscreen-seamless",
-    "zephium-engine/zeus-native-document-witness",
-    "zephium-app/zeus-observe-shell-witness",
-    "zephium-core/zeus-developer-observe-contract",
+    "zephium-core/zeus",
+    "zephium-app/zeus",
+    "zephium-engine/zeus",
+    "zephium-app/zeus-qa-trace",
+    "zephium-engine/zeus-qa-trace",
 ]
 # Dormant until an explicit Work intent. Native adapters are target-specific;
 # durable contracts and orchestration also compile on Windows.

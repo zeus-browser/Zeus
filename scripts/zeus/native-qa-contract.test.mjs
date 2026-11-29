@@ -25,23 +25,31 @@ test("Zeus QA identifier is distinct from both production and all upstream QA id
 test("Build refuses misidentified and non-debug Zeus QA binaries", () => {
   const build = read("desktop/build.rs");
   const cargo = read("desktop/Cargo.toml");
-  // The original QA identity also owns the built-in Zeus site adapter now.
-  // Validate the complete, explicit feature list rather than a stale
-  // pre-integration substring; never silently accept a broader feature set.
-  const feature = cargo.match(/^zeus-native-qa\s*=\s*\[([^\]]+)\]/m);
-  assert.ok(feature, "Zeus native QA feature must exist");
-  assert.deepEqual([...feature[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]), [
+  const features = (name) => {
+    const entry = cargo.match(new RegExp(`^${name}\\s*=\\s*\\[([^\\]]+)\\]`, "m"));
+    assert.ok(entry, `missing desktop feature: ${name}`);
+    return [...entry[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+  };
+  const shared = [
     "tauri/custom-protocol",
-    "zephium-engine/zeus-native-site-adblock",
-    "zephium-engine/zeus-blocker-qa-trace",
-    "zephium-engine/zeus-search-perf-qa",
-    "zephium-app/zeus-blocker-qa-trace",
-    "zephium-engine/zeus-native-fullscreen-seamless",
-    "zephium-engine/zeus-native-document-witness",
-    "zephium-app/zeus-observe-shell-witness",
-    "zephium-core/zeus-developer-observe-contract",
+    "zephium-core/zeus",
+    "zephium-app/zeus",
+    "zephium-engine/zeus",
+  ];
+  assert.deepEqual(features("zeus-native-product"), shared);
+  assert.deepEqual(features("zeus-native-qa"), [
+    ...shared,
+    "zephium-app/zeus-qa-trace",
+    "zephium-engine/zeus-qa-trace",
   ]);
-  assert.doesNotMatch(cargo.replace(feature[0], ""), /zeus-blocker-qa-trace|zeus-search-perf-qa/);
+  assert.deepEqual(features("default"), ["work-product", "macos-page-permission-prompts"]);
+  const qaEntry = cargo.match(/^zeus-native-qa\s*=\s*\[[^\]]+\]/m);
+  assert.doesNotMatch(cargo.replace(qaEntry[0], ""), /zeus-qa-trace/);
+  for (const crate of ["zephium-app", "zephium-engine"]) {
+    const manifest = read(`crates/${crate}/Cargo.toml`);
+    assert.match(manifest, /^zeus\s*=\s*\[\]/m);
+    assert.match(manifest, /^zeus-qa-trace\s*=\s*\[\]/m);
+  }
   assert.ok(build.includes("CARGO_FEATURE_ZEUS_NATIVE_QA"));
   assert.ok(build.includes('env::var("PROFILE").as_deref() != Ok("debug")'));
   assert.ok(build.includes('config.pointer("/plugins/updater/endpoints")'));

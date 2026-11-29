@@ -1,4 +1,4 @@
-//! Zeus QA-only main-thread read of an already existing browser view.
+//! Zeus main-thread witness of an already existing browser view.
 //! The witness does not invoke CDP. The gated diagnostics path delegates to
 //! the fixed native sampler without navigation, scripts, URLs or credentials.
 use std::sync::atomic::Ordering;

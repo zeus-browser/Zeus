@@ -16,10 +16,10 @@ agentic-browser = ["dep:zephium-agentic"]
 work-execution = ["agentic-browser", "dep:zephium-agent-controller", "dep:zephium-agent-runtime", "dep:zephium-agent-provider-transport"]
 # Explicit public-data qualification only; dependencies independently refuse release.
 work-execution-probe = ["work-execution", "zephium-agent-controller/probe-harness"]
-# QA-only content-free focused ordinary Browse scope from the native Shell
+# Zeus content-free focused ordinary Browse scope from the native Shell
 # actor; cannot issue Observe grants or read pages.
-zeus-observe-shell-witness = []
-zeus-blocker-qa-trace = []
+zeus = []
+zeus-qa-trace = []
 # Browser-owned camera/microphone prompts for foreground macOS tabs.
 macos-page-permission-prompts = []
 

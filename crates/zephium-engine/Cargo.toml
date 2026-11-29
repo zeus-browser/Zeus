@@ -5,18 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# Zeus-only, explicitly selected native Prime/Zeta site adapters. The ordinary
-# Zephium engine and macOS WebKit builds retain their original scriptlets.
-zeus-native-site-adblock = []
-zeus-blocker-qa-trace = []
-zeus-search-perf-qa = []
-# Zeus-only video fullscreen UX: preserve the actual WebView2 compositor
-# instead of installing the upstream fully opaque black transition popup.
-# Separate from site blockers so each change can be reverted independently.
-zeus-native-fullscreen-seamless = []
-# Read-only native main-frame generation witness for the Zeus Work Observe
-# preflight. No page contents, public CDP, browsing authority or scripting.
-zeus-native-document-witness = []
+# Windows Zeus site adapters, seamless fullscreen and native document witness.
+zeus = []
+# Isolated Windows QA traces for blocker startup, search and autofill verification.
+zeus-qa-trace = []
 # Builds native, main-thread probe executables used only by platform CI. These
 # binaries are excluded from ordinary desktop builds unless explicitly enabled.
 native-isolation-probes = []

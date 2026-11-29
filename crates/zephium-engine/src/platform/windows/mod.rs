@@ -30,7 +30,7 @@ mod certificates;
 mod content_filter;
 mod find;
 mod leftover_processes;
-#[cfg(feature = "zeus-native-document-witness")]
+#[cfg(feature = "zeus")]
 pub(crate) mod zeus_diagnostics;
 pub use leftover_processes::{
     browser_process_record, generation_report_lines, WindowsLeftoverProcesses,

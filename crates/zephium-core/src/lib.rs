@@ -46,10 +46,10 @@ pub mod work;
 pub mod zoom;
 
 /// Bounded redaction-first diagnostic evidence, not a live reader or provider tool.
-#[cfg(feature = "zeus-developer-observe-contract")]
+#[cfg(feature = "zeus")]
 pub mod zeus_evidence;
 /// Zeus Native Developer Agent preflight only; no live tab observation or IPC.
-#[cfg(feature = "zeus-developer-observe-contract")]
+#[cfg(feature = "zeus")]
 pub mod zeus_observe;
 
 /// Allowlisted application appearance preferences.

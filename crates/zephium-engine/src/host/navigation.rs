@@ -503,10 +503,10 @@ impl EngineHost {
         if !self.navigation_is_attributed(id, source_permit, source_navigation, epoch) {
             return;
         }
-        #[cfg(all(target_os = "windows", feature = "zeus-search-perf-qa"))]
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
         source_navigation
             .trace_search_stage(epoch, crate::navigation_epoch::SearchStage::PresentBegin);
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
         let zeus_perf_started = std::time::Instant::now();
         // Install every stage's logical readiness while the shared physical
         // permit is still false. A RefCell/COM admission failure can then be
@@ -615,7 +615,7 @@ impl EngineHost {
             self.emit_title_observation(id, source_permit, source_navigation, epoch);
             self.refresh_generic_styles(id);
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
         if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
             eprintln!(
                 "zeus-search-perf: native-presentation-apply outcome={} elapsed_ms={}",

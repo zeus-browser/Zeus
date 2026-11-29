@@ -1,5 +1,5 @@
 use zephium_core::blocker::scriptlet_program_with_pauses;
-#[cfg(all(target_os = "windows", feature = "zeus-native-site-adblock"))]
+#[cfg(all(target_os = "windows", feature = "zeus"))]
 use zephium_core::blocker::BlockerSite;
 use zephium_core::ids::ProfileId;
 
@@ -18,7 +18,7 @@ impl EngineHost {
             .content_policies
             .get(&profile)
             .and_then(|policy| policy.applied.as_ref());
-        #[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
         {
             let generation = applied.map_or(0, |policy| policy.generation.get());
             let state = if sites.is_none() {
@@ -40,7 +40,7 @@ impl EngineHost {
         }
         let sites = sites?;
         let cosmetics = applied?.cosmetics.as_ref()?;
-        #[cfg(all(target_os = "windows", feature = "zeus-native-site-adblock"))]
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
         {
             let scriptlets = cosmetics.scriptlet_program();
             return bundled_scriptlet_source(
@@ -48,7 +48,7 @@ impl EngineHost {
                 sites.paused_sites(),
             );
         }
-        #[cfg(not(all(target_os = "windows", feature = "zeus-native-site-adblock")))]
+        #[cfg(not(all(target_os = "windows", feature = "zeus")))]
         {
             Some(scriptlet_program_with_pauses(
                 &cosmetics.scriptlet_program()?,
@@ -62,7 +62,7 @@ impl EngineHost {
 /// top-document paused-site gate. A profile with no cosmetic policy never
 /// calls this function. None means disabled; Some("") permits the adapters
 /// when a cosmetic policy contains no upstream filter scriptlet calls.
-#[cfg(all(target_os = "windows", feature = "zeus-native-site-adblock"))]
+#[cfg(all(target_os = "windows", feature = "zeus"))]
 fn bundled_scriptlet_source<'a>(
     filter_scriptlets: Option<&str>,
     paused_sites: impl IntoIterator<Item = &'a BlockerSite>,
@@ -110,7 +110,7 @@ fn bundled_scriptlet_source<'a>(
     Some(scriptlet_program_with_pauses(&program, paused_sites))
 }
 
-#[cfg(all(test, target_os = "windows", feature = "zeus-native-site-adblock"))]
+#[cfg(all(test, target_os = "windows", feature = "zeus"))]
 mod tests {
     use super::*;
 

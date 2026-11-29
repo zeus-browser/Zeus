@@ -125,7 +125,7 @@ fn placement_delta(
     delta
 }
 
-#[cfg(feature = "zeus-native-fullscreen-seamless")]
+#[cfg(feature = "zeus")]
 fn compat_cover_explicitly_requested(value: Option<&str>) -> bool {
     value == Some("1")
 }
@@ -133,7 +133,7 @@ fn compat_cover_explicitly_requested(value: Option<&str>) -> bool {
 /// The original Zephium fullscreen transition cover is opt-out only in the
 /// explicitly selected Zeus native QA build. Never change upstream binaries.
 fn zeus_fullscreen_compat_cover() -> bool {
-    #[cfg(feature = "zeus-native-fullscreen-seamless")]
+    #[cfg(feature = "zeus")]
     {
         return compat_cover_explicitly_requested(
             std::env::var("ZEUS_FULLSCREEN_COMPAT_COVER")
@@ -141,7 +141,7 @@ fn zeus_fullscreen_compat_cover() -> bool {
                 .as_deref(),
         );
     }
-    #[cfg(not(feature = "zeus-native-fullscreen-seamless"))]
+    #[cfg(not(feature = "zeus"))]
     {
         true
     }
@@ -2302,7 +2302,7 @@ mod focus_tests;
 mod tests {
     use super::{placement_delta, AppliedPlacement, PlacementDelta};
 
-    #[cfg(feature = "zeus-native-fullscreen-seamless")]
+    #[cfg(feature = "zeus")]
     #[test]
     fn zeus_removes_opaque_black_transition_unless_legacy_cover_is_explicitly_requested() {
         use super::compat_cover_explicitly_requested;

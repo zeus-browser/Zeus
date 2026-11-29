@@ -5,8 +5,8 @@
 //! [`ObserveAuthority::start`]. Only that root can hold this authority; do not
 //! expose it as an IPC command or hand its receipt to a model/provider.
 //! No DOM, CDP, WebView2, network, cookie, credential or filesystem operation
-//! is implemented here. This module is Zeus QA-feature-gated until the owner
-//! approves native Work, account and password feasibility.
+//! is implemented here. Both Zeus profiles compile this contract. Only the
+//! isolated Windows QA desktop registers the native Observe commands.
 
 use std::fmt;
 use std::num::NonZeroU64;

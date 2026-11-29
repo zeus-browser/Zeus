@@ -8,7 +8,7 @@ license.workspace = true
 ipc-types = []
 # Zeus-only, pure native read-only Observe *policy*. No WebView/CDP, IPC,
 # runtime, user-facing control, model permissions or automatic grant issuer.
-zeus-developer-observe-contract = []
+zeus = []
 
 [dependencies]
 ulid.workspace = true

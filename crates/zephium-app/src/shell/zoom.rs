@@ -98,8 +98,10 @@ impl Shell {
                 // block the Shell actor. Measure the actual store round-trip,
                 // never assume its RPC timeout is an observed delay. Do not
                 // print a profile identifier, site, URL or persisted setting.
+                #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
                 let started = std::time::Instant::now();
                 let loaded = self.store.zoom_levels(profile);
+                #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
                 if std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1") {
                     crate::diagnostic!(
                         "zeus-search-perf: zoom-cache-miss-store-read elapsed_ms={}",

@@ -5,7 +5,9 @@
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(feature = "zeus-qa-trace")]
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use webview2_com::ExecuteScriptCompletedHandler;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
@@ -34,18 +36,21 @@ struct State {
     timeout: RefCell<Option<ContentPolicyTimeout>>,
     poll: RefCell<Option<ContentPolicyTimeout>>,
     /// Opt-in, URL-free timing for Windows search/navigation diagnosis.
+    #[cfg(feature = "zeus-qa-trace")]
     started: Instant,
+    #[cfg(feature = "zeus-qa-trace")]
     trace: bool,
 }
 
 impl State {
-    fn finish(&self, reason: &'static str) {
+    fn finish(&self, _reason: &'static str) {
         if self.finished.replace(true) {
             return;
         }
+        #[cfg(feature = "zeus-qa-trace")]
         if self.trace {
             eprintln!(
-                "zeus-search-perf: paint-cover token={} reason={reason} elapsed_ms={} fcp_seen={}",
+                "zeus-search-perf: paint-cover token={} reason={_reason} elapsed_ms={} fcp_seen={}",
                 self.token,
                 self.started.elapsed().as_millis(),
                 self.painted.get().is_some()
@@ -56,12 +61,13 @@ impl State {
         for stage in &self.stages {
             stage.uncover(self.id, self.token);
         }
+        #[cfg(feature = "zeus-qa-trace")]
         if self.trace {
             // Earlier paint-cover completion markers precede native stage
             // uncover. Keep that historical marker and record the distinct
             // post-uncover end of the visual handoff, without page content.
             eprintln!(
-                "zeus-search-perf: paint-cover-uncovered token={} reason={reason} elapsed_ms={}",
+                "zeus-search-perf: paint-cover-uncovered token={} reason={_reason} elapsed_ms={}",
                 self.token,
                 self.started.elapsed().as_millis()
             );
@@ -95,9 +101,12 @@ impl PaintCover {
             painted: Cell::new(None),
             timeout: RefCell::new(None),
             poll: RefCell::new(None),
+            #[cfg(feature = "zeus-qa-trace")]
             started: Instant::now(),
+            #[cfg(feature = "zeus-qa-trace")]
             trace: std::env::var("ZEUS_SEARCH_PERF_TRACE").as_deref() == Ok("1"),
         });
+        #[cfg(feature = "zeus-qa-trace")]
         if state.trace {
             let unix_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)

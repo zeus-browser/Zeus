@@ -2,7 +2,7 @@
 
 These are compile-time bundled, document-start, MAIN-world adaptations of the
 reviewed Liminal Shield QA extension. Zeus's existing WebView2 scriptlet owner
-injects them only when the `zeus-native-site-adblock` Cargo feature is enabled
+injects them only when the `zeus` Cargo feature is enabled
 and the profile's blocker/cosmetic policy and site preferences are available.
 They run in **top-level HTTPS documents only** and the Rust wrapper checks exact
 Prime Video and Zeta hosts. Prime additionally rechecks the current Amazon

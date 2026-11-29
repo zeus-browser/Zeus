@@ -33,8 +33,8 @@ test("Zeus design and product North Star are discoverable by every implementatio
   assert.ok(content.includes(design),file+" missing design canonical");
   assert.ok(content.includes(north),file+" missing product canonical");
  }
- assert.ok(txt("AGENTS.md").includes("BEFORE any Zeus UX"));
- assert.ok(txt("AGENTS.md").includes("BEFORE any feature"));
+ assert.match(txt("AGENTS.md"),/Before changing UX, UI, theme or chrome/i);
+ assert.match(txt("AGENTS.md"),/Before changing features, compatibility or native core/i);
 });
 
 test("Browser goal is Chrome practical compatibility with Rust core and WebView2, not Chrome engine rewrite",()=>{
@@ -47,7 +47,7 @@ test("Browser goal is Chrome practical compatibility with Rust core and WebView2
  assert.equal(p.youtubeCurrentQaTreatment,"zephium-native-plus-zeus-guarded-midroll-skip-fallback");
  const native=txt("crates/zephium-engine/src/host/scriptlet_source.rs");
  assert.ok(native.includes('include_str!("native_site_adapters/youtube-midroll.js")'));
- assert.ok(native.includes('feature = "zeus-native-site-adblock"'));
+ assert.ok(native.includes('feature = "zeus"'));
  assert.equal(p.groundUpChromiumRewrite,false);
  assert.equal(product.releaseEnabled,false);
  const spec=txt(p.canonical);

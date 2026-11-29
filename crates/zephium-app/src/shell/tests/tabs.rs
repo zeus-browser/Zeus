@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(feature = "zeus-observe-shell-witness")]
+#[cfg(feature = "zeus")]
 #[test]
 fn zeus_shell_witness_requires_focused_regular_committed_browser_tab() {
     let (mut shell, _engine, screen) = setup();
@@ -26,7 +26,7 @@ fn zeus_shell_witness_requires_focused_regular_committed_browser_tab() {
     assert_eq!(shell.zeus_selected_browse_scope(), None);
 }
 
-#[cfg(feature = "zeus-observe-shell-witness")]
+#[cfg(feature = "zeus")]
 #[test]
 fn zeus_shell_witness_denies_navigation_pending_and_non_main_windows() {
     let (mut shell, _engine, screen) = setup();
@@ -52,7 +52,7 @@ fn zeus_shell_witness_denies_navigation_pending_and_non_main_windows() {
     assert_eq!(shell.zeus_selected_browse_scope(), None);
 }
 
-#[cfg(feature = "zeus-observe-shell-witness")]
+#[cfg(feature = "zeus")]
 #[test]
 fn zeus_work_canvas_may_witness_underlying_selected_regular_tab_but_settings_cannot() {
     let (mut shell, _engine, screen) = setup();

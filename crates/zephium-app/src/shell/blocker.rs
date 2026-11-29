@@ -1205,7 +1205,7 @@ impl Shell {
         let site = self.focused_blocker_site_view();
         let degraded = self.focused_view_degraded();
         if self.blocker.should_project(status, &site, degraded) {
-            #[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+            #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
             if let FocusedBlockerStatus::Found {
                 status:
                     ProfileContentPolicyStatus {
@@ -2601,7 +2601,7 @@ impl Shell {
             .filter(|attempt| attempt.generation == desired)
             .map(|attempt| attempt.installed);
         let attempted_catalog_revision = attempted_catalog.map(|installed| installed.revision);
-        #[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
         let matching_provenance = attempted_catalog
             .filter(|installed| {
                 catalog_installed_identity(self.blocker.catalog) == Ok(Some(*installed))
@@ -2642,7 +2642,7 @@ impl Shell {
                             entry.pending_catalog_revision = None;
                         }
                         entry.state = BlockerProfileState::Ready { applied: desired };
-                        #[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+                        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
                         {
                             use std::io::Write;
                             let blocker_source = qa_blocker_source(
@@ -3250,7 +3250,7 @@ fn catalog_package_identity(
     }
 }
 
-#[cfg(all(target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 fn qa_blocker_source(
     enabled: bool,
     startup_provisional: bool,
@@ -3272,7 +3272,7 @@ fn qa_blocker_source(
     }
 }
 
-#[cfg(all(test, target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+#[cfg(all(test, target_os = "windows", feature = "zeus-qa-trace"))]
 #[test]
 fn qa_blocker_source_labels_only_known_catalog_authority() {
     use BlockerCatalogProvenance::*;
@@ -3288,7 +3288,7 @@ fn qa_blocker_source_labels_only_known_catalog_authority() {
     assert_eq!(qa_blocker_source(true, false, None), "unknown");
 }
 
-#[cfg(all(test, target_os = "windows", feature = "zeus-blocker-qa-trace"))]
+#[cfg(all(test, target_os = "windows", feature = "zeus-qa-trace"))]
 #[test]
 fn qa_blocker_source_distinguishes_provisional_allow_all_from_disabled() {
     assert_eq!(qa_blocker_source(false, true, None), "provisional");
