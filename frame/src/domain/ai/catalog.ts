@@ -33,7 +33,10 @@ const names: Record<WorkModelProvider, string> = {
   cerebras: "Cerebras",
   compatible: "Custom",
   cloud: "Zephium",
+  codex: "Codex (ChatGPT)",
 };
+
+export const pickerProviders: readonly WorkModelProvider[] = ["cloud", ...keyedProviders, "codex"];
 
 export function providerName(provider: WorkModelProvider): string {
   return names[provider];
@@ -52,9 +55,11 @@ export function keyState(models: WorkModelsV1 | null, provider: WorkModelProvide
   return models?.providers.find((row) => row.provider === provider)?.key ?? "missing";
 }
 
-/** A provider can run calls now: its key is set and not refused. */
+/** A provider can run calls now. */
 export function usable(models: WorkModelsV1 | null, provider: WorkModelProvider): boolean {
   if (!models) return false;
+  if (provider === "codex")
+    return models.entries.some((entry) => entry.model.provider === provider);
   if (provider === "cloud")
     return (
       models.cloud.signed_in &&
@@ -88,10 +93,9 @@ export function pickerGroups(
   endpoint: readonly WorkModelEntry[] = [],
 ) {
   const entries = [...(models?.entries ?? []), ...endpoint];
-  const order: readonly WorkModelProvider[] = ["cloud", ...keyedProviders];
   const ready: ModelGroup[] = [];
   const needsKey: WorkModelProvider[] = [];
-  for (const provider of order) {
+  for (const provider of pickerProviders) {
     const seen = new Set<string>();
     const offered = entries
       .filter((entry) => {

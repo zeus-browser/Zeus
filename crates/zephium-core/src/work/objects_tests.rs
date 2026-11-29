@@ -379,6 +379,24 @@ fn lead_execution() -> (WorkPlanRevision, WorkExecutionFact, WorkRevision) {
     (plan, fact, WorkRevision::new(9).unwrap())
 }
 
+#[test]
+fn codex_zero_cost_grant_requires_the_app_server_wire_and_free_search() {
+    let (_, fact, _) = lead_execution();
+    let mut grant = fact.agent_grant().unwrap().clone();
+    grant.no_usage_charge = true;
+    grant.lead = Some(WorkModelRef {
+        provider: WorkModelProvider::Codex,
+        wire: WorkModelWire::CodexAppServer,
+        model: "fixture-model".into(),
+    });
+    assert!(grant.validate().is_err());
+    grant.provider = WorkSearchProvider::Browser;
+    grant.model = "custom".into();
+    assert_eq!(grant.validate(), Ok(()));
+    grant.lead.as_mut().unwrap().wire = WorkModelWire::OpenAiResponses;
+    assert!(grant.validate().is_err());
+}
+
 fn part(id: u128, state: WorkPartStateV1) -> WorkPartFactV1 {
     WorkPartFactV1 {
         id: id.into(),

@@ -6015,7 +6015,9 @@ export type WorkModelProvider = "open_ai" | "anthropic" | "google" | "deep_seek"
 /**  Any OpenAI-compatible chat endpoint the person configured. */
 "compatible" |
 /**  Zephium Cloud: the upstream's native body, our base URL and bearer. */
-"cloud";
+"cloud" |
+/**  The local Codex CLI's ChatGPT session. */
+"codex";
 
 export type WorkModelReasoning = "low" | "medium" | "high" | "xhigh" | "max";
 
@@ -6043,7 +6045,7 @@ export type WorkModelSupports = {
 };
 
 /**  The wire family a model speaks; Cloud models name their upstream's. */
-export type WorkModelWire = "open_ai_responses" | "anthropic_messages" | "gemini" | "chat_completions";
+export type WorkModelWire = "open_ai_responses" | "anthropic_messages" | "gemini" | "chat_completions" | "codex_app_server";
 
 /**  Something in the picker or Settings → AI changed; read it again. */
 export type WorkModelsChanged = {

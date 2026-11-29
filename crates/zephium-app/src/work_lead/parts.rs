@@ -1130,7 +1130,7 @@ where
                     .reasoning
                     .then_some(WorkModelReasoning::Low),
                 native_search: false,
-                parallel_tools: true,
+                parallel_tools: model.entry.model.wire != WorkModelWire::CodexAppServer,
                 tool_choice: WorkModelToolChoice::Auto,
                 volatile_tail: 0,
                 cache_key: Some(work_model_cache_key(&system, &tools)),

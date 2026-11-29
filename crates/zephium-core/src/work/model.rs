@@ -30,6 +30,8 @@ pub enum WorkModelProvider {
     Compatible,
     /// Zephium Cloud: the upstream's native body, our base URL and bearer.
     Cloud,
+    /// The local Codex CLI's ChatGPT session.
+    Codex,
 }
 
 #[cfg_attr(feature = "ipc-types", derive(specta::Type))]
@@ -63,6 +65,7 @@ pub enum WorkModelWire {
     AnthropicMessages,
     Gemini,
     ChatCompletions,
+    CodexAppServer,
 }
 
 #[cfg_attr(feature = "ipc-types", derive(specta::Type))]
@@ -72,6 +75,16 @@ pub struct WorkModelRef {
     pub wire: WorkModelWire,
     /// The provider's model id, sent as is.
     pub model: String,
+}
+
+impl WorkModelRef {
+    pub(super) fn permits_zero_api_cost(&self) -> bool {
+        matches!(
+            (self.provider, self.wire),
+            (WorkModelProvider::Compatible, _)
+                | (WorkModelProvider::Codex, WorkModelWire::CodexAppServer)
+        )
+    }
 }
 
 #[derive(Clone)]
@@ -356,9 +369,9 @@ pub struct WorkModelEntry {
 }
 
 impl WorkModelEntry {
-    /// A compatible model whose resolved price carries no usage charge.
+    /// A local transport or compatible endpoint with zero direct API cost.
     pub fn is_free_compatible(&self) -> bool {
-        self.model.provider == WorkModelProvider::Compatible
+        self.model.permits_zero_api_cost()
             && self.price.as_ref().is_some_and(|price| {
                 price.input == 0 && price.cached_input == 0 && price.output == 0
             })

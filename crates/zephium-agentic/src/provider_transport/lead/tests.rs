@@ -12,7 +12,7 @@ fn decode(
     wire: WorkModelWire,
     fixture: &str,
 ) -> (Vec<WorkModelEvent>, Result<Decoded, WorkModelError>) {
-    let mut decoder = WireDecoder::new(wire);
+    let mut decoder = WireDecoder::new(wire).unwrap();
     let mut framer = sse::SseFramer::default();
     let mut frames = Vec::new();
     let mut out = Vec::new();

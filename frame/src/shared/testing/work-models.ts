@@ -19,6 +19,7 @@ const WIRE = {
   cerebras: "chat_completions",
   compatible: "chat_completions",
   cloud: "anthropic_messages",
+  codex: "codex_app_server",
 } as const;
 
 const SLUG = {
@@ -33,6 +34,7 @@ const SLUG = {
   cerebras: "cerebras",
   compatible: "compatible",
   cloud: "zephium",
+  codex: "codex",
 } as const;
 
 export function entry(

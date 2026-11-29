@@ -148,6 +148,18 @@ fn focused_model_tool_choice(
     }
 }
 
+fn lead_tool_policy(
+    wire: WorkModelWire,
+    focused: Option<&str>,
+    messages: &[WorkModelMessage],
+) -> (WorkModelToolChoice, bool) {
+    if wire == WorkModelWire::CodexAppServer {
+        (WorkModelToolChoice::Auto, false)
+    } else {
+        (focused_model_tool_choice(focused, messages), true)
+    }
+}
+
 impl<'a, B, Fut> Lead<'a, B>
 where
     B: FnMut(WorkAttemptProbe, WorkAgentBrowseRequest) -> Fut + Send,
@@ -296,12 +308,6 @@ where
         tools
     }
 
-    /// Require the focused tool on the first request, then permit the model
-    /// to finish after it can read the tool result.
-    fn model_tool_choice(&self, messages: &[WorkModelMessage]) -> WorkModelToolChoice {
-        focused_model_tool_choice(self.focused_tool.map(|focus| focus.name.as_str()), messages)
-    }
-
     /// Runs the conversation to its end.
     pub(crate) async fn drive(&self) -> Result<WorkAttemptStatus, WorkError> {
         let system = self.system();
@@ -351,6 +357,11 @@ where
             let (call_system, call_tools, call_messages) = (&system, &tools, &messages);
             let sizes = Sections::of(call_system, call_tools, call_messages);
             let model = &self.models.lead;
+            let (tool_choice, parallel_tools) = lead_tool_policy(
+                model.entry.model.wire,
+                self.focused_tool.map(|focus| focus.name.as_str()),
+                call_messages,
+            );
             let request = WorkModelRequest {
                 image_fence: None,
                 model: model.entry.model.clone(),
@@ -375,8 +386,8 @@ where
                     }
                 }),
                 native_search: false,
-                parallel_tools: true,
-                tool_choice: self.model_tool_choice(call_messages),
+                parallel_tools,
+                tool_choice,
                 volatile_tail: 0,
                 cache_key: Some(work_model_cache_key(call_system, call_tools)),
             };
@@ -2466,6 +2477,19 @@ mod compact_tests {
             panic!("results last");
         };
         assert_eq!(last[0].content.len(), 1_100);
+    }
+
+    #[test]
+    fn focused_codex_uses_automatic_single_tool_handoffs() {
+        let name = "zeus_diagnose_selected_page";
+        assert_eq!(
+            lead_tool_policy(WorkModelWire::CodexAppServer, Some(name), &[]),
+            (WorkModelToolChoice::Auto, false),
+        );
+        assert_eq!(
+            lead_tool_policy(WorkModelWire::OpenAiResponses, Some(name), &[]),
+            (WorkModelToolChoice::Named(name.into()), true),
+        );
     }
 
     #[test]

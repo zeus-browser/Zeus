@@ -54,6 +54,7 @@ pub(crate) fn model_fault(error: WorkModelError, hosted: bool) -> PageAssistFaul
 pub(crate) fn provider_name(provider: WorkModelProvider) -> &'static str {
     match provider {
         WorkModelProvider::OpenAi => "OpenAI",
+        WorkModelProvider::Codex => "Codex (ChatGPT)",
         WorkModelProvider::Anthropic => "Anthropic",
         WorkModelProvider::Google => "Google",
         WorkModelProvider::DeepSeek => "DeepSeek",
@@ -75,7 +76,9 @@ pub(crate) fn cost(entry: &WorkModelEntry, usage: &WorkModelUsage) -> PageAssist
             model,
             credits: None,
         },
-        _ if entry.is_free_compatible() => PageAssistCostV1::Local { model },
+        WorkModelProvider::Compatible if entry.is_free_compatible() => {
+            PageAssistCostV1::Local { model }
+        }
         provider => {
             let micros = usage.cost_micros.or_else(|| {
                 entry.price.as_ref().map(|price| {

@@ -15,7 +15,8 @@
     | "groq"
     | "cerebras"
     | "compatible"
-    | "cloud";
+    | "cloud"
+    | "codex";
 
   /** A provider's own mark in its own colours; a monochrome mark takes the
    *  surrounding ink, so it holds on a light tile and a dark one. */

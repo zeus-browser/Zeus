@@ -13,7 +13,7 @@ fn decode(
     wire: WorkModelWire,
     fixture: &str,
 ) -> (Vec<WorkModelEvent>, Result<Decoded, WorkModelError>) {
-    let mut decoder = WireDecoder::new(wire);
+    let mut decoder = WireDecoder::new(wire).unwrap();
     let mut framer = sse::SseFramer::default();
     let mut frames = Vec::new();
     let mut out = Vec::new();
@@ -891,6 +891,7 @@ fn every_offered_effort_reaches_its_wire_request() {
         call.max_output_tokens = 32_000;
         let target = LeadTarget::direct(provider).unwrap();
         match wire {
+            WorkModelWire::CodexAppServer => Err(WorkModelError::BadRequest),
             WorkModelWire::OpenAiResponses => openai::body(&call, &target),
             WorkModelWire::AnthropicMessages => anthropic::body(&call, &target),
             WorkModelWire::Gemini => gemini::body(&call, &google()),

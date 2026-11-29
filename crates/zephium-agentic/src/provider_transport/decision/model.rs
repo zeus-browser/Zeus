@@ -1,6 +1,6 @@
 //! Typed decisions answered by the person's chosen model.
 //!
-//! The answers arrive as the arguments of one forced `typed_decision` tool
+//! The answers arrive as the arguments of one `typed_decision` tool
 //! whose schema is the request's own answer schema; the same validator that
 //! checks an emulated answer checks them. Admission, the reservation and the
 //! transport's capacity and shutdown are the OpenAI emulation's own.
@@ -8,6 +8,7 @@
 use zephium_core::work::model::{
     WorkModelError, WorkModelEvent, WorkModelMessage, WorkModelOutcome, WorkModelPart,
     WorkModelRequest, WorkModelStop, WorkModelSystemBlock, WorkModelTool, WorkModelToolChoice,
+    WorkModelWire,
 };
 
 use super::*;
@@ -61,11 +62,17 @@ impl<'a> ModelDecisionCall<'a> {
         if content.len() > zephium_core::work::agent::MAX_AGENT_CONTEXT_BYTES {
             return Err(AgentPolicyError::Budget);
         }
+        let codex = self.model.model().wire == WorkModelWire::CodexAppServer;
+        let instructions = if codex {
+            format!("{EMULATION_INSTRUCTIONS}\nFor this transport, put that JSON in one {DECISION_TOOL} tool call instead of an assistant message.")
+        } else {
+            EMULATION_INSTRUCTIONS.to_owned()
+        };
         Ok(WorkModelRequest {
             image_fence: None,
             model: self.model.model().clone(),
             system: vec![WorkModelSystemBlock {
-                text: EMULATION_INSTRUCTIONS.to_owned(),
+                text: instructions,
                 cache: true,
             }],
             tools: vec![WorkModelTool {
@@ -79,7 +86,11 @@ impl<'a> ModelDecisionCall<'a> {
             reasoning: None,
             native_search: false,
             parallel_tools: false,
-            tool_choice: WorkModelToolChoice::Named(DECISION_TOOL.to_owned()),
+            tool_choice: if codex {
+                WorkModelToolChoice::Auto
+            } else {
+                WorkModelToolChoice::Named(DECISION_TOOL.to_owned())
+            },
             volatile_tail: 0,
             cache_key: None,
         })

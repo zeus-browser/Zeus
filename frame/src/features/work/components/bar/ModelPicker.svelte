@@ -12,7 +12,7 @@
     entryOf,
     favourites,
     keyState,
-    keyedProviders,
+    pickerProviders,
     locked,
     pickerGroups,
     providerName,
@@ -110,7 +110,7 @@
     const own: Seat[] = [];
     const ready: Seat[] = [];
     const rest: Seat[] = [];
-    for (const provider of ["cloud", ...keyedProviders] as const) {
+    for (const provider of pickerProviders) {
       if (provider === "cloud") {
         if (zeusUI) continue;
         if (usable(models, provider) || account?.signed_in)
@@ -118,7 +118,7 @@
         else if (account?.available && account.hosted_models === true)
           own.push({ provider, standing: "sign_in" });
       } else if (usable(models, provider)) ready.push({ provider, standing: "ready" });
-      else
+      else if (provider !== "codex")
         rest.push({
           provider,
           standing:

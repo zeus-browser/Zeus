@@ -10,6 +10,7 @@ export {
   keyedProviders,
   locked,
   pickerGroups,
+  pickerProviders,
   providerName,
   requiredPlan,
   searchEntries,

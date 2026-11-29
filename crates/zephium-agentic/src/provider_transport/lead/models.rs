@@ -403,6 +403,7 @@ const SPECS: &[Spec] = &[
 pub fn wire(provider: WorkModelProvider) -> WorkModelWire {
     match provider {
         P::OpenAi => WorkModelWire::OpenAiResponses,
+        P::Codex => WorkModelWire::CodexAppServer,
         P::Anthropic => WorkModelWire::AnthropicMessages,
         P::Google => WorkModelWire::Gemini,
         P::XAi => WorkModelWire::OpenAiResponses,
@@ -425,6 +426,7 @@ pub fn entry_id(provider: WorkModelProvider, model: &str) -> String {
 pub fn provider_slug(provider: WorkModelProvider) -> &'static str {
     match provider {
         P::OpenAi => "openai",
+        P::Codex => "codex",
         P::Anthropic => "anthropic",
         P::Google => "google",
         P::DeepSeek => "deepseek",
@@ -442,6 +444,7 @@ pub fn provider_slug(provider: WorkModelProvider) -> &'static str {
 pub fn provider_from_slug(slug: &str) -> Option<WorkModelProvider> {
     Some(match slug {
         "openai" => P::OpenAi,
+        "codex" => P::Codex,
         "anthropic" => P::Anthropic,
         "google" => P::Google,
         "deepseek" => P::DeepSeek,
@@ -531,6 +534,7 @@ pub fn efforts(upstream: WorkModelProvider, model: &str) -> Vec<WorkModelReasoni
             vec![Low, Medium, High, XHigh, Max]
         }
         P::OpenAi => vec![Low, Medium, High],
+        P::Codex => vec![Low, Medium, High, XHigh],
         P::Anthropic if super::anthropic::budget_thinking(model) => vec![Low, Medium, High],
         P::Anthropic
             if model.starts_with("claude-opus-4-6") || model.starts_with("claude-sonnet-4-6") =>
@@ -677,7 +681,7 @@ pub fn parse_cloud_defaults(body: &Value) -> Option<CloudDefaults> {
 fn cloud_row(row: &Value) -> Option<CloudModel> {
     let text = |key: &str| row.get(key).and_then(Value::as_str);
     let upstream = provider_from_slug(text("provider")?)?;
-    if matches!(upstream, P::Cloud | P::Compatible) {
+    if matches!(upstream, P::Cloud | P::Compatible | P::Codex) {
         return None;
     }
     let id = text("id").filter(|id| valid_text(id, 128))?;

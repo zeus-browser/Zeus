@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use zephium_agentic::lead::{
-    self, keys, models, LeadClient, LeadCloudRecord, LeadCredential, LeadKeyCheck, LeadSecret,
-    LeadSecretFuture, LeadStaticCredential, LeadTarget,
+    self, keys, models, CodexAppServerClient, CodexAppServerStatus, LeadClient, LeadCloudRecord,
+    LeadCredential, LeadKeyCheck, LeadSecret, LeadSecretFuture, LeadStaticCredential, LeadTarget,
 };
 use zephium_core::ids::ProfileId;
 use zephium_core::work::model::*;
@@ -19,8 +19,8 @@ use zephium_core::work::model::*;
 use WorkModelProvider as P;
 
 /// The order a role falls back to a provider when nothing is chosen: the
-/// person's own keys first, then the signed-in account's hosted models.
-const FALLBACK_ORDER: [WorkModelProvider; 11] = [
+/// person's own keys first, then the signed-in hosted account and local Codex.
+const FALLBACK_ORDER: [WorkModelProvider; 12] = [
     P::Anthropic,
     P::OpenAi,
     P::Google,
@@ -32,6 +32,7 @@ const FALLBACK_ORDER: [WorkModelProvider; 11] = [
     P::OpenRouter,
     P::Compatible,
     P::Cloud,
+    P::Codex,
 ];
 /// Providers that take a key in Settings, in display order.
 pub const KEYED_PROVIDERS: [WorkModelProvider; 10] = [
@@ -56,6 +57,7 @@ const COMPATIBLE_BASE_KEY: &str = "work.models.compatible.base";
 const LEGACY_PRICE_ORIGIN_KEY: &str = "work.models.compatible.legacy_price_origin";
 const CLOUD_REFRESH: Duration = Duration::from_secs(60 * 60);
 const CLOUD_RETRY: Duration = Duration::from_secs(30);
+const CODEX_REFRESH: Duration = Duration::from_secs(5 * 60);
 const MAX_STORED_CATALOG_BYTES: usize = 512 * 1024;
 
 /// App settings, installed by the composition root.
@@ -294,6 +296,8 @@ struct State {
     /// When a fetch last started, so concurrent readers share one attempt and a
     /// failing server is not asked again on every read.
     cloud_tried: Option<Instant>,
+    codex: CodexAppServerStatus,
+    codex_probed: Option<Instant>,
     /// Choices kept in memory when no settings store is installed.
     choices: HashMap<String, StoredChoice>,
     efforts: HashMap<String, String>,
@@ -378,6 +382,7 @@ fn compatible_base() -> Option<String> {
 /// Whether calls to `provider` can be made now.
 fn usable(state: &State, provider: WorkModelProvider) -> bool {
     match provider {
+        P::Codex => codex_models(state).next().is_some(),
         P::Cloud => cloud().is_some() && state.cloud.iter().any(|model| model.available),
         P::Compatible => {
             compatible_base().is_some() && key_status(state, provider) != WorkKeyStatus::Invalid
@@ -509,8 +514,72 @@ pub async fn refresh_cloud_catalog() {
     }
 }
 
-/// Curated BYOK entries, custom endpoint models, and the signed-in account's
-/// hosted models.
+/// Refresh local Codex readiness at most once per TTL. Readers can continue to
+/// use the cached catalog while the single asynchronous probe runs.
+pub async fn refresh_codex_catalog() {
+    static PROBE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_probe) = PROBE.try_lock() else { return };
+    if state()
+        .codex_probed
+        .is_some_and(|probed| probed.elapsed() < CODEX_REFRESH)
+    {
+        return;
+    }
+    let status = lead::probe_codex_app_server_status(&CodexAppServerClient::new())
+        .await
+        .unwrap_or_default();
+    let changed = {
+        let mut state = state();
+        state.codex_probed = Some(Instant::now());
+        let changed = state.codex != status;
+        state.codex = status;
+        changed
+    };
+    if changed {
+        notify();
+    }
+}
+
+fn codex_models(state: &State) -> impl Iterator<Item = &str> {
+    let status = &state.codex;
+    status.models.iter().map(String::as_str).filter(|model| {
+        status.available
+            && status.signed_in
+            && (1..=128).contains(&model.len())
+            && !model.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
+fn codex_entry(model: &str) -> WorkModelEntry {
+    WorkModelEntry {
+        id: format!("codex/{model}"),
+        model: WorkModelRef {
+            provider: P::Codex,
+            wire: WorkModelWire::CodexAppServer,
+            model: model.to_owned(),
+        },
+        display_name: model.to_owned(),
+        roles: ROLES.to_vec(),
+        recommended: false,
+        // The probe returns model IDs only. Use conservative Work limits.
+        context_window: 32_768,
+        max_output: 8_192,
+        supports: WorkModelSupports {
+            tools: true,
+            vision: false,
+            prompt_cache: false,
+            reasoning: true,
+            native_search: false,
+        },
+        price: Some(WorkModelPrice {
+            input: 0,
+            cached_input: 0,
+            output: 0,
+        }),
+    }
+}
+
+/// Curated BYOK entries, custom endpoint models, and signed-in catalogs.
 fn entries(state: &State) -> Vec<WorkModelEntry> {
     let mut all = Vec::new();
     all.extend(models::builtin().into_iter().filter(|entry| {
@@ -530,6 +599,7 @@ fn entries(state: &State) -> Vec<WorkModelEntry> {
     if cloud().is_some() {
         all.extend(state.cloud.iter().map(|model| model.entry.clone()));
     }
+    all.extend(codex_models(state).map(codex_entry));
     all
 }
 
@@ -613,6 +683,9 @@ fn family_entry(
     provider: WorkModelProvider,
     role: WorkModelRole,
 ) -> Option<WorkModelEntry> {
+    if provider == P::Codex {
+        return codex_models(state).next().map(codex_entry);
+    }
     if provider == P::Cloud {
         let hosted = || {
             state
@@ -679,19 +752,19 @@ fn family_entry(
 }
 
 /// The model a role runs with: the person's choice when its provider is
-/// usable, else the lead's provider family, else the first keyed provider.
+/// usable, else the lead's provider family, else the first usable provider.
 fn effective(state: &State, profile: ProfileId, role: WorkModelRole) -> Option<WorkModelEntry> {
     if let Some(choice) = stored_choice(state, profile, role) {
-        let exists = if choice.model.provider == P::Cloud {
-            state
+        let exists = match choice.model.provider {
+            P::Codex => codex_models(state).any(|model| model == choice.model.model),
+            P::Cloud => state
                 .cloud
                 .iter()
-                .any(|model| model.entry.id == choice.id && model.available)
-        } else {
-            state
+                .any(|model| model.entry.id == choice.id && model.available),
+            provider => state
                 .listed
-                .get(&choice.model.provider)
-                .is_none_or(|entries| entries.iter().any(|entry| entry.id == choice.id))
+                .get(&provider)
+                .is_none_or(|entries| entries.iter().any(|entry| entry.id == choice.id)),
         };
         return (usable(state, choice.model.provider) && exists).then_some(choice);
     }
@@ -962,6 +1035,14 @@ fn client_for(
 ) -> Result<Arc<dyn WorkModelClient>, WorkModelError> {
     let provider = entry.model.provider;
     let (target, credential): (LeadTarget, Arc<dyn LeadCredential>) = match provider {
+        P::Codex => {
+            if entry.model.wire != WorkModelWire::CodexAppServer
+                || !codex_models(state).any(|model| model == entry.model.model)
+            {
+                return Err(WorkModelError::BadRequest);
+            }
+            return Ok(Arc::new(CodexAppServerClient::new()));
+        }
         P::Cloud => {
             let session = cloud().ok_or(WorkModelError::MissingKey)?;
             // A locked model is listed to explain the plan, never called.
@@ -1092,7 +1173,9 @@ pub async fn view(profile: ProfileId) -> WorkModelsView {
     let mut entries = entries(&state);
     for role in ROLES {
         if let Some(choice) = stored_choice(&state, profile, role) {
-            if !entries.iter().any(|entry| entry.id == choice.id) {
+            if choice.model.provider != P::Codex
+                && !entries.iter().any(|entry| entry.id == choice.id)
+            {
                 entries.push(choice);
             }
         }
@@ -1208,7 +1291,7 @@ fn check_target(provider: WorkModelProvider) -> Result<LeadTarget, WorkModelErro
         P::Compatible => {
             LeadTarget::compatible(&compatible_base().ok_or(WorkModelError::BadRequest)?)
         }
-        P::Cloud => Err(WorkModelError::BadRequest),
+        P::Cloud | P::Codex => Err(WorkModelError::BadRequest),
         provider => LeadTarget::direct(provider),
     }
 }
@@ -1264,6 +1347,9 @@ pub async fn set_key(provider: P, secret: String) -> Result<WorkKeyStatus, WorkM
 }
 
 pub async fn test_key(provider: P) -> Result<WorkKeyStatus, WorkModelError> {
+    if !KEYED_PROVIDERS.contains(&provider) {
+        return Err(WorkModelError::BadRequest);
+    }
     let _guard = mutations().lock().await;
     let secret = match blocking(move || vault().load(provider)).await {
         Some(Ok(secret)) => secret,
@@ -1622,9 +1708,69 @@ mod tests {
         }
     }
 
+    fn set_codex_status_for_test(state: &mut State, signed_in: bool, models: &[&str]) {
+        state.codex = CodexAppServerStatus {
+            available: true,
+            signed_in,
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+        };
+    }
+
+    #[test]
+    fn codex_catalog_requires_a_signed_in_cli_with_models() {
+        let mut state = State::default();
+        for (signed_in, models) in [
+            (false, &["fixture-model"][..]),
+            (true, &[][..]),
+            (true, &["", "invalid model"][..]),
+        ] {
+            set_codex_status_for_test(&mut state, signed_in, models);
+            assert!(!usable(&state, P::Codex));
+            assert!(entries(&state)
+                .iter()
+                .all(|entry| entry.model.provider != P::Codex));
+        }
+
+        set_codex_status_for_test(&mut state, true, &["fixture-model"]);
+        assert!(usable(&state, P::Codex));
+        let entry = entries(&state)
+            .into_iter()
+            .find(|entry| entry.id == "codex/fixture-model")
+            .unwrap();
+        assert_eq!(entry.model.provider, P::Codex);
+        assert_eq!(entry.model.wire, WorkModelWire::CodexAppServer);
+        assert!(entry.supports.tools && entry.supports.reasoning);
+        assert!(!entry.supports.vision && !entry.supports.native_search);
+        assert!(entry.is_free_compatible());
+        assert!(client(&state, &entry).is_ok());
+    }
+
     #[tokio::test]
     async fn defaults_choices_failures_and_stale_results_stay_truthful() {
         install_settings(Arc::new(Memory(Mutex::new(HashMap::new()))));
+        let codex_profile = profile_id(303);
+        let role = WorkModelRole::Lead;
+        set_codex_status_for_test(&mut state(), true, &["first-model", "chosen-model"]);
+        assert_eq!(
+            resolve_entry(codex_profile, role).await.unwrap().0.id,
+            "codex/first-model"
+        );
+        choose(codex_profile, role, Some("codex/chosen-model")).unwrap();
+        assert_eq!(
+            resolve_entry(codex_profile, role).await.unwrap().0.id,
+            "codex/chosen-model"
+        );
+        set_codex_status_for_test(&mut state(), true, &["first-model"]);
+        assert!(matches!(
+            resolve_entry(codex_profile, role).await,
+            Err(WorkModelError::MissingKey)
+        ));
+        assert_eq!(
+            view(codex_profile).await.chosen[0].as_deref(),
+            Some("codex/chosen-model")
+        );
+        choose(codex_profile, role, None).unwrap();
+        with_keys(&[]);
         set_compatible_base(Some("https://old-provider.example/v1"))
             .await
             .unwrap();

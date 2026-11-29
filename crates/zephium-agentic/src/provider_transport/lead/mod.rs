@@ -163,7 +163,7 @@ impl LeadTarget {
             WorkModelProvider::Mistral => (WorkModelWire::ChatCompletions, MISTRAL_BASE),
             WorkModelProvider::Groq => (WorkModelWire::ChatCompletions, GROQ_BASE),
             WorkModelProvider::Cerebras => (WorkModelWire::ChatCompletions, CEREBRAS_BASE),
-            WorkModelProvider::Compatible | WorkModelProvider::Cloud => {
+            WorkModelProvider::Compatible | WorkModelProvider::Cloud | WorkModelProvider::Codex => {
                 return Err(WorkModelError::BadRequest)
             }
         };
@@ -205,7 +205,8 @@ impl LeadTarget {
             | WorkModelProvider::Groq
             | WorkModelProvider::Cerebras
             | WorkModelProvider::Compatible
-            | WorkModelProvider::Cloud => return Err(WorkModelError::BadRequest),
+            | WorkModelProvider::Cloud
+            | WorkModelProvider::Codex => return Err(WorkModelError::BadRequest),
         };
         Ok(Self {
             wire,
@@ -256,6 +257,7 @@ impl LeadTarget {
 
     fn call_url(&self, model: &str, strict: bool) -> Result<Url, WorkModelError> {
         match self.wire {
+            WorkModelWire::CodexAppServer => Err(WorkModelError::BadRequest),
             WorkModelWire::OpenAiResponses => join(&self.base, "responses"),
             WorkModelWire::AnthropicMessages => join(&self.base, "messages"),
             WorkModelWire::ChatCompletions if strict => join(&self.base, "beta/chat/completions"),
@@ -509,6 +511,7 @@ impl LeadClient {
 
     fn body(&self, request: &WorkModelRequest) -> Result<Vec<u8>, WorkModelError> {
         let body = match self.target.wire {
+            WorkModelWire::CodexAppServer => return Err(WorkModelError::BadRequest),
             WorkModelWire::OpenAiResponses => openai::body(request, &self.target)?,
             WorkModelWire::AnthropicMessages => anthropic::body(request, &self.target)?,
             WorkModelWire::Gemini => gemini::body(request, &self.target)?,
@@ -733,7 +736,8 @@ impl LeadClient {
         S: futures_util::Stream<Item = Result<B, reqwest::Error>> + Unpin,
         B: AsRef<[u8]>,
     {
-        let mut decoder = WireDecoder::new(self.target.wire);
+        let mut decoder =
+            WireDecoder::new(self.target.wire).map_err(StreamFailure::BeforeOutput)?;
         let mut frames = Vec::new();
         let mut out = Vec::new();
         let mut emitted = false;
@@ -1090,13 +1094,14 @@ enum WireDecoder {
 }
 
 impl WireDecoder {
-    fn new(wire: WorkModelWire) -> Self {
-        match wire {
+    fn new(wire: WorkModelWire) -> Result<Self, WorkModelError> {
+        Ok(match wire {
+            WorkModelWire::CodexAppServer => return Err(WorkModelError::BadRequest),
             WorkModelWire::OpenAiResponses => Self::OpenAi(Default::default()),
             WorkModelWire::AnthropicMessages => Self::Anthropic(Default::default()),
             WorkModelWire::Gemini => Self::Gemini(Default::default()),
             WorkModelWire::ChatCompletions => Self::Chat(Default::default()),
-        }
+        })
     }
 
     fn event(
