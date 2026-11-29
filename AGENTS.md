@@ -1,314 +1,65 @@
 # Engineering instructions
 
-## Codex worker delegation — owner decision 2026-11-28
+## Codex worker delegation
 
-The owner explicitly authorized Antigravity (Neon / Opus) to invoke the local
-OpenAI Codex CLI directly via the installed `codex-worker` skill
-(`~/.gemini/config/skills/codex-worker`, using `codex exec` with
-`--sandbox workspace-write` or `read-only`) inside `Zeusproject`. This
-supersedes the historical parent-workspace `AGENTS.md` "no autonomous Codex
-CLI" restriction **for Zeusproject only** (Liminal rules in the parent repo
-remain unchanged).
+The owner authorizes Antigravity (Neon / Opus) to invoke the local Codex CLI through
+`~/.gemini/config/skills/codex-worker` (`codex exec --sandbox workspace-write`
+or `read-only`) in Zeusproject. This exception to the parent restriction applies only to Zeus, never Liminal.
+- Neon owns architecture, independent diff review, anti-bloat and UI/design/UX. Codex owns scoped feature/Rust/IPC/test implementation.
+- Delegate minimal single tasks with at most two automatic rework rounds. Avoid log-only or audit-only delegation and unsolicited Markdown or contract tests. Use existing test modules for minimal regressions.
+- Never grant `danger-full-access`, push, destructive Git resets, signing, publishing or API-key access. Desktop access requires a fresh owner grant.
 
-- **Role split:** Antigravity (Neon) owns architecture, review, anti-bloat
-  control, and UI/design/UX; Codex CLI owns scoped feature/Rust/IPC/test
-  implementation.
-- **Anti-bloat guardrails:** Keep every delegated spec minimal (YAGNI). Do not
-  delegate "add logs only", "audit only", or unsolicited new `.md` /
-  `*-contract.test.mjs` proliferation; require minimal regression tests in
-  existing test files and review `git diff` independently.
-- **Safety boundaries:** Run bounded single tasks (at most 2 automatic rework
-  rounds, no unbounded loops). Never grant `danger-full-access`, `git push`,
-  destructive git resets, signing, release publishing, or API-key access.
-  Desktop/Computer Use still requires a fresh explicit owner grant per session.
+## Zeus product and design
 
-## StackMarshal orchestration — owner decision 2026-11-18
+- Before continuing, read `docs/zeus/HANDOFF_20261118.md` (G0–G7) and
+  `docs/zeus/CONTINUATION_20261119.md`. Current source and owner decisions supersede historical next actions.
+  Their StackMarshal instructions and Run checkpoints are historical. G6 Work and G7 external ZMA
+  are independent of the account, blocker, performance, UI and packaging gates.
+- Before changing features, compatibility or native core, read `docs/zeus/PRODUCT_NORTH_STAR_V1.md`. Zeus is a Rust-led Zephium fork on Chromium-family WebView2 on Windows. Target Chrome behavior and extension compatibility. Keep Blink/V8 in the engine and keep the UI visually distinct. Preserve the full Zephium native YouTube blocker baseline, integrate Liminal one site at a time without conflicting hooks, report unsupported APIs, and preserve DRM/A-V and upstream security.
+- Before changing UX, UI, theme or chrome, read `docs/zeus/DESIGN_CANONICAL_V1.md`, inspect
+  `docs/zeus/assets/zeus-ui-reference-original.png`, and read `docs/zeus/DESIGN_AMENDMENT_V1_5.md`.
+  Keep the ten anchors and the locked geometric pastel/glass/thin-font identity. Material deviations
+  require explicit owner approval, a versioned amendment and screenshot comparison.
+- Apply Olympian Poise to every Zeus-owned surface. Preserve Frost Light anchors, the Frost Light /
+  Mystic Night switch, denser celestial geometry and compact controls with a persisted 80–125% size slider.
+  Use static parametric SVG, individually phased floating geometry and bolt-only motion with stationary
+  lightning surround and crest rings. Motion is on by default, user-switchable, persisted and disabled
+  under OS reduced motion. Keep typed interaction cues silent until an opt-in sound adapter is authorized.
+  Use 1920×1080 for primary review. Keep site/DRM pixels free of decorations and avoid per-frame JS/WebGL.
+- Read `docs/zeus/UI_STACK_AND_REFERENCES.md` and `zeus/ui/design-tokens.json`. Use scoped Zeus components, Bits UI, `@lucide/svelte`, optional Motion and canonical tokens, typography and glass surfaces. Avoid global shadcn-svelte initialization. Scope preview via `data-zeus-ui` and native via `data-zeus-native`, with lazy New Tab art.
+- The reference preview lives in `frame/zeus-preview.html` and `frame/src/app/zeus/ZeusChromePreview.svelte`. Review `docs/zeus/UI_PREVIEW_REVIEW.md`, `docs/zeus/FIGMA_DESIGN_SYSTEM.md` and `docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md`. Track every owned screen in `docs/zeus/UI_ROLLOUT_MATRIX.md` and verify native fidelity per surface. The isolated preview demonstrates static SVG art and provides no evidence of native browsing, blocking or live weather/news.
+- Before changing the Shell, tab projection or new-tab shortcuts, read `docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md` and `docs/zeus/WINDOW_CHROME_UX_20261114.md`. Keep tabs, authoritative omnibox and back/forward/reload permanently visible in the top-only 76px bar with matching Windows native content offset. Preserve trusted Rust tab/address projection and WebView2 placement.
+- Work, history, downloads, tool/settings menu and profile remain reachable from the top bar. Settings opens labeled left navigation and Work/open tools may use contextual panels. Closing them restores top-only Browse, with neither a permanent rail nor a left-edge hover card. Keep genuine native caption controls, the plus after the final tab and uncropped video fullscreen.
+- Browse restore validates exactly one canonical `.zeus-top-tabstrip` row. Sidebar/Work replicas may share `data-zephium-tab-id`. Top-tab selection works while Work is open.
+- Rebrand product-owned translations via `scripts/zeus/rebrand-product-i18n.mjs`. Preserve upstream Zephium account, billing, hosted-provider and source-credit identities. Keep native Zeus-owned UI branded Zeus.
+- Before changing native accounts, sessions or credentials read `docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md`. WebView2 has Google OAuth limits. Never spoof agents or transfer cookies/tokens unsafely. Require native evidence for login, password-manager readiness and Chrome Sync claims.
+- Google/YouTube WebView2 sign-in parity stays deferred until the owner explicitly reopens it. Keep G1a unmet without blocking independent UI, blocker, performance, Work and release work. Avoid OAuth bypass research and renderer rewrites.
+- Continue the P0 search investigation alongside UI/packaging with privacy-bounded timings, correlation and falsifiable tests. Preserve presentation/cover security waits and the engine. Require native evidence for latency and Chrome parity claims. Do not launch Astra autonomously. See `docs/zeus/ASTRA_SEARCH_PERF_REVIEW_20261115.md`.
+- Before upstream sync, runtime/SDK updates or release automation, read `docs/zeus/MAINTENANCE_STRATEGY_V1.md` and `zeus/maintenance-policy.json`. Verify history/merge-base in this shallow clone. Microsoft updates Evergreen. Zeus owns compatibility, safety, Work, extensions and release decisions. External ZMA needs separate permission for automatic merges, release, signing keys and real-profile tests. CI file hashes alone establish neither CI execution nor release readiness.
 
-Use **StackMarshal automatically for substantial Zeus work**, then carry out
-real implementation with the available MCP/terminal tools. It is an execution
-ledger and guardrail, **not a substitute for doing the work**. Do not wait for
-the owner to ask for a Run again when the work clearly qualifies.
+## Native Work and Developer Agent
 
-Start a fresh, scoped Run **before implementation** if any of these applies:
-multiple independent engineering lanes/subagents; a multi-stage migration or
-new subsystem; core renderer/YouTube playback and blocking architecture;
-native Work/Developer Agent permissions or security-sensitive integration;
-release/installer/updater architecture; or a broad change spanning multiple
-teams/modules with separate acceptance gates. Define a narrow objective,
-expected changed surfaces, acceptance tests, stop conditions and ownership;
-use the Windows wrapper (`powershell -NoProfile -File
-scripts/zeus/start-stackmarshal-run.ps1 -Objective "<bounded objective>"`),
-which probes `stackmarshal doctor`, launches a build Run and reports whether
-it can really be verified. Equivalently use the installed CLI directly with
-`stackmarshal start --mode build --workflow build --budget standard
---invocation "Use StackMarshal to manage <bounded objective>"`. StackMarshal
-1.2.4 **requires the named-tool phrase** in the invocation and rejects a
-bare project objective with `explicit_invocation_required`. Record the real
-Run ID/checkpoint in
-the handoff. Reuse a valid existing Run for the **same** continuing large
-work instead of starting a duplicate. Select budget/workflow to fit the
-task; never inflate a tiny change into ceremony. Ordinary localized fixes,
-isolated UI polishing, unit tests and simple docs use direct MCP.
+- Before modifying Work, browser observability or native diagnostics read `docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md`. Keep the incomplete Developer Agent Windows-QA-only. Reuse Zephium Work admission, leases, semantic observation and the closed native tool registry. Keep it independent of Liminal and preserve UI approval and native browser/auth baselines.
+- Limit observation to the selected ordinary tab and exact native window, profile, Space and committed document. Re-attest at consent, read and before delivery. A Svelte tab ID cannot attest a native document. Shell/engine preflight and navigation/event witnesses provide read-only evidence. Require atomic native consent.
+- Enforce native foreground, scope, lease/receipt and Stop. Reject stale work, fence document changes and revoke on scope or permission loss.
+- Expose only bounded numeric DOM, Console and Network diagnostics to the model. Never provide raw CDP, arbitrary JS, page text, URLs or credentials. Require native proof before isolated-world probes.
+- Local diagnostics and AI disclosure require separate authority. Trusted `work.native-diagnostics=ask|always` defaults to ask. Explicit always covers only numeric diagnostics on the selected tab and can be revoked immediately. Require separately scoped consent for browser/file control and future capabilities. External MCP stays gated pending separate authentication, native authorization and redacted egress.
+- Keep one `このページを診断` action with native permission or explicitly pre-authorized mode, automatic bounded sampling, native Stop, a plain-language summary and optional details. Keep multi-step QA and receipts out of the main UX. Never elevate permission silently or add controls to compensate for internal authorization.
+- Desktop/Computer Use requires an explicit owner grant for each session before viewing, clicking, launching or interacting with any local window. Earlier permission expires. Non-GUI source inspections, builds and tests through the code bridge are distinct.
+- Fix causes of Zeus warnings/errors and preserve diagnostic evidence. `developer-agent-fixture.html` deliberately emits Console warnings/errors and aborted requests. Keep source checks, mock-model QA and the one confirmed real Groq QA pass distinct. Zero events establish no page-health result. Repeated real QA remains open.
+- See `docs/zeus/NATIVE_DEVELOPER_READER_20261119.md` and `docs/zeus/AGENTS_HISTORY_WORK_DEVELOPER_20261124.md` for evidence and limitations. Source checks cannot authorize credentials access or establish native operation.
 
-**Run lifecycle is real:** inspect `stackmarshal next`/state and record actual
-task, tool activity and validation. Finalize or mark COMPLETE only when the
-Run's own gates genuinely pass; never forge evidence, retroactively invent
-steps or treat a source-only test as a physical native browser PASS. On real
-completion checkpoint/document the result and commit the code. Incomplete
-work must be checkpointed/stopped with a true reason, not left as a claimed
-success. No automatic push, public release, signing, credentials access,
-DRM/policy bypass or owner-profile manipulation merely because a Run exists.
+## Windows distribution
 
-**Mandatory nonblocking fallback:** if StackMarshal is unavailable, hits a
-workspace fingerprint/permission error, cannot resume, or creates excessive
-overhead without implementation progress, attempt at most one targeted
-recovery; capture the error/Run ID, checkpoint or stop if supported, then
-**continue implementing via direct MCP immediately** under the same product
-requirements and normal Git/test gates. Do not burn turns on Run bookkeeping
-or halt engineering to satisfy a broken orchestrator. A later large task may
-start a fresh Run, but must not silently inherit an invalid historical Run.
-
-Historical `20261113-104836-1f0a15bf` is **terminal INVALID_STATE** after
-a real fingerprint failure and missing task-graph, execution records and
-checkpoint. It was stopped with an honest recovery note on 2026-11-18; it is
-**not COMPLETE**, and later Zeus commits must not be ascribed to that Run.
-
-## Zeus project-level non-negotiable contract (2026-11-13)
-
-**Approved visual extension v1.1:** Read
-docs/zeus/DESIGN_AMENDMENT_V1_1.md alongside the original canonical PNG.
-**Approved v1.2 adjustment:** Also read
-docs/zeus/DESIGN_AMENDMENT_V1_2.md: perceptibly floating ON-state
-geometry/lightning and primary 1920x1080 review capture. V1.2 supersedes
-v1.1 animation amplitude/timing, not the original visual identity.
-**Owner-approved v1.3 motion:** Also read docs/zeus/DESIGN_AMENDMENT_V1_3.md:
-compact controls, stationary lightning surround, bolt-only movement and
-individually phased parametric SVG decorations. These are retained in the
-approved v1.5 default visual language.
-**Approved v1.4 controls:** Read docs/zeus/DESIGN_AMENDMENT_V1_4.md:
-preserve the owner's accepted v1.3 motion, provide a persisted adjustable
-80–125% control-size slider, and keep the typed interaction-cues bus silent
-until an opt-in future sound adapter is authorized.
-**v1.5 visual identity APPROVED:** Read docs/zeus/DESIGN_AMENDMENT_V1_5.md
-before changing Zeus color/decorative CSS. The owner approved Olympian
-Poise as the default; retain Frost Light anchors, geometric motion, UI size
-slider and stationary crest rings. Apply this treatment to all new Zeus-owned
-UI screens. The *visual direction* is approved; native screen fidelity must
-still be checked per surface. See
-docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md for the first real
-Windows QA integration and outstanding surfaces.
-**Owner-required navigation UX:** Read
-docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md before changing the native Shell,
-tab projection or new-tab shortcuts. Tabs/omnibox/back-forward-reload must
-remain *permanently visible* above normal webpages. Do not depend on a
-hidden left-edge sidebar to find tabs. Preserve the unique projected tab
-row and authoritative address field required by Rust's chrome presentation
-barrier. The 76px bar has an equally sized Windows native content offset;
-fullscreen site video retains full-window behavior.
-**Owner update, 2026-11-19:** The left rail is no longer the ordinary Browse
-command surface. Zeus uses **top-only browsing**: tab list, address, reload,
-Work, history, downloads, tool/settings menu and profile are reachable from
-the permanent top bar. The old left-edge hover card is disabled. Settings
-still opens its labeled left navigation; Work and explicitly opened tools may
-retain a contextual sidebar/panel until those native views are fully migrated.
-Closing them restores top-only Browse, rather than a permanent 56px rail.
-Preserve native WebView2 placement and trusted tab/address projection when
-changing this. See `docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md` amendment.
-Product-owned UI translations are rebranded by
-`scripts/zeus/rebrand-product-i18n.mjs`; NEVER rename upstream Zephium
-account, billing, hosted-provider or source-credit identities as Zeus.
-**Windows 2026-11-14 QA:** Read
-`docs/zeus/WINDOW_CHROME_UX_20261114.md`. Normal windows require
-permanent genuine native caption controls; the plus follows the last
-tab, and real video fullscreen is not cropped. Do not equate
-loading feedback with proven latency reduction.
-
-**Google and password target:** Before changing native account/session or
-credentials handling read docs/zeus/IDENTITY_AND_PASSWORD_TARGET.md.
-WebView2 is not the full Edge browser, and Google's OAuth policy is a known
-blocker. Never spoof agents or transfer cookies/tokens unsafely. Do not claim
-login, password-manager readiness or Chrome Sync without native evidence.
-**2026-11-18 owner deferral:** The Google/YouTube WebView2 sign-in parity
-workstream is explicitly on hold. Preserve its unmet product gate, but do
-NOT repeatedly research OAuth bypasses, start a renderer rewrite, or block
-independent UI, blocker, performance, Work and release work on G1a. Only
-reopen Google login architecture if the owner explicitly changes direction.
-**General diagnostic agent goal:** Read
-docs/zeus/NATIVE_DEVELOPER_AGENT_TARGET.md before modifying Work, browser
-observability or native diagnostics for Zeus. Reuse existing Zephium Work
-admission/leases/semantic observation; do not expose raw CDP or arbitrary JS
-to models, enable isolated-world probes without native proof or make the
-Developer Agent depend on Liminal. Do not displace UI approval or native
-browser/authentication baseline work.
-**Current Native Developer Agent contract (Windows QA):**
-- Developer Agent is incomplete and limited to QA. Reuse the existing Zephium
-  Work runtime and closed native tool registry.
-- External MCP stays gated. Any future adapter requires separate authentication,
-  native authorization and redacted egress.
-- Limit observation to the selected ordinary tab and the exact native window,
-  profile, Space and committed document. Re-attest at consent, at read and
-  before delivery. A Svelte tab ID cannot attest a native document.
-- Treat Shell/engine preflight as read-only evidence. Independent queries and
-  navigation/event witnesses cannot grant access or stand in for atomic consent.
-- Keep native scope, foreground, lease/receipt and Stop enforcement. Reject
-  stale work, fence document changes, and revoke on scope or permission loss.
-- Expose only bounded numeric DOM, Console and Network diagnostics. Never
-  provide raw CDP, arbitrary JS, page text, URLs or credentials to the model.
-- Local-only diagnostics and AI sharing require separate authority. Trusted
-  `work.native-diagnostics=ask|always` defaults to ask. Explicit always covers
-  only numeric selected-tab diagnostics and can be revoked immediately.
-- Browser/file control and future capabilities require separately scoped consent.
-- Keep the one-button diagnostic UX and plain-language summary for
-  non-engineers. Keep historical multi-step QA out of the product UI.
-- Desktop/GUI operation requires the owner's explicit grant for each session.
-- Keep source checks, mock-model QA and the single real Groq PASS distinct.
-  Zero events are not evidence of page health. Repeated real QA is still open.
-- Use Zeus for native Zeus-owned UI and preserve hosted Zephium AI identity.
-- See `docs/zeus/AGENTS_HISTORY_WORK_DEVELOPER_20261124.md` and the relevant
-  `docs/zeus/*.md` for detailed evidence, current limits and prior checkpoints.
-**2026-11-19 owner UX requirement:** judge Work/Developer Agent controls as a
-person who is *not* an engineer. Do not expose the historical multi-click
-`preflight -> 30s lease -> sample -> Stop` QA sequence as the main UX. The
-current Work interface uses **one** `このページを診断` action, native
-permission or explicitly pre-authorized diagnostic mode, automatic bounded sampling and native Stop, a plain-language
-summary and optional detailed metrics. Technical terms/QA receipts are not
-primary UI. Preserve native selected-document/permission checks; never
-silently elevate a permission without the person's explicit settings choice.
-See `NATIVE_DEVELOPER_READER_20261119.md`.
-**Owner's later 2026-11-19 explicit Desktop permission rule:** do not use
-Desktop/Computer Use to view, click, launch or interact with any local window
-until the owner expressly approves that Desktop session. Earlier permission
-for computer use does NOT carry forward. Source inspections, tests and builds
-through the code bridge are a distinct non-GUI workflow. Implement safety
-behind the existing interaction: do not introduce multi-step QA confirmations
-or an extra user-facing control to compensate for internal authorization.
-Aim to remove root causes of Zeus-generated warnings and errors, not hide
-logs or disable evidence; the `developer-agent-fixture.html` intentionally
-generates Console warnings/errors and aborted requests to verify detection.
-**Native UI identity:** Zeus has a persistent top tabstrip AND sidebar/Work
-replicas with the same `data-zephium-tab-id`; native Browse restore must
-verify exactly one canonical `.zeus-top-tabstrip` row, not one marker in
-the entire DOM. Ordinary top-tab selection must behave like browser tabs,
-including when the Work canvas is open. See `CONTINUATION_20261119.md`.
-**Before any continuation, read `docs/zeus/HANDOFF_20261118.md` and its
-canonical G0–G7 goals; do not mistake extended G6 safety-contract work
-for Chrome-replacement, account, blocker, UI or release acceptance.**
-Also read `docs/zeus/CONTINUATION_20261119.md` for the current P0 search,
-YouTube observer and StackMarshal Run checkpoint; newer factual source and
-owner decisions supersede older historical next-action suggestions.
-Product acceptance now explicitly includes G6 Work/Developer Agent and G7
-external ZMA, separate from the running performance, UI and packaging lanes.
-Do not turn source-presence checks into implicit consent, native credentials
-access or a claim of AI-driven browser debugging.
-**Owner-approved AI maintenance:** Read docs/zeus/MAINTENANCE_STRATEGY_V1.md
-and zeus/maintenance-policy.json before upstream sync, runtime/SDK upgrades
-or release automation. Microsoft handles Evergreen engine updates, while
-Zeus handles compatibility, safety, Work, extensions and release decisions.
-ZMA is external to Zeus and the user-facing Developer Agent; no auto-merge,
-release, signing-key use or real user profile tests without independent
-permission. This clone is shallow; verify history/merge-base before sync.
-Its current source-only Phase A report is
-`docs/zeus/ZMA_PHASE_A_CHECKPOINT_20261116.md`; local CI file hashes prove
-neither actual CI execution nor a safe signed release.
-Keep the denser celestial geometry, Frost Light / Mystic Night mode switch,
-and optional gentle floating animation (ON by default, user switchable,
-persisted locally, disabled by OS reduced-motion preference). Do not
-replace static SVG with per-frame JS/WebGL or overlay site/DRM content.
-Further aesthetic changes still require the owner's explicit approval.
-
-**UI implementation stack:** Read
-docs/zeus/UI_STACK_AND_REFERENCES.md and zeus/ui/design-tokens.json.
-**Owner visual checkpoint:** The approved isolated full-frame concept
-is defined at frame/zeus-preview.html and
-frame/src/app/zeus/ZeusChromePreview.svelte. The source geometry is
-static SVG, not the screenshot itself. Review
-docs/zeus/UI_PREVIEW_REVIEW.md; the owner already approved the v1.5 style.
-The first trusted native Shell integration is documented in
-docs/zeus/NATIVE_UI_MIGRATION_V1_5_20261113.md. Preview is still a demo,
-and must not claim native browsing, blocking or live weather/news.
-The editable Figma foundation is referenced from docs/zeus/FIGMA_DESIGN_SYSTEM.md.
-Use docs/zeus/UI_ROLLOUT_MATRIX.md to track migration and verify every
-Zeus-owned screen rather than styling only New Tab.
-Do NOT run shadcn-svelte global init over existing Zephium CSS.
-Bits UI is already present; use scoped Zeus components, @lucide/svelte and
-optional Motion. Every browser-owned screen must use the same canonical
-tokens, typography, glass surfaces and geometric language; site pixels
-must never be decorated. Preview is scoped by data-zeus-ui; native-first
-work uses data-zeus-native and lazy-loaded New Tab art. Do not ship a
-Zeus Native QA build or use the ordinary Zephium identity as a test profile.
-
-**BEFORE any Zeus UX, UI, theme or browser chrome implementation:** read
-`docs/zeus/DESIGN_CANONICAL_V1.md` and inspect the owner-provided original
-reference image at `docs/zeus/assets/zeus-ui-reference-original.png`.
-The geometric soft-futurist pastel/glass/thin-font aesthetic and ten anchor
-features are **locked**. Any material visual deviation requires the owner's
-explicit approval, versioned design amendment and screenshot comparison.
-No quiet fallback to Chrome, Edge or upstream Zephium's default appearance.
-
-**BEFORE any feature, compatibility or native-core change:** read
-`docs/zeus/PRODUCT_NORTH_STAR_V1.md`. Zeus is a Rust-led Zephium fork
-running Chromium-family WebView2 on Windows; Chrome **behavior and extension
-compatibility** are targets, not a Rust reimplementation of Blink/V8 or a
-pixel-perfect Chrome clone. Keep Zephium's full native YouTube adblock stack
-as initial baseline, and integrate Liminal site-by-site without duplicating
-incompatible hooks. Report unsupported extension APIs rather than claiming
-unmeasured parity. Preserve DRM/A-V correctness and upstream security.
-
-These Zeus decisions take priority for the Zeus product's intended design,
-while this file's upstream build, safety and engineering instructions remain
-in effect. An **isolated Svelte visual preview** exists; it is not a tested
-native Zeus browser implementation.
+- Deliver the product through an independently identified, reviewed Windows `.exe` installer for normal Windows launch. Never distribute a QA build, use ordinary Zephium identity for QA, or install/publish an inherited Zephium bundle as Zeus.
+- `zeus/product.json` remains `releaseEnabled=false`. Read `docs/zeus/WINDOWS_INSTALLER_RELEASE_PLAN_20261114.md` before changing installer, updater, default-browser registration or signing. No automated release, upstream signing credential reuse or stable claims without separate approval and qualification.
 
 ## Documentation versus existing implementation (Zeus)
 
-If a repository document disagrees with existing source, inspect and follow
-the **actual implementation and coding conventions**, corroborated with
-source-level and relevant executed tests. Treat the description as potentially
-stale; correct its factual claims instead of silently rewriting working code
-to match an old document. This is a rule for resolving **what currently
-exists**, not permission to disregard the owner's desired product behavior.
+- Resolve factual discrepancies from actual source, conventions and applicable executed tests. Correct stale documents while honoring explicit owner decisions, authorization, approved contracts and security/privacy/DRM. Record gaps against desired behavior and make authorized, tested changes. Historical handoffs convey no renewed authorization. Ask only if resolving a material conflict would change an owner decision or security boundary.
+- In final responses enumerate each documentation/code discrepancy with both paths, precise mismatch and whether code was followed or documentation updated. State explicitly when none were found. Keep proposed work and unverified behavior separate and preserve original evidence.
 
-**Higher priority than existing code:** explicit current owner instructions,
-authorization boundaries, the accepted Zeus product/design contracts and
-security/privacy/DRM requirements. When the current implementation differs
-from a desired outcome, record the gap and make an authorized, tested change;
-do not relabel current behavior as the intended feature or treat a historical
-handoff as renewed authorization. Stop and ask only when a material conflict
-cannot be resolved without changing the owner's decision or security boundary.
-
-In the **final response**, enumerate every *documentation-versus-code*
-discrepancy actually discovered in the task, identifying both paths, the
-precise mismatch and whether code was followed or documentation updated.
-Explicitly state when no discrepancy was found. Separate these from proposed
-future work and from unverified or merely suspected behavior. Keep original
-source/test evidence; no unverified success claims.
-
-**2026-11-15 P0 reopened:** The owner-run Astra source audit completed and
-was reviewed. Its original report is
-`D:\広告ブロッカー\ASTRA_ZEUS_SEARCH_PERF_RERUN_20261114-190601-9156.md`;
-the tracked synthesis and current test gate are in
-`docs/zeus/ASTRA_SEARCH_PERF_REVIEW_20261115.md`. The source audit did
-**not** identify the dominant cause of the owner's approximately four-second
-Google search delay and did not execute a native benchmark. Continue P0
-**in parallel** with separately owned Windows UI/packaging work, starting
-with privacy-bounded, timing/correlation evidence and falsifiable conditions.
-Do not shorten presentation/cover security waits, replace the engine or
-claim Chrome parity because a model suggested it. No autonomous Astra launch.
-
-**Windows distribution direction:** End users install Zeus from an
-independently identified, reviewed Windows `.exe` setup package and launch
-it from Windows normally; a PowerShell command and an unpacked debug QA
-binary are not the final product. The existing Tauri/NSIS pipeline still
-contains Zephium brand/identity/updater defaults: never publish or install
-that inherited bundle as Zeus. Read
-`docs/zeus/WINDOWS_INSTALLER_RELEASE_PLAN_20261114.md` before making an
-installer, updater, default-browser registration or signing change. No
-automatic release, reuse of upstream signing credentials or stable claims
-without separate release approval and qualification.
-
-Zephium is a native Rust browser with a Tauri + Svelte interface. Treat Windows
-and macOS as equally supported. Linux is not supported. This is the only
-contributor-agent instruction file; do not create tool-specific copies.
+Zephium is a native Rust browser with Tauri + Svelte. Support Windows and macOS equally. Linux is unsupported. Keep this as the sole contributor-agent instruction file.
 
 ## Find the owner first
 

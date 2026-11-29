@@ -10,6 +10,19 @@ use super::EngineHost;
 use crate::ZeusDiagnosticCounts;
 use crate::ZeusNativeDocumentWitness;
 
+fn admits_document(
+    partition: Partition,
+    expected_profile: ProfileId,
+    presentable: bool,
+    presentation_permitted: bool,
+) -> bool {
+    matches!(
+        partition,
+        Partition::Default(profile) | Partition::Persistent(profile) if profile == expected_profile
+    ) && presentable
+        && presentation_permitted
+}
+
 impl EngineHost {
     /// A fixed one-shot CDP metric sample from an existing, presentable
     /// regular tab. Both before dispatch and after the native callback the
@@ -56,16 +69,17 @@ impl EngineHost {
         id: ItemId,
         expected_profile: ProfileId,
     ) -> Option<ZeusNativeDocumentWitness> {
-        match self.partitions.get(&id)? {
-            Partition::Default(profile) | Partition::Persistent(profile)
-                if *profile == expected_profile => {}
-            _ => return None,
-        }
+        let partition = *self.partitions.get(&id)?;
         let view = self.views.get(&id)?;
         // A committed native document may still lack the exact browser
         // chrome/presentation permit. Never claim it safe while hidden under
         // a pending handoff or while an error document replaced it.
-        if !view.presentable || !view.presentation_permit.load(Ordering::Acquire) {
+        if !admits_document(
+            partition,
+            expected_profile,
+            view.presentable,
+            view.presentation_permit.load(Ordering::Acquire),
+        ) {
             return None;
         }
         let epoch = view.navigation.zeus_observe_committed_epoch()?;
@@ -79,5 +93,28 @@ impl EngineHost {
             // one. Future Shell attestation owns additional document joins.
             committed_generation: epoch,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeus_witness_requires_a_matching_regular_presented_view() {
+        let profile = ProfileId::from(1);
+        let other = ProfileId::from(2);
+        for partition in [Partition::Default(profile), Partition::Persistent(profile)] {
+            assert!(admits_document(partition, profile, true, true));
+            assert!(!admits_document(partition, other, true, true));
+            assert!(!admits_document(partition, profile, false, true));
+            assert!(!admits_document(partition, profile, true, false));
+        }
+        assert!(!admits_document(
+            Partition::Ephemeral(profile),
+            profile,
+            true,
+            true,
+        ));
     }
 }

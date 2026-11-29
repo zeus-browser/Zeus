@@ -259,10 +259,20 @@ where
 
     fn system(&self) -> Vec<WorkModelSystemBlock> {
         if let Some(focus) = self.focused_tool {
-            return vec![WorkModelSystemBlock {
+            let instructions = WorkModelSystemBlock {
                 text: focus.instructions.to_owned(),
                 cache: false,
-            }];
+            };
+            if self.models.lead.entry.model.provider == WorkModelProvider::Groq {
+                return vec![instructions];
+            }
+            return vec![
+                WorkModelSystemBlock {
+                    text: prompt::CORE.to_owned(),
+                    cache: false,
+                },
+                instructions,
+            ];
         }
         let mut index =
             String::from("Skills for workflows (plain fact reads use web_fetch directly):\n");
@@ -362,13 +372,16 @@ where
                 self.focused_tool.map(|focus| focus.name.as_str()),
                 call_messages,
             );
+            let groq_focus = self
+                .focused_tool
+                .filter(|_| model.entry.model.provider == WorkModelProvider::Groq);
             let request = WorkModelRequest {
                 image_fence: None,
                 model: model.entry.model.clone(),
                 system: call_system.clone(),
                 tools: call_tools.clone(),
                 messages: call_messages.clone(),
-                max_output_tokens: self.focused_tool.map_or_else(
+                max_output_tokens: groq_focus.map_or_else(
                     || {
                         if ran_long {
                             model.entry.max_output.min(2_048)
@@ -379,7 +392,7 @@ where
                     |focus| model.entry.max_output.min(focus.output_cap),
                 ),
                 reasoning: effort.map(|effort| {
-                    if ran_long || self.focused_tool.is_some() {
+                    if ran_long || groq_focus.is_some() {
                         WorkModelReasoning::Low
                     } else {
                         effort

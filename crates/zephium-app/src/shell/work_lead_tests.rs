@@ -71,10 +71,11 @@ impl WorkModelClient for FocusModel {
             let mut assistant = Vec::new();
             if let Some(expected) = self.expected {
                 assert_eq!(tools, ["finish", expected]);
-                assert_eq!(request.max_output_tokens, 1_024);
-                assert_eq!(request.system.len(), 1);
+                let groq = request.model.provider == WorkModelProvider::Groq;
+                assert_eq!(request.max_output_tokens, if groq { 1_024 } else { 8_000 });
+                assert_eq!(request.system.len(), if groq { 1 } else { 2 });
                 assert_eq!(
-                    request.system[0].text,
+                    request.system.last().unwrap().text,
                     if expected == FOCUSED_SCROLL {
                         SCROLL_INSTRUCTIONS
                     } else {
@@ -84,7 +85,11 @@ impl WorkModelClient for FocusModel {
                 if seen.is_empty() {
                     assert_eq!(
                         request.tool_choice,
-                        WorkModelToolChoice::Named(expected.into())
+                        if groq {
+                            WorkModelToolChoice::Named(expected.into())
+                        } else {
+                            WorkModelToolChoice::Auto
+                        }
                     );
                     assistant.push(call("native", expected, json!({})));
                     let unrelated = if expected == FOCUSED_SCROLL {
@@ -132,6 +137,21 @@ async fn run_focused_request(
     expected: Option<&'static str>,
     control_enabled: bool,
 ) {
+    run_focused_request_with_provider(
+        objective,
+        expected,
+        control_enabled,
+        WorkModelProvider::Groq,
+    )
+    .await;
+}
+
+async fn run_focused_request_with_provider(
+    objective: &str,
+    expected: Option<&'static str>,
+    control_enabled: bool,
+    provider: WorkModelProvider,
+) {
     let store = Arc::new(zephium_store::SqliteStore::in_memory().unwrap());
     let (mut shell, queue, handle, profile) = fixture(store);
     let create = handle
@@ -146,7 +166,13 @@ async fn run_focused_request(
         control_enabled,
         calls: AtomicUsize::new(0),
     });
-    let lead = model(client.clone());
+    let mut lead = model(client.clone());
+    lead.entry.model.provider = provider;
+    lead.entry.model.wire = if provider == WorkModelProvider::Groq {
+        WorkModelWire::ChatCompletions
+    } else {
+        WorkModelWire::CodexAppServer
+    };
     let models = WorkLeadModels {
         lead: lead.clone(),
         page: lead.clone(),
@@ -180,6 +206,13 @@ async fn run_focused_request(
         projection.executions[0].status,
         WorkExecutionStatus::NeedsReview
     );
+}
+
+#[tokio::test]
+async fn focused_codex_keeps_normal_output_budget_and_restricted_tools() {
+    for tool in [FOCUSED_DIAGNOSE, FOCUSED_SCROLL] {
+        run_focused_request_with_provider(tool, Some(tool), true, WorkModelProvider::Codex).await;
+    }
 }
 
 #[tokio::test]

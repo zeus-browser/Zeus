@@ -122,3 +122,156 @@ events, repeated report, refusal and recovery. See
 `docs/zeus/NATIVE_QA_DESKTOP_20261120.md` for precise scope/limits. This is
 not product-wide Windows qualification. This explicit Desktop grant applied
 to **that session only**; ask again before any future Desktop interaction.
+
+
+## 2026-11-29 archive from AGENTS.md
+
+These excerpts preserve the prior wording. AGENTS.md carries the current rules and supersedes the archived StackMarshal mandate.
+
+````markdown
+## StackMarshal orchestration — owner decision 2026-11-18
+
+Use **StackMarshal automatically for substantial Zeus work**, then carry out
+real implementation with the available MCP/terminal tools. It is an execution
+ledger and guardrail, **not a substitute for doing the work**. Do not wait for
+the owner to ask for a Run again when the work clearly qualifies.
+
+Start a fresh, scoped Run **before implementation** if any of these applies:
+multiple independent engineering lanes/subagents; a multi-stage migration or
+new subsystem; core renderer/YouTube playback and blocking architecture;
+native Work/Developer Agent permissions or security-sensitive integration;
+release/installer/updater architecture; or a broad change spanning multiple
+teams/modules with separate acceptance gates. Define a narrow objective,
+expected changed surfaces, acceptance tests, stop conditions and ownership;
+use the Windows wrapper (`powershell -NoProfile -File
+scripts/zeus/start-stackmarshal-run.ps1 -Objective "<bounded objective>"`),
+which probes `stackmarshal doctor`, launches a build Run and reports whether
+it can really be verified. Equivalently use the installed CLI directly with
+`stackmarshal start --mode build --workflow build --budget standard
+--invocation "Use StackMarshal to manage <bounded objective>"`. StackMarshal
+1.2.4 **requires the named-tool phrase** in the invocation and rejects a
+bare project objective with `explicit_invocation_required`. Record the real
+Run ID/checkpoint in
+the handoff. Reuse a valid existing Run for the **same** continuing large
+work instead of starting a duplicate. Select budget/workflow to fit the
+task; never inflate a tiny change into ceremony. Ordinary localized fixes,
+isolated UI polishing, unit tests and simple docs use direct MCP.
+
+**Run lifecycle is real:** inspect `stackmarshal next`/state and record actual
+task, tool activity and validation. Finalize or mark COMPLETE only when the
+Run's own gates genuinely pass; never forge evidence, retroactively invent
+steps or treat a source-only test as a physical native browser PASS. On real
+completion checkpoint/document the result and commit the code. Incomplete
+work must be checkpointed/stopped with a true reason, not left as a claimed
+success. No automatic push, public release, signing, credentials access,
+DRM/policy bypass or owner-profile manipulation merely because a Run exists.
+
+**Mandatory nonblocking fallback:** if StackMarshal is unavailable, hits a
+workspace fingerprint/permission error, cannot resume, or creates excessive
+overhead without implementation progress, attempt at most one targeted
+recovery; capture the error/Run ID, checkpoint or stop if supported, then
+**continue implementing via direct MCP immediately** under the same product
+requirements and normal Git/test gates. Do not burn turns on Run bookkeeping
+or halt engineering to satisfy a broken orchestrator. A later large task may
+start a fresh Run, but must not silently inherit an invalid historical Run.
+
+Historical `20261113-104836-1f0a15bf` is **terminal INVALID_STATE** after
+a real fingerprint failure and missing task-graph, execution records and
+checkpoint. It was stopped with an honest recovery note on 2026-11-18; it is
+**not COMPLETE**, and later Zeus commits must not be ascribed to that Run.
+
+**Approved visual extension v1.1:** Read
+docs/zeus/DESIGN_AMENDMENT_V1_1.md alongside the original canonical PNG.
+**Approved v1.2 adjustment:** Also read
+docs/zeus/DESIGN_AMENDMENT_V1_2.md: perceptibly floating ON-state
+geometry/lightning and primary 1920x1080 review capture. V1.2 supersedes
+v1.1 animation amplitude/timing, not the original visual identity.
+**Owner-approved v1.3 motion:** Also read docs/zeus/DESIGN_AMENDMENT_V1_3.md:
+compact controls, stationary lightning surround, bolt-only movement and
+individually phased parametric SVG decorations. These are retained in the
+approved v1.5 default visual language.
+**Approved v1.4 controls:** Read docs/zeus/DESIGN_AMENDMENT_V1_4.md:
+preserve the owner's accepted v1.3 motion, provide a persisted adjustable
+80–125% control-size slider, and keep the typed interaction-cues bus silent
+until an opt-in future sound adapter is authorized.
+
+**Owner update, 2026-11-19:** The left rail is no longer the ordinary Browse
+command surface. Zeus uses **top-only browsing**: tab list, address, reload,
+Work, history, downloads, tool/settings menu and profile are reachable from
+the permanent top bar. The old left-edge hover card is disabled. Settings
+still opens its labeled left navigation; Work and explicitly opened tools may
+retain a contextual sidebar/panel until those native views are fully migrated.
+Closing them restores top-only Browse, rather than a permanent 56px rail.
+Preserve native WebView2 placement and trusted tab/address projection when
+changing this. See `docs/zeus/UX_ALWAYS_VISIBLE_TABS_V1.md` amendment.
+Product-owned UI translations are rebranded by
+`scripts/zeus/rebrand-product-i18n.mjs`; NEVER rename upstream Zephium
+account, billing, hosted-provider or source-credit identities as Zeus.
+
+**2026-11-18 owner deferral:** The Google/YouTube WebView2 sign-in parity
+workstream is explicitly on hold. Preserve its unmet product gate, but do
+NOT repeatedly research OAuth bypasses, start a renderer rewrite, or block
+independent UI, blocker, performance, Work and release work on G1a. Only
+reopen Google login architecture if the owner explicitly changes direction.
+
+**2026-11-19 owner UX requirement:** judge Work/Developer Agent controls as a
+person who is *not* an engineer. Do not expose the historical multi-click
+`preflight -> 30s lease -> sample -> Stop` QA sequence as the main UX. The
+current Work interface uses **one** `このページを診断` action, native
+permission or explicitly pre-authorized diagnostic mode, automatic bounded sampling and native Stop, a plain-language
+summary and optional detailed metrics. Technical terms/QA receipts are not
+primary UI. Preserve native selected-document/permission checks; never
+silently elevate a permission without the person's explicit settings choice.
+See `NATIVE_DEVELOPER_READER_20261119.md`.
+**Owner's later 2026-11-19 explicit Desktop permission rule:** do not use
+Desktop/Computer Use to view, click, launch or interact with any local window
+until the owner expressly approves that Desktop session. Earlier permission
+for computer use does NOT carry forward. Source inspections, tests and builds
+through the code bridge are a distinct non-GUI workflow. Implement safety
+behind the existing interaction: do not introduce multi-step QA confirmations
+or an extra user-facing control to compensate for internal authorization.
+Aim to remove root causes of Zeus-generated warnings and errors, not hide
+logs or disable evidence; the `developer-agent-fixture.html` intentionally
+generates Console warnings/errors and aborted requests to verify detection.
+**Native UI identity:** Zeus has a persistent top tabstrip AND sidebar/Work
+replicas with the same `data-zephium-tab-id`; native Browse restore must
+verify exactly one canonical `.zeus-top-tabstrip` row, not one marker in
+the entire DOM. Ordinary top-tab selection must behave like browser tabs,
+including when the Work canvas is open. See `CONTINUATION_20261119.md`.
+**Before any continuation, read `docs/zeus/HANDOFF_20261118.md` and its
+canonical G0–G7 goals; do not mistake extended G6 safety-contract work
+for Chrome-replacement, account, blocker, UI or release acceptance.**
+Also read `docs/zeus/CONTINUATION_20261119.md` for the current P0 search,
+YouTube observer and StackMarshal Run checkpoint; newer factual source and
+owner decisions supersede older historical next-action suggestions.
+Product acceptance now explicitly includes G6 Work/Developer Agent and G7
+external ZMA, separate from the running performance, UI and packaging lanes.
+Do not turn source-presence checks into implicit consent, native credentials
+access or a claim of AI-driven browser debugging.
+
+Its current source-only Phase A report is
+`docs/zeus/ZMA_PHASE_A_CHECKPOINT_20261116.md`; local CI file hashes prove
+neither actual CI execution nor a safe signed release.
+
+**2026-11-15 P0 reopened:** The owner-run Astra source audit completed and
+was reviewed. Its original report is
+`D:\広告ブロッカー\ASTRA_ZEUS_SEARCH_PERF_RERUN_20261114-190601-9156.md`;
+the tracked synthesis and current test gate are in
+`docs/zeus/ASTRA_SEARCH_PERF_REVIEW_20261115.md`. The source audit did
+**not** identify the dominant cause of the owner's approximately four-second
+Google search delay and did not execute a native benchmark. Continue P0
+**in parallel** with separately owned Windows UI/packaging work, starting
+with privacy-bounded, timing/correlation evidence and falsifiable conditions.
+Do not shorten presentation/cover security waits, replace the engine or
+claim Chrome parity because a model suggested it. No autonomous Astra launch.
+````
+
+### Task 004 handoff
+
+The seven historical JS source-match suites were retired. Commands naming them in dated reviews and handoffs are historical evidence. The remaining `node --test scripts/zeus/*.test.mjs` suite covers current source contracts.
+
+Work Lead applies the reduced prompt, 1,024-token ceiling and low-effort override to Groq's focused diagnostic and scroll requests. Codex uses the regular lead budget and reasoning policy with task instructions. The tool allowlist, objective-only context and native consent checks apply to both.
+
+Rust regressions cover exact selected scope, stale navigation and receipts, lease expiry and Stop, and numeric redaction. Task 004 added cases for document changes across consent, private or unpresented views and foreign profiles, and both Codex focused tools retaining the regular output budget. The event test now exercises candidate revocation on pending presentation, failed navigation and view discard.
+
+Windows verification passed with 60 Node tests, 29 focused app tests, 48 desktop QA tests, 20 engine tests and 9 supplemental desktop admission tests. The QA and Product checks passed with their existing Tauri configs, as did Rust formatting and the diff check. Node ran on the installed 24.15.0 because the pinned 24.18.0 could not be downloaded. Live WebView2, real provider calls and macOS remain unverified.

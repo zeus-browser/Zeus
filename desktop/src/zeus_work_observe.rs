@@ -432,13 +432,27 @@ impl WorkObserveOwner {
         let Some(candidate) = Self::attest_selected(&guard, shell, engine).await else {
             return None;
         };
-        if candidate != pre_dialog_document {
+        self.arm_after_consent(
+            consent,
+            &guard,
+            pre_dialog_document,
+            candidate,
+            Instant::now(),
+        )
+    }
+
+    fn arm_after_consent(
+        &self,
+        consent: &NativeConsentGuard<'_>,
+        guard: &ProbeGuard<'_>,
+        pre_dialog_document: BrowseDocument,
+        candidate: BrowseDocument,
+        now: Instant,
+    ) -> Option<LocalLeaseExpiry> {
+        if candidate != pre_dialog_document || !consent.current() {
             return None;
         }
-        if !consent.current() {
-            return None;
-        }
-        self.arm_attested(&guard, candidate, Instant::now())
+        self.arm_attested(guard, candidate, now)
     }
 
     fn arm_attested(
@@ -849,6 +863,27 @@ mod tests {
     use zephium_core::zeus_observe::{BrowseSource, DirectUserConsent};
 
     #[test]
+    fn consent_cannot_arm_a_different_committed_document() {
+        let owner = WorkObserveOwner::default();
+        let consent = owner.begin_native_consent().unwrap();
+        let guard = owner.begin_preflight().unwrap();
+        assert!(guard.scope(shell_scope()));
+        let now = Instant::now();
+        let before = document();
+        let after = BrowseDocument {
+            navigation_epoch: before.navigation_epoch + 1,
+            ..before
+        };
+        assert!(owner
+            .arm_after_consent(&consent, &guard, before, after, now)
+            .is_none());
+        assert!(owner.0.lock().unwrap().lease.is_none());
+        assert!(owner
+            .arm_after_consent(&consent, &guard, before, before, now)
+            .is_some());
+    }
+
+    #[test]
     fn native_dialog_consent_is_single_use_and_stop_invalidates_late_confirmation() {
         let owner = WorkObserveOwner::default();
         let gate = owner.begin_native_consent().expect("one pending OS dialog");
@@ -1241,6 +1276,10 @@ mod tests {
 
     #[test]
     fn native_navigation_crash_and_restart_events_cancel_inflight_observation() {
+        use zephium_core::ports::engine::{
+            DiscardProbeId, NavigationFailureReason, NavigationPresentationId, NavigationRequestId,
+        };
+
         let tab = ItemId::from(99);
         assert!(invalidates_engine_preflight(&EngineEvent::LoadingChanged {
             id: tab,
@@ -1256,6 +1295,37 @@ mod tests {
         assert!(invalidates_engine_preflight(
             &EngineEvent::RuntimeRestartRequired
         ));
+        for event in [
+            EngineEvent::PresentationPending {
+                id: tab,
+                navigation: NavigationPresentationId::from_raw(1),
+                url: "https://example.invalid".into(),
+            },
+            EngineEvent::NavigationFailed {
+                id: tab,
+                request: NavigationRequestId(1),
+            },
+            EngineEvent::NavigationFailureReported {
+                id: tab,
+                reason: NavigationFailureReason::Offline,
+                url: None,
+                replaced_page: true,
+            },
+            EngineEvent::ViewDiscarded {
+                id: tab,
+                profile: shell_scope().profile,
+                probe: DiscardProbeId(1),
+            },
+        ] {
+            let owner = WorkObserveOwner::default();
+            let guard = owner.begin_preflight().unwrap();
+            assert!(guard.scope(ZeusSelectedBrowseScope {
+                tab,
+                ..shell_scope()
+            }));
+            assert!(owner.engine_event(&event), "{event:?}");
+            assert!(!guard.current(), "{event:?}");
+        }
         assert!(!invalidates_engine_preflight(
             &EngineEvent::LoadingChanged {
                 id: tab,

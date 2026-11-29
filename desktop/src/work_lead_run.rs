@@ -342,6 +342,8 @@ impl WorkProviders {
             _ => record_diagnostic(format_args!("work: phase=lead event={event:?}")),
         });
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        // The focused_tool token cap and reduced prompt are a legacy Groq free-tier TPM workaround.
+        // Do not duplicate that workaround for new tools.
         let service = service
             .with_tool_set(self.native_diagnostic_tool.clone())
             .with_tool_set(self.native_control_tool.clone())
