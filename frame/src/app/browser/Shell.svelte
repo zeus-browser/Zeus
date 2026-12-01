@@ -614,19 +614,16 @@
       </main>
     {:else if tabs.activeTab()?.loading && browserPage.currentPage() === null}
       <!-- First navigation is intentionally gated by the native trusted
-           presentation barrier. Show progress *behind* its WebView rather
-           than leaving a blank navy pane; never pretend the page loaded. -->
-      <main class="min-w-0 flex-1 ps-2" data-zeus-navigation-pending>
+           presentation barrier. Keep the stage calm like Chrome with only a
+           subtle top hairline progress bar — no centered loading splash. -->
+      <main class="min-w-0 flex-1" data-zeus-navigation-pending>
         <div
-          class="content-pane flex h-full w-full flex-col items-center justify-center gap-4"
+          class="zeus-pending-stage"
           role="status"
           aria-live="polite"
           aria-label="ページを読み込んでいます"
         >
-          <span class="text-xs tracking-widest text-muted">ページを読み込んでいます</span>
-          <div class="h-1 w-44 overflow-hidden rounded-full bg-surface">
-            <div class="h-full w-1/3 animate-pulse rounded-full bg-accent"></div>
-          </div>
+          <div class="zeus-pending-bar" aria-hidden="true"></div>
         </div>
       </main>
     {/if}
@@ -661,7 +658,12 @@
                     loadingLabel={m.surface_loading()}
                     failureLabel={m.surface_render_failed()}
                     retryLabel={m.surface_retry()}
-                    >{#snippet children(View)}<View />{/snippet}</LazyView
+                    >{#snippet children(View)}<View
+                        onopenmodelsettings={() => {
+                          handleNativeSection("settings.section.ai");
+                          void browserPage.open("settings");
+                        }}
+                      />{/snippet}</LazyView
                   >{/key}
               {:else if browserPage.currentPage() === "notes"}
                 {#key tabs.profile()?.id}<LazyView

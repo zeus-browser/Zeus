@@ -1,13 +1,21 @@
 /* stylelint-disable declaration-property-value-disallowed-list -- Zeus v2.0
-   Editorial Oil & Quiet Glass Work workspace surface. */
+   Editorial Oil & Quiet Glass unified Side-by-Side AI Agent workspace. */
 
 .shell[data-zeus-native="v1.5"] .zeus-work {
   --zeus-work-gold: #8c7448;
-  --zeus-work-edge: rgb(28 33 43 / 11%);
-  --zeus-work-surface: rgb(255 253 249 / 76%);
-  --zeus-work-card: rgb(255 253 249 / 72%);
-  --zeus-work-card-hover: rgb(255 254 251 / 90%);
+  --zeus-work-edge: rgb(28 33 43 / 12%);
+  --zeus-work-surface: rgb(252 249 243 / 86%);
+  --zeus-work-card: rgb(255 253 249 / 78%);
+  --zeus-work-card-hover: rgb(255 254 251 / 94%);
 
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   background:
     radial-gradient(66% 52% at 80% 8%, rgb(214 186 132 / 18%) 0%, transparent 68%),
     radial-gradient(56% 46% at 14% 92%, rgb(156 172 198 / 14%) 0%, transparent 72%),
@@ -17,9 +25,9 @@
 :root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .zeus-work {
   --zeus-work-gold: #c9b99a;
   --zeus-work-edge: rgb(242 237 226 / 12%);
-  --zeus-work-surface: rgb(24 29 39 / 76%);
-  --zeus-work-card: rgb(29 35 46 / 68%);
-  --zeus-work-card-hover: rgb(38 46 60 / 82%);
+  --zeus-work-surface: rgb(21 26 35 / 88%);
+  --zeus-work-card: rgb(29 35 46 / 74%);
+  --zeus-work-card-hover: rgb(38 46 60 / 88%);
 
   background:
     radial-gradient(66% 50% at 80% 6%, rgb(201 168 112 / 12%) 0%, transparent 66%),
@@ -27,63 +35,378 @@
     linear-gradient(180deg, #161a23 0%, #10141c 100%);
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-work .start h2 {
+.shell[data-zeus-native="v1.5"] .zeus-agent-layout[data-has-page="false"] {
+  justify-content: center;
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-live-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  background: transparent;
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-stage-fallback {
+  margin: 24px;
+  color: var(--color-muted);
+  font-size: 13px;
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-agent-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 clamp(360px, 31vw, 448px);
+  min-width: 0;
+  height: 100%;
+  border-inline-start: 1px solid var(--zeus-work-edge);
+  background: var(--zeus-work-surface);
+  backdrop-filter: blur(18px);
+  color: var(--color-text);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-agent-layout[data-has-page="false"] .zeus-agent-panel {
+  flex: 1 1 auto;
+  max-width: 760px;
+  border-inline: 1px solid var(--zeus-work-edge);
+}
+
+.shell[data-zeus-native="v1.5"] .agent-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--zeus-work-edge);
+}
+
+.shell[data-zeus-native="v1.5"] .agent-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-header h2 {
+  margin: 0;
   font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
+  font-size: 16px;
   font-weight: 400;
   letter-spacing: 0.02em;
+  white-space: nowrap;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-work .flow {
+.shell[data-zeus-native="v1.5"] .agent-page-pill {
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
   border: 1px solid var(--zeus-work-edge);
+  border-radius: 999px;
   background: var(--zeus-work-card);
-  backdrop-filter: blur(14px);
-  box-shadow:
-    var(--row-rim),
-    0 12px 28px rgb(8 11 18 / 12%);
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    transform 140ms ease;
+  color: var(--color-muted);
+  font-size: 11px;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-work .flow:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--zeus-work-gold) 44%, var(--zeus-work-edge));
-  background: var(--zeus-work-card-hover);
-  transform: translateY(-2px);
+.shell[data-zeus-native="v1.5"] .agent-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
 }
 
-.shell[data-zeus-native="v1.5"] .zeus-work .flow .art {
-  background: color-mix(in srgb, var(--zeus-work-surface) 74%, transparent);
-  border-block-end-color: var(--zeus-work-edge);
-}
-
-.shell[data-zeus-native="v1.5"] .zeus-work .work-bar .surface {
-  background: var(--zeus-work-surface);
-  border-color: var(--zeus-work-edge);
-  backdrop-filter: blur(18px);
-}
-
-.shell[data-zeus-native="v1.5"] .zeus-work .navigation-error {
-  color: var(--color-text);
+.shell[data-zeus-native="v1.5"] .agent-icon-btn,
+.shell[data-zeus-native="v1.5"] .agent-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 9px;
   border: 1px solid var(--zeus-work-edge);
-  background: var(--zeus-work-surface);
+  border-radius: 8px;
+  background: var(--zeus-work-card);
+  color: var(--color-muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    border-color 120ms ease;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-close-btn {
+  width: 28px;
+  padding: 0;
+  font-size: 16px;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-icon-btn:hover,
+.shell[data-zeus-native="v1.5"] .agent-close-btn:hover {
+  background: var(--zeus-work-card-hover);
+  color: var(--color-text);
+  border-color: color-mix(in srgb, var(--zeus-work-gold) 44%, var(--zeus-work-edge));
+}
+
+/* Integrate ZeusObserveReadiness seamlessly inside the unified agent panel. */
+.shell[data-zeus-native="v1.5"] .agent-diagnostics-slot .page-diagnostics {
+  min-height: 0;
+  padding: 9px 14px;
+  gap: 8px 12px;
+  background: color-mix(in srgb, var(--zeus-work-card) 64%, transparent);
+  backdrop-filter: none;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-diagnostics-slot .diagnostics-heading {
+  min-width: 0;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-diagnostics-slot .diagnostics-intro span {
+  display: none;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-diagnostics-slot button {
+  min-height: 30px;
+  padding: 5px 11px;
+  font-size: 12px;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-thread {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-setup-card {
+  display: grid;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--zeus-work-gold) 36%, var(--zeus-work-edge));
+  border-radius: 12px;
+  background: var(--zeus-work-card);
   box-shadow: var(--row-rim);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .shell[data-zeus-native="v1.5"] .zeus-work .flow {
-    transition: none;
-  }
+.shell[data-zeus-native="v1.5"] .agent-setup-card strong {
+  font-size: 13px;
+  font-weight: 580;
+}
 
-  .shell[data-zeus-native="v1.5"] .zeus-work .flow:hover:not(:disabled) {
-    transform: none;
-  }
+.shell[data-zeus-native="v1.5"] .agent-setup-card p {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-setup-btn {
+  justify-self: start;
+  margin-top: 4px;
+  padding: 6px 12px;
+  border: 1px solid color-mix(in srgb, var(--zeus-work-gold) 48%, var(--zeus-work-edge));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--zeus-work-gold) 18%, var(--zeus-work-card));
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-welcome {
+  margin-block: auto;
+  display: grid;
+  gap: 10px;
+  padding: 12px 4px;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-welcome h3 {
+  margin: 0;
+  font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
+  font-size: 20px;
+  font-weight: 400;
+  line-height: 1.35;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-welcome p {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-quick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 4px;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-quick-chip {
+  padding: 9px 12px;
+  border: 1px solid var(--zeus-work-edge);
+  border-radius: 10px;
+  background: var(--zeus-work-card);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: start;
+  cursor: pointer;
+  box-shadow: var(--row-rim);
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-quick-chip:hover:not(:disabled) {
+  background: var(--zeus-work-card-hover);
+  border-color: color-mix(in srgb, var(--zeus-work-gold) 44%, var(--zeus-work-edge));
+}
+
+.shell[data-zeus-native="v1.5"] .reply-muted,
+.shell[data-zeus-native="v1.5"] .agent-empty p {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 12.5px;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-empty {
+  padding: 20px 14px;
+}
+
+.shell[data-zeus-native="v1.5"] .turn {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.shell[data-zeus-native="v1.5"] .bubble {
+  padding: 10px 13px;
+  border-radius: 12px;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.shell[data-zeus-native="v1.5"] .bubble.user {
+  align-self: flex-end;
+  max-width: 88%;
+  border: 1px solid color-mix(in srgb, var(--zeus-work-gold) 32%, var(--zeus-work-edge));
+  background: color-mix(in srgb, var(--zeus-work-gold) 14%, var(--zeus-work-card));
+}
+
+.shell[data-zeus-native="v1.5"] .bubble.user p {
+  margin: 0;
+}
+
+.shell[data-zeus-native="v1.5"] .bubble.assistant {
+  align-self: stretch;
+  border: 1px solid var(--zeus-work-edge);
+  background: var(--zeus-work-card);
+  box-shadow: var(--row-rim);
+}
+
+.shell[data-zeus-native="v1.5"] .status-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-muted);
+  font-size: 12px;
+  margin-bottom: 6px;
+}
+
+.shell[data-zeus-native="v1.5"] .pulse-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--zeus-work-gold);
+}
+
+.shell[data-zeus-native="v1.5"] .step-list {
+  margin: 0;
+  padding-inline-start: 18px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-error {
+  margin: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--color-danger) 40%, var(--zeus-work-edge));
+  background: color-mix(in srgb, var(--color-danger) 10%, var(--zeus-work-card));
+  color: var(--color-text);
+  font-size: 12px;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--zeus-work-edge);
+  background: color-mix(in srgb, var(--zeus-work-card) 84%, transparent);
+}
+
+.shell[data-zeus-native="v1.5"] .agent-composer textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: none;
+  padding: 9px 11px;
+  border: 1px solid var(--zeus-work-edge);
+  border-radius: 10px;
+  background: var(--color-surface);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  outline: none;
+}
+
+.shell[data-zeus-native="v1.5"] .agent-composer textarea:focus {
+  border-color: color-mix(in srgb, var(--zeus-work-gold) 56%, var(--zeus-work-edge));
+}
+
+.shell[data-zeus-native="v1.5"] .composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shell[data-zeus-native="v1.5"] .composer-hint {
+  color: var(--color-faint);
+  font-size: 11px;
+}
+
+.shell[data-zeus-native="v1.5"] .composer-send {
+  padding: 6px 14px;
+  border: 1px solid color-mix(in srgb, var(--zeus-work-gold) 48%, var(--zeus-work-edge));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--zeus-work-gold) 20%, var(--zeus-work-card));
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
+.shell[data-zeus-native="v1.5"] .composer-send:disabled {
+  opacity: 0.42;
+  cursor: default;
 }
 
 @media (forced-colors: active) {
   .shell[data-zeus-native="v1.5"] .zeus-work,
-  .shell[data-zeus-native="v1.5"] .zeus-work .flow,
-  .shell[data-zeus-native="v1.5"] .zeus-work .navigation-error {
+  .shell[data-zeus-native="v1.5"] .zeus-agent-panel,
+  .shell[data-zeus-native="v1.5"] .bubble,
+  .shell[data-zeus-native="v1.5"] .agent-quick-chip {
     border-color: CanvasText;
     color: CanvasText;
     background: Canvas;
