@@ -7,25 +7,39 @@
   --zeus-interior-line: rgb(28 33 43 / 11%);
 
   position: relative;
+  isolation: isolate;
+  overflow: hidden;
   color: var(--color-text);
   border: 0;
-  background:
-    radial-gradient(62% 48% at 84% 6%, rgb(214 186 132 / 18%) 0%, transparent 70%),
-    radial-gradient(50% 42% at 14% 92%, rgb(156 172 198 / 14%) 0%, transparent 72%),
-    linear-gradient(180deg, #f8f5ef 0%, #f3efe6 100%);
+  background: linear-gradient(180deg, #f8f5ef 0%, #f3efe6 100%);
   box-shadow: none;
+}
+
+.shell[data-zeus-native="v1.5"] :is(.library-shell, .settings-shell)::before {
+  content: "";
+  position: absolute;
+  inset: -24px;
+  z-index: 0;
+  pointer-events: none;
+  background: url("/zeus-v2-editorial-oil.jpg") center / cover no-repeat;
+  opacity: 0.14;
+  filter: blur(22px) saturate(0.8) brightness(1.32);
 }
 
 :root[data-theme="dark"] .shell[data-zeus-native="v1.5"] :is(.library-shell, .settings-shell) {
   --zeus-interior-gold: #c9b99a;
-  --zeus-interior-pane: rgb(29 35 46 / 68%);
+  --zeus-interior-pane: rgb(26 31 42 / 72%);
   --zeus-interior-line: rgb(242 237 226 / 12%);
 
-  background:
-    radial-gradient(64% 48% at 82% 4%, rgb(201 168 112 / 11%) 0%, transparent 68%),
-    radial-gradient(54% 44% at 12% 94%, rgb(72 96 142 / 14%) 0%, transparent 72%),
-    linear-gradient(180deg, #161a23 0%, #11151d 100%);
+  background: linear-gradient(180deg, #131720 0%, #0e121a 100%);
   box-shadow: none;
+}
+
+:root[data-theme="dark"]
+  .shell[data-zeus-native="v1.5"]
+  :is(.library-shell, .settings-shell)::before {
+  opacity: 0.22;
+  filter: blur(20px) saturate(0.92) brightness(0.76);
 }
 
 .shell[data-zeus-native="v1.5"] .internal-toolbar {

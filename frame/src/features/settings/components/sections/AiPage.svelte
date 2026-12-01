@@ -2,7 +2,7 @@
   import { getContext } from "svelte";
   import { ZEUS_UI_CONTEXT } from "$shared/lib/zeus-ui-context";
   import * as m from "$shared/i18n/messages";
-  import type { WorkModelEntry, WorkModelRole } from "$shared/ipc/bindings";
+  import type { WorkModelEntry, WorkModelReasoning, WorkModelRole } from "$shared/ipc/bindings";
   import { tabs } from "$domain/tabs";
   import {
     ModelsSession,
@@ -80,6 +80,23 @@
     return note ? `${name} · ${note}` : name;
   }
 
+  const effortLabels: Record<WorkModelReasoning, string> = {
+    low: "低 (Low)",
+    medium: "中 (Medium)",
+    high: "高 (High)",
+    xhigh: "超高 (XHigh)",
+    max: "最大 (Max)",
+  };
+  const leadEffortLevels = $derived.by(() => {
+    const leadId = models?.effective.lead;
+    if (!leadId || !models) return [] as WorkModelReasoning[];
+    return models.efforts.find((entry) => entry.id === leadId)?.levels ?? [];
+  });
+  const effortOptions = $derived([
+    { value: AUTO, label: "自動（モデル既定）" },
+    ...leadEffortLevels.map((level) => ({ value: level, label: effortLabels[level] })),
+  ]);
+
   function options(role: Exclude<WorkModelRole, "decision">) {
     const effective = entryOf(models, models?.effective[role]);
     const automatic = {
@@ -136,6 +153,22 @@
           {m.work_model_failed()}
         </p>{/if}
     {/each}
+    {#if leadEffortLevels.length > 0}
+      <SettingsRow
+        title="推論エフォート"
+        description="リードモデル（例: gpt-6.2-sol）の思考の深さと応答速度のバランスを選びます。"
+      >
+        <Select
+          label="推論エフォート"
+          labelHidden
+          options={effortOptions}
+          value={models?.effort ?? AUTO}
+          disabled={!anyUsable || !!session?.busy}
+          onchange={(value) =>
+            void session?.setEffort(value === AUTO ? null : (value as WorkModelReasoning))}
+        />
+      </SettingsRow>
+    {/if}
     <div class="more">
       <Button
         size="compact"
