@@ -255,7 +255,16 @@
   box-shadow: none;
 }
 
+.zeus-native-search .sheet {
+  z-index: 20;
+  border: 1px solid rgb(255 249 233 / 86%);
+  background: rgb(241 245 255 / 96%);
+  backdrop-filter: blur(18px);
+}
+
 .zeus-native-shortcuts {
+  position: relative;
+  z-index: 1;
   display: flex;
   justify-content: center;
   flex-wrap: wrap;
@@ -336,6 +345,11 @@
 :root[data-theme="dark"] .zeus-native-search {
   background: linear-gradient(95deg, rgb(40 55 98 / 90%), rgb(56 64 118 / 80%));
   color: #eff3ff;
+}
+
+:root[data-theme="dark"] .zeus-native-search .sheet {
+  border-color: rgb(168 188 238 / 36%);
+  background: rgb(26 35 68 / 96%);
 }
 
 :root[data-theme="dark"] .zeus-native-tagline span {
