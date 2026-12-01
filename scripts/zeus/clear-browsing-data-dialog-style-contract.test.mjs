@@ -37,21 +37,9 @@ test("clear browsing data styling targets the portaled dialog in the native v1.5
   assert.doesNotMatch(css, /\b(?:animation|transition)[\w-]*\s*:/);
 });
 
-test("clear browsing data dialog uses canonical Frost Light and Mystic Night tokens", () => {
-  for (const [role, canonicalRole] of [
-    ["surface", "surface-glass"],
-    ["raised", "surface-raised"],
-    ["text", "text-primary"],
-    ["muted", "text-muted"],
-  ]) {
-    assert.ok(
-      tokens.includes(`--zeus-dialog-${role}: var(--zeus-${canonicalRole});`),
-    );
-    assert.ok(
-      tokens.includes(
-        `--zeus-dialog-${role}: ${design.night[canonicalRole].toLowerCase()};`,
-      ),
-    );
+test("clear browsing data dialog defines v2.0 Light and Dark surface tokens", () => {
+  for (const role of ["surface", "raised", "text", "muted", "edge"]) {
+    assert.ok(tokens.includes(`--zeus-dialog-${role}:`), `missing light --zeus-dialog-${role}`);
   }
   assert.match(
     tokens,

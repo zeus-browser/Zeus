@@ -1,16 +1,16 @@
-/* Frost Light and Mystic Night roles from zeus/ui/design-tokens.json. */
+/* Zeus v2.0 Editorial Oil & Quiet Glass dialog tokens (Light & Dark). */
 .zeus-clear-browsing-data-dialog {
-  --zeus-dialog-surface: var(--zeus-surface-glass);
-  --zeus-dialog-raised: var(--zeus-surface-raised);
-  --zeus-dialog-text: var(--zeus-text-primary);
-  --zeus-dialog-muted: var(--zeus-text-muted);
-  --zeus-dialog-edge: var(--zeus-text-muted);
+  --zeus-dialog-surface: #f7f5f0;
+  --zeus-dialog-raised: #fff;
+  --zeus-dialog-text: #1c212b;
+  --zeus-dialog-muted: #525866;
+  --zeus-dialog-edge: rgb(28 33 43 / 18%);
 }
 
 :root[data-theme="dark"] .zeus-clear-browsing-data-dialog {
-  --zeus-dialog-surface: #303c66;
-  --zeus-dialog-raised: #455783;
-  --zeus-dialog-text: #ebefff;
-  --zeus-dialog-muted: #b9c4ec;
-  --zeus-dialog-edge: #a7a9ff;
+  --zeus-dialog-surface: #1e232d;
+  --zeus-dialog-raised: #282e3b;
+  --zeus-dialog-text: #ebe7de;
+  --zeus-dialog-muted: #b8b5ad;
+  --zeus-dialog-edge: rgb(242 237 226 / 18%);
 }

@@ -1,33 +1,18 @@
-/* stylelint-disable declaration-property-value-disallowed-list -- Canonical
-   Olympian Poise v1.5 colors are scoped to the lazy, trusted Work workspace. */
+/* stylelint-disable declaration-property-value-disallowed-list -- Zeus v2.0
+   Editorial Oil & Quiet Glass Work workspace surface. */
 
-/* This sheet is imported only on entry to Work, not in the global Shell.
-   No animated blur, DOM overlays, pointer capture or changed workflow logic. */
 .shell[data-zeus-native="v1.5"] .zeus-work {
-  --zeus-work-edge: rgb(181 155 108 / 45%);
-  --zeus-work-surface: rgb(235 240 255 / 20%);
+  --zeus-work-edge: var(--color-border);
+  --zeus-work-surface: var(--color-card);
 
-  background:
-    radial-gradient(ellipse 70% 56% at 92% 2%, rgb(211 217 252 / 16%), transparent 83%),
-    radial-gradient(ellipse 60% 80% at 3% 95%, rgb(194 207 240 / 16%), transparent 90%),
-    var(--color-surface);
-}
-
-:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .zeus-work {
-  --zeus-work-edge: rgb(233 202 156 / 38%);
-  --zeus-work-surface: rgb(79 94 150 / 20%);
-
-  background:
-    radial-gradient(ellipse 70% 52% at 85% 0%, rgb(75 87 143 / 18%), transparent 82%),
-    radial-gradient(ellipse 52% 80% at 0% 95%, rgb(30 42 92 / 19%), transparent 90%),
-    var(--color-surface);
+  background: var(--color-page);
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-work .navigation-error {
   color: var(--color-text);
   border: 1px solid var(--zeus-work-edge);
   background: var(--zeus-work-surface);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%);
+  box-shadow: var(--row-rim);
 }
 
 @media (forced-colors: active) {

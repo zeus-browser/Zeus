@@ -23,7 +23,8 @@ test("error visual layer is lazy and only targets v1.5 trusted Shell failures", 
   assert.ok(shell.includes("loader={loadNavigationError}"));
   assert.doesNotMatch(shell, /import\s+["'].*navigation-error\.css/);
   assert.match(css, /\.shell\[data-zeus-native="v1\.5"\] \.failed-page/);
-  assert.match(css, /:root\[data-theme="dark"\]/);
+  assert.ok(css.includes("var(--color-page)"));
+  assert.ok(css.includes("var(--color-text)"));
   assert.match(css, /@media \(forced-colors: active\)/);
   assert.doesNotMatch(
     css,

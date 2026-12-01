@@ -1,33 +1,25 @@
-/* stylelint-disable declaration-property-value-disallowed-list -- The
-   already approved Olympian v1.5 Bookmark palette/geometry is preserved as
-   a lazy isolated stylesheet, without increasing any other page CSS budget. */
+/* stylelint-disable declaration-property-value-disallowed-list -- Zeus v2.0
+   Editorial Oil & Quiet Glass Bookmarks sidebar styling. */
 
-/* Bookmarks-only Zeus styling: intentionally not imported by other internal pages. */
-
-/* Bookmarks is a narrow, lazy sidebar tool, not an internal full-page view.
-   Keep its 34px native rows and all drag landing geometry untouched. */
 .shell[data-zeus-native="v1.5"] .bookmarks {
-  --zeus-bookmark-line: rgb(168 181 218 / 45%);
-  --zeus-bookmark-pane: rgb(239 245 255 / 34%);
-  --zeus-bookmark-pane-hover: rgb(241 247 255 / 60%);
-  --zeus-bookmark-metal: rgb(178 145 96 / 65%);
+  --zeus-bookmark-line: var(--color-border);
+  --zeus-bookmark-pane: var(--color-card);
+  --zeus-bookmark-pane-hover: var(--row-hover);
+  --zeus-bookmark-metal: #8c7448;
 
   min-width: 0;
   color: var(--color-text);
 }
 
 :root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .bookmarks {
-  --zeus-bookmark-line: rgb(184 193 239 / 24%);
-  --zeus-bookmark-pane: rgb(71 85 140 / 18%);
-  --zeus-bookmark-pane-hover: rgb(99 116 178 / 28%);
-  --zeus-bookmark-metal: rgb(231 200 153 / 55%);
+  --zeus-bookmark-metal: #c9b99a;
 }
 
 .shell[data-zeus-native="v1.5"] .bookmarks .place {
   min-width: 0;
   padding-block: 5px 6px;
   border-bottom: 1px solid var(--zeus-bookmark-line);
-  background: linear-gradient(180deg, var(--zeus-bookmark-pane), transparent);
+  background: transparent;
 }
 
 .shell[data-zeus-native="v1.5"] .bookmarks .crumb {
@@ -51,9 +43,9 @@
   box-sizing: border-box;
   margin-block: 2px;
   border: 1px solid var(--zeus-bookmark-line);
-  border-radius: 11px;
+  border-radius: 10px;
   background: var(--zeus-bookmark-pane);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%);
+  box-shadow: var(--row-rim);
 }
 
 .shell[data-zeus-native="v1.5"] .bookmarks .row:is(:hover, :focus-within, .lit) {
@@ -62,12 +54,12 @@
 }
 
 .shell[data-zeus-native="v1.5"] .bookmarks .open {
-  border-radius: 10px;
+  border-radius: 9px;
   gap: 8px;
 }
 
 .shell[data-zeus-native="v1.5"] .bookmarks :is(.open, .crumb):focus-visible {
-  outline: 2px solid var(--color-accent);
+  outline: 2px solid var(--zeus-bookmark-metal);
   outline-offset: -2px;
 }
 
@@ -78,15 +70,15 @@
 
 .shell[data-zeus-native="v1.5"] .bookmarks .actions {
   border-radius: 8px;
-  background: var(--zeus-bookmark-pane-hover);
+  background: var(--color-raised);
 }
 
 .shell[data-zeus-native="v1.5"] .bookmarks .add,
 .shell[data-zeus-native="v1.5"] .bookmarks ~ :is(.undo, .ghost) {
   border: 1px solid var(--zeus-bookmark-line);
-  border-radius: 12px;
-  background: var(--zeus-bookmark-pane-hover);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+  border-radius: 10px;
+  background: var(--color-raised);
+  box-shadow: var(--row-rim);
 }
 
 .shell[data-zeus-native="v1.5"] .bookmarks :is(.field, .rename) {
@@ -94,14 +86,14 @@
 }
 
 .shell[data-zeus-native="v1.5"] .bookmarks :is(.field, .rename):focus-visible {
-  border-color: var(--color-accent);
-  outline: 2px solid var(--color-accent);
+  border-color: var(--zeus-bookmark-metal);
+  outline: 2px solid var(--zeus-bookmark-metal);
   outline-offset: 1px;
 }
 
 .shell[data-zeus-native="v1.5"] .bookmarks .row[data-landing="into"],
 .shell[data-zeus-native="v1.5"] .bookmarks .crumb[data-landing="true"] {
-  border-color: var(--color-accent);
+  border-color: var(--zeus-bookmark-metal);
   background: var(--zeus-bookmark-pane-hover);
 }
 

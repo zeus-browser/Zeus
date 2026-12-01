@@ -1,39 +1,25 @@
-/* stylelint-disable declaration-property-value-disallowed-list -- Zeus-owned
-   Olympian v1.5 art direction, loaded only by lazy internal pages. */
+/* stylelint-disable declaration-property-value-disallowed-list -- Zeus v2.0
+   Editorial Oil & Quiet Glass internal pages (Settings, History, Downloads, Extensions). */
 
-/* The original History/Downloads/Settings business logic and native IPC are
-   untouched. This is a visual layer scoped to the trusted browser Shell. */
 .shell[data-zeus-native="v1.5"] :is(.library-shell, .settings-shell) {
-  --zeus-interior-gold: rgb(175 140 88 / 62%);
-  --zeus-interior-pane: rgb(249 251 255 / 23%);
-  --zeus-interior-line: rgb(255 246 228 / 52%);
-  --zeus-interior-shadow: rgb(48 62 105 / 14%);
+  --zeus-interior-gold: #8c7448;
+  --zeus-interior-pane: var(--color-card);
+  --zeus-interior-line: var(--color-border);
 
   position: relative;
   color: var(--color-text);
-  border: 1px solid var(--zeus-interior-line);
-  background:
-    radial-gradient(ellipse 45% 40% at 91% 4%, rgb(245 237 216 / 20%), transparent 89%),
-    radial-gradient(ellipse 45% 65% at 2% 85%, rgb(98 127 194 / 14%), transparent 92%),
-    linear-gradient(145deg, rgb(234 240 253 / 88%), rgb(203 219 247 / 89%));
-  box-shadow:
-    inset 0 1px 0 rgb(255 254 248 / 58%),
-    0 5px 22px var(--zeus-interior-shadow);
+  border: 0;
+  background: var(--color-page);
+  box-shadow: none;
 }
 
 :root[data-theme="dark"] .shell[data-zeus-native="v1.5"] :is(.library-shell, .settings-shell) {
-  --zeus-interior-gold: rgb(243 215 172 / 62%);
-  --zeus-interior-pane: rgb(119 136 193 / 9%);
-  --zeus-interior-line: rgb(238 211 165 / 28%);
-  --zeus-interior-shadow: rgb(5 10 30 / 30%);
+  --zeus-interior-gold: #c9b99a;
+  --zeus-interior-pane: var(--color-card);
+  --zeus-interior-line: var(--color-border);
 
-  background:
-    radial-gradient(ellipse 50% 52% at 80% 6%, rgb(96 107 164 / 13%), transparent 85%),
-    radial-gradient(ellipse 46% 70% at 2% 90%, rgb(42 49 107 / 24%), transparent 88%),
-    linear-gradient(143deg, #1c2749, #2c335b 58%, #252b4c);
-  box-shadow:
-    inset 0 1px 0 rgb(246 220 178 / 15%),
-    0 5px 25px var(--zeus-interior-shadow);
+  background: var(--color-page);
+  box-shadow: none;
 }
 
 .shell[data-zeus-native="v1.5"] .internal-toolbar {
@@ -41,7 +27,7 @@
   height: 47px;
   padding-inline: 17px;
   border-bottom: 1px solid var(--zeus-interior-line);
-  background: linear-gradient(180deg, var(--zeus-interior-pane), transparent);
+  background: var(--color-surface);
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-internal-heading {
@@ -71,17 +57,19 @@
 }
 
 .shell[data-zeus-native="v1.5"] .settings-page-heading h1 {
-  font-weight: 450;
-  letter-spacing: -0.025em;
+  font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
+  font-weight: 400;
+  letter-spacing: 0.01em;
 }
 
 .shell[data-zeus-native="v1.5"] .settings-page-heading::after {
   content: "";
   display: block;
-  width: min(360px, 70%);
+  width: min(320px, 64%);
   height: 1px;
-  margin-top: 19px;
+  margin-top: 16px;
   background: linear-gradient(90deg, var(--zeus-interior-gold), transparent);
+  opacity: 0.5;
 }
 
 .shell[data-zeus-native="v1.5"] .library-content,
@@ -92,22 +80,22 @@
 
 .shell[data-zeus-native="v1.5"] .library-shell .ui-search,
 .shell[data-zeus-native="v1.5"] .settings-shell .ui-search {
-  border-radius: 13px;
+  border-radius: 11px;
   border-color: var(--zeus-interior-line);
 }
 
 .shell[data-zeus-native="v1.5"] .library-shell .controls {
-  margin-top: 22px;
+  margin-top: 20px;
 }
 
 .shell[data-zeus-native="v1.5"] .library-shell .visit {
-  border-radius: 10px;
+  border-radius: 9px;
   transition: background-color 100ms ease;
 }
 
 .shell[data-zeus-native="v1.5"] .library-shell .visit:hover,
 .shell[data-zeus-native="v1.5"] .library-shell .visit.selected {
-  background: var(--zeus-interior-pane);
+  background: var(--row-hover);
 }
 
 .shell[data-zeus-native="v1.5"] .library-shell .day {
@@ -118,9 +106,9 @@
 .shell[data-zeus-native="v1.5"] .downloads-list li {
   margin-block: 4px;
   border: 1px solid var(--zeus-interior-line);
-  border-radius: 13px;
+  border-radius: 12px;
   background: var(--zeus-interior-pane);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 9%);
+  box-shadow: var(--row-rim);
 }
 
 .shell[data-zeus-native="v1.5"] .downloads-list li:hover,
@@ -128,9 +116,6 @@
   border-color: var(--zeus-interior-gold);
 }
 
-/* Live rows use the same quiet stone/glass treatment as the empty state.
-   A narrow state edge helps distinguish a held safety decision from an
-   ordinary transfer; the existing localized text remains the real status. */
 .shell[data-zeus-native="v1.5"] .downloads-list li[data-state="receiving"] {
   border-inline-start: 2px solid var(--zeus-interior-gold);
 }
@@ -148,7 +133,7 @@
 
 .shell[data-zeus-native="v1.5"] .downloads-list li .track {
   height: 4px;
-  background: color-mix(in srgb, var(--zeus-interior-gold) 16%, transparent);
+  background: color-mix(in srgb, var(--zeus-interior-gold) 18%, transparent);
 }
 
 .shell[data-zeus-native="v1.5"] .downloads-list li .track i {
@@ -164,21 +149,18 @@
 }
 
 .shell[data-zeus-native="v1.5"] .settings-shell .ui-settings-group {
-  border-radius: 16px;
+  border-radius: 14px;
   border: 1px solid var(--zeus-interior-line);
   background: var(--zeus-interior-pane);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+  box-shadow: var(--row-rim);
 }
 
-/* Installed and recommended extension cards preserve the existing native
-   permission, install, retry and remove controls. Only trusted chrome is
-   painted; no site or extension execution surface is touched. */
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .group {
   overflow: hidden;
   border-color: var(--zeus-interior-line);
-  border-radius: 15px;
+  border-radius: 14px;
   background: var(--zeus-interior-pane);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+  box-shadow: var(--row-rim);
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .extension:not(:first-child) {
@@ -187,14 +169,14 @@
 
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .extension:hover,
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .extension:focus-within {
-  background: var(--zeus-interior-pane);
+  background: var(--row-hover);
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .card {
   border-color: var(--zeus-interior-line);
-  border-radius: 13px;
+  border-radius: 12px;
   background: var(--zeus-interior-pane);
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%);
+  box-shadow: var(--row-rim);
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .card:focus-within {
@@ -203,7 +185,7 @@
 
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .heading,
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .group-title {
-  letter-spacing: 0.035em;
+  letter-spacing: 0.03em;
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .internal-toolbar .toolbar-action {

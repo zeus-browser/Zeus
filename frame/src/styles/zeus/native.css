@@ -2,54 +2,55 @@
    Editorial Oil & Quiet Glass native chrome palette (docs/zeus/DESIGN_AMENDMENT_V2_0.md).
    Never reaches website-owned WebView2 pixels. */
 
+/* Light mode default: Warm Alabaster & Slate Ink — crisp, legible, zero pastel-blue leftovers. */
 .shell[data-zeus-native="v1.5"] {
-  --zeus-native-ink: #e8e4da;
-  --zeus-native-glow: #d8cdb8;
+  --zeus-native-ink: #1c212b;
+  --zeus-native-glow: #8c7448;
   --zeus-ui-scale: 1;
-  --color-chrome: #1f242e;
-  --color-page: #181c24;
-  --color-surface: #1e232d;
-  --color-raised: #262c38;
-  --color-card: rgb(32 37 47 / 86%);
-  --color-address: rgb(42 48 60 / 68%);
-  --color-border: rgb(242 237 226 / 14%);
-  --color-text: #ebe7de;
-  --color-muted: #b8b5ad;
-  --color-faint: #8e8d88;
-  --color-fill: rgb(242 237 226 / 9%);
-  --row-hover: rgb(242 237 226 / 10%);
-  --row-active: rgb(242 237 226 / 16%);
-  --row-rim: inset 0 1px rgb(255 252 244 / 12%);
+  --color-chrome: #eeece6;
+  --color-page: #f7f5f0;
+  --color-surface: #f1efe9;
+  --color-raised: #fff;
+  --color-card: #fff;
+  --color-address: #e6e3dc;
+  --color-border: rgb(28 33 43 / 12%);
+  --color-text: #1c212b;
+  --color-muted: #525866;
+  --color-faint: #777e8c;
+  --color-fill: rgb(28 33 43 / 7%);
+  --row-hover: rgb(28 33 43 / 6%);
+  --row-active: rgb(28 33 43 / 11%);
+  --row-rim: inset 0 1px rgb(255 255 255 / 72%);
   --control-regular: calc(28px * var(--zeus-ui-scale));
   --row-sidebar: calc(36px * var(--zeus-ui-scale));
   --radius-row: calc(9px * var(--zeus-ui-scale));
   --radius-control: calc(12px * var(--zeus-ui-scale));
 
-  background: #181c24;
+  background: #f7f5f0;
   font-family: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Noto Sans JP", sans-serif;
 }
 
 .shell[data-zeus-native="v1.5"] .browser-sidebar {
-  background: #1b2029;
-  border-inline-end: 1px solid rgb(242 237 226 / 11%);
-  box-shadow: inset -1px 0 rgb(255 252 244 / 5%);
+  background: var(--color-surface);
+  border-inline-end: 1px solid var(--color-border);
+  box-shadow: none;
 }
 
 .shell[data-zeus-native="v1.5"] .sidebar-head {
-  border-block-end: 1px solid rgb(242 237 226 / 10%);
-  background: rgb(255 252 244 / 2%);
+  border-block-end: 1px solid var(--color-border);
+  background: transparent;
 }
 
 .shell[data-zeus-native="v1.5"] .browse-tab,
 .shell[data-zeus-native="v1.5"] .settings-nav-item[aria-current="page"] {
-  border: 1px solid rgb(242 237 226 / 14%);
-  box-shadow: inset 0 1px 0 rgb(255 252 244 / 10%);
+  border: 1px solid var(--color-border);
+  box-shadow: var(--row-rim);
 }
 
 .shell[data-zeus-native="v1.5"] .settings-shell,
 .shell[data-zeus-native="v1.5"] .library-shell {
-  background: #1a1f28;
-  box-shadow: inset 0 1px rgb(242 237 226 / 8%);
+  background: var(--color-page);
+  box-shadow: none;
 }
 
 .shell[data-zeus-native="v1.5"] .content-pane {
@@ -57,8 +58,7 @@
 }
 
 /* Permanent two-row Zeus chrome: 36px tabs + 40px navigation. Its full
-   76px height is reserved by the Windows native layout caption metric.
-   Quiet smoky charcoal that melts into the Editorial Oil canvas. */
+   76px height is reserved by the Windows native layout caption metric. */
 .zeus-top-chrome {
   flex: 0 0 76px;
   min-height: 76px;
@@ -69,8 +69,8 @@
   flex-direction: column;
   padding: 0 8px 3px;
   color: var(--zeus-native-ink);
-  border-bottom: 1px solid rgb(242 237 226 / 11%);
-  background: linear-gradient(180deg, #1b2029 0%, #222732 100%);
+  border-bottom: 1px solid var(--color-border);
+  background: linear-gradient(180deg, #eae7e0 0%, #f2f0ea 100%);
 }
 
 .zeus-top-tabs {
@@ -88,7 +88,7 @@
   flex: 0 0 26px;
   display: grid;
   place-items: center;
-  color: #d8cdb8;
+  color: var(--zeus-native-glow);
 }
 
 .zeus-top-tabstrip {
@@ -106,6 +106,20 @@
   display: none;
 }
 
+@keyframes zeus-tab-enter {
+  from {
+    opacity: 0;
+    max-width: 28px;
+    transform: translateY(3px);
+  }
+
+  to {
+    opacity: 1;
+    max-width: calc(228px * var(--zeus-ui-scale));
+    transform: translateY(0);
+  }
+}
+
 .zeus-top-tab {
   flex: 0 1 calc(182px * var(--zeus-ui-scale));
   min-width: 84px;
@@ -117,23 +131,25 @@
   border: 1px solid transparent;
   border-radius: 8px 8px 4px 4px;
   background: transparent;
-  color: rgb(232 228 218 / 70%);
+  color: var(--color-muted);
+  animation: zeus-tab-enter 150ms cubic-bezier(0.2, 0.9, 0.2, 1) backwards;
   transition:
     background-color 120ms ease,
-    color 120ms ease;
+    color 120ms ease,
+    border-color 120ms ease;
 }
 
 .zeus-top-tab:hover {
-  background: rgb(242 237 226 / 7%);
-  color: #f0ece2;
+  background: var(--row-hover);
+  color: var(--color-text);
 }
 
 .zeus-top-tab[data-active="true"] {
-  border-color: rgb(242 237 226 / 15%);
+  border-color: var(--color-border);
   border-bottom-color: transparent;
-  background: #2b313e;
-  color: #f4f0e6;
-  box-shadow: inset 0 1px 0 rgb(255 252 244 / 14%);
+  background: var(--color-raised);
+  color: var(--color-text);
+  box-shadow: var(--row-rim);
 }
 
 .zeus-top-tab-target {
@@ -182,7 +198,7 @@
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
-  color: rgb(232 228 218 / 80%);
+  color: var(--color-muted);
   cursor: pointer;
   transition:
     background-color 120ms ease,
@@ -191,8 +207,8 @@
 
 .zeus-top-tab-close:hover,
 .zeus-top-action:hover {
-  background: rgb(242 237 226 / 12%);
-  color: #f7f3ea;
+  background: var(--row-hover);
+  color: var(--color-text);
 }
 
 .zeus-top-action:disabled {
@@ -224,7 +240,7 @@
 .zeus-top-utilities .zeus-top-action[aria-pressed="true"] {
   background: var(--row-active);
   border-color: var(--color-border);
-  color: #f7f3ea;
+  color: var(--color-text);
 }
 
 @media (width <= 620px) {
@@ -241,33 +257,48 @@
 .zeus-top-address .address-field {
   width: 100%;
   min-height: 32px;
-  border: 1px solid rgb(242 237 226 / 14%);
+  border: 1px solid var(--color-border);
   border-radius: 999px;
-  background: rgb(39 45 56 / 78%);
-  color: #ebe7de;
-  box-shadow: inset 0 1px 0 rgb(255 252 244 / 9%);
+  background: var(--color-address);
+  color: var(--color-text);
+  box-shadow: var(--row-rim);
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease;
 }
 
 .zeus-top-address .address-field:focus-within {
-  border-color: rgb(242 237 226 / 34%);
-  background: #2c3340;
+  border-color: var(--zeus-native-glow);
+  background: var(--color-raised);
 }
 
 .zeus-top-tab-target:focus-visible,
 .zeus-top-tab-close:focus-visible,
 .zeus-top-action:focus-visible {
-  outline: 2px solid #c9b99a;
+  outline: 2px solid var(--zeus-native-glow);
   outline-offset: -2px;
 }
 
-/* Light theme keeps the calm Editorial Oil chrome — slightly lifted warm slate
-   so text contrast stays effortless without reverting to pastel blue. */
-:root:not([data-theme="dark"]) .shell[data-zeus-native="v1.5"] {
+/* Dark mode: Deep Slate Charcoal & Warm Ivory (Editorial Oil canonical dark). */
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] {
   --zeus-native-ink: #ebe7de;
-  --color-chrome: #262c37;
-  --color-page: #20252f;
-  --color-surface: #252b36;
-  --color-raised: #2d3442;
+  --zeus-native-glow: #c9b99a;
+  --color-chrome: #1e232d;
+  --color-page: #181c24;
+  --color-surface: #1d222c;
+  --color-raised: #282e3b;
+  --color-card: #212631;
+  --color-address: rgb(39 45 56 / 84%);
+  --color-border: rgb(242 237 226 / 13%);
+  --color-text: #ebe7de;
+  --color-muted: #b8b5ad;
+  --color-faint: #8e8d88;
+  --color-fill: rgb(242 237 226 / 8%);
+  --row-hover: rgb(242 237 226 / 9%);
+  --row-active: rgb(242 237 226 / 15%);
+  --row-rim: inset 0 1px 0 rgb(255 252 244 / 11%);
+
+  background: #181c24;
 }
 
 :root[data-theme="dark"] .zeus-top-chrome {
@@ -278,4 +309,19 @@
 :root[data-theme="dark"] .zeus-top-tab[data-active="true"] {
   background: #282e3b;
   border-color: rgb(242 237 226 / 14%);
+  border-bottom-color: transparent;
+}
+
+:root[data-theme="dark"] .zeus-top-address .address-field:focus-within {
+  border-color: rgb(242 237 226 / 34%);
+  background: #2c3340;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zeus-top-tab,
+  .zeus-top-action,
+  .zeus-top-address .address-field {
+    animation: none;
+    transition: none;
+  }
 }
