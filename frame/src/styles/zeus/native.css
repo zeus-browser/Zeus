@@ -64,6 +64,7 @@
   --color-muted: #525866;
   --color-faint: #777e8c;
   --color-fill: rgb(28 33 43 / 7%);
+  --color-track-on: #24965f;
   --row-hover: rgb(28 33 43 / 6%);
   --row-active: rgb(28 33 43 / 11%);
   --row-rim: inset 0 1px rgb(255 255 255 / 72%);
@@ -94,8 +95,11 @@
 
 .shell[data-zeus-native="v1.5"] .browse-tab,
 .shell[data-zeus-native="v1.5"] .settings-nav-item[aria-current="page"] {
-  border: 1px solid var(--color-border);
-  box-shadow: var(--row-rim);
+  border: 0;
+  border-inline-start: 2px solid var(--zeus-native-glow);
+  border-radius: 0 8px 8px 0;
+  background: color-mix(in srgb, var(--zeus-native-glow) 14%, transparent);
+  box-shadow: none;
 }
 
 .shell[data-zeus-native="v1.5"] .settings-shell,
@@ -345,6 +349,7 @@
   --color-muted: #b8b5ad;
   --color-faint: #8e8d88;
   --color-fill: rgb(242 237 226 / 8%);
+  --color-track-on: #2ea86e;
   --row-hover: rgb(242 237 226 / 9%);
   --row-active: rgb(242 237 226 / 15%);
   --row-rim: inset 0 1px 0 rgb(255 252 244 / 11%);

@@ -1,21 +1,9 @@
 <script lang="ts">
-  // Work is lazy: its Zeus-native visual layer never enters the New Tab or
-  // ordinary browsing critical path, nor styles third-party page WebViews.
-  import LazyView from "$shared/ui/LazyView";
-  import * as m from "$shared/i18n/messages";
+  // WorkWorkspace itself is already lazy-loaded by Shell.svelte; mounting
+  // ZeusWorkAgent directly avoids a second async hop when toggling Work on a live page.
+  import ZeusWorkAgent from "$app/zeus/ZeusWorkAgent.svelte";
 
   let { onopenmodelsettings }: { onopenmodelsettings?: () => void } = $props();
-
-  const loadAgent = () => import("$app/zeus/ZeusWorkAgent.svelte");
 </script>
 
-<LazyView
-  loader={loadAgent}
-  loadingLabel={m.surface_loading()}
-  failureLabel={m.surface_render_failed()}
-  retryLabel={m.surface_retry()}
->
-  {#snippet children(Agent)}
-    <Agent {onopenmodelsettings} />
-  {/snippet}
-</LazyView>
+<ZeusWorkAgent {onopenmodelsettings} />

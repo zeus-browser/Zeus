@@ -68,7 +68,7 @@
   <div class="settings-navigation-list" data-glide-scroller>
     {#each groups as group (group.id)}<div class="settings-nav-group">
         <h2>{group.label()}</h2>
-        {#each shownSections().filter((item) => item.group === group.id) as item (item.id)}<button
+        {#each shownSections().filter((item) => item.group === group.id && (!zeusUI || item.id !== "mcp")) as item (item.id)}<button
             type="button"
             class="settings-nav-item"
             data-plate

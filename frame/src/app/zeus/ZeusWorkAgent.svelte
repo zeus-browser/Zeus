@@ -8,7 +8,6 @@
   import { workPane, type WorkPaneRect } from "$domain/work-pane";
   import { workSession, type WorkSession } from "$domain/work";
   import { ModelsSession, keyedProviders, usable } from "$domain/ai";
-  import { commands } from "$shared/ipc/bindings";
   import { zeusObserveQa as invokeObserve } from "$shared/ipc/zeus-observe";
   import type {
     TabView,
@@ -31,6 +30,8 @@
 
   let liveTab = $derived(isWebTab(activeTab) ? activeTab : null);
   let openWebTabs = $derived(tabs.tabs().filter((tab) => isWebTab(tab)));
+  let attachedTabIds = $state<string[]>([]);
+  let attachedTabs = $derived(openWebTabs.filter((tab) => attachedTabIds.includes(tab.id)));
   let liveHost = $derived.by(() => {
     if (!liveTab?.url) return "";
     try {
@@ -318,9 +319,16 @@
     sending = true;
     if (!overrideText) draft = "";
     try {
-      const promptWithContext = liveTab?.url
-        ? `[開いているページ: ${liveTab.title || liveHost} (${liveTab.url})]\n${text}`
-        : text;
+      const contextLines: string[] = [];
+      if (liveTab?.url) {
+        contextLines.push(`[開いているページ: ${liveTab.title || liveHost} (${liveTab.url})]`);
+      } else if (attachedTabs.length > 0) {
+        for (const tab of attachedTabs) {
+          contextLines.push(`[参照タブ: ${tab.title || hostOf(tab.url, "タブ")} (${tab.url})]`);
+        }
+      }
+      const promptWithContext =
+        contextLines.length > 0 ? `${contextLines.join("\n")}\n${text}` : text;
       if (activeExecution) {
         const steered = await current.steer(promptWithContext);
         if (!steered) current.enqueue(promptWithContext);
@@ -367,8 +375,12 @@
     void session?.open(id);
   }
 
-  function activateWebTab(id: string) {
-    void commands.tabsActivate(id);
+  function toggleAttachTab(id: string) {
+    if (attachedTabIds.includes(id)) {
+      attachedTabIds = attachedTabIds.filter((item) => item !== id);
+    } else {
+      attachedTabIds = [...attachedTabIds, id];
+    }
   }
 
   function closeAgent() {
@@ -415,16 +427,22 @@
 
       {#if openWebTabs.length > 0}
         <div class="rail-section">
-          <span class="rail-label">開いているタブ</span>
+          <span class="rail-label">参照するタブを選択</span>
           <div class="rail-list">
             {#each openWebTabs as tab (tab.id)}
+              {@const selected = attachedTabIds.includes(tab.id)}
               <button
                 type="button"
                 class="rail-item"
+                data-selected={selected ? "true" : "false"}
                 title={tab.url ?? ""}
-                onclick={() => activateWebTab(tab.id)}
+                onclick={() => toggleAttachTab(tab.id)}
               >
-                <span class="rail-dot" aria-hidden="true"></span>
+                <span
+                  class="rail-dot"
+                  data-selected={selected ? "true" : "false"}
+                  aria-hidden="true"
+                ></span>
                 <span class="rail-item-text">{tab.title || hostOf(tab.url, "タブ")}</span>
               </button>
             {/each}
@@ -508,16 +526,18 @@
 
           {#if executions.length === 0}
             <div class="agent-welcome">
-              <h3>{liveTab ? "このページについて話しましょう" : "何を進めましょうか？"}</h3>
-              <div class="agent-quick-row">
+              <span class="welcome-kicker">{liveTab ? liveHost : "ZEUS / ATELIER"}</span>
+              <h3>{liveTab ? "このページについて" : "何を進めましょうか"}</h3>
+              <div class="agent-quick-list">
                 {#each quickPrompts as prompt (prompt)}
                   <button
                     type="button"
-                    class="agent-quick-pill"
+                    class="agent-quick-row-btn"
                     disabled={running}
                     onclick={() => void sendMessage(prompt)}
                   >
-                    {prompt}
+                    <span>{prompt}</span>
+                    <span class="quick-arrow" aria-hidden="true">→</span>
                   </button>
                 {/each}
               </div>
@@ -621,6 +641,21 @@
             void sendMessage();
           }}
         >
+          {#if !liveTab && attachedTabs.length > 0}
+            <div class="attached-strip">
+              {#each attachedTabs as tab (tab.id)}
+                <button
+                  type="button"
+                  class="attached-chip"
+                  title="クリックで参照を解除"
+                  onclick={() => toggleAttachTab(tab.id)}
+                >
+                  <span>@{hostOf(tab.url, tab.title || "タブ")}</span>
+                  <span aria-hidden="true">×</span>
+                </button>
+              {/each}
+            </div>
+          {/if}
           <textarea
             bind:value={draft}
             rows="1"

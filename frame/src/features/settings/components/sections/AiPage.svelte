@@ -22,6 +22,9 @@
   import AiVoiceRow from "../AiVoiceRow.svelte";
   import AiZephiumRow from "../AiZephiumRow.svelte";
   import WorkDecisions from "../WorkDecisions.svelte";
+  import LazyView from "$shared/ui/LazyView";
+
+  const loadConnections = () => import("./ConnectionsPage.svelte");
 
   // Zeus does not operate Zephium's separate hosted AI account service.
   // Never relabel that service as "Zeus AI"; show the real BYOK path instead.
@@ -185,6 +188,18 @@
   </SettingsGroup>
   <AiVoiceRow />
   <WorkDecisions profile={profile.id} />
+  {#if zeusUI}
+    <LazyView
+      loader={loadConnections}
+      loadingLabel={m.surface_loading()}
+      failureLabel={m.surface_render_failed()}
+      retryLabel={m.surface_retry()}
+    >
+      {#snippet children(Connections)}
+        <Connections />
+      {/snippet}
+    </LazyView>
+  {/if}
 {/if}
 
 <style>

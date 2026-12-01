@@ -11,11 +11,8 @@ impl Shell {
     pub(super) fn zeus_selected_browse_scope(&self) -> Option<crate::ZeusSelectedBrowseScope> {
         if !self.window_visible
             || !self.window_focused
-            || self.work_pane.is_some()
-            // Work's *chrome-owned* canvas may sit above a previously
-            // selected ordinary tab. It does not become that tab, nor does
-            // it acquire its session or credentials. All other browser-owned
-            // pages still reject Observe preflight.
+            // Work's *chrome-owned* canvas may sit above or beside the selected
+            // ordinary tab. All other browser-owned pages reject Observe preflight.
             || self
                 .active_browser_page()
                 .is_some_and(|page| page != crate::BrowserPage::Work)
@@ -33,6 +30,13 @@ impl Shell {
             return None;
         }
         let tab = window.active?;
+        if self
+            .work_pane
+            .as_ref()
+            .is_some_and(|pane| pane.owned || pane.tab != tab)
+        {
+            return None;
+        }
         if !self.item_in_scope(tab, window.profile, window.space) {
             return None;
         }
