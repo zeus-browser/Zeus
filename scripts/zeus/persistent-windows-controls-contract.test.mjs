@@ -13,7 +13,9 @@ test("native caption controls stay present without pointer hover and keep Window
   assert.ok(native.includes("ZEUS_PERSISTENT_CAPTION && show"));
   assert.ok(native.includes("(*p).opacity = 255;"));
   assert.ok(native.includes("if ZEUS_PERSISTENT_CAPTION {\n            0.0"));
-  assert.ok(native.includes("if ZEUS_PERSISTENT_CAPTION {\n            (rect.right - controls_width).max(0)"));
+  assert.ok(native.includes("let page_left = if ZEUS_PERSISTENT_CAPTION {\n        None"));
+  assert.ok(native.includes(".unwrap_or(rect.right - controls_width)"));
+  assert.ok(native.includes(".clamp(0, (rect.right - controls_width).max(0))"));
   assert.ok(native.includes("SetWindowTextW(button, PCWSTR(name.as_ptr()))"));
   assert.ok(native.includes("SC_MINIMIZE"));
   assert.ok(native.includes("SC_MAXIMIZE"));

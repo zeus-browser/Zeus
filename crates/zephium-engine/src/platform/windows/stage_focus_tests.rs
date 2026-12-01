@@ -93,7 +93,7 @@ impl ICoreWebView2Controller_Impl for Controller_Impl {
         Err(E_NOTIMPL.into())
     }
     fn SetBounds(&self, _: &RECT) -> windows_core::Result<()> {
-        Err(E_NOTIMPL.into())
+        Ok(())
     }
     fn ZoomFactor(&self, _: *mut f64) -> windows_core::Result<()> {
         Err(E_NOTIMPL.into())
@@ -164,7 +164,7 @@ impl ICoreWebView2Controller_Impl for Controller_Impl {
         Err(E_NOTIMPL.into())
     }
     fn NotifyParentWindowPositionChanged(&self) -> windows_core::Result<()> {
-        Err(E_NOTIMPL.into())
+        Ok(())
     }
     fn Close(&self) -> windows_core::Result<()> {
         Err(E_NOTIMPL.into())
@@ -172,6 +172,101 @@ impl ICoreWebView2Controller_Impl for Controller_Impl {
     fn CoreWebView2(&self) -> windows_core::Result<ICoreWebView2> {
         Err(E_NOTIMPL.into())
     }
+}
+
+#[cfg(feature = "zeus")]
+#[test]
+fn zeus_tab_reveal_skips_the_timer_only_after_an_uncovered_presentation() {
+    let mut windows = Windows(Vec::new());
+    let owner = windows.create(None);
+    let page = windows.create(Some(owner));
+    let stage = Stage::new(owner, 8.0, |_, _| {});
+    let id = ItemId::generate();
+    let permit = Arc::new(AtomicBool::new(false));
+    let _ = unsafe { ShowWindow(page, SW_HIDE) };
+    stage.state.borrow_mut().views.insert(
+        id,
+        HostView {
+            container: page,
+            controller: Controller {
+                on_hide: Box::new(|| {}),
+            }
+            .into(),
+            serial: 1,
+            applied: Cell::new(AppliedPlacement {
+                window_visible: Some(false),
+                controller_visible: Some(false),
+                ..AppliedPlacement::default()
+            }),
+            consecutive_failures: Cell::new(0),
+            terminal_failure_reported: Cell::new(false),
+            generation: Arc::new(AtomicBool::new(true)),
+            presentation_permit: permit.clone(),
+        },
+    );
+    let show = || {
+        stage.apply(
+            Some(Rect::new(0.0, 0.0, 80.0, 80.0)),
+            Some(Pane::Leaf(id)),
+            &[id],
+        )
+    };
+    let hide = || stage.apply(None, None, &[]);
+    let visible = || unsafe { IsWindowVisible(page).as_bool() };
+    let tick = || {
+        let timer = stage
+            .state
+            .borrow()
+            .layout_timer
+            .expect("deferred placement");
+        unsafe { layout_timer_proc(HWND::default(), 0, timer, 0) };
+    };
+
+    assert!(show());
+    assert!(stage.set_ready(id));
+    assert!(stage.cover(id, 1));
+    permit.store(true, Ordering::Release);
+    assert!(!visible());
+    tick();
+    assert!(visible());
+    assert!(stage.state.borrow().covers.contains_key(&id));
+
+    assert!(hide());
+    assert!(!visible());
+    assert!(stage.state.borrow().layout_timer.is_none());
+    assert!(show());
+    assert!(
+        !visible(),
+        "an active first-paint cover keeps the normal placement path"
+    );
+    tick();
+    assert!(stage.state.borrow().covers.contains_key(&id));
+    stage.uncover(id, 1);
+    assert!(hide());
+    assert!(show());
+    assert!(visible(), "the same settled document is shown within apply");
+    assert!(stage.state.borrow().layout_timer.is_none());
+
+    assert!(stage.set_pending(id));
+    assert!(!permit.load(Ordering::Acquire));
+    assert!(!visible());
+    assert!(hide());
+    assert!(show());
+    tick();
+    assert!(
+        !visible(),
+        "a new navigation still needs exact presentation authority"
+    );
+    assert!(hide());
+    assert!(stage.set_ready(id));
+    permit.store(true, Ordering::Release);
+    assert!(show());
+    assert!(
+        !visible(),
+        "the previous document's fast path does not transfer"
+    );
+    tick();
+    assert!(visible());
 }
 
 #[test]

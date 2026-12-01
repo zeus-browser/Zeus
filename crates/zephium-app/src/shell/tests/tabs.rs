@@ -1,5 +1,89 @@
 use super::*;
 
+#[test]
+fn empty_tabs_project_without_native_view_or_presentation_work() {
+    let (mut shell, engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let web = active_id(&screen);
+    navigate_and_commit(&mut shell, web, "https://example.test/");
+    assert_eq!(engine.last_layout(), vec![web.to_string()]);
+    engine.calls.lock().unwrap().clear();
+
+    shell.handle(Command::Open);
+    let empty = active_id(&screen);
+    assert_ne!(web, empty);
+    assert!(!shell.items.tab(empty).unwrap().has_view());
+    assert!(engine.last_layout().is_empty());
+    shell.handle(Command::Activate(web));
+    assert_eq!(active_id(&screen), web);
+    assert_eq!(engine.last_layout(), vec![web.to_string()]);
+    shell.handle(Command::Activate(empty));
+    assert_eq!(active_id(&screen), empty);
+    assert!(engine.last_layout().is_empty());
+    let calls = engine.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("layout@"))
+            .count(),
+        3
+    );
+    assert!(calls
+        .iter()
+        .all(|call| !call.starts_with("create ") && !call.starts_with("present ")));
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+#[test]
+fn opening_new_tabs_from_settings_waits_for_exact_restore_then_lays_out_once() {
+    let (mut shell, engine, chrome, screen) = setup_with_async_chrome();
+    shell.handle(Command::Bootstrap);
+    let previous = active_id(&screen);
+    shell.handle(Command::ShowBrowserPage(Some(crate::BrowserPage::Settings)));
+    engine.calls.lock().unwrap().clear();
+
+    shell.handle(Command::Run("tab.new".into()));
+    let (revision, snapshot) = chrome.complete_browser_return(true);
+    assert_eq!(snapshot.active, Some(previous.to_string()));
+    shell.browser_chrome_restored(revision + 1, true);
+    assert_eq!(active_id(&screen), previous);
+    assert_eq!(
+        shell.active_browser_page(),
+        Some(crate::BrowserPage::Settings)
+    );
+    assert!(engine
+        .calls()
+        .iter()
+        .all(|call| !call.starts_with("layout@")));
+
+    shell.browser_chrome_restored(revision, true);
+    assert_ne!(active_id(&screen), previous);
+    assert_eq!(shell.active_browser_page(), None);
+    let layout = format!("layout@{} ", shell.windows.focused().unwrap().id);
+    let calls = engine.calls();
+    let layouts: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("layout@"))
+        .collect();
+    // The hidden restore layout and the New Tab commit are both admitted.
+    assert_eq!(layouts, vec![&layout, &layout]);
+
+    let empty = active_id(&screen);
+    shell.handle(Command::ShowBrowserPage(Some(crate::BrowserPage::Settings)));
+    engine.calls.lock().unwrap().clear();
+    shell.handle(Command::Activate(previous));
+    let (revision, _) = chrome.complete_browser_return(true);
+    shell.browser_chrome_restored(revision, true);
+    assert_eq!(active_id(&screen), previous);
+    assert_ne!(active_id(&screen), empty);
+    let calls = engine.calls();
+    let layouts: Vec<_> = calls
+        .iter()
+        .filter(|call| call.starts_with("layout@"))
+        .collect();
+    assert_eq!(layouts, vec![&layout, &layout]);
+}
+
 #[cfg(feature = "zeus")]
 #[test]
 fn zeus_shell_witness_requires_focused_regular_committed_browser_tab() {

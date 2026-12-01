@@ -68,6 +68,8 @@ type PhysicalRect = (i32, i32, i32, i32);
 struct AppliedPlacement {
     window_visible: Option<bool>,
     controller_visible: Option<bool>,
+    /// This document has previously been shown by the native stage.
+    presented: bool,
     container_rect: Option<PhysicalRect>,
     controller_size: Option<(i32, i32)>,
     rounded: Option<(i32, i32, i32)>,
@@ -212,6 +214,32 @@ struct State {
     /// The card on its way in or out, and the timer that steps the cut.
     card_motion: Option<CardMotion>,
     card_tick: Option<super::ContentPolicyTimeout>,
+}
+
+impl State {
+    fn can_show_without_layout_timer(&self, id: ItemId, revision: u64) -> bool {
+        self.revision == revision
+            && self.visible.len() == 1
+            && self.visible.contains(&id)
+            && !self.hidden
+            && self.fullscreen.is_none()
+            && self.fullscreen_transition.is_none()
+            && self.slide.is_none()
+            && self.preview.is_none()
+            && self.card.is_none()
+            && !self.caption_moving
+            && self.caption_offset == 0.0
+            && self.dirty.len() == 1
+            && self.dirty.contains(&id)
+            && !self.visibility_uncertain.contains(&id)
+            && self.ready.contains(&id)
+            && !self.covers.contains_key(&id)
+            && self.views.get(&id).is_some_and(|view| {
+                view.applied.get().presented
+                    && view.generation.load(Ordering::Acquire)
+                    && view.presentation_permit.load(Ordering::Acquire)
+            })
+    }
 }
 
 /// A hidden sidebar's card sliding in or out, as the share of its slide that
@@ -471,7 +499,7 @@ impl Stage {
     }
 
     pub fn apply(&self, region: Option<Rect>, tree: Option<Pane>, visible: &[ItemId]) -> bool {
-        let hide_now = {
+        let (hide_now, incoming, revision) = {
             let Ok(mut s) = self.state.try_borrow_mut() else {
                 return false;
             };
@@ -531,17 +559,16 @@ impl Stage {
             } else {
                 HashSet::new()
             };
+            let incoming = match tree.as_ref() {
+                Some(Pane::Leaf(id)) if !s.visible.contains(id) => Some(*id),
+                _ => None,
+            };
             let hide_now = s
                 .visible
                 .difference(&next_visible)
                 .copied()
                 .collect::<Vec<_>>();
-            let changed = s
-                .visible
-                .symmetric_difference(&next_visible)
-                .copied()
-                .collect::<Vec<_>>();
-            s.dirty.extend(changed);
+            s.dirty.extend(hide_now.iter().copied());
             // Geometry/DPI/parent-position changes only affect the currently
             // visible split leaves, never every tab accumulated in the host.
             s.dirty.extend(next_visible.iter().copied());
@@ -553,15 +580,27 @@ impl Stage {
             s.tree = tree;
             s.visible = next_visible;
             s.revision = s.revision.wrapping_add(1);
-            hide_now
+            (hide_now, incoming, s.revision)
         };
         // Preserve the old no-flash invariant: obsolete panes are hidden in
-        // this call; positioning/showing the latest panes is coalesced.
+        // this call, before any replacement can become visible.
         hide_views(&self.state, &hide_now);
         if let Some(transition) = self.state.borrow().fullscreen_transition.clone() {
             transition.layout_changed();
         }
-        schedule_sync(&self.state);
+        if cfg!(feature = "zeus")
+            && incoming.is_some_and(|id| {
+                self.state
+                    .borrow()
+                    .can_show_without_layout_timer(id, revision)
+            })
+        {
+            // Reuse normal placement, including its checks after every
+            // reentrant HWND/COM call. New documents use the coalesced path.
+            sync(&self.state);
+        } else {
+            schedule_sync(&self.state);
+        }
         true
     }
 
@@ -858,6 +897,9 @@ impl Stage {
                 }
                 if let Some(view) = state.views.get(&id) {
                     view.presentation_permit.store(false, Ordering::Release);
+                    let mut applied = view.applied.get();
+                    applied.presented = false;
+                    view.applied.set(applied);
                 }
                 if state.ready.remove(&id) {
                     state.revision = state.revision.wrapping_add(1).max(1);
@@ -1357,10 +1399,14 @@ fn hide_views(state: &Rc<RefCell<State>>, ids: &[ItemId]) {
             continue;
         };
         view.applied.set(applied);
+        let selected = current.visible.contains(&hide.id);
         if controller_failed {
             current.dirty.insert(hide.id);
+        } else if !selected && !current.visibility_uncertain.contains(&hide.id) {
+            // Hidden panes retain their geometry. A successful synchronous
+            // hide leaves nothing for the timer to do for this pane.
+            current.dirty.remove(&hide.id);
         }
-        let selected = current.visible.contains(&hide.id);
         drop(current);
         // Hiding WebView2 does not release its native keyboard focus. Give it
         // back to chrome only if focus still belongs to a deselected page.
@@ -2126,6 +2172,9 @@ fn apply_native_placement(state: &Rc<RefCell<State>>, placement: &NativePlacemen
         }
         failed |= !geometry_ready;
     }
+    if !failed && applied.window_visible == Some(true) && applied.controller_visible == Some(true) {
+        applied.presented = true;
+    }
     finish_native_placement(state, placement, applied, failed);
 }
 
@@ -2396,6 +2445,7 @@ mod tests {
         let applied = AppliedPlacement {
             window_visible: Some(true),
             controller_visible: Some(true),
+            presented: true,
             container_rect: Some((10, 20, 800, 600)),
             controller_size: Some((800, 600)),
             rounded: Some((800, 600, 16)),
@@ -2427,6 +2477,7 @@ mod tests {
                 rounded: Some((640, 480, 16)),
                 notified_screen_origin: Some((0, 0)),
                 raised: Some(false),
+                ..AppliedPlacement::default()
             },
             false,
             Some((500, 500, 1, 1)),
@@ -2457,6 +2508,7 @@ mod tests {
                 rounded: Some((width, height, radius)),
                 notified_screen_origin: Some((110, 220)),
                 raised: Some(false),
+                ..AppliedPlacement::default()
             };
             for offset in [1.0, 20.0, 40.0] {
                 let delta = placement_delta(
@@ -2513,6 +2565,7 @@ mod tests {
                 rounded: Some((800, 600, 16)),
                 notified_screen_origin: Some((110, 220)),
                 raised: Some(false),
+                ..AppliedPlacement::default()
             },
             true,
             Some((10, 20, 900, 700)),
@@ -2539,6 +2592,7 @@ mod tests {
             rounded: Some((1920, 1080, 16)),
             notified_screen_origin: Some((0, 0)),
             raised: Some(false),
+            ..AppliedPlacement::default()
         };
         let entering = placement_delta(
             windowed,
@@ -2594,6 +2648,7 @@ mod tests {
                 rounded: Some((800, 600, 16)),
                 notified_screen_origin: Some((110, 220)),
                 raised: Some(false),
+                ..AppliedPlacement::default()
             },
             true,
             Some((10, 20, 800, 600)),

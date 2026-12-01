@@ -381,9 +381,23 @@ impl Shell {
             (self.emit)(Projection::UiCommand("browser.return-failed".into()));
         } else if let Some(next) = next {
             self.browser_return_ready = true;
-            self.handle(*next);
+            let laid_out = if cfg!(all(target_os = "windows", feature = "zeus"))
+                && matches!(next.as_ref(), Command::Open | Command::Activate(_))
+            {
+                self.note_browsing_activity();
+                let result = self.handle_operation(*next);
+                // A successful tab commit already admitted its layout. Keep
+                // the recovery layout for no-ops, refusals and discard waits.
+                result.outcome == OperationOutcome::Applied
+                    || result.reason == OperationReason::NativeWorkPending
+            } else {
+                self.handle(*next);
+                false
+            };
             self.browser_return_ready = false;
-            let _ = self.relayout();
+            if !laid_out {
+                let _ = self.relayout();
+            }
             self.project_browser_page_if_changed();
         } else {
             self.project_browser_page();

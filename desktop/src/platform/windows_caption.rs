@@ -311,7 +311,11 @@ pub fn set_page_left(window: &WebviewWindow, page_left: Option<f64>) {
         if let Some(state) = state_of(window) {
             if (*state).page_left != page_left {
                 (*state).page_left = page_left;
-                layout(state);
+                // Only the auto-hiding caption positions its reveal band at
+                // the page boundary. The persistent strip stays at the corner.
+                if !ZEUS_PERSISTENT_CAPTION {
+                    layout(state);
+                }
             }
         }
     }
@@ -482,8 +486,12 @@ unsafe fn layout(p: *mut State) {
     let button_height = height - padding * 2;
     let mut rect = RECT::default();
     let _ = GetClientRect(owner, &mut rect);
-    let left = (*p)
-        .page_left
+    let page_left = if ZEUS_PERSISTENT_CAPTION {
+        None
+    } else {
+        (*p).page_left
+    };
+    let left = page_left
         .map(|left| (left * scale).round() as i32)
         .unwrap_or(rect.right - controls_width)
         .clamp(0, (rect.right - controls_width).max(0));
@@ -554,12 +562,7 @@ unsafe fn layout(p: *mut State) {
         let region = CreateRectRgn(0, 0, rect.right.max(1), reveal_height);
         // Hit-test only the native control corner, not the whole first row:
         // the surrounding area owns Zeus's clickable tabs and '+' button.
-        let band_left = if ZEUS_PERSISTENT_CAPTION {
-            (rect.right - controls_width).max(0)
-        } else {
-            left
-        };
-        let band = CreateRectRgn(band_left, 0, rect.right.max(1), displacement);
+        let band = CreateRectRgn(left, 0, rect.right.max(1), displacement);
         let _ = CombineRgn(Some(region), Some(region), Some(band), RGN_OR);
         let _ = DeleteObject(band.into());
         // Where the controls stand is theirs while they are out or on their
