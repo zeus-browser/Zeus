@@ -69,7 +69,7 @@ pub(super) type BlockerProfileState = ProfileContentPolicyState;
 
 /// How long views wait at startup for a profile's enabled policy before they
 /// open without it. A warm launch installs the cached list well within this.
-const STARTUP_PROTECTION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+const STARTUP_PROTECTION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
 
 pub(super) struct BlockerProfile {
     pub(super) sites: super::blocker_sites::SitePreferencesState,
@@ -549,8 +549,8 @@ impl BlockerCoordinator {
         }
         let target = entry.config.config;
         // Initialize the native profile without waiting for the compiler.
-        // For an enabled target this allow-all is provisional: only the
-        // requested policy's settlement releases waiting navigation.
+        // For an enabled target, hold navigation until native settlement,
+        // policy failure, or the startup deadline.
         let Some(generation) = self.allocate_generation() else {
             return false;
         };
@@ -2261,6 +2261,13 @@ impl Shell {
         let Some(entry) = self.blocker.profiles.get(&profile) else {
             return;
         };
+        if entry.startup_hold.is_some() && matches!(entry.state, BlockerProfileState::Failed { .. })
+        {
+            self.end_blocker_startup_hold(profile);
+        }
+        let Some(entry) = self.blocker.profiles.get(&profile) else {
+            return;
+        };
         let Some(pending) = entry.pending_mutation.as_ref() else {
             return;
         };
@@ -2305,6 +2312,8 @@ impl Shell {
                 let pending_native = entry.pending_mutation.as_ref().is_some_and(|pending| {
                     matches!(pending.phase, PendingMutationPhase::Native { .. })
                 });
+                let startup_failed = entry.startup_hold.is_some()
+                    && matches!(entry.state, BlockerProfileState::Failed { .. });
                 let compiler_terminal = matches!(
                     entry.state,
                     BlockerProfileState::Failed {
@@ -2312,15 +2321,19 @@ impl Shell {
                         ..
                     }
                 );
-                (pending_native && compiler_terminal).then_some(*profile)
+                (startup_failed || (pending_native && compiler_terminal))
+                    .then_some((*profile, pending_native && compiler_terminal))
             })
             .collect();
-        for profile in profiles {
-            self.finish_blocker_operation(
-                profile,
-                OperationOutcome::NativeAdmissionFailed,
-                OperationReason::ContentPolicyApplyFailed,
-            );
+        for (profile, finish_operation) in profiles {
+            self.end_blocker_startup_hold(profile);
+            if finish_operation {
+                self.finish_blocker_operation(
+                    profile,
+                    OperationOutcome::NativeAdmissionFailed,
+                    OperationReason::ContentPolicyApplyFailed,
+                );
+            }
         }
     }
 
@@ -2455,6 +2468,10 @@ impl Shell {
                     );
                 }
                 if failure == BlockerCompileFailure::SourceUnavailable {
+                    // Catalog maintenance can start a new generation immediately.
+                    if self.blocker.startup_hold(profile).is_some() {
+                        self.end_blocker_startup_hold(profile);
+                    }
                     self.maintain_blocker_catalog();
                     if let Some(entry) = self.blocker.profiles.get_mut(&profile) {
                         if source_material_retry_ready(entry, self.blocker.catalog) {
@@ -2675,15 +2692,13 @@ impl Shell {
                 }
                 // The provisional allow-all keeps views waiting; the policy
                 // that follows it, enabled or deliberately disabled, ends it.
-                if let Some(entry) = self.blocker.profiles.get_mut(&profile) {
-                    if !entry.startup_provisional && entry.startup_hold.take().is_some() {
-                        if let Some(queue) = &self.self_queue {
-                            queue.cancel_blocker_startup_deadline(profile);
-                        }
-                    }
-                }
-                if self.blocker.startup_hold(profile).is_none() {
-                    self.release_held_blocker_effects(profile);
+                if self
+                    .blocker
+                    .profiles
+                    .get(&profile)
+                    .is_some_and(|entry| !entry.startup_provisional || entry.startup_hold.is_none())
+                {
+                    self.end_blocker_startup_hold(profile);
                 }
             }
             ContentRuleSettlement::Retained {
@@ -2774,11 +2789,30 @@ impl Shell {
         if self.blocker.startup_hold(profile) != Some(token) {
             return;
         }
-        // Check for results already published, without starting a document
-        // under allow-all. A later scriptlet refresh cannot cover a document
-        // that has already passed document-start.
+        // Give already-published results a chance to advance before admitting
+        // browsing under the retained policy. Keep native work in flight.
         self.consume_blocker_site_result(profile);
         self.consume_blocker_compile_result(profile);
+        if self.blocker.startup_hold(profile) == Some(token) {
+            self.end_blocker_startup_hold(profile);
+        }
+    }
+
+    fn end_blocker_startup_hold(&mut self, profile: ProfileId) {
+        if self
+            .blocker
+            .profiles
+            .get_mut(&profile)
+            .and_then(|entry| entry.startup_hold.take())
+            .is_some()
+        {
+            if let Some(queue) = &self.self_queue {
+                queue.cancel_blocker_startup_deadline(profile);
+            }
+        }
+        if self.blocker.native_policy_available(profile) {
+            self.release_held_blocker_effects(profile);
+        }
     }
 
     fn release_held_blocker_effects(&mut self, profile: ProfileId) {

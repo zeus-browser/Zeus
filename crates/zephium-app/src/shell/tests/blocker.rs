@@ -1774,6 +1774,7 @@ fn restored_enabled_profile_holds_views_for_its_enabled_policy() {
     // exact enabled generation settles, and a late provisional event is inert.
     compiler.complete_next(enabled_rules());
     shell.handle(Command::BlockerReady(profile));
+    assert!(!created(&engine));
     assert_eq!(
         shell.focused_blocker_status_view().protection,
         BlockerProtection::Pending
@@ -1785,6 +1786,7 @@ fn restored_enabled_profile_holds_views_for_its_enabled_policy() {
             generation: provisional,
         },
     }));
+    assert!(!created(&engine));
     assert_eq!(
         shell.focused_blocker_status_view().protection,
         BlockerProtection::Pending
@@ -1800,18 +1802,19 @@ fn restored_enabled_profile_holds_views_for_its_enabled_policy() {
         shell.focused_blocker_status_view().protection,
         BlockerProtection::Active
     );
+    assert!(shell.blocker.startup_hold(profile).is_none());
     assert!(created(&engine), "{:?}", engine.calls());
     assert!(shell.blocker.profiles[&profile].config.config.enabled);
 }
 
 #[test]
-fn startup_deadline_keeps_regular_and_private_pages_held_until_protection_settles() {
+fn startup_deadline_releases_regular_and_private_pages_and_late_protection_applies() {
     for private in [false, true] {
-        assert_startup_keeps_pages_held(private);
+        assert_startup_deadline_releases_pages(private);
     }
 }
 
-fn assert_startup_keeps_pages_held(private: bool) {
+fn assert_startup_deadline_releases_pages(private: bool) {
     let (mut shell, engine, compiler, store, screen) = controlled_shell();
     if !private {
         store.saved.lock().unwrap().take();
@@ -1858,23 +1861,19 @@ fn assert_startup_keeps_pages_held(private: bool) {
         profile,
         token: provisional.get(),
     });
-    assert_eq!(
-        created(&engine),
-        0,
-        "the deadline must not open a page under the provisional policy"
-    );
+    assert!(shell.blocker.startup_hold(profile).is_none());
+    assert_eq!(created(&engine), 1, "the deadline must release held views");
     shell.handle(Command::OpenUrl {
         input: "https://late-protection.example/second".into(),
         new_tab: true,
     });
-    assert_eq!(created(&engine), 0, "further navigation must wait too");
+    assert_eq!(created(&engine), 2, "new views must also be admitted");
 
     let generation = compiler.complete_next(enabled_rules());
     shell.handle(Command::BlockerReady(profile));
     assert_eq!(
-        created(&engine),
-        0,
-        "compilation alone must not release views"
+        shell.focused_blocker_status_view().protection,
+        BlockerProtection::Pending
     );
     shell.handle(Command::Engine(EngineEvent::ContentRulesSettled {
         profile,
@@ -1891,6 +1890,84 @@ fn assert_startup_keeps_pages_held(private: bool) {
         new_tab: true,
     });
     assert_eq!(created(&engine), 3);
+}
+
+#[test]
+fn startup_compile_or_install_failure_releases_pages_under_retained_policy() {
+    for (compile_failure, replace_catalog) in [
+        (Some(BlockerCompileFailure::InvalidSource), false),
+        (None, false),
+        (Some(BlockerCompileFailure::SourceUnavailable), true),
+    ] {
+        let (mut shell, engine, compiler, store, screen) = controlled_shell();
+        store.saved.lock().unwrap().take();
+        store.blocker_configs.lock().unwrap().take();
+        shell.handle(Command::Bootstrap);
+        let profile = shell.windows.focused().unwrap().profile;
+        let provisional = initial_installation(&shell, profile);
+        shell.handle(Command::Engine(EngineEvent::ContentRulesSettled {
+            profile,
+            requested: provisional,
+            settlement: ContentRuleSettlement::Applied {
+                generation: provisional,
+            },
+        }));
+        let id = active_id(&screen);
+        shell.handle(Command::Navigate {
+            id,
+            input: "startup-failure.example".into(),
+        });
+        let created = || {
+            engine.calls().iter().any(|call| {
+                call.starts_with(&format!("create {id} "))
+                    && call.contains("startup-failure.example")
+            })
+        };
+        assert_eq!(shell.blocker.startup_hold(profile), Some(provisional.get()));
+        assert!(!created());
+
+        if replace_catalog {
+            compiler.set_catalog(catalog_revision(2, 2));
+        }
+        let desired = compiler.complete_next(
+            compile_failure.map_or_else(enabled_rules, BlockerCompileOutcome::Failed),
+        );
+        shell.handle(Command::BlockerReady(profile));
+        if compile_failure.is_none() {
+            assert!(!created());
+            shell.handle(Command::Engine(EngineEvent::ContentRulesSettled {
+                profile,
+                requested: desired,
+                settlement: ContentRuleSettlement::Retained {
+                    generation: provisional,
+                    failure: ContentRuleApplyFailure::NativeInstallation,
+                },
+            }));
+        }
+
+        let state = shell.blocker.profiles[&profile].state;
+        if replace_catalog {
+            assert!(matches!(
+                state,
+                BlockerProfileState::Compiling { desired: next, retained: Some(generation), .. }
+                    if next > desired && generation == provisional
+            ));
+        } else {
+            assert!(matches!(
+                state,
+                BlockerProfileState::Failed { retained: Some(generation), .. } if generation == provisional
+            ));
+        }
+        assert!(shell.blocker.startup_hold(profile).is_none());
+        assert!(created(), "{:?}", engine.calls());
+        shell.handle(Command::Navigate {
+            id,
+            input: "after-failure.example".into(),
+        });
+        assert!(engine.calls().iter().any(|call| {
+            call.starts_with(&format!("navigate {id} ")) && call.contains("after-failure.example")
+        }));
+    }
 }
 
 #[test]
