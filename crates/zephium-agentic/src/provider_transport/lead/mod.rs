@@ -34,7 +34,7 @@ use zeroize::Zeroizing;
 use cloud::classify_cloud;
 pub use cloud::{LeadCloudAccounting, LeadCloudObserver, LeadCloudRecord};
 pub use codex_app_server::{
-    probe_codex_app_server_status, CodexAppServerClient, CodexAppServerStatus,
+    probe_codex_app_server_status, CodexAppServerClient, CodexAppServerStatus, CodexChatGptLogin,
 };
 pub use listing::{
     check_key, detect_local_servers, fetch_cloud_catalog, list_models, CloudCatalog, LeadKeyCheck,

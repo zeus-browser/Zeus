@@ -368,6 +368,65 @@ pub(crate) async fn work_models(caller: WebviewWindow, expected_profile: String)
     respond(caller, expected_profile, Action::Read, "work_models").await
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkCodexLoginActionV1 {
+    Status,
+    Start,
+    Cancel,
+}
+
+#[derive(Default, Serialize, specta::Type)]
+pub(crate) struct WorkCodexLoginStatusV1 {
+    pub(crate) available: bool,
+    pub(crate) signed_in: bool,
+    pub(crate) pending: bool,
+    /// Present in a successful start response only. Open in the system browser.
+    pub(crate) auth_url: Option<String>,
+    pub(crate) fault: Option<WorkModelsFaultV1>,
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn work_codex_login(
+    caller: WebviewWindow,
+    action: WorkCodexLoginActionV1,
+) -> WorkCodexLoginStatusV1 {
+    #[cfg(feature = "work-product")]
+    if authorize(&caller, CallerPolicy::Main, "work_codex_login") {
+        use zephium_app::work_models as models;
+        use zephium_core::work::model::WorkModelError;
+        let result = match action {
+            WorkCodexLoginActionV1::Status => models::codex_login_status().await,
+            WorkCodexLoginActionV1::Start => models::start_codex_login().await,
+            WorkCodexLoginActionV1::Cancel => models::cancel_codex_login().await,
+        };
+        let fault = |error| match error {
+            WorkModelError::Unauthorized => WorkModelsFaultV1::Request,
+            error => product::fault(error),
+        };
+        return match result {
+            Ok(status) => WorkCodexLoginStatusV1 {
+                available: status.available,
+                signed_in: status.signed_in,
+                pending: status.pending,
+                auth_url: status.auth_url,
+                fault: status.fault.map(fault),
+            },
+            Err(error) => WorkCodexLoginStatusV1 {
+                fault: Some(fault(error)),
+                ..WorkCodexLoginStatusV1::default()
+            },
+        };
+    }
+    #[cfg(not(feature = "work-product"))]
+    let _ = (caller, action);
+    WorkCodexLoginStatusV1 {
+        fault: Some(WorkModelsFaultV1::Unavailable),
+        ..WorkCodexLoginStatusV1::default()
+    }
+}
+
 /// How a run would search the web with the models chosen now.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, specta::Type, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]

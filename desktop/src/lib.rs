@@ -1827,6 +1827,7 @@ fn specta_builder(#[cfg(test)] export_bindings: bool) -> tauri_specta::Builder<t
             work_decision::work_set_decision_key,
             work_decision::work_clear_decision_key,
             work_models::work_models,
+            work_models::work_codex_login,
             work_models::work_models_ready,
             work_models::work_choose_model,
             work_models::work_set_model_effort,

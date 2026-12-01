@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 use zephium_core::work::model::{
     WorkModelClient, WorkModelError, WorkModelEvent, WorkModelFuture, WorkModelMessage,
@@ -24,6 +25,7 @@ const MAX_MODELS: usize = 512;
 const MAX_EARLY_FRAMES: usize = 64;
 const CALL_TIMEOUT: Duration = Duration::from_secs(180);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(5);
 type ChildTransport =
     CodexAppServerTransport<tokio::process::ChildStdout, tokio::process::ChildStdin>;
@@ -45,6 +47,40 @@ impl CodexAppServerClient {
         Self {
             binary: Some(binary),
         }
+    }
+
+    /// Check account state without refreshing credentials or listing models.
+    /// None means the CLI could not be started.
+    pub async fn chatgpt_account_status(&self) -> Result<Option<bool>, WorkModelError> {
+        let Ok((_child, mut transport)) = self.connect() else {
+            return Ok(None);
+        };
+        timeout(PROBE_TIMEOUT, async {
+            transport.initialize().await?;
+            Ok(Some(transport.account().await? == AccountState::ChatGpt))
+        })
+        .await
+        .map_err(|_| WorkModelError::Network)?
+    }
+
+    /// Start the CLI-managed browser flow, unless ChatGPT is already signed in.
+    pub async fn start_chatgpt_login(
+        &self,
+    ) -> Result<Option<(String, CodexChatGptLogin)>, WorkModelError> {
+        let (child, mut transport) = self.connect()?;
+        let login = timeout(PROBE_TIMEOUT, transport.start_chatgpt_login())
+            .await
+            .map_err(|_| WorkModelError::Network)??;
+        Ok(login.map(|(auth_url, login_id)| {
+            (
+                auth_url,
+                CodexChatGptLogin {
+                    _child: child,
+                    transport,
+                    login_id,
+                },
+            )
+        }))
     }
 
     fn connect(&self) -> Result<(Child, ChildTransport), WorkModelError> {
@@ -94,6 +130,20 @@ impl CodexAppServerClient {
         let reader = child.stdout.take().ok_or(WorkModelError::Network)?;
         let writer = child.stdin.take().ok_or(WorkModelError::Network)?;
         Ok((child, CodexAppServerTransport::new(reader, writer)))
+    }
+}
+
+/// Owns the child serving the loopback OAuth callback for a single attempt.
+pub struct CodexChatGptLogin {
+    _child: Child,
+    transport: ChildTransport,
+    login_id: String,
+}
+
+impl CodexChatGptLogin {
+    /// Wait for completion or cancel this attempt in the same app-server.
+    pub async fn finish(mut self, cancel: oneshot::Receiver<()>) -> Result<bool, WorkModelError> {
+        self.transport.finish_login(&self.login_id, cancel).await
     }
 }
 
@@ -278,6 +328,7 @@ impl PreparedTurn {
 struct CodexAppServerTransport<R, W> {
     reader: BufReader<R>,
     writer: W,
+    partial_line: Vec<u8>,
     bytes_left: usize,
     next_id: u64,
 }
@@ -287,6 +338,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> CodexAppServerTransport<R, W> 
         Self {
             reader: BufReader::new(reader),
             writer,
+            partial_line: Vec::new(),
             bytes_left: MAX_SESSION_BYTES,
             next_id: 0,
         }
@@ -309,7 +361,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> CodexAppServerTransport<R, W> 
     }
 
     async fn read(&mut self) -> Result<Value, WorkModelError> {
-        let mut line = Vec::new();
+        // Keep partial input if cancellation interrupts an in-flight read.
         loop {
             let buffer = self
                 .reader
@@ -318,17 +370,22 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> CodexAppServerTransport<R, W> 
                 .map_err(|_| WorkModelError::Network)?;
             let end = buffer.iter().position(|&byte| byte == b'\n');
             let count = end.map_or(buffer.len(), |index| index + 1);
-            if count == 0 || count > self.bytes_left || line.len() + count > MAX_LINE_BYTES {
+            if count == 0
+                || count > self.bytes_left
+                || self.partial_line.len() + count > MAX_LINE_BYTES
+            {
                 return Err(WorkModelError::Protocol);
             }
-            line.extend_from_slice(&buffer[..count]);
+            self.partial_line.extend_from_slice(&buffer[..count]);
             self.bytes_left -= count;
             self.reader.consume(count);
             if end.is_some() {
                 break;
             }
         }
-        let frame: Value = serde_json::from_slice(&line).map_err(|_| WorkModelError::Protocol)?;
+        let frame = serde_json::from_slice::<Value>(&self.partial_line);
+        self.partial_line.clear();
+        let frame = frame.map_err(|_| WorkModelError::Protocol)?;
         if !frame.is_object() || frame.get("jsonrpc").is_some_and(|version| version != "2.0") {
             return Err(WorkModelError::Protocol);
         }
@@ -440,6 +497,68 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> CodexAppServerTransport<R, W> 
             Some(account) if account["type"] == "chatgpt" => Ok(AccountState::ChatGpt),
             Some(account) if account["type"].is_string() => Ok(AccountState::Other),
             _ => Err(WorkModelError::Protocol),
+        }
+    }
+
+    async fn start_chatgpt_login(&mut self) -> Result<Option<(String, String)>, WorkModelError> {
+        self.initialize().await?;
+        if self.account().await? == AccountState::ChatGpt {
+            return Ok(None);
+        }
+        let result = self
+            .rpc("account/login/start", json!({"type":"chatgpt"}))
+            .await?;
+        let login_id = required_str(&result["loginId"])?;
+        let auth_url = required_str(&result["authUrl"])?;
+        if result["type"] != "chatgpt" || login_id.len() > 128 || auth_url.len() > 8192 {
+            return Err(WorkModelError::Protocol);
+        }
+        let url = reqwest::Url::parse(auth_url).map_err(|_| WorkModelError::Protocol)?;
+        if url.scheme() != "https"
+            || !matches!(url.host_str(), Some("auth.openai.com" | "chatgpt.com"))
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(WorkModelError::Protocol);
+        }
+        Ok(Some((url.into(), login_id.to_owned())))
+    }
+
+    async fn finish_login(
+        &mut self,
+        login_id: &str,
+        cancel: oneshot::Receiver<()>,
+    ) -> Result<bool, WorkModelError> {
+        tokio::select! {
+            result = timeout(LOGIN_TIMEOUT, self.login_completed(login_id)) => {
+                result.map_err(|_| WorkModelError::Network)?
+            }
+            _ = cancel => timeout(INTERRUPT_TIMEOUT, async {
+                let result = self.rpc("account/login/cancel", json!({"loginId":login_id})).await?;
+                match result["status"].as_str() {
+                    Some("canceled") => Ok(false),
+                    Some("notFound") => Ok(self.account().await? == AccountState::ChatGpt),
+                    _ => Err(WorkModelError::Protocol),
+                }
+            }).await.map_err(|_| WorkModelError::Network)?,
+        }
+    }
+
+    async fn login_completed(&mut self, login_id: &str) -> Result<bool, WorkModelError> {
+        loop {
+            let frame = self.read().await?;
+            let method = required_str(&frame["method"])?;
+            if frame.get("id").is_some() {
+                return Err(WorkModelError::Protocol);
+            }
+            if method == "account/login/completed" && frame["params"]["loginId"] == login_id {
+                return match frame["params"]["success"].as_bool() {
+                    Some(true) => Ok(true),
+                    Some(false) => Err(WorkModelError::Unauthorized),
+                    None => Err(WorkModelError::Protocol),
+                };
+            }
         }
     }
 
@@ -912,6 +1031,17 @@ mod tests {
                 .await;
         }
 
+        async fn start_login(&mut self, url: &str) {
+            self.handshake(Value::Null).await;
+            let start = self.expect("account/login/start").await;
+            assert_eq!(start["params"], json!({"type":"chatgpt"}));
+            self.result(
+                &start,
+                json!({"type":"chatgpt","loginId":"login-fixture","authUrl":url}),
+            )
+            .await;
+        }
+
         async fn start_turn(&mut self) {
             self.start_turn_with_delta(None).await;
         }
@@ -1244,6 +1374,79 @@ mod tests {
         };
         let (result, ()) = tokio::join!(call(&mut client, &|_| panic!("unexpected event")), mock);
         assert_eq!(result.unwrap_err(), rate_limited());
+    }
+
+    #[tokio::test]
+    async fn codex_login_uses_the_same_server_until_matching_completion_or_cancel() {
+        for cancel_requested in [false, true] {
+            let (mut client, mut server) = pipes();
+            let url = "https://auth.openai.com/oauth/authorize?state=fixture";
+            let (cancel, receiver) = oneshot::channel();
+            timeout(TEST_TIMEOUT, async {
+                tokio::join!(
+                    async {
+                        let (auth_url, id) = client.start_chatgpt_login().await.unwrap().unwrap();
+                        assert_eq!(auth_url, url);
+                        assert_eq!(
+                            client.finish_login(&id, receiver).await,
+                            Ok(!cancel_requested)
+                        );
+                    },
+                    async {
+                        server.start_login(url).await;
+                        if cancel_requested {
+                            cancel.send(()).unwrap();
+                            let cancel = server.expect("account/login/cancel").await;
+                            assert_eq!(cancel["params"], json!({"loginId":"login-fixture"}));
+                            server.result(&cancel, json!({"status":"canceled"})).await;
+                        } else {
+                            for (id, success) in [("another-login", false), ("login-fixture", true)]
+                            {
+                                server
+                                    .send(json!({
+                                        "method":"account/login/completed",
+                                        "params":{"loginId":id,"success":success,"error":null}
+                                    }))
+                                    .await
+                                    .unwrap();
+                            }
+                        }
+                    },
+                );
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_login_rejects_non_official_redirect_and_reuses_signed_in_account() {
+        let (mut client, mut server) = pipes();
+        timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                async {
+                    assert_eq!(
+                        client.start_chatgpt_login().await,
+                        Err(WorkModelError::Protocol)
+                    );
+                },
+                server.start_login("https://auth.openai.com.example.invalid/"),
+            );
+        })
+        .await
+        .unwrap();
+
+        let (mut client, mut server) = pipes();
+        timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                async {
+                    assert_eq!(client.start_chatgpt_login().await, Ok(None));
+                },
+                server.handshake(chatgpt_account()),
+            );
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

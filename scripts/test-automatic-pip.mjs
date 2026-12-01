@@ -6,6 +6,8 @@ import test from 'node:test';
 const source = readFileSync(new URL('../crates/zephium-engine/src/platform/automatic_pip.js', import.meta.url), 'utf8');
 function fixture() {
   const listeners = new Map();
+  const dispatch = (type, timeStamp = 1000) =>
+    listeners.get(type)?.({ type, timeStamp, isTrusted: true });
   const doc = {
     defaultView: { innerWidth: 1200, innerHeight: 800 },
     pictureInPictureEnabled: true, pictureInPictureElement: null,
@@ -20,14 +22,14 @@ function fixture() {
     async exitPictureInPicture() {
       this.pictureInPictureElement = null;
       video.getRootNode().pictureInPictureElement = null;
-      listeners.get('leavepictureinpicture')?.();
+      dispatch('leavepictureinpicture');
     },
   };
   const video = {
     ownerDocument: doc, localName: 'video', paused: false, ended: false, readyState: 4,
-    currentSrc: 'https://example.com/video.mp4', currentTime: 1, duration: 120, playbackRate: 1,
+    currentSrc: 'https://example.com/video.mp4', currentTime: 1, duration: 120, playbackRate: 1, isConnected: true,
     getRootNode: () => video.root || doc,
-    play() { this.paused = false; }, pause() { this.paused = true; },
+    async play() { this.paused = false; }, pause() { this.paused = true; },
     muted: false, volume: 1, videoWidth: 640, videoHeight: 360,
     getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 }),
     async requestPictureInPicture() { doc.pictureInPictureElement = video; },
@@ -35,7 +37,7 @@ function fixture() {
     removeEventListener: type => listeners.delete(type),
   };
   doc.nodes.push(video);
-  return { doc, video, run: runInNewContext(source, { document: doc }) };
+  return { doc, video, dispatch, run: runInNewContext(source, { document: doc }) };
 }
 test('switch back closes only automatically opened PiP', async () => {
   const { doc, video, run } = fixture();
@@ -59,13 +61,30 @@ test('return during native entry cancels the late presentation', async () => {
   assert.equal(doc.pictureInPictureElement, null);
   assert.equal(await run('leave', 1), false);
 });
-test('manual dismissal is respected until returning to the tab', async () => {
-  const { doc, run } = fixture();
+test('manual dismissal suppresses automatic PiP for the same playback after a tab round trip', async () => {
+  const { doc, video, run } = fixture();
   await run('leave', 1);
   await doc.exitPictureInPicture();
   assert.equal(await run('leave', 2), false);
   await run('return', 3);
-  assert.equal(await run('leave', 4), true);
+  assert.equal(await run('leave', 4), false);
+  video.currentSrc = 'https://example.com/next.mp4';
+  assert.equal(await run('leave', 5), true);
+});
+test('native close restores playback only for a pause adjacent to the exit on the same source', async () => {
+  for (const { pauseTime, sourceChanged, resumes } of [
+    { pauseTime: 990, resumes: true },
+    { pauseTime: 700, resumes: false },
+    { pauseTime: 990, sourceChanged: true, resumes: false },
+  ]) {
+    const { doc, video, dispatch, run } = fixture();
+    assert.equal(await run('leave', 1), true);
+    video.pause();
+    dispatch('pause', pauseTime);
+    if (sourceChanged) video.currentSrc = 'https://example.com/next.mp4';
+    await doc.exitPictureInPicture();
+    assert.equal(video.paused, !resumes);
+  }
 });
 test('rapid return and leave share a pending native entry', async () => {
   const { doc, video, run } = fixture();

@@ -44,6 +44,14 @@ test("Native content cannot cover the top toolbar, and fullscreen media remains 
   assert.ok(!css.includes(".zeus-top-chrome:hover"));
 });
 
+test("only the tab row and strip backgrounds are window drag regions", () => {
+  const top = read("frame/src/app/zeus/ZeusTopChrome.svelte");
+  const regions = top.match(/<[^>]+ data-tauri-drag-region(?=[\s>])[^>]*>/g) ?? [];
+  assert.equal(regions.length, 2);
+  assert.match(regions[0], /^<div class="zeus-top-tabs"/);
+  assert.match(regions[1], /^<div class="zeus-top-tabstrip"/);
+});
+
 test("Zeus keeps top-only browsing and routes shortcuts through native navigation", () => {
   const mode = read("frame/src/session/sidebar-mode.svelte.ts");
   const shell = read("frame/src/app/browser/Shell.svelte");

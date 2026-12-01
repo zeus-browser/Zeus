@@ -115,6 +115,7 @@ export const commands = {
 	/**  Removes the separate native decision key without reading it back. */
 	workClearDecisionKey: (expectedProfile: string) => __TAURI_INVOKE<WorkDecisionPreferenceV1>("work_clear_decision_key", { expectedProfile }),
 	workModels: (expectedProfile: string) => __TAURI_INVOKE<WorkModelsV1_Serialize>("work_models", { expectedProfile }),
+	workCodexLogin: (action: WorkCodexLoginActionV1) => __TAURI_INVOKE<WorkCodexLoginStatusV1>("work_codex_login", { action }),
 	workModelsReady: (expectedProfile: string) => __TAURI_INVOKE<WorkModelsReadyV1>("work_models_ready", { expectedProfile }),
 	workChooseModel: (expectedProfile: string, role: WorkModelRole, id: string | null) => __TAURI_INVOKE<WorkModelsV1_Serialize>("work_choose_model", { expectedProfile, role, id }),
 	/**  The lead's reasoning effort for this profile; null returns it to each model's default. */
@@ -4576,6 +4577,17 @@ export type WorkCodeNote = {
 	from: number,
 	to: number,
 	text: string,
+};
+
+export type WorkCodexLoginActionV1 = "status" | "start" | "cancel";
+
+export type WorkCodexLoginStatusV1 = {
+	available: boolean,
+	signed_in: boolean,
+	pending: boolean,
+	/**  Present in a successful start response only. Open in the system browser. */
+	auth_url: string | null,
+	fault: WorkModelsFaultV1 | null,
 };
 
 export type WorkCommandApprovalScopeV1 = "none" | "folder" | "command";

@@ -517,11 +517,21 @@ pub async fn refresh_cloud_catalog() {
 /// Refresh local Codex readiness at most once per TTL. Readers can continue to
 /// use the cached catalog while the single asynchronous probe runs.
 pub async fn refresh_codex_catalog() {
+    refresh_codex_catalog_inner(false).await;
+}
+
+async fn refresh_codex_catalog_inner(after_login: bool) {
     static PROBE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let Ok(_probe) = PROBE.try_lock() else { return };
-    if state()
-        .codex_probed
-        .is_some_and(|probed| probed.elapsed() < CODEX_REFRESH)
+    let _probe = if after_login {
+        PROBE.lock().await
+    } else {
+        let Ok(probe) = PROBE.try_lock() else { return };
+        probe
+    };
+    if !after_login
+        && state()
+            .codex_probed
+            .is_some_and(|probed| probed.elapsed() < CODEX_REFRESH)
     {
         return;
     }
@@ -538,6 +548,100 @@ pub async fn refresh_codex_catalog() {
     if changed {
         notify();
     }
+}
+
+/// App-wide login state. The CLI owns the account and OAuth credential store.
+#[derive(Default)]
+pub struct CodexLoginStatus {
+    pub available: bool,
+    pub signed_in: bool,
+    pub pending: bool,
+    pub auth_url: Option<String>,
+    pub fault: Option<WorkModelError>,
+}
+
+struct PendingCodexLogin {
+    auth_url: String,
+    cancel: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<Result<(), WorkModelError>>,
+}
+
+static CODEX_LOGIN: tokio::sync::Mutex<Option<PendingCodexLogin>> =
+    tokio::sync::Mutex::const_new(None);
+
+async fn read_codex_account(
+    task: Option<tokio::task::JoinHandle<Result<(), WorkModelError>>>,
+) -> Result<CodexLoginStatus, WorkModelError> {
+    let fault = match task {
+        Some(task) => task.await.unwrap_or(Err(WorkModelError::Network)).err(),
+        None => None,
+    };
+    let status = CodexAppServerClient::new().chatgpt_account_status().await?;
+    Ok(CodexLoginStatus {
+        available: status.is_some(),
+        signed_in: status == Some(true),
+        fault,
+        ..CodexLoginStatus::default()
+    })
+}
+
+pub async fn codex_login_status() -> Result<CodexLoginStatus, WorkModelError> {
+    let mut login = CODEX_LOGIN.lock().await;
+    match login.as_ref() {
+        Some(pending) if !pending.task.is_finished() => Ok(CodexLoginStatus {
+            available: true,
+            pending: true,
+            ..CodexLoginStatus::default()
+        }),
+        _ => read_codex_account(login.take().map(|finished| finished.task)).await,
+    }
+}
+
+pub async fn start_codex_login() -> Result<CodexLoginStatus, WorkModelError> {
+    let mut login = CODEX_LOGIN.lock().await;
+    if login
+        .as_ref()
+        .is_some_and(|pending| pending.task.is_finished())
+    {
+        *login = None;
+    }
+    if login.is_none() {
+        let client = CodexAppServerClient::new();
+        let Some((auth_url, attempt)) = client.start_chatgpt_login().await? else {
+            return Ok(CodexLoginStatus {
+                available: true,
+                signed_in: true,
+                ..CodexLoginStatus::default()
+            });
+        };
+        let (cancel, receiver) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            if attempt.finish(receiver).await? {
+                tokio::spawn(refresh_codex_catalog_inner(true));
+            }
+            Ok(())
+        });
+        *login = Some(PendingCodexLogin {
+            auth_url,
+            cancel,
+            task,
+        });
+    }
+    Ok(CodexLoginStatus {
+        available: true,
+        pending: true,
+        auth_url: login.as_ref().map(|pending| pending.auth_url.clone()),
+        ..CodexLoginStatus::default()
+    })
+}
+
+pub async fn cancel_codex_login() -> Result<CodexLoginStatus, WorkModelError> {
+    let mut login = CODEX_LOGIN.lock().await;
+    let task = login.take().map(|pending| {
+        let _ = pending.cancel.send(());
+        pending.task
+    });
+    read_codex_account(task).await
 }
 
 fn codex_models(state: &State) -> impl Iterator<Item = &str> {

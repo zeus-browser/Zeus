@@ -40,11 +40,11 @@
 <!-- Stable browser-owned top chrome. Native content starts below this strip.
      The authoritative AddressField must remain mounted for Rust presentation. -->
 <header class="zeus-top-chrome" aria-label="Zeusタブとナビゲーション">
-  <div class="zeus-top-tabs" role="group" aria-label="タブ一覧">
+  <div class="zeus-top-tabs" role="group" aria-label="タブ一覧" data-tauri-drag-region>
     <span class="zeus-top-brand" title="Zeus Browser" aria-hidden="true"
       ><Zap size={17} strokeWidth={1.55} /></span
     >
-    <div class="zeus-top-tabstrip">
+    <div class="zeus-top-tabstrip" data-tauri-drag-region>
       {#each all as tab (tab.id)}
         <div
           class="zeus-top-tab"
