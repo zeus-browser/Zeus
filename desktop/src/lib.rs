@@ -3452,9 +3452,7 @@ async fn zeus_observe_qa_prepare(
     }
 }
 
-/// Privileged QA **local lease only**: no page data, no reader, no provider.
-/// The operating system shows a native confirmation before this exact
-/// preflight may arm its lease. A later collector needs its own gate.
+/// Arms a QA-only 30-second local lease for an attested document.
 #[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[tauri::command]
 #[specta::specta]
@@ -3479,46 +3477,13 @@ async fn zeus_observe_qa_arm(
         let Some(consent) = work.developer_observe.begin_native_consent() else {
             return Ok("unavailable".into());
         };
-        // Native selected document identity is snapshotted before the dialog
-        // and MUST remain identical when the user accepts. A page can
-        // navigate behind the native modal; never consent to the replacement.
+        // Trusted Work chrome already asked for permission or has a saved
+        // choice. Native issuance still re-attests this exact document.
         let Some(before) = work.developer_observe_preflight(&shell).await else {
             return Ok("no_eligible_tab".into());
         };
         if !consent.current() || !work.operations.developer_observe_preflight_allowed() {
             return Ok("unavailable".into());
-        }
-        use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-        let (send, receive) = tokio::sync::oneshot::channel();
-        app.dialog()
-            .message("このページの動作を確認しますか？\n\n約2秒間、画面の要素数、警告・エラー、通信の開始や中断の件数を確認します。ページ本文・URL・パスワード・Cookieは取得せず、AIにも送信しません。\n\n許可はこのタブだけに有効で、診断終了時に自動解除されます。")
-            .title("Zeus — ページ診断")
-            .kind(MessageDialogKind::Info)
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                "診断を許可".into(),
-                "やめる".into(),
-            ))
-            .show(move |confirmed| {
-                let _ = send.send(confirmed);
-            });
-        let confirmed = tokio::time::timeout(std::time::Duration::from_secs(120), receive)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false);
-        if !confirmed
-            || !consent.current()
-            || !work.operations.developer_observe_preflight_allowed()
-        {
-            return Ok("cancelled".into());
-        }
-        // An OS modal can temporarily remove browser focus. Re-focus the
-        // original trusted main chrome and independently recheck the same
-        // document before issuance. No lease exists before this point.
-        let _ = caller.set_focus();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        if !consent.current() {
-            return Ok("cancelled".into());
         }
         if let Some(expiry) = work.developer_observe_arm(&shell, &consent, before).await {
             // Independent *native* deadline: JS status polling is only a
@@ -5750,6 +5715,9 @@ fn search_shortcut_defaults(caller: WebviewWindow) -> Vec<zephium_core::search::
 }
 
 fn setting_value_for_frame(key: &str, stored: Option<String>) -> Option<String> {
+    if key == "search.engine" && stored.is_none() {
+        return Some(zephium_core::search::SearchEngine::default().id().into());
+    }
     if key == "search.shortcuts" {
         return stored.map(|value| {
             if value.is_empty() {

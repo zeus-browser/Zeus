@@ -246,12 +246,18 @@ impl Shell {
         self.browser_after_return = None;
         let previous = self.browser_page;
         self.browser_page = page.map(|page| (window, page));
+        let seeded = page == Some(crate::BrowserPage::Work)
+            && previous != self.browser_page
+            && self.seed_work_pane();
         self.cancel_page_permission_if_not_foreground();
         self.drop_divider();
         if page != Some(crate::BrowserPage::Work) {
             self.retire_work_pane();
         }
         if self.relayout() != NativeDispatch::Scheduled {
+            if seeded {
+                self.clear_work_pane();
+            }
             self.browser_page = previous;
             let _ = self.relayout();
             return operation_result(
@@ -287,9 +293,10 @@ impl Shell {
             return operation_result(OperationOutcome::Rejected, OperationReason::InvalidScope);
         };
         self.browser_return_revision = revision;
-        // The pane's page must leave the native stage before Browse chrome is
-        // restored underneath it.
-        if self.retire_work_pane() {
+        // A borrowed active tab can stay visible until Browse takes over.
+        // Other Work pages must leave the native stage before chrome returns.
+        let continues = self.browser_after_return.is_none() && self.work_pane_continues_in_browse();
+        if !continues && self.retire_work_pane() {
             let _ = self.relayout();
         }
         self.browser_return = Some(PendingBrowserReturn {
@@ -361,11 +368,14 @@ impl Shell {
             (self.emit)(Projection::UiCommand("browser.return-failed".into()));
             return;
         }
+        let continues = self.work_pane_continues_in_browse();
         let previous = self.browser_page.take();
         // The page the browser page covered comes back into view rather
         // than reappearing in a single frame.
-        if let Some(window) = self.windows.focused().map(|window| window.id) {
-            let _ = self.engine.hint_stage_motion(window, StageMotion::Arrive);
+        if let (false, Some(window)) = (continues, self.windows.focused()) {
+            let _ = self
+                .engine
+                .hint_stage_motion(window.id, StageMotion::Arrive);
         }
         let next = self.browser_after_return.take();
         // A command that follows decides what the window shows: laying out the
@@ -374,6 +384,9 @@ impl Shell {
         self.browser_return_hidden = next.is_some();
         let scheduled = self.relayout() == NativeDispatch::Scheduled;
         self.browser_return_hidden = false;
+        if scheduled {
+            self.retire_work_pane();
+        }
         if !scheduled {
             self.browser_page = previous;
             let _ = self.relayout();

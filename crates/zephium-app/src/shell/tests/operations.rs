@@ -224,11 +224,11 @@ fn layout_and_zoom_report_rejection_and_roll_back_unapplied_zoom() {
 
 #[test]
 fn browser_page_hides_native_content_and_restores_exact_tab() {
-    let page = crate::BrowserPage::Work;
+    let page = crate::BrowserPage::History;
     let (mut shell, engine, screen) = setup();
     shell.handle(Command::Bootstrap);
     let id = active_id(&screen);
-    navigate_and_commit(&mut shell, id, "settings-return.example");
+    navigate_and_commit(&mut shell, id, "history-return.example");
     let window = shell.windows.focused().unwrap().id;
     let opened = shell.handle_operation(Command::ShowBrowserPage(Some(page)));
     assert_eq!(opened.outcome, OperationOutcome::Deferred);

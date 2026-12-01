@@ -53,6 +53,7 @@ vi.mock("$shared/ipc/bindings", async () => {
       return { accepted: true, operation_id: null };
     },
     mediaImport: native.import,
+    captionReplay: async () => undefined,
     blockerStats: native.blocked,
     timeCall: native.time,
     resourceCall: (...args) => resourceTestServer(native.profile).call(...args),
@@ -146,7 +147,7 @@ test("defaults do no image work, and every figure and wordmark updates live and 
   await preferences.set("ui.newtab-name", "true");
   await preferences.set("ui.newtab-clock-format", "24h");
   await preferences.set("ui.newtab-clock", "false");
-  await preferences.set("search.engine", "google");
+  await preferences.set("search.engine", "duckduckgo");
   await settings.getByRole("button", { name: "Reset to default", exact: true }).click();
   await expect.poll(() => ntp.container.querySelectorAll(".figure").length).toBe(3);
   expect(ntp.container.querySelector(".mark")).not.toBeNull();
@@ -154,7 +155,7 @@ test("defaults do no image work, and every figure and wordmark updates live and 
   expect(preferences.value("ui.newtab-name")).toBe("false");
   expect(preferences.value("ui.newtab-clock")).toBe("true");
   expect(preferences.value("ui.newtab-clock-format")).toBe("system");
-  expect(preferences.value("search.engine")).toBe("google");
+  expect(preferences.value("search.engine")).toBe("duckduckgo");
 });
 
 test("a custom background uses one sized local image, no sky decode or frost, and dims live", async () => {

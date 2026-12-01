@@ -1,4 +1,9 @@
+<script module lang="ts">
+  const resolved = new WeakMap<() => Promise<{ default: unknown }>, unknown>();
+</script>
+
 <script lang="ts" generics="P extends Record<string, unknown>">
+  import { untrack } from "svelte";
   import type { Component, Snippet } from "svelte";
   import RenderBoundary from "../RenderBoundary";
   let {
@@ -14,20 +19,27 @@
     failureLabel: string;
     retryLabel: string;
   } = $props();
-  let component = $state.raw<Component<P> | null>(null);
+  // Keep resolved modules across remounts while leaving first load lazy.
+  let component = $state.raw<Component<P> | null>(
+    untrack(() => (resolved.get(loader) as Component<P> | undefined) ?? null),
+  );
   let failed = $state(false);
   let attempt = $state(0);
   $effect(() => {
     const load = loader;
     void attempt;
     let current = true;
-    component = null;
+    const cached = resolved.get(load) as Component<P> | undefined;
+    component = cached ?? null;
     failed = false;
+    if (cached) return;
     void Promise.resolve()
       .then(() => (current ? load() : null))
       .then(
         (module) => {
-          if (current && module) component = module.default;
+          if (!module) return;
+          resolved.set(load, module.default);
+          if (current) component = module.default;
         },
         () => {
           if (current) failed = true;

@@ -40,12 +40,39 @@
   --shine-top: inset 0 1px 0 rgb(255 250 238 / 12%);
 }
 
-:root:has(.shell[data-zeus-native="v1.5"]) .ui-menu {
-  backdrop-filter: blur(22px) saturate(112%);
+:root:has(.shell[data-zeus-native="v1.5"]) .ui-menu,
+:root:has(.shell[data-zeus-native="v1.5"]) .ui-menu[data-menu-material="opaque"] {
+  border: 1px solid rgb(140 116 72 / 24%);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgb(252 249 243 / 95%) 0%, rgb(245 241 232 / 97%) 100%);
+  backdrop-filter: blur(24px) saturate(112%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 88%),
+    0 18px 46px rgb(20 24 32 / 16%),
+    0 2px 10px rgb(20 24 32 / 8%);
+}
+
+:root[data-theme="dark"]:has(.shell[data-zeus-native="v1.5"]) .ui-menu,
+:root[data-theme="dark"]:has(.shell[data-zeus-native="v1.5"])
+  .ui-menu[data-menu-material="opaque"] {
+  border: 1px solid rgb(212 188 142 / 22%);
+  background: linear-gradient(180deg, rgb(22 27 39 / 94%) 0%, rgb(14 18 27 / 97%) 100%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 250 238 / 14%),
+    0 24px 56px rgb(4 6 12 / 68%),
+    0 4px 16px rgb(4 6 12 / 42%);
+}
+
+:root:has(.shell[data-zeus-native="v1.5"]) .ui-menu-separator {
+  background: rgb(140 116 72 / 18%);
+}
+
+:root[data-theme="dark"]:has(.shell[data-zeus-native="v1.5"]) .ui-menu-separator {
+  background: rgb(212 188 142 / 14%);
 }
 
 :root:has(.shell[data-zeus-native="v1.5"]) .ui-menu-item[data-highlighted] {
-  background: var(--color-fill-active);
+  background: color-mix(in srgb, var(--zeus-native-glow, #c9b99a) 18%, transparent);
 }
 
 /* Light mode default: Warm Alabaster & Slate Ink — crisp, legible, zero pastel-blue leftovers. */

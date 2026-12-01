@@ -73,7 +73,7 @@ impl WorkProductState {
         }
     }
 
-    /// A QA-only local lease issued from the main-chrome OS consent control.
+    /// A QA-only local lease issued from the trusted Work chrome.
     /// The native owner checks a fresh selected browser document and holds
     /// its revocation mutex through issuance. No token reaches JS or Work AI.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
@@ -81,7 +81,7 @@ impl WorkProductState {
         &self,
         shell: &zephium_app::Handle,
         consent: &super::zeus_work_observe::NativeConsentGuard<'_>,
-        pre_dialog_document: zephium_core::zeus_observe::BrowseDocument,
+        preflight_document: zephium_core::zeus_observe::BrowseDocument,
     ) -> Option<super::zeus_work_observe::LocalLeaseExpiry> {
         if !self.operations.developer_observe_preflight_allowed() {
             return None;
@@ -92,7 +92,7 @@ impl WorkProductState {
                 shell,
                 &self.native_observe_engine,
                 consent,
-                pre_dialog_document,
+                preflight_document,
             )
             .await;
         if !self.operations.developer_observe_preflight_allowed() {

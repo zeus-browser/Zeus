@@ -55,8 +55,19 @@ fn a_space_tab_floats_in_the_pane_above_full_window_work_chrome() {
     let first = active_id(&screen);
     navigate_and_commit(&mut shell, first, "example.com");
     enter_work(&mut shell);
-    assert_eq!(engine.last_layout(), Vec::<String>::new());
-    assert_eq!(pane(&layouts), None);
+    if cfg!(all(target_os = "windows", feature = "zeus")) {
+        assert_eq!(engine.last_layout(), vec![first.to_string()]);
+        let initial = pane(&layouts).expect("live view stays on stage before chrome measures it");
+        assert!(initial.presented);
+        assert!(!shell.work_pane.as_ref().unwrap().owned);
+        assert_eq!(
+            (initial.x, initial.y, initial.width, initial.height),
+            (0.0, 76.0, 780.0, 724.0)
+        );
+    } else {
+        assert_eq!(engine.last_layout(), Vec::<String>::new());
+        assert_eq!(pane(&layouts), None);
+    }
 
     let shown = shell.operation_work_pane_show(WorkPaneTarget::Tab(first), rect());
     assert_eq!(shown.outcome, OperationOutcome::Deferred);
@@ -107,6 +118,44 @@ fn a_space_tab_floats_in_the_pane_above_full_window_work_chrome() {
     let again = shell.operation_work_pane_show(WorkPaneTarget::Tab(first), rect());
     assert_eq!(again.outcome, OperationOutcome::Deferred);
     assert!(pane(&layouts).unwrap().generation > generation);
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+#[test]
+fn borrowed_work_pane_stays_visible_through_chrome_return_and_frame_cleanup() {
+    let (mut shell, engine, chrome, screen) = setup_with_async_chrome();
+    let queue = CommandQueue::new();
+    shell.self_queue = Some(queue.clone());
+    shell.handle(Command::Bootstrap);
+    while let Some(command) = queue.try_recv() {
+        shell.handle(command);
+    }
+    let tab = active_id(&screen);
+    navigate_and_commit(&mut shell, tab, "example.com");
+    chrome.complete_next(true);
+    shell.handle(queue.try_recv().expect("committed page presentation"));
+    assert_eq!(engine.last_layout(), vec![tab.to_string()]);
+    let start = engine.calls().len();
+    enter_work(&mut shell);
+    shell.handle(Command::ShowBrowserPage(None));
+
+    assert_eq!(
+        shell.operation_work_pane_hide().outcome,
+        OperationOutcome::NoOp
+    );
+    assert_eq!(engine.last_layout(), vec![tab.to_string()]);
+    chrome.complete_browser_return(true);
+    shell.handle(queue.try_recv().expect("Browse restored"));
+
+    assert!(shell.active_browser_page().is_none());
+    assert!(shell.work_pane.is_none());
+    let calls = engine.calls();
+    let layouts: Vec<_> = calls[start..]
+        .iter()
+        .filter(|call| call.starts_with("layout@"))
+        .collect();
+    assert!(layouts.len() >= 2);
+    assert!(layouts.iter().all(|call| call.ends_with(&tab.to_string())));
 }
 
 #[test]
@@ -255,6 +304,12 @@ fn work_shortcuts_address_the_pane_tab_instead_of_the_hidden_browse_tab() {
     navigate_and_commit(&mut shell, second, "github.com");
     enter_work(&mut shell);
 
+    if cfg!(all(target_os = "windows", feature = "zeus")) {
+        assert_eq!(
+            shell.operation_work_pane_hide().outcome,
+            OperationOutcome::Deferred
+        );
+    }
     assert_eq!(
         shell.operation_run_command("tab.close").outcome,
         OperationOutcome::NoOp,

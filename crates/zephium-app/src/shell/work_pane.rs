@@ -14,6 +14,57 @@ pub(super) struct WorkPane {
 }
 
 impl Shell {
+    /// Keep the live Browse view on stage until Work measures its pane.
+    pub(super) fn seed_work_pane(&mut self) -> bool {
+        if !cfg!(all(target_os = "windows", feature = "zeus")) || self.work_pane.is_some() {
+            return false;
+        }
+        let Some(win) = self.windows.focused() else {
+            return false;
+        };
+        let Some(tab) = win.active.filter(|id| {
+            self.item_in_scope(*id, win.profile, win.space)
+                && !self.presentation.deferred_first_content_layout.contains(id)
+                && self.items.tab(*id).is_some_and(|state| {
+                    state.content == zephium_core::item::TabContent::Web && state.has_view()
+                })
+        }) else {
+            return false;
+        };
+        let top = win.metrics.caption;
+        let rect = Rect::new(
+            0.0,
+            top,
+            (win.size.width - 420.0).max(320.0),
+            (win.size.height - top).max(200.0),
+        );
+        let Some(rect) = layout::clamp_work_pane_rect(win.size, rect).filter(|rect| rect.y >= top)
+        else {
+            return false;
+        };
+        let window = win.id;
+        self.work_pane = Some(WorkPane {
+            window,
+            tab,
+            rect,
+            generation: self.next_work_pane_generation(),
+            owned: false,
+        });
+        true
+    }
+
+    pub(super) fn work_pane_continues_in_browse(&self) -> bool {
+        cfg!(all(target_os = "windows", feature = "zeus"))
+            && self.work_pane.as_ref().is_some_and(|pane| {
+                !pane.owned
+                    && self
+                        .windows
+                        .focused()
+                        .is_some_and(|win| win.id == pane.window && win.active == Some(pane.tab))
+                    && self.work_pane_tree().is_some()
+            })
+    }
+
     pub(super) fn work_pane_tab(&self) -> Option<ItemId> {
         self.work_pane
             .as_ref()
@@ -190,6 +241,11 @@ impl Shell {
     }
 
     pub(super) fn operation_work_pane_hide(&mut self) -> OperationDisposition {
+        // The Work frame may unmount before Browse's native acknowledgement.
+        // Keep the borrowed view on stage until that handoff settles.
+        if self.browser_return.is_some() && self.work_pane_continues_in_browse() {
+            return operation_result(OperationOutcome::NoOp, OperationReason::StateUnchanged);
+        }
         let owned = self
             .work_pane
             .as_ref()

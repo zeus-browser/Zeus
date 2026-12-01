@@ -74,7 +74,9 @@
     }
     const rect = measureRect();
     if (!rect) return;
-    if (shownTabId === targetTabId && paneHole?.tab === targetTabId) {
+    if (paneHole?.tab === targetTabId) {
+      shownTabId = targetTabId;
+      paneError = false;
       workPane.setRect(rect, paneHole.generation);
       return;
     }

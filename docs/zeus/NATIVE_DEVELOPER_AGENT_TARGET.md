@@ -1,12 +1,14 @@
 # Zeus Native Developer Agent — Work-integrated general-purpose diagnostics
 
-## 2026-11-26 source status
+## Current source status
 
 - **Phases 1–2 implemented for Windows Native QA.** The one-tab native
   sampler produces bounded numeric DOM, Performance, Console and Network
-  evidence. The existing Work lead can receive the authorized numeric
-  summary under its separate `work.native-diagnostics=ask|always` policy.
-  The local QA snapshot and model disclosure remain separate paths.
+  evidence. Work page diagnosis prompts in trusted app chrome in `ask` mode
+  and uses the saved choice in `always` or `full` mode. Rust re-attests the
+  selected document before issuing the revocable 30-second QA lease.
+  Work can use the numeric summary in all three modes. `full` also authorizes
+  read-only navigation, media and resource timing telemetry for that tab.
 - **Phase 3 initial Control slice implemented for Windows Native QA.**
   `zeus_scroll_selected_page` performs one bounded vertical scroll on the
   selected ordinary tab's dedicated loopback fixture. The independent

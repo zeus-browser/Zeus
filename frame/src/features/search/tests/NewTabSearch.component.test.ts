@@ -445,20 +445,20 @@ test("shortcut activation and empty Backspace update the accessible field immedi
   expect(screen.container.querySelector("[data-shortcut]")).toBeNull();
 });
 
-test("the field's mark is the engine while it has the focus, and the site a query names", async () => {
-  await preferences.init();
+test("the field keeps the default engine mark across focus changes and shows named shortcuts", async () => {
   const screen = await mount({ tabId: "tab" });
   const mark = () => screen.container.querySelector("[data-mark]")?.getAttribute("data-mark");
   const field = screen.getByRole("combobox");
-  await vi.waitFor(() => expect(mark()).toBe("duckduckgo"));
+  expect(mark()).toBe("google");
+  await preferences.init();
   (field.element() as HTMLInputElement).blur();
-  await vi.waitFor(() => expect(mark()).toBe("search"));
+  expect(mark()).toBe("google");
   await userEvent.fill(field, "yt ");
   await vi.waitFor(() => expect(mark()).toBe("youtube"));
   await userEvent.fill(field, "cats !yt");
   await vi.waitFor(() => expect(mark()).toBe("youtube"));
   await userEvent.fill(field, "cats");
-  await vi.waitFor(() => expect(mark()).toBe("duckduckgo"));
+  await vi.waitFor(() => expect(mark()).toBe("google"));
 });
 
 test("the engine menu puts a shortcut's keyword in front of the query", async () => {

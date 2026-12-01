@@ -10,8 +10,9 @@ pub use shortcuts::*;
 )]
 #[serde(rename_all = "lowercase")]
 pub enum SearchEngine {
+    #[cfg_attr(feature = "zeus", default)]
     Google,
-    #[default]
+    #[cfg_attr(not(feature = "zeus"), default)]
     DuckDuckGo,
     Bing,
     Brave,

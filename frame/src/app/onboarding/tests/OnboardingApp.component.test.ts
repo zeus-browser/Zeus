@@ -207,8 +207,8 @@ test("the first run, from the name in the air to the browser", { timeout: 180_00
   expect(native.settings["ui.newtab-greeting"]).toBeUndefined();
   expect(fakeTabs.profile().name).toBe("Personal");
   // The engine chosen beside the import is the one search uses.
-  await page.getByRole("radio", { name: "Google" }).click();
-  await expect.poll(() => native.settings["search.engine"]).toBe("google");
+  await page.getByRole("radio", { name: "DuckDuckGo" }).click();
+  await expect.poll(() => native.settings["search.engine"]).toBe("duckduckgo");
   await page.getByRole("radio", { name: "Arc" }).click();
   await capture("04-import");
   await page.getByRole("button", { name: "Import", exact: true }).click();
@@ -264,7 +264,7 @@ test("the first run, from the name in the air to the browser", { timeout: 180_00
   await expect
     .element(page.getByRole("heading", { name: "Always a keystroke away." }))
     .toBeVisible();
-  await expect.element(page.getByText("For a page’s address in Zephium.")).toBeVisible();
+  await expect.element(page.getByText("For a page’s address in Zeus.")).toBeVisible();
   await expect
     .element(page.getByLabelText(acceleratorKeys("CmdOrCtrl+L", IS_MAC).join(" "), { exact: true }))
     .toBeVisible();

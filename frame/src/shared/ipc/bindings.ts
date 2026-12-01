@@ -30,11 +30,7 @@ export const commands = {
 	 *  are fixed status codes without any tab/profile/URL/document identifiers.
 	 */
 	zeusObserveQaPrepare: () => typedError<string, string>(__TAURI_INVOKE("zeus_observe_qa_prepare")),
-	/**
-	 *  Privileged QA **local lease only**: no page data, no reader, no provider.
-	 *  The operating system shows a native confirmation before this exact
-	 *  preflight may arm its lease. A later collector needs its own gate.
-	 */
+	/**  Arms a QA-only 30-second local lease for an attested document. */
 	zeusObserveQaArm: () => typedError<string, string>(__TAURI_INVOKE("zeus_observe_qa_arm")),
 	/**
 	 *  Boolean UI status only; a fresh Shell + native witness must still match

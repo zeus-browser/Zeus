@@ -48,7 +48,6 @@
   let shortcuts = $derived(preferences.searchShortcuts());
   let engine = $derived(preferences.value("search.engine"));
   let named = $derived(shortcutFor(query, shortcuts));
-  let fallback = $derived(shortcuts.find((entry) => entry.id === engine) ?? null);
   let open = $state(false);
   // The menu and its machinery are not part of the page's first load: they
   // arrive as the pointer or the focus reaches the mark, before it is pressed.
@@ -69,7 +68,8 @@
     if (opening) void loading.then(() => (open = true));
   }
   /** The site the query is headed for: one it names, else the engine. */
-  let shown = $derived(named ?? (awake || open ? fallback : null));
+  let shownId = $derived(named?.id ?? (awake || open ? engine : null));
+  let shown = $derived(named ?? shortcuts.find((entry) => entry.id === shownId) ?? null);
 
   // A default shortcut shows the mark shipped for it; a custom one shows its
   // site's only once the profile has it from a visit. The menu never reaches
@@ -138,15 +138,15 @@
 </script>
 
 {#snippet mark()}
-  <span class="stack" style:--size={`${size}px`} data-mark={shown?.id ?? "search"}>
-    {#key shown?.id ?? ""}
+  <span class="stack" style:--size={`${size}px`} data-mark={shownId ?? "search"}>
+    {#key shownId}
       <span
         class="mark"
         in:scale={{ start: 0.55, duration: reducedMotion() ? 0 : 220, easing: backOut }}
         out:scale={{ start: 0.8, duration: reducedMotion() ? 0 : 120 }}
       >
-        {#if shown && engineMarkUrl(shown.id)}<EngineMark
-            engine={shown.id}
+        {#if shownId && engineMarkUrl(shownId)}<EngineMark
+            engine={shownId}
             {size}
           />{:else if shown}<FavIcon
             image={markOf(shown)?.image ?? null}
@@ -158,7 +158,7 @@
       </span>
     {/key}
   </span>
-  {#if shown}<span
+  {#if shownId}<span
       class="chevron"
       transition:slide={{ axis: "x", duration: reducedMotion() ? 0 : 180 }}
       ><Icon icon={ArrowDown01Icon} size={12} strokeWidth={2} /></span

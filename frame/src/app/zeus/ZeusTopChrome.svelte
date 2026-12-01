@@ -22,11 +22,45 @@
   import { ExtensionsSection } from "$features/extensions";
   import { UtilityTray } from "$features/sidebar";
   import type { Snippet } from "svelte";
+  import { flip } from "svelte/animate";
+  import { cubicOut } from "svelte/easing";
+  import { zeusNativeAppearance } from "$domain/native-appearance";
+  import { reducedMotion } from "$shared/lib/motion";
 
   let { onSelect }: { onSelect: (id: string) => void } = $props();
   let active = $derived(tabs.activeTab());
   let all = $derived(tabs.tabs());
   let inWork = $derived(surface.currentPage() === "work");
+  let reduced = $derived(
+    !zeusNativeAppearance.effectiveMotion || preferences.value("ui.reduce-motion") === "true",
+  );
+
+  // Svelte takes a function. Solve the x component of cubic-bezier(0.2, 0, 0, 1)
+  // for its parameter, then evaluate the y component at the same parameter.
+  function tabEasing(progress: number): number {
+    if (progress === 0 || progress === 1) return progress;
+    let low = 0;
+    let high = 1;
+    for (let step = 0; step < 12; step++) {
+      const t = (low + high) / 2;
+      const x = 0.6 * (1 - t) ** 2 * t + t ** 3;
+      if (x < progress) low = t;
+      else high = t;
+    }
+    const t = (low + high) / 2;
+    return t * t * (3 - 2 * t);
+  }
+
+  function tabWidth(node: HTMLElement, { duration }: { duration: number }) {
+    if (reduced || reducedMotion()) return { duration: 0 };
+    const width = node.offsetWidth;
+    return {
+      duration,
+      easing: tabEasing,
+      css: (progress: number) =>
+        `overflow: hidden; min-width: 0; max-width: ${width * progress}px; opacity: ${progress}`,
+    };
+  }
 
   function popup(event: MouseEvent, menu: "tools" | "profile") {
     const rect = (event.currentTarget as HTMLButtonElement).getBoundingClientRect();
@@ -48,6 +82,10 @@
       {#each all as tab (tab.id)}
         <div
           class="zeus-top-tab"
+          style:animation-name="none"
+          animate:flip={{ duration: reduced ? 0 : 160, easing: cubicOut }}
+          in:tabWidth={{ duration: 160 }}
+          out:tabWidth={{ duration: 140 }}
           data-active={tab.id === tabs.activeId()}
           data-zephium-tab-id={tab.id}
           data-zephium-tab-url={tab.url ?? ""}

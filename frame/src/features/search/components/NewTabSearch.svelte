@@ -45,9 +45,6 @@
   let available = $state(420);
 
   let active = $derived(surface.query.trim().length > 0);
-  let focused = $state(false);
-  // A parked caret stands in for the focus, so the field keeps its awake look.
-  let parked = $state(false);
 
   function picked(next: string | null) {
     if (next !== null) surface.changed(next);
@@ -125,7 +122,7 @@
     measure();
     window.addEventListener("resize", measure);
     const stop = surface.mount();
-    const unpark = input ? parkCaret(input, (value) => (parked = value)) : () => {};
+    const unpark = input ? parkCaret(input) : () => {};
     return () => {
       window.removeEventListener("resize", measure);
       unpark();
@@ -175,18 +172,16 @@
         style: surface.query ? "padding-inline-end: 40px" : undefined,
         onkeydown: keydown,
         onfocus: () => {
-          focused = true;
           measure();
           surface.focused();
         },
-        onblur: () => (focused = false),
         oncompositionstart: surface.compositionStart,
         oncompositionend: (event) => surface.compositionEnd(event.currentTarget.value),
       }}
     >
       {#snippet lead()}<EngineMenu
           query={surface.query}
-          awake={focused || parked || active}
+          awake
           {loadMenu}
           {onsettings}
           onpick={picked}
