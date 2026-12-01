@@ -3,22 +3,28 @@
 
 .shell[data-zeus-native="v1.5"] :is(.library-shell, .settings-shell) {
   --zeus-interior-gold: #8c7448;
-  --zeus-interior-pane: var(--color-card);
-  --zeus-interior-line: var(--color-border);
+  --zeus-interior-pane: rgb(255 253 249 / 78%);
+  --zeus-interior-line: rgb(28 33 43 / 11%);
 
   position: relative;
   color: var(--color-text);
   border: 0;
-  background: var(--color-page);
+  background:
+    radial-gradient(62% 48% at 84% 6%, rgb(214 186 132 / 18%) 0%, transparent 70%),
+    radial-gradient(50% 42% at 14% 92%, rgb(156 172 198 / 14%) 0%, transparent 72%),
+    linear-gradient(180deg, #f8f5ef 0%, #f3efe6 100%);
   box-shadow: none;
 }
 
 :root[data-theme="dark"] .shell[data-zeus-native="v1.5"] :is(.library-shell, .settings-shell) {
   --zeus-interior-gold: #c9b99a;
-  --zeus-interior-pane: var(--color-card);
-  --zeus-interior-line: var(--color-border);
+  --zeus-interior-pane: rgb(29 35 46 / 68%);
+  --zeus-interior-line: rgb(242 237 226 / 12%);
 
-  background: var(--color-page);
+  background:
+    radial-gradient(64% 48% at 82% 4%, rgb(201 168 112 / 11%) 0%, transparent 68%),
+    radial-gradient(54% 44% at 12% 94%, rgb(72 96 142 / 14%) 0%, transparent 72%),
+    linear-gradient(180deg, #161a23 0%, #11151d 100%);
   box-shadow: none;
 }
 
@@ -27,7 +33,8 @@
   height: 47px;
   padding-inline: 17px;
   border-bottom: 1px solid var(--zeus-interior-line);
-  background: var(--color-surface);
+  background: color-mix(in srgb, var(--zeus-interior-pane) 86%, transparent);
+  backdrop-filter: blur(14px);
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-internal-heading {
@@ -152,7 +159,16 @@
   border-radius: 14px;
   border: 1px solid var(--zeus-interior-line);
   background: var(--zeus-interior-pane);
-  box-shadow: var(--row-rim);
+  backdrop-filter: blur(14px);
+  box-shadow:
+    var(--row-rim),
+    0 10px 28px rgb(12 16 24 / 10%);
+}
+
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .settings-shell .ui-settings-group {
+  box-shadow:
+    var(--row-rim),
+    0 14px 34px rgb(4 6 12 / 34%);
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .group {

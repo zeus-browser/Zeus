@@ -17,6 +17,7 @@
   import Select from "$shared/ui/Select";
   import SettingsGroup from "$shared/ui/SettingsGroup";
   import SettingsRow from "$shared/ui/SettingsRow";
+  import AiCodexRow from "../AiCodexRow.svelte";
   import AiProviderRow from "../AiProviderRow.svelte";
   import AiVoiceRow from "../AiVoiceRow.svelte";
   import AiZephiumRow from "../AiZephiumRow.svelte";
@@ -59,6 +60,7 @@
   const anyUsable = $derived(
     !!models &&
       ((!zeusUI && usable(models, "cloud")) ||
+        usable(models, "codex") ||
         keyedProviders.some((provider) => usable(models, provider))),
   );
 
@@ -106,7 +108,7 @@
 {:else}
   {#if !anyUsable}<p class="ai-note">{zeusUI ? m.ai_keys_note() : m.ai_byok_start()}</p>{/if}
 
-  {#if !zeusUI}<AiZephiumRow />{/if}
+  {#if zeusUI}<AiCodexRow />{:else}<AiZephiumRow />{/if}
 
   <SettingsGroup title={m.ai_keys_group()} description={m.ai_keys_note()}>
     {#if session}{#each keyedProviders as provider (provider)}<AiProviderRow

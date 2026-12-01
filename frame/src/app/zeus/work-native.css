@@ -2,10 +2,65 @@
    Editorial Oil & Quiet Glass Work workspace surface. */
 
 .shell[data-zeus-native="v1.5"] .zeus-work {
-  --zeus-work-edge: var(--color-border);
-  --zeus-work-surface: var(--color-card);
+  --zeus-work-gold: #8c7448;
+  --zeus-work-edge: rgb(28 33 43 / 11%);
+  --zeus-work-surface: rgb(255 253 249 / 76%);
+  --zeus-work-card: rgb(255 253 249 / 72%);
+  --zeus-work-card-hover: rgb(255 254 251 / 90%);
 
-  background: var(--color-page);
+  background:
+    radial-gradient(66% 52% at 80% 8%, rgb(214 186 132 / 18%) 0%, transparent 68%),
+    radial-gradient(56% 46% at 14% 92%, rgb(156 172 198 / 14%) 0%, transparent 72%),
+    linear-gradient(180deg, #f8f5ef 0%, #f2eee5 100%);
+}
+
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .zeus-work {
+  --zeus-work-gold: #c9b99a;
+  --zeus-work-edge: rgb(242 237 226 / 12%);
+  --zeus-work-surface: rgb(24 29 39 / 76%);
+  --zeus-work-card: rgb(29 35 46 / 68%);
+  --zeus-work-card-hover: rgb(38 46 60 / 82%);
+
+  background:
+    radial-gradient(66% 50% at 80% 6%, rgb(201 168 112 / 12%) 0%, transparent 66%),
+    radial-gradient(56% 46% at 14% 94%, rgb(72 96 142 / 16%) 0%, transparent 72%),
+    linear-gradient(180deg, #161a23 0%, #10141c 100%);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-work .start h2 {
+  font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-work .flow {
+  border: 1px solid var(--zeus-work-edge);
+  background: var(--zeus-work-card);
+  backdrop-filter: blur(14px);
+  box-shadow:
+    var(--row-rim),
+    0 12px 28px rgb(8 11 18 / 12%);
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    transform 140ms ease;
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-work .flow:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--zeus-work-gold) 44%, var(--zeus-work-edge));
+  background: var(--zeus-work-card-hover);
+  transform: translateY(-2px);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-work .flow .art {
+  background: color-mix(in srgb, var(--zeus-work-surface) 74%, transparent);
+  border-block-end-color: var(--zeus-work-edge);
+}
+
+.shell[data-zeus-native="v1.5"] .zeus-work .work-bar .surface {
+  background: var(--zeus-work-surface);
+  border-color: var(--zeus-work-edge);
+  backdrop-filter: blur(18px);
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-work .navigation-error {
@@ -15,8 +70,19 @@
   box-shadow: var(--row-rim);
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .shell[data-zeus-native="v1.5"] .zeus-work .flow {
+    transition: none;
+  }
+
+  .shell[data-zeus-native="v1.5"] .zeus-work .flow:hover:not(:disabled) {
+    transform: none;
+  }
+}
+
 @media (forced-colors: active) {
   .shell[data-zeus-native="v1.5"] .zeus-work,
+  .shell[data-zeus-native="v1.5"] .zeus-work .flow,
   .shell[data-zeus-native="v1.5"] .zeus-work .navigation-error {
     border-color: CanvasText;
     color: CanvasText;

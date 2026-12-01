@@ -255,10 +255,11 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 10px 20px;
-    min-height: 62px;
-    padding: 11px 20px;
+    min-height: 58px;
+    padding: 10px 20px;
     border-bottom: 1px solid var(--zeus-work-edge, var(--color-border));
     background: var(--zeus-work-surface, var(--color-surface));
+    backdrop-filter: blur(14px);
     color: var(--color-text);
     font-size: 13px;
   }
@@ -278,12 +279,13 @@
 
   .diagnostics-mark {
     flex: none;
-    width: 9px;
-    height: 9px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
-    background: var(--color-text);
-    opacity: 0.6;
-    box-shadow: 0 0 0 5px var(--color-raised);
+    background: var(--zeus-work-gold, var(--color-text));
+    opacity: 0.9;
+    box-shadow: 0 0 0 4px
+      color-mix(in srgb, var(--zeus-work-gold, var(--color-text)) 18%, transparent);
   }
 
   .diagnostics-intro {
@@ -322,13 +324,32 @@
   }
 
   .diagnostics-start {
-    background: var(--color-text);
-    color: var(--color-surface);
-    font-weight: 600;
+    border-color: color-mix(
+      in srgb,
+      var(--zeus-work-gold, var(--color-text)) 42%,
+      var(--color-border)
+    );
+    background: color-mix(
+      in srgb,
+      var(--zeus-work-gold, var(--color-text)) 16%,
+      var(--color-raised)
+    );
+    color: var(--color-text);
+    font-weight: 560;
+    box-shadow: var(--row-rim);
   }
 
   .diagnostics-start:hover {
-    opacity: 0.87;
+    border-color: color-mix(
+      in srgb,
+      var(--zeus-work-gold, var(--color-text)) 64%,
+      var(--color-border)
+    );
+    background: color-mix(
+      in srgb,
+      var(--zeus-work-gold, var(--color-text)) 24%,
+      var(--color-raised)
+    );
   }
 
   .diagnostics-cancel,

@@ -2,6 +2,52 @@
    Editorial Oil & Quiet Glass native chrome palette (docs/zeus/DESIGN_AMENDMENT_V2_0.md).
    Never reaches website-owned WebView2 pixels. */
 
+/* Portaled menus, selects, and popovers live under <body> outside .shell;
+   bind Editorial Oil & Quiet Glass tokens at :root when Zeus is active. */
+:root:has(.shell[data-zeus-native="v1.5"]) {
+  --color-float: rgb(252 250 245 / 92%);
+  --color-menu: rgb(250 247 241 / 88%);
+  --color-menu-separator: rgb(28 33 43 / 10%);
+  --color-fill: rgb(28 33 43 / 6%);
+  --color-fill-hover: rgb(28 33 43 / 10%);
+  --color-fill-active: rgb(140 116 72 / 14%);
+  --color-fill-pressed: rgb(28 33 43 / 14%);
+  --color-fill-strong: rgb(28 33 43 / 18%);
+  --color-border: rgb(28 33 43 / 12%);
+  --color-text: #1c212b;
+  --color-muted: #525866;
+  --color-faint: #777e8c;
+  --shadow-menu:
+    0 18px 44px rgb(22 26 34 / 16%), 0 2px 10px rgb(22 26 34 / 8%), 0 0 0 1px rgb(28 33 43 / 12%);
+  --shine-top: inset 0 1px 0 rgb(255 255 255 / 80%);
+}
+
+:root[data-theme="dark"]:has(.shell[data-zeus-native="v1.5"]) {
+  --color-float: rgb(29 35 46 / 94%);
+  --color-menu: rgb(24 29 39 / 86%);
+  --color-menu-separator: rgb(242 237 226 / 11%);
+  --color-fill: rgb(242 237 226 / 7%);
+  --color-fill-hover: rgb(242 237 226 / 11%);
+  --color-fill-active: rgb(201 185 154 / 18%);
+  --color-fill-pressed: rgb(242 237 226 / 16%);
+  --color-fill-strong: rgb(242 237 226 / 22%);
+  --color-border: rgb(242 237 226 / 13%);
+  --color-text: #ebe7de;
+  --color-muted: #b8b5ad;
+  --color-faint: #8e8d88;
+  --shadow-menu:
+    0 22px 52px rgb(6 8 14 / 62%), 0 4px 14px rgb(6 8 14 / 36%), 0 0 0 1px rgb(242 237 226 / 14%);
+  --shine-top: inset 0 1px 0 rgb(255 250 238 / 12%);
+}
+
+:root:has(.shell[data-zeus-native="v1.5"]) .ui-menu {
+  backdrop-filter: blur(22px) saturate(112%);
+}
+
+:root:has(.shell[data-zeus-native="v1.5"]) .ui-menu-item[data-highlighted] {
+  background: var(--color-fill-active);
+}
+
 /* Light mode default: Warm Alabaster & Slate Ink — crisp, legible, zero pastel-blue leftovers. */
 .shell[data-zeus-native="v1.5"] {
   --zeus-native-ink: #1c212b;
