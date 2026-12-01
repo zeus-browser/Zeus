@@ -57,8 +57,8 @@ use the whole surface.
   content begins at 84px including the original 8px top gutter.
   Full-window website fullscreen removes that reservation. CSS alone would
   leave tabs physically obscured behind the website view.
-- The existing New Tab shortcut calls `browserOpenUrl(url, true)` and
-  needs no synthetic popup or special internal-page route.
+- A plain New Tab shortcut click navigates the current tab. Ctrl-click or
+  Cmd-click requests a new tab through the same native URL command.
 - Zeus-facing 'Zephiumに質問' and the assist placeholder are presented as
   Zeus, while the original upstream account/provider/API identifiers and
   translation keys remain untouched.
@@ -69,7 +69,7 @@ use the whole surface.
 | --- | --- |
 | One trusted address input and projected tab row | Exactly one active of each |
 | New Tab and site navigation | Header remains visible without hover |
-| GitHub/YouTube shortcut | Real tab created, tab bar persists |
+| GitHub/YouTube shortcut | Plain click navigates the current tab. Ctrl/Cmd requests a new tab. The tab bar persists. |
 | Tabs | Switch/close/open, active title and URL update |
 | Address | Native presentation barrier, back/forward/reload, URL editing |
 | Work | Work canvas remains accessible; tabs remain discoverable |

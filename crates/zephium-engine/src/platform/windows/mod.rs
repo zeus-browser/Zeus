@@ -246,13 +246,26 @@ fn take_pwstr_bounded_into(
         return Some(());
     }
     let mut length = 0;
+    let mut ascii = true;
     while length <= max_utf16_units {
         // SAFETY: WebView2's out-string contract is NUL terminated; the scan
         // is bounded to the policy maximum plus the distinguishing unit.
-        if unsafe { pointer.add(length).read() } == 0 {
+        let unit = unsafe { pointer.add(length).read() };
+        if unit == 0 {
             // SAFETY: the scan established this initialized prefix and the
             // CoTaskMem owner remains live through conversion.
             let units = unsafe { std::slice::from_raw_parts(pointer, length) };
+            // The common request URI/method case needs one output byte per
+            // unit. Skip the two UTF-16 decoding passes used for Unicode.
+            if ascii {
+                if length > max_utf8_bytes {
+                    return None;
+                }
+                value.clear();
+                value.try_reserve(length).ok()?;
+                value.extend(units.iter().map(|&unit| char::from(unit as u8)));
+                return Some(());
+            }
             let mut utf8_bytes = 0usize;
             for character in char::decode_utf16(units.iter().copied()) {
                 let character = character.unwrap_or(char::REPLACEMENT_CHARACTER);
@@ -268,9 +281,35 @@ fn take_pwstr_bounded_into(
             }
             return Some(());
         }
+        ascii &= unit < 0x80;
         length += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod request_string_tests {
+    use super::take_pwstr_bounded_into;
+    use webview2_com::CoTaskMemPWSTR;
+
+    #[test]
+    fn zeus_request_strings_respect_both_bounds_and_reuse_the_buffer() {
+        let mut value = String::with_capacity(32);
+        let storage = value.as_ptr();
+        for (input, units, bytes, expected) in [
+            ("GET", 3, 3, Some("GET")),
+            ("GET", 2, 3, None),
+            ("GET", 3, 2, None),
+            ("a🦀", 3, 5, Some("a🦀")),
+            ("a🦀", 3, 4, None),
+            ("", 0, 0, Some("")),
+        ] {
+            let raw = CoTaskMemPWSTR::from(input).take();
+            let result = take_pwstr_bounded_into(raw, units, bytes, &mut value);
+            assert_eq!(result.map(|()| value.as_str()), expected);
+            assert_eq!(value.as_ptr(), storage);
+        }
+    }
 }
 
 /// Install policy that Wry cannot express for subframes and external URI

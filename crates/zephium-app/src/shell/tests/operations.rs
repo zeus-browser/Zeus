@@ -1620,7 +1620,7 @@ fn tab_preferences_place_new_tabs_and_choose_who_follows_a_close() {
 }
 
 #[test]
-fn opening_an_address_already_open_goes_to_its_tab_unless_turned_off() {
+fn opening_an_address_in_a_new_tab_only_reuses_open_tabs_when_enabled() {
     let (mut shell, _engine, screen) = setup();
     shell.handle(Command::Bootstrap);
     let first = active_id(&screen);
@@ -1639,19 +1639,26 @@ fn opening_an_address_already_open_goes_to_its_tab_unless_turned_off() {
         input: "https://docs.example/".into(),
         new_tab: true,
     });
-    assert_eq!(active_id(&screen), first);
+    let opened = active_id(&screen);
+    assert_ne!(opened, first);
+    assert_ne!(opened, blank);
 
     shell.handle(Command::SetAppSetting {
         key: "tabs.switch-to-open".into(),
-        value: "false".into(),
+        value: "true".into(),
     });
     shell.handle(Command::OpenUrl {
         input: "https://docs.example/".into(),
         new_tab: true,
     });
-    let opened = active_id(&screen);
-    assert_ne!(opened, first);
-    assert_ne!(opened, blank);
+    assert_eq!(active_id(&screen), first);
+
+    shell.handle(Command::Activate(blank));
+    shell.handle(Command::OpenUrl {
+        input: "https://docs.example/".into(),
+        new_tab: false,
+    });
+    assert_eq!(active_id(&screen), blank);
 }
 
 fn open_order(screen: &Screen) -> Vec<ItemId> {

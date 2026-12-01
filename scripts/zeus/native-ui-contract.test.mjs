@@ -25,7 +25,7 @@ test("Native Zeus UI is attached to the actual Shell without replacing Browse/Wo
 
 test("Native newtab shortcuts and search use real app commands", () => {
   assert.ok(home.includes("{@render search()}"));
-  assert.ok(home.includes("commands.browserOpenUrl(link.url, true)"));
+  assert.ok(home.includes("commands.browserOpenUrl(link.url, event.ctrlKey || event.metaKey)"));
   assert.ok(home.includes('browserPage.open("history")'));
   assert.ok(home.includes('browserPage.open("work")'));
   assert.ok(home.includes('preferences.set("appearance"'));

@@ -68,7 +68,7 @@ impl Default for TabPreferences {
             external_position: None,
             archive_after: ArchiveAfter::default(),
             after_close: AfterClose::default(),
-            switch_to_open: true,
+            switch_to_open: false,
             automatic_pip: true,
             start_with_new_tab: true,
             start_with_pages: false,

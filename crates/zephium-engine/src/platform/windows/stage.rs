@@ -2100,14 +2100,18 @@ fn apply_native_placement(state: &Rc<RefCell<State>>, placement: &NativePlacemen
             let _ = unsafe { ShowWindow(placement.container, SW_HIDE) };
             applied.window_visible = Some(false);
         } else if applied.controller_visible == Some(true) && placement.delta.window_visibility {
-            let _ = unsafe { ShowWindow(placement.container, SW_SHOWNA) };
-            applied.window_visible = Some(true);
+            // SetIsVisible can restack the WebView2 child. Restore the cover
+            // while the container is still hidden so its first visible frame
+            // cannot expose the unpainted page above the cover.
             raise_cover(state, placement.id);
+            if placement_may_reveal(state, placement) {
+                let _ = unsafe { ShowWindow(placement.container, SW_SHOWNA) };
+                applied.window_visible = Some(true);
+            }
         }
         if !placement_may_reveal(state, placement) {
-            // Both COM visibility and ShowWindow can pump a nested native
-            // commit or layout. A superseding revision observed after either
-            // call wins before the outer placement reaches the compositor.
+            // Restacking and visibility calls can pump a nested commit or
+            // layout. Conceal the view if this placement was superseded.
             let _ = unsafe { ShowWindow(placement.container, SW_HIDE) };
             applied.window_visible = Some(false);
             if unsafe { placement.controller.SetIsVisible(false) }.is_ok() {

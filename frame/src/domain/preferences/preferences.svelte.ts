@@ -36,7 +36,7 @@ const defaults = {
   "search.history": "true",
   "tabs.new-position": "end",
   "tabs.after-close": "next",
-  "tabs.switch-to-open": "true",
+  "tabs.switch-to-open": "false",
   "tabs.automatic-pip": "true",
   "tabs.startup": "new-tab",
   "tabs.startup-pages": "",

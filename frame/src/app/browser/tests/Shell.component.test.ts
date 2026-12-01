@@ -10,6 +10,10 @@ import Shell from "../Shell.svelte";
 
 const native = vi.hoisted(() => ({
   activate: vi.fn(async (_id: string) => ({ accepted: true, operation_id: null })),
+  openUrl: vi.fn(async (_url: string, _newTab: boolean) => ({
+    accepted: true,
+    operation_id: null,
+  })),
   toolsMenu: vi.fn(async (_x: number | null, _y: number | null) => true),
   profileMenu: vi.fn(async (_x: number | null, _y: number | null) => true),
 }));
@@ -26,6 +30,7 @@ vi.mock("$shared/ipc/bindings", async () => {
     },
     tabsBootstrap: async () => {},
     tabsActivate: native.activate,
+    browserOpenUrl: native.openUrl,
     sidebarSetHidden: async () => {},
     sidebarSetWidth: async () => {},
     toolsMenuPopup: native.toolsMenu,
@@ -189,6 +194,32 @@ test("leaving Work or Settings gives back the column the window had", async () =
   await expect.poll(shown).toEqual(browse);
   await expect.poll(() => column.hasAttribute("data-hidden")).toBe(true);
   expect(screen.container.querySelector(".settings-sidebar-navigation")).toBeNull();
+});
+
+test("the New Tab YouTube shortcut requests a new tab only with Ctrl or Cmd", async () => {
+  await surface.init();
+  await tabs.init();
+  const tab = tabFixture({ id: "new-tab", url: null });
+  emitNativeEvent("itemsChanged", {
+    projection_revision: revision(49),
+    profile: null,
+    spaces: [],
+    active_space_id: null,
+    nodes: [],
+    tabs: [tab],
+    active: tab.id,
+    split_group: null,
+  });
+  const screen = await render(Shell);
+  const shortcut = screen.getByRole("button", { name: "YouTube", exact: true });
+  await shortcut.click();
+  await shortcut.click({ modifiers: ["Control"] });
+  await shortcut.click({ modifiers: ["Meta"] });
+  expect(native.openUrl.mock.calls).toEqual([
+    ["https://www.youtube.com/", false],
+    ["https://www.youtube.com/", true],
+    ["https://www.youtube.com/", true],
+  ]);
 });
 
 test("the new tab settings button opens General after another section was selected", async () => {

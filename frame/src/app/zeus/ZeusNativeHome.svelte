@@ -155,7 +155,8 @@
       {#each links as link (link.url)}
         <button
           type="button"
-          onclick={() => void commands.browserOpenUrl(link.url, true)}
+          onclick={(event) =>
+            void commands.browserOpenUrl(link.url, event.ctrlKey || event.metaKey)}
           aria-label={link.title}
         >
           <span class="zeus-native-shortcut-icon"><link.icon size={24} strokeWidth={1.35} /></span>

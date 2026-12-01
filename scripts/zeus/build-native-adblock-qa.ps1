@@ -1,7 +1,7 @@
 # Build the real, strictly isolated Zeus Native QA browser with embedded
 # site adapters. The script never starts the application or touches profiles.
 [CmdletBinding()]
-param()
+param([switch]$Optimized)
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -24,10 +24,15 @@ if ($running.Count -gt 0) {
 
 $oldConfig = $env:TAURI_CONFIG
 $oldTarget = $env:CARGO_TARGET_DIR
+$oldOptLevel = $env:CARGO_PROFILE_DEV_OPT_LEVEL
 Push-Location -LiteralPath $repo
 try {
     $env:TAURI_CONFIG = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8
     $env:CARGO_TARGET_DIR = $target
+    if ($Optimized) {
+        # Keep Cargo's debug profile identity required by the QA build guard.
+        $env:CARGO_PROFILE_DEV_OPT_LEVEL = '2'
+    }
 
     # The exact, locked frontend is embedded by the release/custom-protocol
     # build. The onboarding target is a separate first-party frontend.
@@ -52,5 +57,6 @@ try {
 } finally {
     $env:TAURI_CONFIG = $oldConfig
     $env:CARGO_TARGET_DIR = $oldTarget
+    $env:CARGO_PROFILE_DEV_OPT_LEVEL = $oldOptLevel
     Pop-Location
 }

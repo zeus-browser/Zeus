@@ -44,7 +44,7 @@ test("Native content cannot cover the top toolbar, and fullscreen media remains 
   assert.ok(!css.includes(".zeus-top-chrome:hover"));
 });
 
-test("Ordinary Zeus browsing uses the top bar and disables left-edge hover; shortcut opens a native tab", () => {
+test("Zeus keeps top-only browsing and routes shortcuts through native navigation", () => {
   const mode = read("frame/src/session/sidebar-mode.svelte.ts");
   const shell = read("frame/src/app/browser/Shell.svelte");
   const sidebar = read("frame/src/features/sidebar/components/Sidebar.svelte");
@@ -55,7 +55,7 @@ test("Ordinary Zeus browsing uses the top bar and disables left-edge hover; shor
   assert.ok(sidebar.includes("if (zeusTopOnly()) return;"));
   assert.ok(mode.includes("if (zeusPersistentRail) return;"));
   assert.ok(shell.includes("enableZeusPersistentRail()"));
-  assert.ok(home.includes("commands.browserOpenUrl(link.url, true)"));
+  assert.ok(home.includes("commands.browserOpenUrl(link.url, event.ctrlKey || event.metaKey)"));
   assert.ok(!shell.includes("<TabRail"));
 });
 

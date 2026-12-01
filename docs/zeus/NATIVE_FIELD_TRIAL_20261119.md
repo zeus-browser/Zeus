@@ -36,6 +36,9 @@ uses the ASCII-only Rust target and MSVC, and validates the finished binary.
 No real profile override (`APPDATA`, `WEBVIEW2_USER_DATA_FOLDER`) is required.
 Close only the QA app you started; never kill or replace another browser.
 
+Append `-Optimized` for performance trials. It builds the same isolated QA
+executable with Cargo dev-profile optimization level 2.
+
 After it reports `Build complete`, **the owner** can launch explicitly:
 
 ```powershell
