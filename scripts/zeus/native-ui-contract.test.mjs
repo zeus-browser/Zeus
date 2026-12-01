@@ -29,7 +29,7 @@ test("Native newtab shortcuts and search use real app commands", () => {
   assert.ok(home.includes('browserPage.open("history")'));
   assert.ok(home.includes('browserPage.open("work")'));
   assert.ok(home.includes('preferences.set("appearance"'));
-  assert.ok(home.includes('aria-label="浮遊アニメーション"'));
+  assert.ok(home.includes("<h1>Zeus</h1>"));
   assert.ok(!home.includes("preview.notice"));
 });
 
@@ -38,11 +38,10 @@ test("Motion, real control scale and distinct UI scope are bounded", () => {
   assert.ok(appearance.includes('window.matchMedia("(prefers-reduced-motion: reduce)")'));
   assert.ok(appearance.includes("this.motion && !this.reduced"));
   assert.ok(nativeCss.includes(".shell[data-zeus-native"));
-  assert.ok(homeCss.includes('data-zeus-motion="on"'));
-  assert.ok(nativeCss.includes(":root[data-theme=\"dark\"]"));
-  assert.ok(homeCss.includes(".zeus-native-crest"));
-  assert.ok(homeCss.includes(".zeus-brand-bolt"));
+  assert.ok(nativeCss.includes(':root[data-theme="dark"]'));
+  assert.ok(homeCss.includes(".zeus-native-oil-canvas"));
   assert.ok(homeCss.includes(".zeus-native-search"));
+  assert.ok(homeCss.includes("@media (prefers-reduced-motion: reduce)"));
   assert.ok(!nativeCss.includes("iframe"));
   assert.ok(home.includes('import "./native-home.css"'));
   assert.ok(source("frame/src/styles/global.css").includes('@import "./zeus/native.css";'));

@@ -35,13 +35,10 @@ test("Settings use Zeus artwork while retaining explicit OSS upstream credit", (
   assert.ok(gallery.includes('entry.id === "zephium" ? "Zeus" : entry.name'));
 });
 
-test("Frost Light has legible dark typography, Mystic Night retains its pale ceremonial type", () => {
+test("Editorial Oil v2.0 keeps legible ivory typography, opaque dropdown, and forced-colors", () => {
   const home = read("frame/src/app/zeus/native-home.css");
-  assert.match(home, /\.zeus-native-home\s*\{[^}]*color:\s*#23375e;/);
-  assert.match(
-    home,
-    /:root\[data-theme="dark"\] \.zeus-native-home\s*\{[^}]*color:\s*#f6f1e9;/,
-  );
-  assert.ok(home.includes(':root:not([data-theme="dark"]) .zeus-brand-bolt path:first-child'));
-  assert.ok(home.includes('.zeus-native-home :is(.zeus-parametric-orbit, .zeus-parametric-turn, .zeus-brand-bolt)'));
+  assert.match(home, /\.zeus-native-home\s*\{[^}]*color:\s*#f2ede2;/);
+  assert.ok(home.includes('url("/zeus-v2-editorial-oil.jpg")'));
+  assert.ok(home.includes(".zeus-native-search .sheet"));
+  assert.ok(home.includes("@media (forced-colors: active)"));
 });
