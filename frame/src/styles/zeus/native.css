@@ -77,9 +77,14 @@
 }
 
 .shell[data-zeus-native="v1.5"] .browser-sidebar {
-  background: var(--color-surface);
+  background: rgb(248 245 239 / 78%);
+  backdrop-filter: blur(22px);
   border-inline-end: 1px solid var(--color-border);
   box-shadow: none;
+}
+
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .browser-sidebar {
+  background: rgb(16 20 28 / 76%);
 }
 
 .shell[data-zeus-native="v1.5"] .sidebar-head {

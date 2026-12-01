@@ -6,10 +6,13 @@
   import Icon from "$shared/ui/Icon";
   import IconButton from "$shared/ui/IconButton";
   import { Cancel01Icon, Search01Icon } from "@hugeicons/core-free-icons";
-  import { untrack } from "svelte";
+  import { getContext, untrack } from "svelte";
+  import { ZEUS_UI_CONTEXT } from "$shared/lib/zeus-ui-context";
   import { captureFrom, playTo, type Origin } from "$shared/lib/plate-glide";
   import { IS_MAC } from "$shared/platform";
   import { fullscreen } from "$shared/lib/fullscreen.svelte";
+
+  const zeusUI = getContext<boolean>(ZEUS_UI_CONTEXT) === true;
 
   // The account mirror stays out of the browser's startup graph.
   const identity = import("./SettingsIdentity.svelte");
@@ -52,7 +55,7 @@
       onclick={() => void browser.close()}
     />
   </header>
-  {#await identity then { default: SettingsIdentity }}<SettingsIdentity />{/await}
+  {#if !zeusUI}{#await identity then { default: SettingsIdentity }}<SettingsIdentity />{/await}{/if}
   <div class="settings-sidebar-search">
     <Icon icon={Search01Icon} size={14} /><input
       type="search"

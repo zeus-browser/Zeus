@@ -4,10 +4,12 @@
   import { tabs } from "$domain/tabs";
   import { surface } from "$domain/surface";
   import { layout } from "$domain/layout";
+  import { preferences } from "$domain/preferences";
   import { workPane, type WorkPaneRect } from "$domain/work-pane";
   import { workSession, type WorkSession } from "$domain/work";
   import { ModelsSession, keyedProviders, usable } from "$domain/ai";
   import { commands } from "$shared/ipc/bindings";
+  import { zeusObserveQa as invokeObserve } from "$shared/ipc/zeus-observe";
   import type {
     TabView,
     WorkArtifactV1_Deserialize,
@@ -15,7 +17,6 @@
     WorkModelReasoning,
     WorkStepFact_Deserialize,
   } from "$shared/ipc/bindings";
-  import ZeusObserveReadiness from "$app/zeus/ZeusObserveReadiness.svelte";
 
   let { onopenmodelsettings }: { onopenmodelsettings?: () => void } = $props();
 
@@ -48,7 +49,7 @@
     }
   }
 
-  // Live native WebView2 stage beside the chat panel (so YouTube/sites stay visible).
+  // Native live WebView2 stage beside the chat panel (keeps YouTube/sites visible).
   let stageEl = $state<HTMLElement | null>(null);
   let paneHole = $derived(layout.workPane());
   let shownTabId = $state<string | null>(null);
@@ -114,14 +115,88 @@
     };
   });
 
+  // Inline permission prompt & page diagnosis state (replaces top banner).
+  let observeSupported = $state(false);
+  let permissionPromptOpen = $state(false);
+  let diagnosing = $state(false);
+
   onMount(() => {
+    let alive = true;
+    void invokeObserve<boolean>("zeus_observe_qa_supported")
+      .then((ok) => {
+        if (alive) observeSupported = ok;
+      })
+      .catch(() => {});
     return () => {
+      alive = false;
       cancelAnimationFrame(resizeFrame);
       void workPane.hide();
     };
   });
 
-  // Work & Models sessions (real Rust Work engine + Codex/BYOK models + Reasoning Effort).
+  type NativeSnapshot = {
+    status: string;
+    dom?: { nodes: number | null; max_reported: number };
+    console?: { warnings: number | null; errors: number | null };
+    network?: { requests: number | null; failed_or_cancelled: number | null };
+    developer_telemetry?: Record<string, unknown> | null;
+  };
+
+  function requestPageDiagnose() {
+    if (!observeSupported || diagnosing) return;
+    const mode = preferences.value("work.native-diagnostics");
+    if (mode === "always" || mode === "full") {
+      void runPageDiagnose();
+    } else {
+      permissionPromptOpen = true;
+    }
+  }
+
+  async function answerPermission(choice: "once" | "always" | "deny") {
+    permissionPromptOpen = false;
+    if (choice === "deny") return;
+    if (choice === "always") {
+      await preferences.set("work.native-diagnostics", "always").catch(() => {});
+    }
+    await runPageDiagnose();
+  }
+
+  async function runPageDiagnose() {
+    if (!observeSupported || diagnosing) return;
+    diagnosing = true;
+    localError = null;
+    try {
+      const armed = await invokeObserve<string>("zeus_observe_qa_arm");
+      if (armed !== "armed_no_collection") {
+        localError =
+          armed === "cancelled"
+            ? "ページ診断をキャンセルしました。"
+            : "診断できるWebページを開いてからもう一度お試しください。";
+        return;
+      }
+      const report = await invokeObserve<NativeSnapshot>("zeus_observe_qa_snapshot");
+      void invokeObserve("zeus_observe_qa_stop").catch(() => {});
+      if (report.status !== "partial") {
+        localError = "ページ診断を取得できませんでした。";
+        return;
+      }
+      const lines = [
+        `ページ診断結果 (${liveHost || "現在のタブ"}):`,
+        `DOMノード: ${report.dom?.nodes ?? "未計測"} / Console 警告: ${report.console?.warnings ?? 0} / エラー: ${report.console?.errors ?? 0} / 通信開始: ${report.network?.requests ?? 0} / 失敗・中断: ${report.network?.failed_or_cancelled ?? 0}`,
+      ];
+      if (report.developer_telemetry) {
+        lines.push("```json", JSON.stringify(report.developer_telemetry, null, 2), "```");
+      }
+      lines.push("この結果をもとに遅延や異常の原因と対策を簡潔に整理してください。");
+      await sendMessage(lines.join("\n"));
+    } catch {
+      localError = "ページ診断の実行に失敗しました。";
+    } finally {
+      diagnosing = false;
+    }
+  }
+
+  // Work & Models sessions
   let session = $state.raw<WorkSession | null>(null);
   let modelsSession = $state.raw<ModelsSession | null>(null);
 
@@ -177,11 +252,12 @@
 
   let draft = $state("");
   let sending = $state(false);
+  let deletingId = $state<string | null>(null);
   let localError = $state<string | null>(null);
   let threadEl = $state<HTMLElement | null>(null);
 
   const projection = $derived(session?.projection ?? null);
-  const recentWorks = $derived((session?.works ?? []).slice(0, 12));
+  const recentWorks = $derived((session?.works ?? []).slice(0, 24));
   const executions = $derived<WorkExecutionFact_Deserialize[]>(projection?.executions ?? []);
   const activeExecution = $derived(
     executions.find(
@@ -270,6 +346,17 @@
     }
   }
 
+  async function removeWork(event: MouseEvent, id: string, revision: string) {
+    event.stopPropagation();
+    if (!session || deletingId) return;
+    deletingId = id;
+    try {
+      await session.deleteWork(id, revision);
+    } finally {
+      deletingId = null;
+    }
+  }
+
   function resetChat() {
     localError = null;
     session?.back();
@@ -304,16 +391,8 @@
 
   const quickPrompts = $derived(
     liveTab
-      ? [
-          "このページの要点を簡潔にまとめて",
-          "このページで読み込み遅延やエラーの原因になりそうな点を整理して",
-          "このページの内容について質問したい",
-        ]
-      : [
-          "今日の調べものを整理して",
-          "開いているタブの情報をまとめて",
-          "YouTube の動作や設定を確認したい",
-        ],
+      ? ["このページの要点を整理して", "読み込みや挙動の気になる点を確認して"]
+      : ["開いているタブの情報を整理して", "YouTube の動作や設定を相談したい"],
   );
 </script>
 
@@ -331,13 +410,12 @@
   {:else}
     <nav class="zeus-agent-rail" aria-label="チャット履歴と開いているタブ">
       <div class="rail-top">
-        <span class="rail-kicker">ZEUS / STUDIO</span>
         <button type="button" class="rail-new-btn" onclick={resetChat}>+ 新しいチャット</button>
       </div>
 
       {#if openWebTabs.length > 0}
         <div class="rail-section">
-          <span class="rail-label">開いているタブを横に並べる</span>
+          <span class="rail-label">開いているタブ</span>
           <div class="rail-list">
             {#each openWebTabs as tab (tab.id)}
               <button
@@ -359,14 +437,26 @@
           <span class="rail-label">最近のチャット</span>
           <div class="rail-list scrolls">
             {#each recentWorks as item (item.id)}
-              <button
-                type="button"
-                class="rail-item"
-                data-active={session?.selected === item.id ? "true" : "false"}
-                onclick={() => openWork(item.id)}
-              >
-                <span class="rail-item-text">{item.objective}</span>
-              </button>
+              <div class="rail-row" data-active={session?.selected === item.id ? "true" : "false"}>
+                <button
+                  type="button"
+                  class="rail-item"
+                  title={item.objective}
+                  onclick={() => openWork(item.id)}
+                >
+                  <span class="rail-item-text">{item.objective}</span>
+                </button>
+                <button
+                  type="button"
+                  class="rail-delete"
+                  aria-label="チャットを削除"
+                  title="削除"
+                  disabled={deletingId === item.id}
+                  onclick={(event) => void removeWork(event, item.id, item.revision)}
+                >
+                  ×
+                </button>
+              </div>
             {/each}
           </div>
         </div>
@@ -374,10 +464,10 @@
     </nav>
   {/if}
 
-  <aside class="zeus-agent-panel" aria-label="AI チャットエージェント">
+  <main class="zeus-agent-panel" aria-label="AI チャットエージェント">
     <header class="agent-header">
       <div class="agent-title-group">
-        <h2>Zeus Agent</h2>
+        <h2>Zeus</h2>
         {#if liveHost}
           <span class="agent-page-pill" title={liveTab?.url ?? ""}>{liveHost}</span>
         {/if}
@@ -385,155 +475,174 @@
       <div class="agent-header-actions">
         <button
           type="button"
-          class="agent-icon-btn"
+          class="agent-ghost-btn"
           title="モデル・Codex サインイン設定"
           onclick={openModelSettings}
         >
           {effectiveLead ?? "モデル設定"}
         </button>
         {#if projection}
-          <button type="button" class="agent-icon-btn" title="新しいチャット" onclick={resetChat}>
-            新規
-          </button>
+          <button type="button" class="agent-ghost-btn" onclick={resetChat}>新規</button>
         {/if}
-        <button
-          type="button"
-          class="agent-close-btn"
-          aria-label="エージェントを閉じる"
-          onclick={closeAgent}
-        >
+        <button type="button" class="agent-close-btn" aria-label="閉じる" onclick={closeAgent}>
           ×
         </button>
       </div>
     </header>
 
-    <div class="agent-diagnostics-slot">
-      <ZeusObserveReadiness />
-    </div>
-
     {#if !workProfile}
-      <div class="agent-empty">
-        <p>
-          プライベートウィンドウでは AI
-          エージェントを利用できません。通常ウィンドウで開いてください。
-        </p>
+      <div class="agent-thread">
+        <p class="reply-muted">プライベートウィンドウでは AI エージェントを利用できません。</p>
       </div>
     {:else}
       <div class="agent-thread scrolls" bind:this={threadEl}>
-        {#if !anyModelReady}
-          <div class="agent-setup-card" role="status">
-            <strong>AI モデルが未接続です</strong>
-            <p>
-              ChatGPT (Codex) でサインインするか API
-              キーを設定すると、このページを見ながらチャットできます。
-            </p>
-            <button type="button" class="agent-setup-btn" onclick={openModelSettings}>
-              設定 → モデルを開く
-            </button>
-          </div>
-        {/if}
-
-        {#if executions.length === 0}
-          <div class="agent-welcome">
-            <span class="welcome-kicker">{liveTab ? "PAGE CONTEXT ACTIVE" : "QUIET STUDIO"}</span>
-            <h3>{liveTab ? "このページを見ながら進めましょう" : "何を進めましょうか？"}</h3>
-            <p>
-              {liveTab
-                ? "左側のページを開いたまま、質問・要約・ページ診断をまとめて行えます。"
-                : "左のタブ一覧からページを選んで並べるか、そのままチャットで依頼できます。"}
-            </p>
-            <div class="agent-quick-list">
-              {#each quickPrompts as prompt (prompt)}
-                <button
-                  type="button"
-                  class="agent-quick-chip"
-                  disabled={running}
-                  onclick={() => void sendMessage(prompt)}
-                >
-                  {prompt}
-                </button>
-              {/each}
-            </div>
-          </div>
-        {:else}
-          {#each executions as exec (exec.id)}
-            {@const reply = executionReply(exec)}
-            {@const steps = executionSteps(exec)}
-            <div class="turn">
-              {#if projection?.work.objective}
-                <div class="bubble user">
-                  <p>{projection.work.objective}</p>
-                </div>
-              {/if}
-              <div class="bubble assistant" data-status={exec.status}>
-                {#if exec.status === "running" || exec.status === "approved"}
-                  <div class="status-line">
-                    <span class="pulse-dot" aria-hidden="true"></span>
-                    <span>処理しています…</span>
-                  </div>
-                {/if}
-                {#if reply}
-                  <div class="reply-text">{reply}</div>
-                {:else if steps.length > 0}
-                  <ul class="step-list">
-                    {#each steps as step, idx (idx)}
-                      <li>{step}</li>
-                    {/each}
-                  </ul>
-                {:else if exec.status === "failed" || exec.status === "cancelled"}
-                  <p class="reply-muted">
-                    {exec.status === "cancelled"
-                      ? "実行を中断しました。"
-                      : "応答を完了できませんでした。モデル設定を確認してください。"}
-                  </p>
-                {/if}
-              </div>
-            </div>
-          {/each}
-
-          {#if followups.length > 0 && !running}
-            <div class="agent-quick-list">
-              {#each followups as item (item)}
-                <button
-                  type="button"
-                  class="agent-quick-chip"
-                  onclick={() => void sendMessage(item)}
-                >
-                  {item}
-                </button>
-              {/each}
+        <div class="agent-column">
+          {#if !anyModelReady}
+            <div class="agent-inline-notice" role="status">
+              <span>AI モデルが未接続です（ChatGPT サインインまたは API キー設定）</span>
+              <button type="button" class="inline-action" onclick={openModelSettings}>
+                設定を開く
+              </button>
             </div>
           {/if}
-        {/if}
 
-        {#if localError || session?.failure}
-          <p class="agent-error" role="alert">
-            {localError ?? "エージェントとの通信に問題が発生しました。"}
-          </p>
-        {/if}
+          {#if executions.length === 0}
+            <div class="agent-welcome">
+              <h3>{liveTab ? "このページについて話しましょう" : "何を進めましょうか？"}</h3>
+              <div class="agent-quick-row">
+                {#each quickPrompts as prompt (prompt)}
+                  <button
+                    type="button"
+                    class="agent-quick-pill"
+                    disabled={running}
+                    onclick={() => void sendMessage(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {:else}
+            {#each executions as exec (exec.id)}
+              {@const reply = executionReply(exec)}
+              {@const steps = executionSteps(exec)}
+              <article class="turn">
+                {#if projection?.work.objective}
+                  <div class="msg-user">
+                    <p>{projection.work.objective}</p>
+                  </div>
+                {/if}
+                <div class="msg-assistant" data-status={exec.status}>
+                  {#if exec.status === "running" || exec.status === "approved"}
+                    <div class="status-line">
+                      <span class="pulse-dot" aria-hidden="true"></span>
+                      <span>考えています…</span>
+                    </div>
+                  {/if}
+                  {#if reply}
+                    <div class="prose">{reply}</div>
+                  {:else if steps.length > 0}
+                    <ul class="step-list">
+                      {#each steps as step, idx (idx)}
+                        <li>{step}</li>
+                      {/each}
+                    </ul>
+                  {:else if exec.status === "failed" || exec.status === "cancelled"}
+                    <p class="reply-muted">
+                      {exec.status === "cancelled"
+                        ? "実行を中断しました。"
+                        : "応答を完了できませんでした。"}
+                    </p>
+                  {/if}
+                </div>
+              </article>
+            {/each}
+
+            {#if followups.length > 0 && !running}
+              <div class="agent-quick-row">
+                {#each followups as item (item)}
+                  <button
+                    type="button"
+                    class="agent-quick-pill"
+                    onclick={() => void sendMessage(item)}
+                  >
+                    {item}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          {/if}
+
+          {#if localError || session?.failure}
+            <p class="agent-error" role="alert">
+              {localError ?? "エージェントとの通信に問題が発生しました。"}
+            </p>
+          {/if}
+        </div>
       </div>
 
-      <form
-        class="agent-composer"
-        onsubmit={(event) => {
-          event.preventDefault();
-          void sendMessage();
-        }}
-      >
-        <div class="composer-shell">
+      <div class="agent-dock">
+        {#if permissionPromptOpen}
+          <div class="permission-pop" role="dialog" aria-label="ページアクセス許可">
+            <div class="permission-copy">
+              <strong>{liveHost || "現在のページ"} の診断情報へのアクセス</strong>
+              <p>ページの状態・エラー・通信状況を読み取り、このチャットへ渡しますか？</p>
+            </div>
+            <div class="permission-actions">
+              <button
+                type="button"
+                class="perm-btn primary"
+                onclick={() => void answerPermission("once")}
+              >
+                今回だけ許可
+              </button>
+              <button
+                type="button"
+                class="perm-btn"
+                onclick={() => void answerPermission("always")}
+              >
+                常に許可
+              </button>
+              <button
+                type="button"
+                class="perm-btn ghost"
+                onclick={() => void answerPermission("deny")}
+              >
+                拒否
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <form
+          class="composer-capsule"
+          onsubmit={(event) => {
+            event.preventDefault();
+            void sendMessage();
+          }}
+        >
           <textarea
             bind:value={draft}
-            rows="2"
+            rows="1"
             placeholder={liveTab
-              ? `${liveHost || "このページ"} について聞く・依頼する…`
+              ? `${liveHost || "このページ"} について聞く…`
               : "メッセージを入力…"}
             onkeydown={onComposerKeydown}
             disabled={sending}></textarea>
           <div class="composer-bar">
-            <div class="composer-controls">
+            <div class="composer-left">
+              {#if observeSupported}
+                <button
+                  type="button"
+                  class="composer-tool-btn"
+                  disabled={diagnosing}
+                  onclick={requestPageDiagnose}
+                >
+                  {diagnosing ? "診断中…" : "ページ診断"}
+                </button>
+              {/if}
               {#if effortLevels.length > 0}
                 <div class="effort-group" role="group" aria-label="推論エフォート">
-                  <span class="effort-label">推論</span>
                   {#each effortLevels as level (level)}
                     <button
                       type="button"
@@ -546,16 +655,14 @@
                     </button>
                   {/each}
                 </div>
-              {:else}
-                <span class="composer-hint">Enter で送信 · Shift+Enter で改行</span>
               {/if}
             </div>
             <button type="submit" class="composer-send" disabled={!draft.trim() || sending}>
               {running ? "追記" : "送信"}
             </button>
           </div>
-        </div>
-      </form>
+        </form>
+      </div>
     {/if}
-  </aside>
+  </main>
 </section>

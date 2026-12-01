@@ -19,9 +19,12 @@
     };
     sample_window_ms?: number;
     disclosed_to_model?: boolean;
+    developer_telemetry?: Record<string, unknown> | null;
   };
   type Phase = "idle" | "permission" | "sampling" | "complete" | "error" | "cancelled";
   type Issue = "no_tab" | "disabled" | "declined" | "unavailable";
+
+  let { onSendToAgent }: { onSendToAgent?: (report: string) => void } = $props();
 
   let supported = $state(false);
   let busy = $state(false);
@@ -45,6 +48,25 @@
       (snapshot?.console?.warnings ?? 0) > 0 ||
       (snapshot?.network?.failed_or_cancelled ?? 0) > 0,
   );
+
+  function sendReportToAgent() {
+    if (!snapshot || !onSendToAgent) return;
+    const summaryLines = [
+      "以下はこのページのネイティブ診断結果です。遅延や異常の原因を分析して具体的な対策を提案してください。",
+      `DOMノード数: ${snapshot.dom?.nodes ?? "未計測"}`,
+      `Console 警告: ${snapshot.console?.warnings ?? "未計測"} / エラー: ${snapshot.console?.errors ?? "未計測"}`,
+      `通信開始: ${snapshot.network?.requests ?? "未計測"} / 中断・失敗: ${snapshot.network?.failed_or_cancelled ?? "未計測"}`,
+    ];
+    if (snapshot.developer_telemetry) {
+      summaryLines.push(
+        "詳細テレメトリ (JSON):",
+        "```json",
+        JSON.stringify(snapshot.developer_telemetry, null, 2),
+        "```",
+      );
+    }
+    onSendToAgent(summaryLines.join("\n"));
+  }
 
   onMount(() => {
     mounted = true;
@@ -197,14 +219,21 @@
                 : "短時間の計測結果です。ページ全体の正常性を保証するものではありません。"}
             </p>
           </div>
-          <button
-            class="diagnostics-details-button"
-            type="button"
-            aria-expanded={detailsOpen}
-            aria-controls="zeus-diagnostics-detail"
-            onclick={() => (detailsOpen = !detailsOpen)}
-            >{detailsOpen ? "詳細を閉じる" : "詳細を見る"}</button
-          >
+          <div class="diagnostics-result-actions">
+            {#if onSendToAgent}
+              <button class="diagnostics-start" type="button" onclick={sendReportToAgent}
+                >AI に渡して分析</button
+              >
+            {/if}
+            <button
+              class="diagnostics-details-button"
+              type="button"
+              aria-expanded={detailsOpen}
+              aria-controls="zeus-diagnostics-detail"
+              onclick={() => (detailsOpen = !detailsOpen)}
+              >{detailsOpen ? "詳細を閉じる" : "詳細を見る"}</button
+            >
+          </div>
         </div>
         {#if detailsOpen}
           <dl class="diagnostics-detail" id="zeus-diagnostics-detail">
@@ -303,9 +332,12 @@
     color: var(--color-muted);
   }
 
-  .diagnostics-actions {
+  .diagnostics-actions,
+  .diagnostics-result-actions {
+    display: flex;
+    align-items: center;
     flex: none;
-    gap: 10px;
+    gap: 8px;
   }
 
   button {

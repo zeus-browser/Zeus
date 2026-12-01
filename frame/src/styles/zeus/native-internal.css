@@ -3,43 +3,43 @@
 
 .shell[data-zeus-native="v1.5"] :is(.library-shell, .settings-shell) {
   --zeus-interior-gold: #8c7448;
-  --zeus-interior-pane: rgb(255 253 249 / 78%);
-  --zeus-interior-line: rgb(28 33 43 / 11%);
+  --zeus-interior-pane: rgb(255 253 249 / 64%);
+  --zeus-interior-line: rgb(28 33 43 / 9%);
 
   position: relative;
   isolation: isolate;
   overflow: hidden;
   color: var(--color-text);
   border: 0;
-  background: linear-gradient(180deg, #f8f5ef 0%, #f3efe6 100%);
+  background: #f6f3ec;
   box-shadow: none;
 }
 
 .shell[data-zeus-native="v1.5"] :is(.library-shell, .settings-shell)::before {
   content: "";
   position: absolute;
-  inset: -24px;
+  inset: -16px;
   z-index: 0;
   pointer-events: none;
   background: url("/zeus-v2-editorial-oil.jpg") center / cover no-repeat;
-  opacity: 0.14;
-  filter: blur(22px) saturate(0.8) brightness(1.32);
+  opacity: 0.22;
+  filter: blur(14px) saturate(0.84) brightness(1.26);
 }
 
 :root[data-theme="dark"] .shell[data-zeus-native="v1.5"] :is(.library-shell, .settings-shell) {
   --zeus-interior-gold: #c9b99a;
-  --zeus-interior-pane: rgb(26 31 42 / 72%);
-  --zeus-interior-line: rgb(242 237 226 / 12%);
+  --zeus-interior-pane: rgb(18 23 32 / 52%);
+  --zeus-interior-line: rgb(242 237 226 / 9%);
 
-  background: linear-gradient(180deg, #131720 0%, #0e121a 100%);
+  background: #0f131b;
   box-shadow: none;
 }
 
 :root[data-theme="dark"]
   .shell[data-zeus-native="v1.5"]
   :is(.library-shell, .settings-shell)::before {
-  opacity: 0.22;
-  filter: blur(20px) saturate(0.92) brightness(0.76);
+  opacity: 0.34;
+  filter: blur(12px) saturate(0.94) brightness(0.68);
 }
 
 .shell[data-zeus-native="v1.5"] .internal-toolbar {
@@ -170,19 +170,11 @@
 }
 
 .shell[data-zeus-native="v1.5"] .settings-shell .ui-settings-group {
-  border-radius: 14px;
+  border-radius: 16px;
   border: 1px solid var(--zeus-interior-line);
   background: var(--zeus-interior-pane);
-  backdrop-filter: blur(14px);
-  box-shadow:
-    var(--row-rim),
-    0 10px 28px rgb(12 16 24 / 10%);
-}
-
-:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .settings-shell .ui-settings-group {
-  box-shadow:
-    var(--row-rim),
-    0 14px 34px rgb(4 6 12 / 34%);
+  backdrop-filter: blur(20px);
+  box-shadow: inset 0 1px 0 rgb(255 252 244 / 10%);
 }
 
 .shell[data-zeus-native="v1.5"] .zeus-webext-library .group {

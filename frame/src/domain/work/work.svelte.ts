@@ -337,6 +337,16 @@ export class WorkSession {
       command: { version: 1, command, intent: { kind: "create", objective } },
     });
   }
+  deleteWork(work: string, expectedRevision: string, command = commandId()) {
+    return this.mutate({
+      kind: "author",
+      command: {
+        version: 1,
+        command,
+        intent: { kind: "delete", work, expected_revision: expectedRevision },
+      },
+    });
+  }
   get canRelease() {
     return !this.pending && !this.selected && this.artifacts.size === 0 && this.queues.size === 0;
   }

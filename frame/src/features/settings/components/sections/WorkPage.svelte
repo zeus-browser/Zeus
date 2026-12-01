@@ -37,7 +37,7 @@
       <SettingsRow
         settingId="work.native-diagnostics"
         title="AIページ診断の許可"
-        description="毎回確認するか、診断データのAI共有を事前に許可するか選べます。自動許可は数値だけの読み取り診断が対象です。ページ操作やファイルへの権限は含みません。"
+        description="AI ページ診断の権限レベルを選びます。「開発者フル権限」では読み込み時間・動画再生状態・遅延リソースなどの詳細ログを AI へ渡せます（Cookie・パスワード・認証トークンは常に除外）。"
       >
         <Select
           label="AIページ診断の許可"
@@ -48,8 +48,9 @@
           }
           disabled={preferences.saving()}
           options={[
-            { value: "ask", label: "毎回確認" },
-            { value: "always", label: "診断を常に許可" },
+            { value: "ask", label: "毎回確認（数値サマリー）" },
+            { value: "always", label: "常に許可（数値サマリー）" },
+            { value: "full", label: "開発者フル権限（詳細ログ・タイミングをAIへ許可）" },
           ]}
         />
       </SettingsRow>
