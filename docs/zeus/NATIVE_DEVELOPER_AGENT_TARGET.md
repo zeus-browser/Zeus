@@ -78,6 +78,18 @@
   - Pair it with Stagehand-inspired local action-sequence caching and AI
     self-healing when a cached target becomes stale, under the same action
     permissions.
+- **Pre-release final audit checklist (owner note 2026-12-02):** Before
+  cutting the public Windows Release installer, run a dedicated
+  refactoring & performance pass to:
+  1. Deduplicate AI-authored code paths (e.g. unify shared Work vs owner
+     MCP bridge tool dispatch, tab/witness resolution, and reload cleanup).
+  2. Replace hand-rolled hotspots with existing crates/faster patterns
+     (HTTP parsing, JSON size-bounding loops, redaction passes, and
+     frontend CSS/bundle budgets).
+  3. Remove dead code, unused i18n keys, and verify zero QA-only modules
+     or owner bridge code compile into public Release builds.
+  4. Profile the Release binary on Windows (startup, tab switch, memory,
+     binary size) and optimize only measured bottlenecks.
 
 ## Historical source checkpoints
 
