@@ -284,18 +284,65 @@
   const followups = $derived(session?.followups ?? []);
 
   function extractArtifactText(artifact: WorkArtifactV1_Deserialize): string | null {
-    const data = artifact.data;
-    if (data.kind === "answer" && "markdown" in data && typeof data.markdown === "string") {
-      return data.markdown.trim() || null;
+    const raw = artifact.data as Record<string, unknown>;
+    const header = artifact.title?.trim() ? `【${artifact.title.trim()}】\n` : "";
+    if (typeof raw.markdown === "string" && raw.markdown.trim()) {
+      return `${header}${raw.markdown.trim()}`;
     }
-    if (data.kind === "document" && "paragraphs" in data && Array.isArray(data.paragraphs)) {
-      return data.paragraphs.join("\n\n").trim() || null;
+    if (typeof raw.body === "string" && raw.body.trim()) {
+      return `${header}${raw.body.trim()}`;
     }
-    if (data.kind === "findings" && "items" in data && Array.isArray(data.items)) {
-      const lines = data.items
-        .map((item) => (typeof item.claim === "string" ? `・${item.claim}` : ""))
+    if (typeof raw.text === "string" && raw.text.trim()) {
+      return `${header}${raw.text.trim()}`;
+    }
+    if (Array.isArray(raw.paragraphs) && raw.paragraphs.length > 0) {
+      const text = raw.paragraphs
+        .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+        .join("\n\n");
+      if (text) return `${header}${text}`;
+    }
+    if (Array.isArray(raw.items) && raw.items.length > 0) {
+      const lines = raw.items
+        .map((item) => {
+          if (typeof item === "string") return `・${item}`;
+          if (item && typeof item === "object") {
+            const obj = item as Record<string, unknown>;
+            const main =
+              (typeof obj.claim === "string" && obj.claim) ||
+              (typeof obj.title === "string" && obj.title) ||
+              (typeof obj.label === "string" && obj.label) ||
+              (typeof obj.text === "string" && obj.text) ||
+              "";
+            const detail =
+              (typeof obj.detail === "string" && obj.detail) ||
+              (typeof obj.summary === "string" && obj.summary) ||
+              "";
+            if (main && detail) return `・${main} — ${detail}`;
+            if (main) return `・${main}`;
+            if (detail) return `・${detail}`;
+          }
+          return "";
+        })
         .filter(Boolean);
-      return lines.length ? lines.join("\n") : null;
+      if (lines.length > 0) return `${header}${lines.join("\n")}`;
+    }
+    if (Array.isArray(raw.rows) && raw.rows.length > 0) {
+      const cols = Array.isArray(raw.columns)
+        ? raw.columns.filter((c): c is string => typeof c === "string").join(" | ")
+        : "";
+      const rowLines = raw.rows
+        .map((row) =>
+          Array.isArray(row)
+            ? row.map((cell) => (typeof cell === "string" ? cell : String(cell ?? ""))).join(" | ")
+            : "",
+        )
+        .filter(Boolean);
+      if (rowLines.length > 0) {
+        return `${header}${cols ? `${cols}\n` : ""}${rowLines.join("\n")}`;
+      }
+    }
+    if (typeof raw.summary === "string" && raw.summary.trim()) {
+      return `${header}${raw.summary.trim()}`;
     }
     return null;
   }
