@@ -1535,6 +1535,13 @@ impl EngineHost {
                 !script.all_frames,
             );
         }
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+        if !matches!(partition, Partition::Ephemeral(_)) {
+            builder = builder.with_initialization_script_for_main_only(
+                crate::platform::windows::zeus_developer_telemetry::YOUTUBE_TIMELINE_PRELOAD,
+                true,
+            );
+        }
         #[cfg(all(
             feature = "blocker-bench",
             any(target_os = "macos", target_os = "windows")

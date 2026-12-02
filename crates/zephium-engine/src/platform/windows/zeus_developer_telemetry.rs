@@ -9,9 +9,121 @@ use wry::WebViewExtWindows;
 
 const MAX_REPLY_BYTES: usize = 48 * 1024;
 const MAX_PATH_LENGTH: usize = 512;
+const MAX_TIMELINE_EVENTS: usize = 48;
 // Work chrome embeds pretty JSON in a Work objective (8 KiB), alongside
 // the tab context, numeric summary, and the person's diagnostic request.
 const MAX_PRETTY_TELEMETRY_BYTES: usize = 5 * 1024;
+
+pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
+    "use strict";
+    if (window !== window.top ||
+        (location.hostname !== "www.youtube.com" && location.hostname !== "m.youtube.com")) return;
+
+    const ring = new Array(64);
+    let next = 0;
+    let size = 0;
+    const record = event => {
+        ring[next] = Object.freeze(event);
+        next = (next + 1) % ring.length;
+        size = Math.min(size + 1, ring.length);
+    };
+    Object.defineProperty(window, "__zeusQaYtTimeline", {
+        value: Object.freeze({
+            get events() {
+                const oldest = (next + ring.length - size) % ring.length;
+                return Array.from({ length: size }, (_, i) => ring[(oldest + i) % ring.length]);
+            }
+        })
+    });
+
+    const now = () => Math.round(performance.now());
+    let player = null;
+    let adShowing = false;
+    let adInterrupting = false;
+    const readAdState = () => {
+        const showing = player.classList.contains("ad-showing");
+        const interrupting = player.classList.contains("ad-interrupting");
+        if (showing === adShowing && interrupting === adInterrupting) return;
+        adShowing = showing;
+        adInterrupting = interrupting;
+        record({
+            kind: "ad_state", t_ms: now(),
+            ad_showing: showing, ad_interrupting: interrupting
+        });
+    };
+    const classes = new MutationObserver(readAdState);
+    const findPlayer = () => {
+        const candidate = document.getElementById("movie_player");
+        if (!candidate) {
+            if (player) {
+                classes.disconnect();
+                player = null;
+            }
+            return false;
+        }
+        discovery.disconnect();
+        if (candidate !== player) {
+            classes.disconnect();
+            player = candidate;
+            classes.observe(player, { attributes: true, attributeFilter: ["class"] });
+            readAdState();
+        }
+        return true;
+    };
+    const discovery = new MutationObserver(findPlayer);
+    const watchPlayer = () => {
+        if (findPlayer()) return;
+        // Home, feeds and results may never create a player. Recheck them on
+        // navigation and video loadstart without watching their whole DOM.
+        const path = location.pathname;
+        if (path === "/watch" || /^\/(?:live|shorts|clip|embed)\/[^/]+/.test(path)) {
+            discovery.observe(document, { childList: true, subtree: true });
+        } else {
+            discovery.disconnect();
+        }
+    };
+    watchPlayer();
+    for (const ev of ["yt-navigate-start", "yt-navigate-finish"]) {
+        window.addEventListener(ev, () => {
+            // Keep route names only. Dynamic segments include Shorts, live and video IDs.
+            const route = location.pathname.split("/", 2)[1];
+            const path = location.pathname === "/" ? "/" :
+                /^(watch|shorts|live|clip|embed|feed|results|playlist)$/.test(route) ?
+                    "/" + route : "/[redacted]";
+            record({ kind: "nav_start_ms", t_ms: now(), ev, path });
+            watchPlayer();
+        }, { capture: true, passive: true });
+    }
+    for (const ev of ["loadstart", "loadedmetadata", "loadeddata", "canplay",
+                      "playing", "waiting", "stalled", "error"]) {
+        document.addEventListener(ev, event => {
+            const v = event.target;
+            if (!(v instanceof HTMLVideoElement)) return;
+            record({
+                kind: "media_events", t_ms: now(), ev, rs: v.readyState, ns: v.networkState,
+                ct: Number.isFinite(v.currentTime) ? Math.round(v.currentTime * 100) / 100 : null
+            });
+            if (ev === "loadstart") watchPlayer();
+        }, { capture: true, passive: true });
+    }
+    try {
+        new PerformanceObserver(list => {
+            for (const e of list.getEntries()) {
+                let endpoint;
+                try {
+                    endpoint = new URL(e.name).pathname.match(/\/youtubei\/v1\/(player|next)(?:\/|$)/);
+                } catch {
+                    continue;
+                }
+                if (!endpoint) continue;
+                record({
+                    kind: "player_api", t_ms: Math.round(e.startTime), dur_ms: Math.round(e.duration),
+                    path: "/youtubei/v1/" + endpoint[1], status: e.responseStatus ?? null
+                });
+            }
+        }).observe({ type: "resource", buffered: true });
+    } catch {}
+})()"#;
 
 const EXPRESSION: &str = r#"(() => {
     const finite = n => Number.isFinite(n) ? n : null;
@@ -50,6 +162,13 @@ const EXPRESSION: &str = r#"(() => {
             };
         }
     } catch {}
+    let youtube_timeline = [];
+    try {
+        if (location.hostname === "www.youtube.com" || location.hostname === "m.youtube.com") {
+            const events = window.__zeusQaYtTimeline?.events;
+            if (Array.isArray(events)) youtube_timeline = events.slice(-48);
+        }
+    } catch {}
     const slow_resources = performance.getEntriesByType("resource").flatMap(entry => {
         try {
             const url = new URL(entry.name);
@@ -78,6 +197,7 @@ const EXPRESSION: &str = r#"(() => {
         },
         media,
         youtube,
+        youtube_timeline,
         slow_resources: slow_resources
             .sort((a, b) => Number(failed(b)) - Number(failed(a)) || byDuration(a, b))
             .slice(0, 20)
@@ -103,6 +223,75 @@ fn origin_path(value: &str) -> Option<String> {
     Some(path.chars().take(MAX_PATH_LENGTH).collect())
 }
 
+fn youtube_timeline_event(item: &Value) -> Option<Value> {
+    const MAX_MS: u64 = (1 << 53) - 1;
+    let t_ms = opt_u64(item, "t_ms").filter(|n| *n <= MAX_MS)?;
+    match item.get("kind")?.as_str()? {
+        "nav_start_ms" => {
+            let ev = item.get("ev")?.as_str()?;
+            if !matches!(ev, "yt-navigate-start" | "yt-navigate-finish") {
+                return None;
+            }
+            let path = match item.get("path")?.as_str()? {
+                route @ ("/" | "/watch" | "/shorts" | "/live" | "/clip" | "/embed" | "/feed"
+                | "/results" | "/playlist") => route,
+                _ => "/[redacted]",
+            };
+            Some(json!({ "kind": "nav_start_ms", "t_ms": t_ms, "ev": ev, "path": path }))
+        }
+        "media_events" => {
+            let ev = item.get("ev")?.as_str()?;
+            if !matches!(
+                ev,
+                "loadstart"
+                    | "loadedmetadata"
+                    | "loadeddata"
+                    | "canplay"
+                    | "playing"
+                    | "waiting"
+                    | "stalled"
+                    | "error"
+            ) {
+                return None;
+            }
+            let rs = opt_u64(item, "rs").filter(|n| *n <= 4)?;
+            let ns = opt_u64(item, "ns").filter(|n| *n <= 3)?;
+            let ct = match item.get("ct")? {
+                Value::Null => None,
+                _ => {
+                    let seconds =
+                        opt_f64(item, "ct").filter(|n| n.abs() <= MAX_MS as f64 / 1000.0)?;
+                    Some((seconds * 100.0).round() / 100.0)
+                }
+            };
+            Some(
+                json!({ "kind": "media_events", "t_ms": t_ms, "ev": ev, "rs": rs, "ns": ns, "ct": ct }),
+            )
+        }
+        "ad_state" => Some(json!({
+            "kind": "ad_state",
+            "t_ms": t_ms,
+            "ad_showing": item.get("ad_showing")?.as_bool()?,
+            "ad_interrupting": item.get("ad_interrupting")?.as_bool()?,
+        })),
+        "player_api" => {
+            let path = item.get("path")?.as_str()?;
+            if !matches!(path, "/youtubei/v1/player" | "/youtubei/v1/next") {
+                return None;
+            }
+            let dur_ms = opt_u64(item, "dur_ms").filter(|n| *n <= MAX_MS)?;
+            let status = match item.get("status")? {
+                Value::Null => None,
+                _ => Some(opt_u64(item, "status").filter(|n| matches!(n, 0 | 100..=599))?),
+            };
+            Some(json!({
+                "kind": "player_api", "t_ms": t_ms, "dur_ms": dur_ms, "path": path, "status": status,
+            }))
+        }
+        _ => None,
+    }
+}
+
 fn read_reply(reply: &str) -> Option<Value> {
     if reply.len() > MAX_REPLY_BYTES {
         return None;
@@ -113,6 +302,19 @@ fn read_reply(reply: &str) -> Option<Value> {
     }
     let raw = reply.pointer("/result/value")?;
     let origin = origin_path(raw.get("origin_path")?.as_str()?)?;
+    let mut youtube_timeline = std::collections::VecDeque::new();
+    if matches!(
+        url::Url::parse(&origin).ok()?.host_str(),
+        Some("www.youtube.com" | "m.youtube.com")
+    ) {
+        if let Some(events) = raw.get("youtube_timeline").and_then(Value::as_array) {
+            youtube_timeline.extend(
+                events[events.len().saturating_sub(MAX_TIMELINE_EVENTS)..]
+                    .iter()
+                    .filter_map(youtube_timeline_event),
+            );
+        }
+    }
     let title: String = raw.get("title")?.as_str()?.chars().take(120).collect();
     let nav = raw.get("navigation")?;
     let navigation = json!({
@@ -187,12 +389,16 @@ fn read_reply(reply: &str) -> Option<Value> {
             "navigation": navigation,
             "media": media,
             "youtube": youtube,
+            "youtube_timeline": youtube_timeline,
             "slow_resources": slow_resources,
         });
         if serde_json::to_vec_pretty(&telemetry).ok()?.len() <= MAX_PRETTY_TELEMETRY_BYTES {
             return Some(telemetry);
         }
-        slow_resources.pop()?;
+        // Preserve the startup sequence ahead of unrelated resource snapshots.
+        if slow_resources.pop().is_none() {
+            youtube_timeline.pop_front()?;
+        }
     }
 }
 
@@ -245,6 +451,67 @@ pub(crate) fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_timeline_is_shape_checked_redacted_and_bounded() {
+        let mut events = vec![
+            json!({"kind": "ad_state", "t_ms": 1, "ad_showing": true, "ad_interrupting": false});
+            MAX_TIMELINE_EVENTS
+        ];
+        events.extend([
+            json!({"kind": "ad_state", "t_ms": 2, "ad_showing": true, "ad_interrupting": "secret"}),
+            json!({"kind": "media_events", "t_ms": 3, "ev": "playing", "rs": 5, "ns": 2, "ct": 1.0}),
+            json!({"kind": "player_api", "t_ms": 4, "dur_ms": 1, "path": "/youtubei/v1/next?key=secret", "status": 200}),
+            json!({"kind": "nav_start_ms", "t_ms": 5, "ev": "yt-navigate-start", "path": "/shorts/secret?key=secret", "extra": "secret"}),
+            json!({"kind": "media_events", "t_ms": 6, "ev": "playing", "rs": 4, "ns": 2, "ct": 1.234}),
+            json!({"kind": "ad_state", "t_ms": 7, "ad_showing": true, "ad_interrupting": false}),
+            json!({"kind": "player_api", "t_ms": 8, "dur_ms": 12, "path": "/youtubei/v1/player", "status": null}),
+        ]);
+        let mut reply = json!({"result": {"value": {
+            "origin_path": "https://www.youtube.com/watch",
+            "title": "YouTube",
+            "navigation": {},
+            "media": [],
+            "slow_resources": [],
+            "youtube_timeline": events
+        }}});
+        let telemetry = read_reply(&reply.to_string()).unwrap();
+        let timeline = telemetry["youtube_timeline"].as_array().unwrap();
+        assert!(timeline.len() < MAX_TIMELINE_EVENTS);
+        assert_eq!(
+            &timeline[timeline.len() - 4..],
+            &[
+                json!({"kind": "nav_start_ms", "t_ms": 5, "ev": "yt-navigate-start", "path": "/[redacted]"}),
+                json!({"kind": "media_events", "t_ms": 6, "ev": "playing", "rs": 4, "ns": 2, "ct": 1.23}),
+                json!({"kind": "ad_state", "t_ms": 7, "ad_showing": true, "ad_interrupting": false}),
+                json!({"kind": "player_api", "t_ms": 8, "dur_ms": 12, "path": "/youtubei/v1/player", "status": null}),
+            ],
+        );
+        assert!(timeline[..timeline.len() - 4]
+            .iter()
+            .all(|event| event["t_ms"] == 1));
+        assert!(serde_json::to_vec_pretty(&telemetry).unwrap().len() <= MAX_PRETTY_TELEMETRY_BYTES);
+        assert!(!telemetry.to_string().contains("secret"));
+
+        let mut events = vec![Value::Null; MAX_TIMELINE_EVENTS - 1];
+        events.insert(0, timeline[0].clone());
+        events.push(timeline.last().unwrap().clone());
+        reply["result"]["value"]["youtube_timeline"] = json!(events);
+        let telemetry = read_reply(&reply.to_string()).unwrap();
+        assert_eq!(
+            telemetry["youtube_timeline"],
+            json!([timeline.last().unwrap()])
+        );
+
+        reply["result"]["value"]["origin_path"] = json!("https://www.youtube.com.example.test/");
+        let telemetry = read_reply(&reply.to_string()).unwrap();
+        assert_eq!(telemetry["youtube_timeline"], json!([]));
+
+        reply["result"]["value"]["origin_path"] = json!("https://m.youtube.com/");
+        reply["result"]["value"]["youtube_timeline"] = json!({"events": []});
+        let telemetry = read_reply(&reply.to_string()).unwrap();
+        assert_eq!(telemetry["youtube_timeline"], json!([]));
+    }
 
     #[test]
     fn reply_is_shape_checked_redacted_and_bounded() {
