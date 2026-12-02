@@ -25,6 +25,34 @@ fn admits_document(
 
 impl EngineHost {
     #[cfg(feature = "zeus-qa-trace")]
+    pub(crate) fn zeus_experiment_reload_committed(
+        &self,
+        expected: ZeusNativeDocumentWitness,
+        reload: &crate::ZeusReloadWitness,
+    ) -> bool {
+        self.views.get(&expected.tab).is_some_and(|view| {
+            view.navigation
+                .zeus_reload_committed_epoch(&reload.original, reload.id, &reload.url)
+                == Some(expected.committed_epoch)
+                && view
+                    .view
+                    .url()
+                    .ok()
+                    .and_then(|url| url::Url::parse(&url).ok())
+                    .as_ref()
+                    == Some(&reload.url)
+        })
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    pub(crate) fn zeus_experiment_navigation_tracker(
+        &self,
+        id: ItemId,
+    ) -> Option<crate::navigation_epoch::NavigationEpochTracker> {
+        Some(self.views.get(&id)?.navigation.clone())
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
     pub(crate) fn zeus_live_developer_target(
         &self,
         expected: ZeusNativeDocumentWitness,

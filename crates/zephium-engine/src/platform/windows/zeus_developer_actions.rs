@@ -16,6 +16,8 @@ use wry::WebViewExtWindows;
 
 use super::zeus_developer_telemetry::{origin_path, youtube_timeline_event};
 
+pub(crate) mod experiment;
+
 const MAX_REPLY_BYTES: usize = 96 * 1024;
 const MAX_OUTPUT_BYTES: usize = 12 * 1024;
 const MAX_SELECTOR_BYTES: usize = 512;
@@ -214,6 +216,21 @@ impl Target {
         }), move |reply| {
             done(reply.filter(|value| target.active() && value.get("exceptionDetails").is_none())
                 .and_then(|mut value| value.pointer_mut("/result/value").map(Value::take)));
+        });
+    }
+
+    fn reload_loader(&self, expected: &url::Url, done: impl FnOnce(Option<String>) + 'static) {
+        let mut expected = expected.clone();
+        expected.set_fragment(None);
+        self.command("Page.getFrameTree", json!({}), move |tree| {
+            let loader = tree.and_then(|tree| {
+                let frame = tree.pointer("/frameTree/frame")?;
+                let mut url = http_url(frame.get("url")?.as_str()?)?;
+                url.set_fragment(None);
+                let loader = frame.get("loaderId")?.as_str()?;
+                (url == expected && !loader.is_empty()).then(|| loader.to_owned())
+            });
+            done(loader);
         });
     }
 }

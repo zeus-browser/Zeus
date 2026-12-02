@@ -19,7 +19,9 @@ use zephium_core::ids::ProfileId;
 use zephium_core::work::model::{WorkModelTool, WorkModelToolCall};
 use zephium_core::work::runtime::{WorkExecutionStatus, WorkRuntimeProjection};
 use zephium_core::work::{WorkAttemptId, WorkExecutionId, WorkId};
-use zephium_engine::{WebviewEngine, ZeusNativeDocumentWitness, ZeusScrollTarget};
+use zephium_engine::{
+    WebviewEngine, ZeusNativeDocumentWitness, ZeusPageExperiment, ZeusScrollTarget,
+};
 
 use super::zeus_work_observe::{query_engine, query_shell};
 mod focus;
@@ -71,6 +73,7 @@ struct Pending {
     modal_pending: bool,
     undo: Option<ZeusScrollTarget>,
     live_page_action: bool,
+    benchmark_reload: bool,
 }
 
 struct ControlState {
@@ -114,6 +117,7 @@ impl ControlState {
             modal_pending: false,
             undo: None,
             live_page_action: false,
+            benchmark_reload: false,
         });
         Some(revoked)
     }
@@ -190,7 +194,7 @@ impl WorkControlOwner {
         self.revoke(|pending| pending.live_page_action, false);
     }
 
-    fn enabled(&self) -> bool {
+    pub(crate) fn enabled(&self) -> bool {
         self.state.lock().is_ok_and(|state| state.enabled)
     }
 
@@ -225,15 +229,30 @@ impl WorkControlOwner {
     }
 
     pub(crate) fn engine_event(&self, event: &zephium_core::ports::engine::EngineEvent) {
+        use zephium_core::ports::engine::EngineEvent;
         self.revoke(
-            |action| super::zeus_work_observe::engine_scope_affected(event, action.selected),
+            |action| {
+                // The approved reload ends its own document. The host joins
+                // any fresh witness to the native reload identity before reading.
+                !(action.benchmark_reload
+                    && matches!(
+                        event,
+                        EngineEvent::LoadingChanged { .. }
+                            | EngineEvent::PresentationPending { .. }
+                            | EngineEvent::PresentationReady { .. }
+                    ))
+                    && super::zeus_work_observe::engine_scope_affected(event, action.selected)
+            },
             false,
         );
     }
 
     pub(crate) fn shell_projection(&self, projection: &zephium_ipc::Projection) {
         self.revoke(
-            |action| super::zeus_work_observe::shell_scope_affected(projection, action.selected),
+            |action| {
+                !(action.benchmark_reload && matches!(projection, zephium_ipc::Projection::Tab(_)))
+                    && super::zeus_work_observe::shell_scope_affected(projection, action.selected)
+            },
             false,
         );
     }
@@ -320,6 +339,16 @@ impl ControlCall<'_> {
             .ok()?
             .action(&self.revoked)?
             .modal_pending = false;
+        Some(())
+    }
+
+    fn arm_benchmark_reload(&self) -> Option<()> {
+        self.owner
+            .state
+            .lock()
+            .ok()?
+            .action(&self.revoked)?
+            .benchmark_reload = true;
         Some(())
     }
 
@@ -498,12 +527,17 @@ async fn wait_approval(
 
 /// Live page control reuses the foreground watch, native modal slot, selected
 /// document checks and synchronous Stop fence of the QA scroll tool.
+pub(crate) enum LivePageOperation {
+    Action(serde_json::Value),
+    Benchmark(ZeusPageExperiment),
+}
+
 pub(crate) async fn live_page_action(
     main: &tauri::WebviewWindow,
     work: &super::work_product::WorkProductState,
     shell: &Handle,
     context: LeadToolContext<'_>,
-    arguments: serde_json::Value,
+    operation: LivePageOperation,
 ) -> LeadToolOutcome {
     let owner = &work.developer_control;
     let allowed = || {
@@ -549,9 +583,18 @@ pub(crate) async fn live_page_action(
     }
     let deadline = Instant::now() + CONSENT_TIMEOUT;
     let (send, receive) = tokio::sync::oneshot::channel();
+    let description = match &operation {
+        LivePageOperation::Action(arguments) => arguments.to_string(),
+        LivePageOperation::Benchmark(experiment) => {
+            let Some((ignore_cache, window)) = experiment.reload_options() else {
+                return denied("invalid_arguments");
+            };
+            format!("Reload the selected tab once and share up to {} ms of startup timings with the Work AI. Bypass cache: {ignore_cache}.", window.as_millis())
+        }
+    };
     main.dialog()
         .message(format!(
-            "Work AI requests this browser action on the selected Zeus tab. Allow this action once?\n\n{arguments}",
+            "Work AI requests this browser action on the selected Zeus tab. Allow this action once?\n\n{description}",
         ))
         .title(PAGE_ACTION_DIALOG_TITLE)
         .kind(MessageDialogKind::Info)
@@ -587,6 +630,16 @@ pub(crate) async fn live_page_action(
     {
         return denied("scope_changed");
     }
+    let arguments = match operation {
+        LivePageOperation::Action(arguments) => arguments,
+        LivePageOperation::Benchmark(experiment) => {
+            return reload_benchmark(&call, main, shell, context, (scope, identity), experiment, allowed)
+                .await.map_or_else(
+                    || LeadToolOutcome::error("Reload benchmark was interrupted or could not be verified. Check the page before trying again."),
+                    |value| LeadToolOutcome::ok(value.to_string()),
+                );
+        }
+    };
     let deadline = deadline.min(Instant::now() + APPLY_TIMEOUT);
     let (send, receive) = tokio::sync::oneshot::channel();
     owner.engine.zeus_developer_page_action(
@@ -617,6 +670,65 @@ pub(crate) async fn live_page_action(
         || LeadToolOutcome::error("Page action was refused or could not be confirmed. Check the current page state before issuing another action."),
         |value| LeadToolOutcome::ok(value.to_string()),
     )
+}
+
+async fn reload_benchmark(
+    call: &ControlCall<'_>,
+    main: &tauri::WebviewWindow,
+    shell: &Handle,
+    context: LeadToolContext<'_>,
+    target: (ZeusSelectedBrowseScope, ZeusNativeDocumentWitness),
+    experiment: ZeusPageExperiment,
+    allowed: impl Fn() -> bool,
+) -> Option<serde_json::Value> {
+    let (scope, identity) = target;
+    let (ignore_cache, window) = experiment.reload_options()?;
+    call.arm_benchmark_reload()?;
+    let engine = &call.owner.engine;
+    let deadline = Instant::now() + APPLY_TIMEOUT;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    engine.zeus_experiment_reload(
+        identity,
+        ignore_cache,
+        call.revoked.clone(),
+        deadline,
+        move |result| {
+            let _ = send.send(result);
+        },
+    );
+    let interrupted = async {
+        while call.current() && allowed() && main_foreground(main) {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = context.probe().wait_cancelled() => None,
+        _ = interrupted => None,
+        value = async {
+            let reload = tokio::time::timeout_at(deadline.into(), receive).await.ok()?.ok()??;
+            tokio::time::sleep_until((reload.started_at() + window).into()).await;
+            let deadline = Instant::now() + APPLY_TIMEOUT;
+            tokio::time::timeout_at(deadline.into(), async {
+                if query_shell(shell).await != Some(scope) {
+                    return None;
+                }
+                let fresh = witness(engine, scope).await.filter(|fresh| *fresh != identity)?;
+                if !matches_scope(shell, engine, scope, fresh).await || !call.current()
+                    || !allowed() || !main_foreground(main) || context.cancelled().await
+                {
+                    return None;
+                }
+                let (send, receive) = tokio::sync::oneshot::channel();
+                engine.zeus_experiment_sample(fresh, experiment, Some(reload), call.revoked.clone(), deadline, move |result| {
+                    let _ = send.send(result);
+                });
+                let value = receive.await.ok()??;
+                (matches_scope(shell, engine, scope, fresh).await && !context.cancelled().await
+                    && call.current() && allowed() && main_foreground(main)).then_some(value)
+            }).await.ok().flatten()
+        } => value,
+    }
 }
 
 impl NativeControlTool {

@@ -30,6 +30,7 @@ const defaults = {
   "work.enabled": "true",
   "work.screenshots": "true",
   "work.native-diagnostics": "ask",
+  "work.native-control": "off",
   "ui.language": "system",
   "ui.density": "comfortable",
   "ui.contrast": "false",

@@ -710,6 +710,24 @@
   font-weight: 560;
 }
 
+.composer-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.composer-stop {
+  padding: 6px 12px;
+  border: 1px solid color-mix(in srgb, var(--color-danger) 48%, var(--zeus-hairline));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-danger) 16%, transparent);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  cursor: pointer;
+}
+
 .composer-send {
   padding: 6px 16px;
   border: 0;

@@ -713,6 +713,22 @@ impl NavigationEpochTracker {
     /// navigation and cannot roll back to an old epoch after a failure.
     #[cfg(feature = "zeus")]
     pub(crate) fn zeus_observe_committed_epoch(&self) -> Option<u64> {
+        self.zeus_committed_epoch(None)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub(crate) fn zeus_reload_committed_epoch(
+        &self,
+        original: &Self,
+        native_id: NavigationId,
+        url: &url::Url,
+    ) -> Option<u64> {
+        Arc::ptr_eq(&self.state, &original.state)
+            .then(|| self.zeus_committed_epoch(Some((native_id, url))))?
+    }
+
+    #[cfg(feature = "zeus")]
+    fn zeus_committed_epoch(&self, reload: Option<(NavigationId, &url::Url)>) -> Option<u64> {
         let state = self
             .state
             .lock()
@@ -734,9 +750,12 @@ impl NavigationEpochTracker {
                     true
                 }
             }
-            && url::Url::parse(&current.target)
-                .ok()
-                .is_some_and(|url| matches!(url.scheme(), "http" | "https")))
+            && url::Url::parse(&current.target).ok().is_some_and(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && reload.is_none_or(|(id, expected)| {
+                        current.native_id == Some(id) && &url == expected
+                    })
+            }))
         .then_some(current.epoch.0)
     }
 
@@ -928,6 +947,41 @@ mod tests {
             "https://example.test/fresh",
         );
         assert_eq!(tracker.zeus_observe_committed_epoch(), Some(fresh.0));
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    #[test]
+    fn zeus_developer_reload_requires_the_original_view_and_exact_native_commit() {
+        let tracker = NavigationEpochTracker::new();
+        let url = "https://example.test/watch?v=one";
+        let expected = url::Url::parse(url).unwrap();
+        let id = NavigationId::from_raw(402);
+        commit(&tracker, 401, url, url);
+        assert_eq!(
+            tracker.zeus_reload_committed_epoch(&tracker, id, &expected),
+            None
+        );
+        let fresh = commit(&tracker, 402, url, url);
+        assert_eq!(
+            tracker.zeus_reload_committed_epoch(&tracker.clone(), id, &expected),
+            Some(fresh.0)
+        );
+        let other = NavigationEpochTracker::new();
+        commit(&other, 402, url, url);
+        assert_eq!(
+            other.zeus_reload_committed_epoch(&tracker, id, &expected),
+            None
+        );
+        let redirected = url::Url::parse("https://example.test/watch?v=two").unwrap();
+        assert_eq!(
+            tracker.zeus_reload_committed_epoch(&tracker, id, &redirected),
+            None
+        );
+        tracker.zeus_note_main_frame_policy_entry();
+        assert_eq!(
+            tracker.zeus_reload_committed_epoch(&tracker, id, &expected),
+            None
+        );
     }
 
     #[cfg(all(target_os = "windows", feature = "zeus"))]

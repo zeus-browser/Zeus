@@ -383,6 +383,11 @@
     session?.back();
   }
 
+  function stopRun() {
+    if (!session || !activeExecution) return;
+    void session.execute({ kind: "cancel", execution: activeExecution.id });
+  }
+
   function openWork(id: string) {
     localError = null;
     void session?.open(id);
@@ -703,9 +708,14 @@
                 </div>
               {/if}
             </div>
-            <button type="submit" class="composer-send" disabled={!draft.trim() || sending}>
-              {running ? "追記" : "送信"}
-            </button>
+            <div class="composer-right">
+              {#if activeExecution}
+                <button type="button" class="composer-stop" onclick={stopRun}>停止</button>
+              {/if}
+              <button type="submit" class="composer-send" disabled={!draft.trim() || sending}>
+                {running ? "追記" : "送信"}
+              </button>
+            </div>
           </div>
         </form>
       </div>

@@ -9,14 +9,15 @@ use zephium_app::work_lead::tools::{
 };
 use zephium_core::preferences::native_diagnostics_full_mode;
 use zephium_core::work::model::{WorkModelTool, WorkModelToolCall};
-use zephium_engine::WebviewEngine;
+use zephium_engine::{WebviewEngine, ZeusPageExperiment};
 
 use super::work_product::WorkProductState;
-use super::zeus_model_control::{live_page_action, main_foreground, witness};
+use super::zeus_model_control::{live_page_action, main_foreground, witness, LivePageOperation};
 use super::zeus_work_observe::{query_shell, LocalLeaseExpiry};
 
 const ACTION: &str = "zeus_page_action";
 const OBSERVE: &str = "zeus_page_cdp_observe";
+const EXPERIMENT: &str = "zeus_page_experiment";
 const FULL_REQUIRED: &str = "Developer full permission (work.native-diagnostics=full) is required";
 const REFUSED: &str =
     "The selected page, foreground window, or Work permission could not be verified";
@@ -35,6 +36,7 @@ enum Request {
     ReadDom,
     Control,
     Observe(u64),
+    Experiment(ZeusPageExperiment),
 }
 
 fn optional_duration(args: &Value, default: u64, min: u64, max: u64) -> Option<u64> {
@@ -68,8 +70,21 @@ fn request(call: &WorkModelToolCall) -> Option<Request> {
         OBSERVE if args.get("action").is_none() => {
             optional_duration(args, 3000, 500, 6000).map(Request::Observe)
         }
+        EXPERIMENT => ZeusPageExperiment::parse(args).map(Request::Experiment),
         _ => None,
     }
+}
+
+fn require_experiment(
+    mode: Option<&str>,
+    control_enabled: bool,
+    experiment: ZeusPageExperiment,
+) -> Result<(), &'static str> {
+    require_full(mode)?;
+    if experiment.reload_options().is_some() && !control_enabled {
+        return Err("Reload benchmarks require work.native-control=confirm and native approval");
+    }
+    Ok(())
 }
 
 fn require_full(mode: Option<&str>) -> Result<(), &'static str> {
@@ -129,6 +144,24 @@ impl LeadToolSet for NativeDeveloperTools {
                 }),
                 strict: false,
             },
+            WorkModelTool {
+                name: EXPERIMENT.into(),
+                description: "Benchmark startup on the selected ordinary Zeus QA Browse tab after the person requests diagnosis. measure_now reads the current document immediately. reload_benchmark reloads once with native confirmation and measures the new document's first 1500–8000 ms (default 5500). ignore_cache defaults to false. Optional script selects a fixed read-only numeric probe. Timings are relative to document navigation start. Player API metrics cover completed buffered YouTube player and next timings. Video state is a snapshot at sample time. Missing values are unknown. After a refusal, check the current page before another call.".into(),
+                schema: json!({
+                    "type":"object","properties":{
+                        "mode":{"enum":["measure_now","reload_benchmark"]},
+                        "ignore_cache":{"type":"boolean","description":"Reload only"},
+                        "observe_ms":{"type":"integer","minimum":1500,"maximum":8000,"description":"Reload only"},
+                        "script":{"type":"string","maxLength":4096,"enum":[
+                            "performance.getEntriesByType('resource').length",
+                            "document.querySelectorAll('video').length",
+                            "performance.now()"
+                        ]}
+                    },
+                    "required":["mode"],"additionalProperties":false
+                }),
+                strict: false,
+            },
         ]
     }
 
@@ -180,7 +213,33 @@ impl LeadToolSet for NativeDeveloperTools {
                 return LeadToolOutcome::error(REFUSED);
             };
             if matches!(request, Request::Control) {
-                return live_page_action(&main, &work, &shell, context, call.arguments).await;
+                return live_page_action(
+                    &main,
+                    &work,
+                    &shell,
+                    context,
+                    LivePageOperation::Action(call.arguments),
+                )
+                .await;
+            }
+            if let Request::Experiment(experiment) = request {
+                if let Err(error) = require_experiment(
+                    Some(work.native_diagnostic_preference()),
+                    work.developer_control.enabled(),
+                    experiment,
+                ) {
+                    return LeadToolOutcome::error(error);
+                }
+                if experiment.reload_options().is_some() {
+                    return live_page_action(
+                        &main,
+                        &work,
+                        &shell,
+                        context,
+                        LivePageOperation::Benchmark(experiment),
+                    )
+                    .await;
+                }
             }
             match observe(&work, &shell, &main, context, request, call.arguments).await {
                 Some(payload) => LeadToolOutcome::ok(payload.to_string()),
@@ -234,7 +293,7 @@ async fn observe(
     }
     let budget = match request {
         Request::Observe(duration) => Duration::from_millis(duration + 2000),
-        Request::ReadDom => Duration::from_secs(3),
+        Request::ReadDom | Request::Experiment(_) => Duration::from_secs(3),
         _ => return None,
     };
     let deadline = expiry.deadline().min(Instant::now() + budget);
@@ -249,6 +308,14 @@ async fn observe(
         Request::ReadDom => {
             engine.zeus_developer_page_action(identity, args, revoked.clone(), deadline, done)
         }
+        Request::Experiment(experiment) => engine.zeus_experiment_sample(
+            identity,
+            experiment,
+            None,
+            revoked.clone(),
+            deadline,
+            done,
+        ),
         _ => return None,
     }
     let payload = tokio::select! {
@@ -277,6 +344,26 @@ mod tests {
             assert_eq!(require_full(mode), Err(FULL_REQUIRED));
         }
         assert_eq!(require_full(Some("full")), Ok(()));
+    }
+
+    #[test]
+    fn experiment_requires_full_and_only_reload_needs_control() {
+        let Some(Request::Experiment(measure)) = parse(EXPERIMENT, json!({"mode":"measure_now"}))
+        else {
+            panic!("measure_now must be registered");
+        };
+        let Some(Request::Experiment(reload)) =
+            parse(EXPERIMENT, json!({"mode":"reload_benchmark"}))
+        else {
+            panic!("reload_benchmark must be registered");
+        };
+        for mode in [None, Some("ask"), Some("always")] {
+            assert_eq!(require_experiment(mode, true, measure), Err(FULL_REQUIRED));
+            assert_eq!(require_experiment(mode, true, reload), Err(FULL_REQUIRED));
+        }
+        assert!(require_experiment(Some("full"), false, measure).is_ok());
+        assert!(require_experiment(Some("full"), false, reload).is_err());
+        assert!(require_experiment(Some("full"), true, reload).is_ok());
     }
 
     fn parse(name: &str, arguments: Value) -> Option<Request> {

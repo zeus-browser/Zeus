@@ -22,6 +22,10 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     const ring = new Array(64);
     let next = 0;
     let size = 0;
+    let firstPlaying = null;
+    let firstAdShowing = null;
+    const snapshot = Array.from.bind(Array);
+    const elapsed = performance.now.bind(performance);
     const record = event => {
         ring[next] = Object.freeze(event);
         next = (next + 1) % ring.length;
@@ -29,14 +33,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     };
     Object.defineProperty(window, "__zeusQaYtTimeline", {
         value: Object.freeze({
+            get startup() {
+                return {first_playing_ms: firstPlaying, first_ad_showing_ms: firstAdShowing};
+            },
             get events() {
                 const oldest = (next + ring.length - size) % ring.length;
-                return Array.from({ length: size }, (_, i) => ring[(oldest + i) % ring.length]);
+                return snapshot({ length: size }, (_, i) => ring[(oldest + i) % ring.length]);
             }
         })
     });
 
-    const now = () => Math.round(performance.now());
+    const now = () => Math.round(elapsed());
     let player = null;
     let adShowing = false;
     let adInterrupting = false;
@@ -46,6 +53,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         if (showing === adShowing && interrupting === adInterrupting) return;
         adShowing = showing;
         adInterrupting = interrupting;
+        if (showing && firstAdShowing === null) firstAdShowing = elapsed();
         record({
             kind: "ad_state", t_ms: now(),
             ad_showing: showing, ad_interrupting: interrupting
@@ -98,7 +106,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                       "playing", "waiting", "stalled", "error"]) {
         document.addEventListener(ev, event => {
             const v = event.target;
-            if (!(v instanceof HTMLVideoElement)) return;
+            if (!event.isTrusted || !(v instanceof HTMLVideoElement)) return;
+            if (ev === "playing" && firstPlaying === null) firstPlaying = elapsed();
             record({
                 kind: "media_events", t_ms: now(), ev, rs: v.readyState, ns: v.networkState,
                 ct: Number.isFinite(v.currentTime) ? Math.round(v.currentTime * 100) / 100 : null

@@ -57,6 +57,10 @@ pub use haptics::{haptic, Haptic};
 
 #[cfg(all(target_os = "windows", feature = "zeus"))]
 pub use host::zeus_scroll::{ZeusScrollResult, ZeusScrollTarget};
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+pub use platform::windows::zeus_developer_actions::experiment::{
+    ZeusPageExperiment, ZeusReloadWitness,
+};
 
 /// Exact, content-free native main-frame identity for a QA diagnostic
 /// preflight. This is not a capability, consent, or a selected-tab proof.
@@ -1992,6 +1996,84 @@ impl WebviewEngine {
                     current,
                     Box::new(done),
                 );
+            },
+        );
+    }
+
+    /// Dispatch a single reload against the witnessed document and return its
+    /// native navigation identity once both the command and start are observed.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_experiment_reload(
+        &self,
+        document: ZeusNativeDocumentWitness,
+        ignore_cache: bool,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<ZeusReloadWitness>) + Send + 'static,
+    ) {
+        use platform::windows::zeus_developer_actions::experiment;
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                let Some((view, current)) =
+                    host.zeus_live_developer_target(document, revoked.clone())
+                else {
+                    done(None);
+                    return;
+                };
+                let Some(original) = host.zeus_experiment_navigation_tracker(document.tab) else {
+                    done(None);
+                    return;
+                };
+                experiment::start_reload(
+                    view,
+                    original,
+                    ignore_cache,
+                    revoked,
+                    deadline,
+                    current,
+                    done,
+                );
+            },
+        );
+    }
+
+    /// Sample a fixed startup snapshot on the exact witnessed document. A
+    /// benchmark additionally requires the native receipt for its own reload.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_experiment_sample(
+        &self,
+        document: ZeusNativeDocumentWitness,
+        experiment: ZeusPageExperiment,
+        reload: Option<ZeusReloadWitness>,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
+    ) {
+        use platform::windows::zeus_developer_actions::experiment as benchmark;
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                let valid = match (experiment.reload_options(), reload) {
+                    (None, None) => true,
+                    (Some((_, window)), Some(reload)) => {
+                        reload.started_at().elapsed() >= window
+                            && host.zeus_experiment_reload_committed(document, &reload)
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    done(None);
+                    return;
+                }
+                let Some((view, current)) = host.zeus_live_developer_target(document, revoked)
+                else {
+                    done(None);
+                    return;
+                };
+                benchmark::sample(view, experiment, deadline, current, Box::new(done));
             },
         );
     }
