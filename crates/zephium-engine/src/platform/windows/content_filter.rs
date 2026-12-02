@@ -324,32 +324,33 @@ pub(crate) fn install_scoped_on_view(
             let Some(args) = args else {
                 return Ok(());
             };
-            match decide_observed_request(
+            let _outcome = decide_observed_request(
                 &args,
                 callback_policy.as_ref(),
                 &top_document,
+                |decision| {
+                    if decision != NetworkDecision::Block
+                        || paused.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return None;
+                    }
+                    let installed = unsafe { args.SetResponse(&blocked_response) }.is_ok();
+                    crate::platform::content_pause::record_installed_block(
+                        statistics.as_ref(),
+                        installed,
+                    );
+                    Some(installed)
+                },
                 #[cfg(feature = "zeus-qa-trace")]
                 trace_view.as_deref(),
-            ) {
-                Some(NetworkDecision::Block) => {}
-                Some(NetworkDecision::Allow) => {
-                    #[cfg(test)]
-                    sample.outcome("allowed");
-                    return Ok(());
-                }
-                None => return Ok(()),
-            }
-            if paused.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(());
-            }
-            let installed = unsafe { args.SetResponse(&blocked_response) }.is_ok();
-            crate::platform::content_pause::record_installed_block(statistics.as_ref(), installed);
+            );
             #[cfg(test)]
-            sample.outcome(if installed {
-                "blocked"
-            } else {
-                "response_failed"
-            });
+            match _outcome {
+                Some((NetworkDecision::Allow, _)) => sample.outcome("allowed"),
+                Some((NetworkDecision::Block, Some(true))) => sample.outcome("blocked"),
+                Some((NetworkDecision::Block, Some(false))) => sample.outcome("response_failed"),
+                Some((NetworkDecision::Block, None)) | None => {}
+            }
             Ok(())
         });
         // The test-only guard covers all synchronous callback work, including
@@ -678,8 +679,9 @@ fn decide_observed_request(
     args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2WebResourceRequestedEventArgs,
     policy: &dyn NetworkRequestPolicy,
     top_document: &crate::platform::top_document::TopDocument,
+    apply: impl FnOnce(NetworkDecision) -> Option<bool>,
     #[cfg(feature = "zeus-qa-trace")] trace_view: Option<&str>,
-) -> Option<NetworkDecision> {
+) -> Option<(NetworkDecision, Option<bool>)> {
     REQUEST_BUFFERS
         .try_with(|buffers| {
             let mut buffers = buffers.try_borrow_mut().ok()?;
@@ -711,23 +713,26 @@ fn decide_observed_request(
             #[cfg(not(feature = "zeus-qa-trace"))]
             let decision = policy.decide(&request);
             #[cfg(feature = "zeus-qa-trace")]
-            let decision = if let (Some(view), Some(top)) = (trace_view, top.as_deref()) {
-                let (decision, exception) = policy.decide_with_exception(&request);
-                let label = match decision {
-                    NetworkDecision::Block => Some("blocked"),
-                    NetworkDecision::Allow if exception => Some("allowed_exception"),
-                    NetworkDecision::Allow => None,
-                };
-                if let Some(label) = label {
-                    adblock_trace::record(view, top, &buffers.url, resource_type, label);
-                }
-                decision
-            } else {
-                policy.decide(&request)
-            };
+            let trace = trace_view
+                .zip(top.as_deref())
+                .map(|(view, top)| (view, top, policy.decide_with_trace(&request)));
+            #[cfg(feature = "zeus-qa-trace")]
+            let decision = trace
+                .as_ref()
+                .map_or_else(|| policy.decide(&request), |(_, _, trace)| trace.decision);
             #[cfg(test)]
             qualification::record_matcher(started.elapsed());
-            Some(decision)
+            #[cfg(feature = "zeus-qa-trace")]
+            let event = trace
+                .and_then(|(view, top, trace)| adblock_trace::prepare(view, top, &request, trace));
+            // Release the thread-local buffer before the native response call.
+            drop(buffers);
+            let applied = apply(decision);
+            #[cfg(feature = "zeus-qa-trace")]
+            if let Some(event) = event {
+                adblock_trace::record(event, applied == Some(true));
+            }
+            Some((decision, applied))
         })
         .ok()
         .flatten()

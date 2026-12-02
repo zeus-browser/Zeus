@@ -1689,7 +1689,7 @@ fn adapt_loaded_rules(loaded: LoadedArtifact) -> Option<Arc<ContentRules>> {
         } => {
             let badware = navigation
                 .map(|navigation| Arc::new(RuntimePolicyArtifact::Persistent(navigation)));
-            let policy = RuntimePolicy::persistent(rules).with_badware(badware.clone());
+            let policy = RuntimePolicy::persistent(rules, digest).with_badware(badware.clone());
             ContentRules::runtime(digest, coverage, Arc::new(policy))
                 .map(|rules| with_navigation(attach_cosmetics(rules, cosmetics), badware))
         }
@@ -1810,6 +1810,8 @@ struct RuntimePolicy {
     /// what `artifact` lets through.
     badware: Option<Arc<RuntimePolicyArtifact>>,
     counters: RuntimePolicyCounters,
+    #[cfg(target_os = "windows")]
+    version: Option<crate::PolicyDigest>,
     #[cfg(feature = "runtime-exact")]
     sources: Mutex<RecentSources>,
 }
@@ -1849,8 +1851,14 @@ impl RuntimePolicy {
     }
 
     #[cfg(feature = "runtime")]
-    fn persistent(rules: Box<CachedRuntimeRules>) -> Self {
-        Self::new(Arc::new(RuntimePolicyArtifact::Persistent(rules)))
+    fn persistent(rules: Box<CachedRuntimeRules>, _digest: ContentRuleDigest) -> Self {
+        let policy = Self::new(Arc::new(RuntimePolicyArtifact::Persistent(rules)));
+        #[cfg(target_os = "windows")]
+        let policy = Self {
+            version: Some(crate::PolicyDigest(*_digest.as_bytes())),
+            ..policy
+        };
+        policy
     }
 
     fn with_badware(mut self, badware: Option<Arc<RuntimePolicyArtifact>>) -> Self {
@@ -1860,6 +1868,8 @@ impl RuntimePolicy {
 
     fn new(artifact: Arc<RuntimePolicyArtifact>) -> Self {
         Self {
+            #[cfg(target_os = "windows")]
+            version: artifact.compiled_rules().map(CompiledRules::digest),
             artifact,
             badware: None,
             counters: RuntimePolicyCounters::default(),
@@ -1875,27 +1885,22 @@ impl RuntimePolicy {
         source_url: &str,
         resource_type: ResourceType,
         method: RequestMethod,
-    ) -> Result<crate::NetworkDecision, crate::MatchError> {
+    ) -> Result<crate::rules::PolicyMatch, crate::MatchError> {
         let source = self.source_document(source_url)?;
-        if let Some(badware) = &self.badware {
-            return crate::rules::evaluate_split_from(
-                self.artifact.engine()?,
-                badware.engine()?,
-                url,
-                &source,
-                resource_type,
-                method,
-            );
-        }
-        match &*self.artifact {
-            RuntimePolicyArtifact::Compiled(rules) => {
-                rules.evaluate_from(url, &source, resource_type, method)
-            }
-            #[cfg(feature = "runtime")]
-            RuntimePolicyArtifact::Persistent(rules) => {
-                rules.evaluate_from(url, &source, resource_type, method)
-            }
-        }
+        self.artifact.engine()?.match_from(
+            self.badware_engine()?,
+            url,
+            &source,
+            resource_type,
+            method,
+        )
+    }
+
+    fn badware_engine(&self) -> Result<Option<RuntimeEngine<'_>>, crate::MatchError> {
+        self.badware
+            .as_deref()
+            .map(RuntimePolicyArtifact::engine)
+            .transpose()
     }
 
     #[cfg(feature = "runtime-exact")]
@@ -1924,25 +1929,13 @@ impl RuntimePolicy {
     fn evaluate_source_independent(
         &self,
         request: NetworkRequest<'_>,
-    ) -> Result<crate::NetworkDecision, crate::MatchError> {
-        if let Some(badware) = &self.badware {
-            return crate::rules::evaluate_split(
-                self.artifact.engine()?,
-                badware.engine()?,
-                request,
-                true,
-            );
-        }
-        match &*self.artifact {
-            RuntimePolicyArtifact::Compiled(rules) => rules.evaluate_source_independent(request),
-            #[cfg(feature = "runtime")]
-            RuntimePolicyArtifact::Persistent(rules) => rules.evaluate_source_independent(request),
-        }
+    ) -> Result<crate::rules::PolicyMatch, crate::MatchError> {
+        self.artifact
+            .engine()?
+            .match_request(self.badware_engine()?, request, true)
     }
-}
 
-impl RuntimePolicy {
-    fn match_request(&self, request: &CoreRequest<'_>) -> (CoreDecision, bool) {
+    fn match_request(&self, request: &CoreRequest<'_>) -> Option<crate::rules::PolicyMatch> {
         self.counters.record_total();
         let attribution = request.attribution();
         let resource_type = map_resource_type(request.resource_type());
@@ -1953,7 +1946,7 @@ impl RuntimePolicy {
                 {
                     let Some(source_url) = request.source_url() else {
                         self.counters.record_attribution_unavailable();
-                        return (CoreDecision::Allow, false);
+                        return None;
                     };
                     self.evaluate_from(request.url(), source_url, resource_type, method)
                 }
@@ -1964,7 +1957,7 @@ impl RuntimePolicy {
                     // it does not grant request attribution. Treat an unexpected
                     // exact request as a capability mismatch and fail open.
                     self.counters.record_attribution_unavailable();
-                    return (CoreDecision::Allow, false);
+                    return None;
                 }
             }
             // The main document stands in for the frame WebView2 cannot
@@ -1973,7 +1966,7 @@ impl RuntimePolicy {
             NetworkAttribution::TopLevelApproximation => {
                 let Some(top_level_url) = request.source_url() else {
                     self.counters.record_attribution_unavailable();
-                    return (CoreDecision::Allow, false);
+                    return None;
                 };
                 self.evaluate_from(request.url(), top_level_url, resource_type, method)
             }
@@ -1986,30 +1979,81 @@ impl RuntimePolicy {
             ),
             NetworkAttribution::Unavailable => {
                 self.counters.record_attribution_unavailable();
-                return (CoreDecision::Allow, false);
+                return None;
             }
         };
         match decision {
-            Ok(decision) if decision.action() == NetworkAction::Block => {
-                (CoreDecision::Block, false)
-            }
-            Ok(decision) => (CoreDecision::Allow, decision.matched_exception()),
+            Ok(matched) => Some(matched),
             Err(error) => {
                 self.counters.record_error(error);
-                (CoreDecision::Allow, false)
+                None
             }
         }
     }
 }
 
+fn core_decision(matched: &crate::rules::PolicyMatch) -> CoreDecision {
+    match matched.decision().action() {
+        NetworkAction::Block => CoreDecision::Block,
+        NetworkAction::Allow => CoreDecision::Allow,
+    }
+}
+
 impl NetworkRequestPolicy for RuntimePolicy {
     fn decide(&self, request: &CoreRequest<'_>) -> CoreDecision {
-        self.match_request(request).0
+        self.match_request(request)
+            .as_ref()
+            .map_or(CoreDecision::Allow, core_decision)
     }
 
     #[cfg(target_os = "windows")]
     fn decide_with_exception(&self, request: &CoreRequest<'_>) -> (CoreDecision, bool) {
         self.match_request(request)
+            .map_or((CoreDecision::Allow, false), |matched| {
+                (
+                    core_decision(&matched),
+                    matched.decision().matched_exception(),
+                )
+            })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn decide_with_trace(
+        &self,
+        request: &CoreRequest<'_>,
+    ) -> zephium_core::blocker::NetworkDecisionTrace {
+        let mut trace = zephium_core::blocker::NetworkDecisionTrace {
+            decision: CoreDecision::Allow,
+            matched_exception: false,
+            filter_rule: None,
+            exception_rule: None,
+            filter_source: None,
+            filter_set_version: self.version.map(|digest| digest.to_string()),
+            important: false,
+        };
+        if let Some(matched) = self.match_request(request) {
+            trace.decision = core_decision(&matched);
+            let layer = if matched.badware {
+                "badware"
+            } else {
+                "runtime"
+            };
+            let result = matched.into_result();
+            trace.matched_exception = result.exception.is_some();
+            trace.important = result.important;
+            if let Some(rule) = result.exception.as_ref().or(result.filter.as_ref()) {
+                trace.filter_source = Some(rule.source_location.as_ref().map_or_else(
+                    || layer.to_owned(),
+                    |location| format!("{layer}:{}", location.source_index),
+                ));
+            }
+            let evidence = |rule: Option<adblock::sourcemap::FilterRuleDebugInfo>| {
+                rule?.raw_line.map(|line| line.chars().take(256).collect())
+            };
+            trace.filter_rule = evidence(result.filter);
+            trace.exception_rule = evidence(result.exception);
+        }
+        trace
     }
 
     fn diagnostics(&self) -> NetworkPolicyDiagnostics {
@@ -2103,6 +2147,57 @@ fn map_compile_error(error: &CompileError) -> BlockerCompileFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "windows", debug_assertions, feature = "runtime"))]
+    #[test]
+    fn runtime_trace_reports_the_rules_that_actually_decided() {
+        use zephium_core::blocker::NetworkRequestSourceKind;
+
+        let rules = Compiler::default()
+            .compile(
+                CompileTarget::Runtime,
+                vec![crate::FilterSource::new(
+                    SourceId::new("trace-test").unwrap(),
+                    SourceFormat::Standard,
+                    "||ads.example^\n@@||ads.example/allowed^\n||important.example^$important"
+                        .to_owned(),
+                )],
+            )
+            .unwrap();
+        let version = rules.digest().to_string();
+        let policy = RuntimePolicy::compiled(rules);
+        let decide = |url| {
+            policy.decide_with_trace(
+                &CoreRequest::source_independent(
+                    url,
+                    "GET",
+                    NetworkResourceType::Image,
+                    NetworkRequestSourceKind::Document,
+                )
+                .unwrap(),
+            )
+        };
+
+        let blocked = decide("https://ads.example/blocked");
+        assert_eq!(blocked.decision, CoreDecision::Block);
+        assert_eq!(blocked.filter_rule.as_deref(), Some("||ads.example^"));
+        assert_eq!(blocked.filter_source.as_deref(), Some("runtime:0"));
+        assert_eq!(
+            blocked.filter_set_version.as_deref(),
+            Some(version.as_str())
+        );
+
+        let excepted = decide("https://ads.example/allowed");
+        assert_eq!(excepted.decision, CoreDecision::Allow);
+        assert!(excepted.matched_exception);
+        assert_eq!(excepted.filter_rule.as_deref(), Some("||ads.example^"));
+        assert_eq!(
+            excepted.exception_rule.as_deref(),
+            Some("@@||ads.example/allowed^")
+        );
+        assert!(decide("https://important.example/").important);
+        assert_eq!(policy.diagnostics().total_decisions, 3);
+    }
 
     #[cfg(all(feature = "qa-test-hosts", feature = "runtime-exact"))]
     #[test]

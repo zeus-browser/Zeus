@@ -330,7 +330,7 @@ impl CompiledRules {
 
     /// Evaluates a request from a document parsed by [`Self::source_document`],
     /// with the same result as [`Self::evaluate`] given that document's URL.
-    #[cfg(feature = "runtime-exact")]
+    #[cfg(all(test, feature = "runtime-exact"))]
     pub(crate) fn evaluate_from(
         &self,
         url: &str,
@@ -397,24 +397,7 @@ impl CachedRuntimeRules {
         SourceDocument::parse(url, self.limits)
     }
 
-    #[cfg(feature = "runtime-exact")]
-    pub(crate) fn evaluate_from(
-        &self,
-        url: &str,
-        source: &SourceDocument,
-        resource_type: ResourceType,
-        method: RequestMethod,
-    ) -> Result<NetworkDecision, MatchError> {
-        evaluate_runtime_engine_from(
-            &self.engine,
-            self.limits,
-            url,
-            source,
-            resource_type,
-            method,
-        )
-    }
-
+    #[cfg(test)]
     pub(crate) fn evaluate_source_independent(
         &self,
         request: NetworkRequest<'_>,
@@ -450,39 +433,88 @@ pub(crate) fn evaluate_split(
     request: NetworkRequest<'_>,
     source_independent_only: bool,
 ) -> Result<NetworkDecision, MatchError> {
-    let native = native_request(first.limits, request, source_independent_only)?;
-    split_decision(first, second, &native, source_independent_only)
+    first
+        .match_request(Some(second), request, source_independent_only)
+        .map(|matched| matched.decision())
 }
 
-/// As [`evaluate_split`], for a request from a parsed document.
-#[cfg(feature = "runtime-exact")]
-pub(crate) fn evaluate_split_from(
-    first: RuntimeEngine<'_>,
-    second: RuntimeEngine<'_>,
-    url: &str,
-    source: &SourceDocument,
-    resource_type: ResourceType,
-    method: RequestMethod,
-) -> Result<NetworkDecision, MatchError> {
-    with_native_request_from(first.limits, url, source, resource_type, method, |native| {
-        split_decision(first, second, native, false)
-    })
+pub(crate) struct PolicyMatch {
+    result: adblock::blocker::BlockerResult,
+    #[cfg(target_os = "windows")]
+    pub(crate) badware: bool,
 }
 
-fn split_decision(
-    first: RuntimeEngine<'_>,
-    second: RuntimeEngine<'_>,
-    native: &Request,
-    source_independent_only: bool,
-) -> Result<NetworkDecision, MatchError> {
-    let decided = match_native(first.engine, native, source_independent_only);
-    if matches!(decided, Ok(decision) if decision.action == NetworkAction::Block) {
-        return decided;
+impl PolicyMatch {
+    pub(crate) fn decision(&self) -> NetworkDecision {
+        let result = &self.result;
+        NetworkDecision {
+            action: if result.should_block() {
+                NetworkAction::Block
+            } else {
+                NetworkAction::Allow
+            },
+            important: result.important,
+            matched_rule: result.filter.is_some(),
+            matched_exception: result.exception.is_some(),
+        }
     }
-    match match_native(second.engine, native, source_independent_only) {
-        Ok(decision) if decision.action == NetworkAction::Block => Ok(decision),
-        Err(error) if decided.is_ok() => Err(error),
-        _ => decided,
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn into_result(self) -> adblock::blocker::BlockerResult {
+        self.result
+    }
+}
+
+impl RuntimeEngine<'_> {
+    pub(crate) fn match_request(
+        self,
+        badware: Option<Self>,
+        request: NetworkRequest<'_>,
+        source_independent_only: bool,
+    ) -> Result<PolicyMatch, MatchError> {
+        let native = native_request(self.limits, request, source_independent_only)?;
+        self.match_policy(badware, &native, source_independent_only)
+    }
+
+    #[cfg(feature = "runtime-exact")]
+    pub(crate) fn match_from(
+        self,
+        badware: Option<Self>,
+        url: &str,
+        source: &SourceDocument,
+        resource_type: ResourceType,
+        method: RequestMethod,
+    ) -> Result<PolicyMatch, MatchError> {
+        with_native_request_from(self.limits, url, source, resource_type, method, |native| {
+            self.match_policy(badware, native, false)
+        })
+    }
+
+    fn match_policy(
+        self,
+        badware: Option<Self>,
+        native: &Request,
+        source_independent_only: bool,
+    ) -> Result<PolicyMatch, MatchError> {
+        let first = check_native(self.engine, native, source_independent_only);
+        if let Some(badware) = badware.filter(|_| !first.as_ref().is_ok_and(|r| r.should_block())) {
+            match check_native(badware.engine, native, source_independent_only) {
+                Ok(result) if result.should_block() => {
+                    return Ok(PolicyMatch {
+                        result,
+                        #[cfg(target_os = "windows")]
+                        badware: true,
+                    })
+                }
+                Err(error) if first.is_ok() => return Err(error),
+                _ => {}
+            }
+        }
+        first.map(|result| PolicyMatch {
+            result,
+            #[cfg(target_os = "windows")]
+            badware: false,
+        })
     }
 }
 
@@ -531,7 +563,7 @@ fn native_request(
     .map_err(|_| MatchError::InvalidRequest)
 }
 
-#[cfg(feature = "runtime-exact")]
+#[cfg(all(test, feature = "runtime-exact"))]
 fn evaluate_runtime_engine_from(
     engine: &Engine,
     limits: CompileLimits,
@@ -579,6 +611,21 @@ fn match_native(
     native: &Request,
     source_independent_only: bool,
 ) -> Result<NetworkDecision, MatchError> {
+    check_native(engine, native, source_independent_only).map(|result| {
+        PolicyMatch {
+            result,
+            #[cfg(target_os = "windows")]
+            badware: false,
+        }
+        .decision()
+    })
+}
+
+fn check_native(
+    engine: &Engine,
+    native: &Request,
+    source_independent_only: bool,
+) -> Result<adblock::blocker::BlockerResult, MatchError> {
     let result = if source_independent_only {
         engine.try_check_prepared_source_independent_network_request(native)
     } else {
@@ -593,16 +640,7 @@ fn match_native(
         return Err(MatchError::UnexpectedMutation);
     }
 
-    Ok(NetworkDecision {
-        action: if result.should_block() {
-            NetworkAction::Block
-        } else {
-            NetworkAction::Allow
-        },
-        important: result.important,
-        matched_rule: result.filter.is_some(),
-        matched_exception: result.exception.is_some(),
-    })
+    Ok(result)
 }
 
 pub(crate) const fn map_prepared_match_error(

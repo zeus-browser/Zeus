@@ -1,6 +1,8 @@
 //! Fixed main-document probe for the explicitly authorized Zeus QA full mode.
 
-use std::time::Instant;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::LazyLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
@@ -16,8 +18,44 @@ const MAX_PRETTY_TELEMETRY_BYTES: usize = 32 * 1024;
 
 pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     "use strict";
-    if (window !== window.top ||
-        (location.hostname !== "www.youtube.com" && location.hostname !== "m.youtube.com")) return;
+    if (window !== window.top || (location.protocol !== "http:" && location.protocol !== "https:")) return;
+
+    const __sRing = new Array(120);
+    let __sNext = 0;
+    let __sSize = 0;
+    let __sDropped = 0;
+    const __snap = Array.from.bind(Array);
+    const __elapsed = performance.now.bind(performance);
+    const __origin = performance.timeOrigin;
+    if (!window.__zeusQaScriptletTrace) {
+        Object.defineProperty(window, "__zeusQaScriptletTrace", {
+            value: Object.freeze({
+                record(entry) {
+                    if (!entry || typeof entry !== "object") return;
+                    if (__sSize === __sRing.length) __sDropped++;
+                    __sRing[__sNext] = Object.freeze({
+                        epoch_ms: Math.round(__origin + __elapsed()),
+                        t_ms: Math.round(__elapsed()),
+                        scriptlet: typeof entry.scriptlet === "string" ? entry.scriptlet.slice(0, 64) : "unknown",
+                        phase: typeof entry.phase === "string" ? entry.phase.slice(0, 24) : "unknown",
+                        target: typeof entry.target === "string" ? entry.target.slice(0, 96) : null,
+                        op: typeof entry.op === "string" ? entry.op.slice(0, 32) : null,
+                        fields: Array.isArray(entry.fields) ? entry.fields.slice(0, 12).filter(f => typeof f === "string").map(f => f.slice(0, 48)) : null,
+                        reason: typeof entry.reason === "string" ? entry.reason.slice(0, 120) : null
+                    });
+                    __sNext = (__sNext + 1) % __sRing.length;
+                    __sSize = Math.min(__sSize + 1, __sRing.length);
+                },
+                get dropped() { return __sDropped; },
+                get events() {
+                    const oldest = (__sNext + __sRing.length - __sSize) % __sRing.length;
+                    return __snap({ length: __sSize }, (_, i) => __sRing[(oldest + i) % __sRing.length]);
+                }
+            })
+        });
+    }
+
+    if (location.hostname !== "www.youtube.com" && location.hostname !== "m.youtube.com") return;
 
     const ring = new Array(200);
     let next = 0;
@@ -26,7 +64,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     let firstAdShowing = null;
     const snapshot = Array.from.bind(Array);
     const elapsed = performance.now.bind(performance);
+    const timeOrigin = performance.timeOrigin;
     const record = event => {
+        event.epoch_ms ??= Math.round(timeOrigin + elapsed());
         ring[next] = Object.freeze(event);
         next = (next + 1) % ring.length;
         size = Math.min(size + 1, ring.length);
@@ -126,7 +166,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 }
                 if (!endpoint) continue;
                 record({
-                    kind: "player_api", t_ms: Math.round(e.startTime), dur_ms: Math.round(e.duration),
+                    kind: "player_api", t_ms: Math.round(e.startTime), epoch_ms: Math.round(timeOrigin + e.startTime), dur_ms: Math.round(e.duration),
                     path: "/youtubei/v1/" + endpoint[1], status: e.responseStatus ?? null
                 });
             }
@@ -135,6 +175,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
 })()"#;
 
 const EXPRESSION: &str = r#"(() => {
+    const timeOrigin = performance.timeOrigin;
+    const sampled = performance.now();
     const finite = n => Number.isFinite(n) ? n : null;
     const ms = n => Number.isFinite(n) && n > 0 ? Math.round(n) : null;
     const nav = performance.getEntriesByType("navigation")[0];
@@ -144,6 +186,7 @@ const EXPRESSION: &str = r#"(() => {
         const v = videos[i];
         const buffered = v.buffered;
         media.push({
+            t_ms: sampled, epoch_ms: Math.round(timeOrigin + sampled),
             ready_state: v.readyState,
             network_state: v.networkState,
             current_time: finite(v.currentTime),
@@ -185,6 +228,8 @@ const EXPRESSION: &str = r#"(() => {
             return [{
                 path: (url.origin + url.pathname).slice(0, 512),
                 initiator: entry.initiatorType.slice(0, 32),
+                t_ms: finite(entry.responseEnd),
+                epoch_ms: Math.round(timeOrigin + entry.responseEnd),
                 duration_ms: finite(entry.duration),
                 transfer_size: finite(entry.transferSize),
                 status: entry.responseStatus > 0 ? entry.responseStatus : null
@@ -196,6 +241,8 @@ const EXPRESSION: &str = r#"(() => {
     const byDuration = (a, b) => b.duration_ms - a.duration_ms;
     const failed = entry => entry.status >= 400;
     return {
+        clock_origin_epoch_ms: Math.round(timeOrigin),
+        epoch_ms: Math.round(timeOrigin + sampled),
         origin_path: (location.origin + location.pathname).slice(0, 512),
         title: document.title.slice(0, 120),
         navigation: {
@@ -268,10 +315,171 @@ pub(super) fn diagnostic_path(url: &url::Url) -> String {
         .collect()
 }
 
+pub(super) fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis() as u64)
+}
+
+pub(super) fn diagnostic_method(method: &str) -> Option<&'static str> {
+    [
+        "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "CONNECT", "TRACE",
+    ]
+    .into_iter()
+    .find(|standard| method.eq_ignore_ascii_case(standard))
+}
+
+/// Process-local correlation only. Neither the URL nor this key is emitted.
+pub(super) fn diagnostic_request_key(url: &url::Url, method: &str) -> u64 {
+    static HASHER: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    let before_fragment = &url[..url::Position::AfterQuery];
+    HASHER.hash_one((before_fragment, diagnostic_method(method)))
+}
+
+pub(super) fn classify_diagnostic_query(url: &url::Url) -> Option<Value> {
+    use serde_json::Map;
+    let mut class = Map::new();
+    for (key, value) in url.query_pairs() {
+        if matches!(key.as_ref(), "cpn" | "oad") {
+            if key == "cpn" {
+                class.insert("cpn_present".into(), json!(true));
+                continue;
+            }
+            // Presence is diagnostic even if the supplied value is invalid.
+            class.entry("oad").or_insert(Value::Null);
+        }
+        if value.is_empty() || value.len() > 48 {
+            continue;
+        }
+        // Use known labels and numeric grammars. An allowlisted key can still
+        // carry arbitrary data, including a token, IP address, or cookie.
+        let integer =
+            |s: &str| !s.is_empty() && s.len() <= 18 && s.bytes().all(|b| b.is_ascii_digit());
+        let valid = match key.as_ref() {
+            "mime" => matches!(
+                value.as_ref(),
+                "video/mp4"
+                    | "video/webm"
+                    | "video/3gpp"
+                    | "audio/mp4"
+                    | "audio/webm"
+                    | "audio/mpeg"
+                    | "audio/aac"
+                    | "audio/opus"
+                    | "video/mpeg"
+                    | "video/ogg"
+                    | "audio/ogg"
+                    | "audio/wav"
+            ),
+            "source" => matches!(
+                value.as_ref(),
+                "youtube"
+                    | "yt_live_broadcast"
+                    | "yt_otf"
+                    | "yt_premiere"
+                    | "yt_mirror"
+                    | "yt_live"
+            ),
+            "c" => matches!(
+                value.as_ref(),
+                "WEB"
+                    | "MWEB"
+                    | "ANDROID"
+                    | "IOS"
+                    | "TVHTML5"
+                    | "WEB_EMBEDDED_PLAYER"
+                    | "WEB_REMIX"
+                    | "TVHTML5_SIMPLY_EMBEDDED_PLAYER"
+                    | "WEB_CREATOR"
+                    | "WEB_KIDS"
+                    | "ANDROID_VR"
+            ),
+            "ctier" => matches!(value.as_ref(), "A" | "H" | "L"),
+            "dur" => value.split_once('.').map_or_else(
+                || integer(&value),
+                |(whole, fraction)| integer(whole) && integer(fraction),
+            ),
+            "range" => value
+                .split_once('-')
+                .is_some_and(|(from, to)| integer(from) && integer(to)),
+            "itag" | "oad" | "acont" | "gir" | "clen" | "rn" | "rbuf" | "ump" | "srfvp" | "alr" => {
+                integer(&value)
+            }
+            _ => false,
+        };
+        if valid {
+            class
+                .entry(key.into_owned())
+                .and_modify(|slot| {
+                    if slot.is_null() {
+                        *slot = json!(&*value);
+                    }
+                })
+                .or_insert_with(|| json!(&*value));
+        }
+    }
+    if class.is_empty() {
+        return None;
+    }
+    let role = if class.contains_key("oad")
+        || class.get("acont").and_then(Value::as_str) == Some("1")
+        || class.get("ctier").and_then(Value::as_str) == Some("L")
+    {
+        "ad"
+    } else {
+        match class.get("mime").and_then(Value::as_str) {
+            Some(mime) if mime.starts_with("video/") => "main_video",
+            Some(mime) if mime.starts_with("audio/") => "main_audio",
+            _ => "unknown",
+        }
+    };
+    class.insert("media_role".into(), json!(role));
+    Some(Value::Object(class))
+}
+
+pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
+    let scriptlet: String = item.get("scriptlet")?.as_str()?.chars().take(64).collect();
+    let phase = match item.get("phase")?.as_str()? {
+        p @ ("injected" | "started" | "applied" | "skipped" | "error" | "mutation"
+        | "state_change") => p,
+        _ => return None,
+    };
+    let t_ms = item.get("t_ms").and_then(Value::as_u64);
+    let epoch_ms = item.get("epoch_ms").and_then(Value::as_u64);
+    let target: Option<String> = item
+        .get("target")
+        .and_then(Value::as_str)
+        .map(|s| s.chars().take(96).collect());
+    let op: Option<String> = item
+        .get("op")
+        .and_then(Value::as_str)
+        .map(|s| s.chars().take(32).collect());
+    let reason: Option<String> = item
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(|s| s.chars().take(120).collect());
+    let fields: Option<Vec<String>> = item.get("fields").and_then(Value::as_array).map(|arr| {
+        arr.iter()
+            .take(12)
+            .filter_map(|v| v.as_str().map(|s| s.chars().take(48).collect()))
+            .collect()
+    });
+    Some(json!({
+        "epoch_ms": epoch_ms,
+        "t_ms": t_ms,
+        "scriptlet": scriptlet,
+        "phase": phase,
+        "target": target,
+        "op": op,
+        "fields": fields,
+        "reason": reason
+    }))
+}
+
 pub(super) fn youtube_timeline_event(item: &Value) -> Option<Value> {
     const MAX_MS: u64 = (1 << 53) - 1;
     let t_ms = opt_u64(item, "t_ms").filter(|n| *n <= MAX_MS)?;
-    match item.get("kind")?.as_str()? {
+    let mut event = match item.get("kind")?.as_str()? {
         "nav_start_ms" => {
             let ev = item.get("ev")?.as_str()?;
             if !matches!(ev, "yt-navigate-start" | "yt-navigate-finish") {
@@ -334,7 +542,11 @@ pub(super) fn youtube_timeline_event(item: &Value) -> Option<Value> {
             }))
         }
         _ => None,
+    }?;
+    if let Some(epoch_ms) = opt_u64(item, "epoch_ms").filter(|n| (1..=MAX_MS).contains(n)) {
+        event["epoch_ms"] = json!(epoch_ms);
     }
+    Some(event)
 }
 
 fn read_reply(reply: &str) -> Option<Value> {
@@ -381,6 +593,8 @@ fn read_reply(reply: &str) -> Option<Value> {
         media.push(json!({
             "ready_state": ready_state,
             "network_state": network_state,
+            "t_ms": opt_f64(item, "t_ms"),
+            "epoch_ms": opt_u64(item, "epoch_ms"),
             "current_time": opt_f64(item, "current_time"),
             "duration": opt_f64(item, "duration"),
             "paused": paused,
@@ -424,12 +638,16 @@ fn read_reply(reply: &str) -> Option<Value> {
             "initiator": initiator,
             "duration_ms": opt_f64(entry, "duration_ms"),
             "transfer_size": opt_u64(entry, "transfer_size"),
+            "t_ms": opt_f64(entry, "t_ms"),
+            "epoch_ms": opt_u64(entry, "epoch_ms"),
             "status": status,
         }));
     }
     loop {
         let telemetry = json!({
             "origin_path": origin,
+            "clock_origin_epoch_ms": opt_u64(raw, "clock_origin_epoch_ms"),
+            "epoch_ms": opt_u64(raw, "epoch_ms"),
             "title": title,
             "navigation": navigation,
             "media": media,
@@ -496,6 +714,58 @@ pub(crate) fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_timeline_preserves_epoch_ms() {
+        let event = youtube_timeline_event(&json!({
+            "kind":"ad_state", "t_ms":23, "epoch_ms":1_700_000_000_023u64,
+            "ad_showing":true,"ad_interrupting":false
+        }))
+        .unwrap();
+        assert_eq!(event["epoch_ms"], 1_700_000_000_023u64);
+        assert_eq!(event["t_ms"], 23);
+    }
+
+    #[test]
+    fn diagnostic_query_keeps_only_structural_media_values() {
+        let parse = |query: &str| {
+            classify_diagnostic_query(
+                &url::Url::parse(&format!("https://r1.googlevideo.com/videoplayback?{query}"))
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            parse(concat!(
+                "mime=video%2Fmp4&itag=137&oad=1&ctier=L&source=youtube&c=WEB&dur=10.52",
+                "&sig=secret&lsig=secret&pot=secret&token=secret&ip=1.2.3.4&cpn=secret"
+            )),
+            Some(json!({
+                "mime":"video/mp4","itag":"137","oad":"1","ctier":"L","source":"youtube",
+                "c":"WEB","dur":"10.52","cpn_present":true,"media_role":"ad"
+            }))
+        );
+        assert_eq!(
+            parse("mime=audio%2Fwebm&ctier=A").unwrap()["media_role"],
+            "main_audio"
+        );
+        assert_eq!(
+            parse("mime=video%2Fwebm").unwrap()["media_role"],
+            "main_video"
+        );
+        assert_eq!(parse("acont=1").unwrap()["media_role"], "ad");
+        assert_eq!(parse("ctier=L").unwrap()["media_role"], "ad");
+        assert_eq!(
+            parse("oad=secret").unwrap(),
+            json!({"oad":null,"media_role":"ad"})
+        );
+        assert_eq!(parse("itag=140").unwrap()["media_role"], "unknown");
+        assert_eq!(
+            parse(
+                "cpn_present=1&sig=secret&mime=video%2Fsecret&source=1.2.3.4&itag=1.2.3.4&c=secret"
+            ),
+            None
+        );
+    }
 
     #[test]
     fn youtube_timeline_is_shape_checked_redacted_and_bounded() {

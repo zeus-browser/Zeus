@@ -62,8 +62,15 @@
   JPEG at quality 65. Eligible screenshot regions exclude known credential
   controls and visible embedded documents. Reload benchmarks
   register Network CDP listeners before dispatching the reload. The native
-  Windows blocker reports blocks and matched exceptions. Its network policy
-  has no redirect disposition or filter-text output.
+  Windows blocker reports blocks and matched exceptions with bounded rule
+  text, source layer, and policy digest. A block is marked applied after
+  WebView2 accepts the synthetic response. Network diagnostics join these
+  records to CDP requests in the same WebView and page origin within two
+  seconds, using an in-process key that is excluded from the output. For
+  overlapping identical requests the attribution is a time-based estimate.
+  Network rows carry the CDP request ID and allowlisted structural media
+  fields. Unix epoch timestamps support comparison across traces. The
+  observation and benchmark return the document's performance time origin.
 - **The owner-only localhost bridge exposes API version 2.** Its
   Bearer-authenticated `GET /tools` returns the currently permitted QA
   tool schemas. `GET /health` and `GET /tools` expose the same catalog hash

@@ -47,6 +47,7 @@ enum Request {
     ReadDom,
     Control,
     ListTabs,
+    RuntimeConfig,
     OpenTab {
         url: String,
         background: bool,
@@ -120,6 +121,9 @@ fn request(call: &WorkModelToolCall) -> Option<Request> {
         }
         ACTION if args["action"] == "list_tabs" && args.as_object()?.len() == 1 => {
             Some(Request::ListTabs)
+        }
+        ACTION if args["action"] == "runtime_config" && args.as_object()?.len() == 1 => {
+            Some(Request::RuntimeConfig)
         }
         ACTION if args["action"] == "open_tab" => {
             if args
@@ -247,7 +251,7 @@ pub(super) fn page_action_budget(args: &Value) -> Duration {
 
 fn page_action_schema() -> Value {
     let mut properties = json!({
-        "action":{"enum":["click","type","navigate","reload","wait","wait_for_selector","ax_snapshot","query_dom","eval_js","screenshot","adblock_log"]},
+        "action":{"enum":["click","type","navigate","reload","wait","wait_for_selector","ax_snapshot","query_dom","eval_js","screenshot","adblock_log","runtime_config"]},
         "selector":{"type":"string","maxLength":1024},
         "ref":{"type":"string","maxLength":16,"description":"Short element ref (e.g. e12) from ax_snapshot for click or type."},
         "format":{"enum":["jpeg","png"],"default":"jpeg","description":"screenshot only"},
@@ -338,7 +342,8 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
                         "query_dom",
                         "wait",
                         "wait_for_selector",
-                        "adblock_log"
+                        "adblock_log",
+                        "runtime_config"
                     ]),
                     &[
                         "action",
@@ -509,6 +514,11 @@ impl LeadToolSet for NativeDeveloperTools {
                 Request::ListTabs => {
                     return list_tabs(&work, &shell, context, target).await;
                 }
+                Request::RuntimeConfig => {
+                    return LeadToolOutcome::ok(
+                        runtime_config_snapshot(&work, &shell).await.to_string(),
+                    );
+                }
                 Request::Control => LivePageOperation::Action(call.arguments),
                 Request::OpenTab { url, background } => {
                     LivePageOperation::OpenTab { url, background }
@@ -528,6 +538,32 @@ impl LeadToolSet for NativeDeveloperTools {
             live_page_action(&work, &shell, context, target, operation).await
         })
     }
+}
+
+async fn runtime_config_snapshot(work: &WorkProductState, shell: &zephium_app::Handle) -> Value {
+    let selected = super::zeus_work_observe::query_shell(shell, false).await;
+    let recent = work.developer_engine().zeus_recent_adblock_decisions(40);
+    let mut versions: Vec<String> = recent
+        .iter()
+        .filter_map(|item| item.get("filter_set_version")?.as_str().map(str::to_owned))
+        .collect();
+    versions.sort();
+    versions.dedup();
+    json!({
+        "ok": true,
+        "action": "runtime_config",
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+        "api_version": 2,
+        "native_diagnostics": work.native_diagnostic_preference(),
+        "native_control": work.developer_control.enabled(),
+        "operations_available": work.operations.native_developer_operations_available(),
+        "active_tab_id": selected.map(|s| s.tab),
+        "blocker": {
+            "recent_decision_count": recent.len(),
+            "filter_set_versions": versions
+        }
+    })
 }
 
 async fn list_tabs(
@@ -760,6 +796,9 @@ pub(crate) async fn execute_owner_bridge_tool(
         return Ok(
             json!({"ok": true, "action": "wait", "duration_ms": duration.as_millis()}).to_string(),
         );
+    }
+    if matches!(req, Request::RuntimeConfig) {
+        return Ok(runtime_config_snapshot(&work, &shell).await.to_string());
     }
     if matches!(req, Request::ListTabs) {
         let tabs = receive_shell(shell.zeus_browse_tabs(selected_scope.profile))
@@ -998,7 +1037,9 @@ pub(crate) async fn execute_owner_bridge_tool(
                 Ok(out.to_string())
             }
         }
-        Request::ListTabs | Request::OpenTab { .. } | Request::Job(_) => unreachable!(),
+        Request::ListTabs | Request::RuntimeConfig | Request::OpenTab { .. } | Request::Job(_) => {
+            unreachable!()
+        }
     }
 }
 

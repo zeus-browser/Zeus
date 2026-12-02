@@ -517,6 +517,19 @@ impl NetworkPolicyDiagnostics {
     }
 }
 
+/// Windows QA evidence from the same matcher invocation as the native decision.
+#[cfg(target_os = "windows")]
+#[derive(Debug)]
+pub struct NetworkDecisionTrace {
+    pub decision: NetworkDecision,
+    pub matched_exception: bool,
+    pub filter_rule: Option<String>,
+    pub exception_rule: Option<String>,
+    pub filter_source: Option<String>,
+    pub filter_set_version: Option<String>,
+    pub important: bool,
+}
+
 /// Synchronous request policy used only by native adapters with a trustworthy
 /// interception callback.
 ///
@@ -529,6 +542,20 @@ pub trait NetworkRequestPolicy: Send + Sync {
     #[cfg(target_os = "windows")]
     fn decide_with_exception(&self, request: &NetworkRequest<'_>) -> (NetworkDecision, bool) {
         (self.decide(request), false)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn decide_with_trace(&self, request: &NetworkRequest<'_>) -> NetworkDecisionTrace {
+        let (decision, matched_exception) = self.decide_with_exception(request);
+        NetworkDecisionTrace {
+            decision,
+            matched_exception,
+            filter_rule: None,
+            exception_rule: None,
+            filter_source: None,
+            filter_set_version: None,
+            important: false,
+        }
     }
 
     /// Returns a lock-free snapshot of volatile aggregate matcher health.

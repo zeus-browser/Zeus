@@ -1,4 +1,8 @@
 //! Bounded, header-free CDP network metadata shared by live and reload sampling.
+use super::super::content_filter::AdblockViewScope;
+use super::super::zeus_developer_telemetry::{
+    classify_diagnostic_query, diagnostic_method, diagnostic_request_key, epoch_ms,
+};
 use super::Receiver;
 
 fn origin_path(raw: &str) -> Option<String> {
@@ -55,10 +59,17 @@ pub(super) struct Trace {
     order: VecDeque<String>,
     responses: Vec<(u8, f64, Value)>,
     failures: Vec<Value>,
+    scope: Option<AdblockViewScope>,
+    clock_origin_epoch_ms: Option<u64>,
 }
 
 struct Request {
     url: Option<String>,
+    request_key: Option<u64>,
+    method: Option<&'static str>,
+    redirect_from: Option<String>,
+    query_class: Option<Value>,
+    started_epoch_ms: u64,
     initiator_type: &'static str,
     initiator_url: Option<String>,
     start_ms: Option<f64>,
@@ -91,10 +102,98 @@ fn error_code(value: &Value) -> Option<&str> {
     })
 }
 
+fn failure_source(matched: bool, detail: &Value) -> &'static str {
+    let error = error_code(&detail["errorText"]).unwrap_or_default();
+    if matched {
+        "zeus_adblock"
+    } else if detail["canceled"].as_bool() == Some(true) {
+        "js_canceled"
+    } else if error.contains("TIMED_OUT") {
+        "timeout"
+    } else if matches!(
+        error,
+        "net::ERR_INTERNET_DISCONNECTED" | "net::ERR_NAME_NOT_RESOLVED"
+    ) || error.starts_with("net::ERR_CONNECTION_")
+    {
+        "network_error"
+    } else if detail["blockedReason"]
+        .as_str()
+        .is_some_and(|reason| !reason.is_empty())
+    {
+        "webview2_internal"
+    } else {
+        "unknown"
+    }
+}
+
+fn response_origin(synthetic: bool, response: &Value) -> &'static str {
+    if synthetic {
+        "zeus_synthetic"
+    } else if response["fromServiceWorker"].as_bool() == Some(true) {
+        "service_worker"
+    } else if response["fromDiskCache"].as_bool() == Some(true) {
+        "cache"
+    } else if response["status"]
+        .as_u64()
+        .is_some_and(|status| status >= 100)
+    {
+        "server"
+    } else {
+        "unknown"
+    }
+}
+
+fn wall_time(item: &Value) -> Option<u64> {
+    let epoch = item["wallTime"].as_f64()? * 1000.0;
+    (1.0..=(1u64 << 53) as f64)
+        .contains(&epoch)
+        .then(|| epoch.round() as u64)
+}
+
+fn media_role(query: Option<&Value>) -> &str {
+    query
+        .and_then(|class| class["media_role"].as_str())
+        .unwrap_or("unknown")
+}
+
 impl Trace {
+    pub(super) fn for_scope(scope: AdblockViewScope) -> Self {
+        Self {
+            scope: Some(scope),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn record(&mut self, method: &str, item: &Value, reload: bool) {
-        let Some(id) = item["requestId"].as_str().filter(|id| id.len() <= 128) else {
+        let Some(id) = item["requestId"].as_str().filter(|id| {
+            !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b".-_:".contains(&byte))
+        }) else {
             return;
+        };
+        let received_epoch_ms = epoch_ms();
+        let clock_origin = *self
+            .clock_origin_epoch_ms
+            .get_or_insert_with(|| wall_time(item).unwrap_or(received_epoch_ms));
+        let timestamp_ms = item["timestamp"].as_f64().map(|seconds| seconds * 1000.0);
+        let row_epoch = |request: Option<&Request>| {
+            request
+                .and_then(|entry| {
+                    let delta = timestamp_ms? - entry.start_ms?;
+                    (0.0..=300_000.0)
+                        .contains(&delta)
+                        .then(|| entry.started_epoch_ms + delta.round() as u64)
+                })
+                .unwrap_or(received_epoch_ms)
+        };
+        let matching_block = |request: Option<&Request>| {
+            let entry = request?;
+            self.scope
+                .as_ref()?
+                .matching_block(entry.request_key?, entry.started_epoch_ms)
         };
         match method {
             REQUEST => {
@@ -109,13 +208,27 @@ impl Trace {
                 let source = item
                     .pointer("/initiator/url")
                     .or_else(|| item.pointer("/initiator/stack/callFrames/0/url"));
+                let request_url = item.pointer("/request/url").and_then(Value::as_str);
+                let parsed = request_url
+                    .and_then(|raw| url::Url::parse(raw).ok())
+                    .filter(|url| matches!(url.scheme(), "http" | "https"));
+                let raw_method = item.pointer("/request/method").and_then(Value::as_str);
+                let redirect_from = item
+                    .pointer("/redirectResponse/url")
+                    .and_then(Value::as_str)
+                    .and_then(origin_path);
                 self.requests.insert(
                     id.to_owned(),
                     Request {
-                        url: item
-                            .pointer("/request/url")
-                            .and_then(Value::as_str)
-                            .and_then(origin_path),
+                        url: request_url.and_then(origin_path),
+                        request_key: parsed
+                            .as_ref()
+                            .zip(raw_method)
+                            .map(|(url, method)| diagnostic_request_key(url, method)),
+                        method: raw_method.and_then(diagnostic_method),
+                        redirect_from,
+                        query_class: parsed.as_ref().and_then(classify_diagnostic_query),
+                        started_epoch_ms: wall_time(item).unwrap_or(received_epoch_ms),
                         initiator_type: match item
                             .pointer("/initiator/type")
                             .and_then(Value::as_str)
@@ -125,13 +238,16 @@ impl Trace {
                             _ => "other",
                         },
                         initiator_url: source.and_then(Value::as_str).and_then(origin_path),
-                        start_ms: item["timestamp"].as_f64().map(|seconds| seconds * 1000.0),
+                        start_ms: timestamp_ms,
                     },
                 );
             }
             RESPONSE => {
                 let response = &item["response"];
-                let Some(url) = response["url"].as_str().and_then(origin_path) else {
+                let Some(raw_url) = response["url"].as_str() else {
+                    return;
+                };
+                let Some(url) = origin_path(raw_url) else {
                     return;
                 };
                 let timing = &response["timing"];
@@ -154,7 +270,41 @@ impl Trace {
                 } else {
                     0
                 };
+                let epoch = row_epoch(request);
+                let response_url = url::Url::parse(raw_url).ok();
+                let matched = if status == Some(403) {
+                    request
+                        .filter(|entry| {
+                            entry
+                                .method
+                                .zip(response_url.as_ref())
+                                .is_some_and(|(method, url)| {
+                                    Some(diagnostic_request_key(url, method)) == entry.request_key
+                                })
+                        })
+                        .and_then(|entry| matching_block(Some(entry)))
+                } else {
+                    None
+                };
+                let origin = response_origin(matched.is_some(), response);
+                let response_query = response_url.as_ref().and_then(classify_diagnostic_query);
+                let query = response_query.as_ref();
                 let row = json!({
+                    "request_id":id,
+                    "method":request.and_then(|entry| entry.method),
+                    "redirect_from":request.and_then(|entry| entry.redirect_from.as_deref()),
+                    "epoch_ms":epoch,"t_ms":epoch.saturating_sub(clock_origin),
+                    "clock_origin_epoch_ms":clock_origin,
+                    "query_class":query,"media_role":media_role(query),
+                    "response_origin":origin,
+                    "failure_source": match origin {
+                        "zeus_synthetic" => Some("zeus_adblock"),
+                        "server" if status.is_some_and(|status| status >= 400) => Some("server_http_error"),
+                        _ => None,
+                    },
+                    "matched_adblock_seq_id":matched.as_ref().map(|entry| entry.0),
+                    "matched_adblock_rule":matched.as_ref().and_then(|entry| entry.1.as_deref()),
+                    "matched_adblock_source":matched.as_ref().and_then(|entry| entry.2.as_deref()),
                     "url":url,"status":status,"mime_type":label(&response["mimeType"]),
                     "protocol":label(&response["protocol"]),
                     "from_disk_cache":response["fromDiskCache"].as_bool(),
@@ -187,7 +337,20 @@ impl Trace {
             }
             FAILED if self.failures.len() < 40 => {
                 let request = self.requests.get(id);
+                let epoch = row_epoch(request);
+                let matched = matching_block(request);
+                let query = request.and_then(|entry| entry.query_class.as_ref());
                 self.failures.push(json!({
+                    "request_id":id,
+                    "method":request.and_then(|entry| entry.method),
+                    "redirect_from":request.and_then(|entry| entry.redirect_from.as_deref()),
+                    "epoch_ms":epoch,"t_ms":epoch.saturating_sub(clock_origin),
+                    "clock_origin_epoch_ms":clock_origin,
+                    "query_class":query,"media_role":media_role(query),
+                    "failure_source":failure_source(matched.is_some(), item),
+                    "matched_adblock_seq_id":matched.as_ref().map(|entry| entry.0),
+                    "matched_adblock_rule":matched.as_ref().and_then(|entry| entry.1.as_deref()),
+                    "matched_adblock_source":matched.as_ref().and_then(|entry| entry.2.as_deref()),
                     "url":request.and_then(|entry| entry.url.as_deref()),
                     "error_text":error_code(&item["errorText"]),
                     "canceled":item["canceled"].as_bool().unwrap_or(false),
@@ -211,6 +374,75 @@ impl Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_failure_sources_and_response_origins() {
+        let canceled = json!({"errorText":"net::ERR_ABORTED","canceled":true});
+        assert_eq!(failure_source(true, &canceled), "zeus_adblock");
+        assert_eq!(failure_source(false, &canceled), "js_canceled");
+        assert_eq!(
+            failure_source(false, &json!({"errorText":"net::ERR_CONNECTION_TIMED_OUT"})),
+            "timeout"
+        );
+        assert_eq!(
+            failure_source(false, &json!({"errorText":"net::ERR_CONNECTION_RESET"})),
+            "network_error"
+        );
+        assert_eq!(
+            failure_source(false, &json!({"blockedReason":"other"})),
+            "webview2_internal"
+        );
+        assert_eq!(failure_source(false, &json!({})), "unknown");
+        assert_eq!(
+            response_origin(true, &json!({"status":403})),
+            "zeus_synthetic"
+        );
+        assert_eq!(
+            response_origin(false, &json!({"status":403,"fromDiskCache":true})),
+            "cache"
+        );
+        assert_eq!(
+            response_origin(false, &json!({"status":403,"fromServiceWorker":true})),
+            "service_worker"
+        );
+    }
+
+    #[test]
+    fn redirect_reuses_request_id_but_keeps_new_method_query_and_epoch() {
+        let mut trace = Trace::default();
+        trace.record(
+            REQUEST,
+            &json!({
+                "requestId":"42.1","wallTime":1700000000.0,"timestamp":10.0,
+                "request":{"url":"https://example.test/initial?sig=secret","method":"POST"}
+            }),
+            false,
+        );
+        trace.record(REQUEST, &json!({
+            "requestId":"42.1","wallTime":1700000000.125,"timestamp":10.125,
+            "redirectResponse":{"url":"https://example.test/initial?sig=secret"},
+            "request":{"url":"https://example.test/media?mime=audio%2Fmp4&itag=140&sig=secret","method":"GET"}
+        }), false);
+        trace.record(
+            FAILED,
+            &json!({
+                "requestId":"42.1","timestamp":10.25,"errorText":"net::ERR_ABORTED","canceled":true
+            }),
+            false,
+        );
+        let (_, failures) = trace.take();
+        let row = &failures[0];
+        assert_eq!(row["request_id"], "42.1");
+        assert_eq!(row["method"], "GET");
+        assert_eq!(row["redirect_from"], "https://example.test/initial");
+        assert_eq!(
+            row["query_class"],
+            json!({"mime":"audio/mp4","itag":"140","media_role":"main_audio"})
+        );
+        assert_eq!(row["epoch_ms"], 1_700_000_000_250u64);
+        assert_eq!(row["t_ms"], 250);
+        assert!(!row.to_string().contains("secret"));
+    }
 
     #[test]
     fn reload_keeps_key_responses_under_the_event_cap() {
@@ -256,5 +488,8 @@ mod tests {
         assert_eq!(events[0]["timing"]["ttfb_ms"], 10.0);
         assert!(events[0]["timing"]["dns_ms"].is_null());
         assert_eq!(failures[0]["url"], "https://example.test/api");
+        assert_eq!(events[0]["failure_source"], "server_http_error");
+        assert_eq!(events[0]["response_origin"], "server");
+        assert_eq!(failures[0]["failure_source"], "js_canceled");
     }
 }

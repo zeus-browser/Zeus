@@ -1223,7 +1223,9 @@ fn compile_runtime(
     limits: CompileLimits,
     badware_apart: bool,
 ) -> Result<(Engine, usize, RuntimeCoverage), CompileError> {
-    let mut filters = FilterSet::new(false);
+    // Zeus Native QA uses the Windows debug profile. Keep rule source lines
+    // in its compiled matcher; optimized builds keep the compact artifact.
+    let mut filters = FilterSet::new(cfg!(all(target_os = "windows", debug_assertions)));
     for source in prepared {
         let mut rules = std::mem::take(&mut source.rules);
         if badware_apart && source.id.as_str() == NAVIGATION_CHECKED_SOURCE {

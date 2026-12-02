@@ -80,31 +80,51 @@ fn bundled_scriptlet_source<'a>(
         // WebView2 installs this on every document, including frames. Run the
         // adapters only in top-level HTTPS documents on the exact reviewed
         // hosts; Amazon also requires its /gp/video route.
+        #[cfg(feature = "zeus-qa-trace")]
+        let trace_fn = "const __zt = (n,p,r) => { try { window.__zeusQaScriptletTrace?.record({scriptlet:n,phase:p,reason:r??null}); } catch {} };\n";
+        #[cfg(not(feature = "zeus-qa-trace"))]
+        let trace_fn = "const __zt = () => {};\n";
         format!(
-            "{}
+            "{trace_fn}__zt('filter_scriptlets','started');
+try {{
+{filter_scriptlets}
+__zt('filter_scriptlets','applied');
+}} catch (e) {{ __zt('filter_scriptlets','error', String(e && e.message ? e.message : e)); }}
 (()=>{{
   'use strict';
   if (window.top !== window || location.protocol !== 'https:') return;
   const host = location.hostname.toLowerCase().replace(/\\.$/, '');
   const path = location.pathname;
+  const __run = (name, fn) => {{ __zt(name,'started'); try {{ fn(); __zt(name,'applied'); }} catch (e) {{ __zt(name,'error', String(e && e.message ? e.message : e)); }} }};
   if (host === 'www.primevideo.com' ||
       ((host === 'www.amazon.co.jp' || host === 'www.amazon.com') &&
        (path === '/gp/video' || path.startsWith('/gp/video/')))) {{
-{}
+    __run('prime', () => {{
+{PRIME}
+    }});
   }} else if (host === 'zeta-ai.io') {{
-{}
+    __run('zeta', () => {{
+{ZETA}
+    }});
   }} else if (host === 'www.twitch.tv') {{
-{}
+    __run('twitch', () => {{
+{TWITCH}
+    }});
   }} else if (host === 'abema.tv' || host.endsWith('.abema.tv')) {{
-{}
+    __run('abema', () => {{
+{ABEMA}
+    }});
   }} else if (host === 'tver.jp') {{
-{}
+    __run('tver', () => {{
+{TVER}
+    }});
   }} else if (host === 'www.youtube.com') {{
-{}
+    __run('youtube-midroll', () => {{
+{YOUTUBE_MIDROLL}
+    }});
   }}
 }})();
-",
-            filter_scriptlets, PRIME, ZETA, TWITCH, ABEMA, TVER, YOUTUBE_MIDROLL
+"
         )
     };
     Some(scriptlet_program_with_pauses(&program, paused_sites))

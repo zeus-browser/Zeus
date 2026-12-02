@@ -1,7 +1,7 @@
 //! Fixed startup sampling and a one-shot native reload witness.
 use super::{
     bounded, developer_script_allowed, eval_js_expression, http_url, network,
-    redact_sensitive_json, youtube_timeline_event, Receiver, Target,
+    redact_sensitive_json, scriptlet_trace_event, youtube_timeline_event, Receiver, Target,
 };
 use crate::navigation_epoch::NavigationEpochTracker;
 use serde_json::{json, Value};
@@ -377,10 +377,11 @@ struct ReloadNetwork {
 impl ReloadNetwork {
     fn install(
         core: &ICoreWebView2,
+        scope: super::super::content_filter::AdblockViewScope,
         window: Duration,
         revoked: Arc<AtomicBool>,
     ) -> Option<Rc<Self>> {
-        let trace = Arc::new(Mutex::new(network::Trace::default()));
+        let trace = Arc::new(Mutex::new(network::Trace::for_scope(scope)));
         let finished = Arc::new(AtomicBool::new(false));
         let started = Rc::new(Cell::new(None::<Instant>));
         let mut receivers = Vec::new();
@@ -534,13 +535,15 @@ const SNAPSHOT: &str = r#"(cutoff, isYouTube) => {
     const nav = performance.getEntriesByType('navigation')[0];
     if (!nav) return null;
     const elapsed = performance.now();
+    const timeOrigin = performance.timeOrigin;
     const within = t => Number.isFinite(t) && t > 0 && t <= cutoff;
     const videos = document.querySelectorAll('video');
     const media = [];
     for (let i = 0; i < Math.min(videos.length, 4); i++) {
         const v = videos[i];
         media.push({paused:v.paused, ended:v.ended, ready_state:v.readyState,
-            network_state:v.networkState, current_time:v.currentTime});
+            network_state:v.networkState, current_time:v.currentTime,
+            t_ms:elapsed, epoch_ms:Math.round(timeOrigin + elapsed)});
     }
     const entries = performance.getEntriesByType('resource');
     const playerTimings = [];
@@ -557,7 +560,8 @@ const SNAPSHOT: &str = r#"(cutoff, isYouTube) => {
                 /^\/youtubei\/v1\/(player|next)(?:\/|$)/.test(url.pathname);
             if (player) playerTimings.push(entry.duration);
             resources.push({origin:url.origin.slice(0, 260), duration_ms:entry.duration,
-                initiator:entry.initiatorType.slice(0, 32), player_api:player});
+                initiator:entry.initiatorType.slice(0, 32), player_api:player,
+                t_ms:entry.responseEnd, epoch_ms:Math.round(timeOrigin + entry.responseEnd)});
         } catch {}
     }
     resources.sort((a, b) => b.duration_ms - a.duration_ms);
@@ -568,12 +572,19 @@ const SNAPSHOT: &str = r#"(cutoff, isYouTube) => {
             document.getElementById('movie_player')?.classList.contains('ad-showing') === true,
         player_timings:playerTimings,
         slow_resources:resources.slice(0, 10), resources_truncated:entries.length > 2500,
+        clock_origin_epoch_ms:Math.round(timeOrigin), epoch_ms:Math.round(timeOrigin + elapsed),
         resource_count:entries.length, video_count:videos.length, sampled_at_ms:elapsed};
 }"#;
 
 const STARTUP_TIMELINE: &str = r#"(() => {
     const qa = window.__zeusQaYtTimeline;
-    return {events:qa?.events, startup:qa?.startup};
+    const st = window.__zeusQaScriptletTrace;
+    return {
+        events: qa?.events,
+        startup: qa?.startup,
+        scriptlet: Array.isArray(st?.events) ? st.events.slice(-120) : [],
+        scriptlet_dropped: typeof st?.dropped === 'number' ? st.dropped : 0
+    };
 })()"#;
 
 fn nonnegative(value: &Value) -> Option<f64> {
@@ -614,7 +625,8 @@ fn payload(
                 "paused":paused,"ended":ended,"playing":!paused && !ended && ready >= 3,
                 "ready_state":ready,
                 "network_state":item["network_state"].as_u64().filter(|state| *state <= 3),
-                "current_time":nonnegative(&item["current_time"])
+                "current_time":nonnegative(&item["current_time"]),
+                "t_ms":nonnegative(&item["t_ms"]),"epoch_ms":item["epoch_ms"].as_u64()
             }))
         })
         .collect();
@@ -678,9 +690,27 @@ fn payload(
             };
             Some(json!({"origin":origin, "initiator":initiator,
             "player_api":is_youtube && item["player_api"] == true,
-            "duration_ms":nonnegative(&item["duration_ms"])?}))
+            "duration_ms":nonnegative(&item["duration_ms"])?,
+            "t_ms":nonnegative(&item["t_ms"]),"epoch_ms":item["epoch_ms"].as_u64()}))
         })
         .collect();
+    let scriptlet_trace: Vec<_> = qa
+        .get("scriptlet")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .take(120)
+                .filter_map(scriptlet_trace_event)
+                .collect()
+        })
+        .unwrap_or_default();
+    let scriptlet_dropped = qa
+        .get("scriptlet_dropped")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let yt_len = timeline.len();
+    let st_len = scriptlet_trace.len();
     bounded(
         json!({
             "ok":true,"mode":if reload.is_some() {"reload_benchmark"} else {"measure_now"},
@@ -689,16 +719,33 @@ fn payload(
             "block_url_pattern_count":experiment.block_url_patterns.len(),
             "preload_script_active":experiment.preload_script.is_some(),
             "sampled_at_ms":sampled_at_ms,"script_result":script_result,
+            "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),"epoch_ms":raw["epoch_ms"].as_u64(),
             "navigation":navigation,"media":media,"youtube_timeline":timeline,
             "youtube_timeline_available":events.is_some(),
             "youtube_timeline_may_be_truncated":events.is_some_and(|events| events.len() >= TIMELINE_LIMIT),
+            "scriptlet_trace":scriptlet_trace,
+            "scriptlet_trace_dropped":scriptlet_dropped,
             "nav_to_playing_ms":nav_to_playing,"ttfb_ms":navigation["ttfb_ms"],
             "dom_content_loaded_ms":navigation["dom_content_loaded_ms"],
             "ad_showing_seen":ad_showing_seen,"player_api_count":player_api_count,
             "player_api_max_ms":player_api_max_ms,"slow_resources":slow_resources,
-            "resources_truncated":raw["resources_truncated"] == true
+            "resources_truncated":raw["resources_truncated"] == true,
+            "completeness":{
+                "ended_epoch_ms":raw["epoch_ms"].as_u64(),
+                "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),
+                "recorded_counts":{
+                    "youtube_timeline":yt_len,
+                    "scriptlet_trace":st_len,
+                    "slow_resources":slow_resources.len()
+                },
+                "dropped_counts":{
+                    "scriptlet_trace":scriptlet_dropped
+                },
+                "truncated":raw["resources_truncated"] == true,
+                "stop_reason":"completed"
+            }
         }),
-        &["youtube_timeline"],
+        &["youtube_timeline", "scriptlet_trace"],
     )
 }
 
@@ -815,18 +862,6 @@ pub(crate) fn sample(
                 done(None);
                 return;
             };
-            if !is_youtube {
-                finish_sample(
-                    timeline,
-                    raw,
-                    Value::Null,
-                    experiment,
-                    false,
-                    deadline,
-                    done,
-                );
-                return;
-            }
             let still_current = timeline.clone();
             let for_script = timeline.clone();
             timeline.command(
@@ -846,7 +881,7 @@ pub(crate) fn sample(
                         .and_then(|reply| reply.pointer_mut("/result/value"))
                         .map(Value::take)
                         .unwrap_or(Value::Null);
-                    finish_sample(for_script, raw, qa, experiment, true, deadline, done);
+                    finish_sample(for_script, raw, qa, experiment, is_youtube, deadline, done);
                 },
             );
         });
@@ -879,6 +914,7 @@ pub(crate) fn start_reload(
         done(None);
         return;
     }
+    let scope = super::super::content_filter::AdblockViewScope::new(view);
     let reload = {
         let target = target.clone();
         let revoked = revoked.clone();
@@ -887,7 +923,15 @@ pub(crate) fn start_reload(
                 done(None);
                 return;
             }
-            reload_document(target, url, original, (ignore_cache, window), revoked, done);
+            reload_document(
+                target,
+                scope,
+                url,
+                original,
+                (ignore_cache, window),
+                revoked,
+                done,
+            );
         }
     };
     if !experiment.has_block_url_patterns() {
@@ -908,6 +952,7 @@ pub(crate) fn start_reload(
 
 fn reload_document(
     target: Target,
+    scope: super::super::content_filter::AdblockViewScope,
     url: url::Url,
     original: NavigationEpochTracker,
     (ignore_cache, window): (bool, Duration),
@@ -941,7 +986,8 @@ fn reload_document(
                 done(None);
                 return;
             }
-            let Some(network) = ReloadNetwork::install(&reload.core, window, revoked.clone())
+            let Some(network) =
+                ReloadNetwork::install(&reload.core, scope, window, revoked.clone())
             else {
                 done(None);
                 return;
@@ -1082,7 +1128,8 @@ mod tests {
             "player_timings":[12.5,77.25,null,-2],
             "slow_resources":[{"origin":"https://example.test/path?token=hidden",
                 "duration_ms":77.25,"initiator":"fetch"}],
-            "sampled_at_ms":1900.0
+            "sampled_at_ms":1900.0,"clock_origin_epoch_ms":1_700_000_000_000u64,
+            "epoch_ms":1_700_000_001_900u64
         });
         let timeline = json!({
             "events":[
@@ -1093,6 +1140,8 @@ mod tests {
         });
         let live = ZeusPageExperiment::parse(&json!({"mode":"measure_now"})).unwrap();
         let result = payload(input.clone(), timeline.clone(), None, &live, true).unwrap();
+        assert_eq!(result["clock_origin_epoch_ms"], 1_700_000_000_000u64);
+        assert_eq!(result["epoch_ms"], 1_700_000_001_900u64);
         assert_eq!(result["nav_to_playing_ms"], 730.25);
         assert_eq!(result["player_api_count"], 2);
         assert_eq!(result["player_api_max_ms"], 77.25);

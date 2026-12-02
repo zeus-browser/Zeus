@@ -175,6 +175,9 @@ fn cache_key_prefix_for(
     digest.update(WEBKIT_ARTIFACT_FORMAT_VERSION.to_be_bytes());
     digest.update(ADBLOCK_ENGINE_VERSION.as_bytes());
     digest.update([target_tag(target)]);
+    if target == CompileTarget::Runtime && cfg!(all(target_os = "windows", debug_assertions)) {
+        digest.update(b"windows-runtime-rule-evidence-v1");
+    }
     digest.update((std::env::consts::OS.len() as u64).to_be_bytes());
     digest.update(std::env::consts::OS.as_bytes());
     digest.update((std::env::consts::ARCH.len() as u64).to_be_bytes());

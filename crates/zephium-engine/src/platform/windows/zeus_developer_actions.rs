@@ -14,7 +14,9 @@ use webview2_com::{
 use windows::core::HSTRING;
 use wry::WebViewExtWindows;
 
-use super::zeus_developer_telemetry::{origin_path, youtube_timeline_event};
+use super::zeus_developer_telemetry::{
+    epoch_ms, origin_path, scriptlet_trace_event, youtube_timeline_event,
+};
 
 pub(crate) mod experiment;
 mod network;
@@ -1223,7 +1225,7 @@ impl Batch {
                 done(None);
                 return;
             }
-            let result = result.unwrap_or_else(|| json!({
+            let mut result = result.unwrap_or_else(|| json!({
                 "ok":false,"action":name,"error":"Page action was refused or could not be confirmed"
             }));
             let failed = result["ok"] != true;
@@ -1232,6 +1234,9 @@ impl Batch {
                 for entry in &mut results {
                     *entry = batch_step_receipt(entry);
                 }
+            }
+            if let Some(fields) = result.as_object_mut() {
+                fields.insert("epoch_ms".into(), json!(epoch_ms()));
             }
             results.push(result);
             if navigation || (failed && batch.stop_on_error) {
@@ -1259,7 +1264,10 @@ impl Batch {
 }
 
 fn batch_step_receipt(result: &Value) -> Value {
-    json!({"ok": result["ok"], "action": result["action"], "payload_omitted":true})
+    json!({
+        "ok": result["ok"], "action": result["action"], "payload_omitted":true,
+        "epoch_ms":result["epoch_ms"]
+    })
 }
 
 fn batch_reply(
@@ -1289,13 +1297,15 @@ fn batch_reply(
 const LIVE_SAMPLE: &str = r#"
 async duration => {
     const start = performance.now();
+    const timeOrigin = performance.timeOrigin;
     const initial = new Set(performance.getEntriesByType('resource'));
     const longTasks = [];
     let observer = null;
     const collect = list => {
         for (const entry of list) {
             if (longTasks.length === 25) break;
-            longTasks.push({start_ms:entry.startTime - start,duration_ms:entry.duration});
+            longTasks.push({start_ms:entry.startTime - start,t_ms:entry.startTime,duration_ms:entry.duration,
+                epoch_ms:Math.round(timeOrigin + entry.startTime)});
         }
     };
     try {
@@ -1317,21 +1327,23 @@ async duration => {
         const url = new URL(entry.name);
         if (url.protocol !== 'http:' && url.protocol !== 'https:') continue;
         resources.push({path:(url.origin + url.pathname).slice(0,512),
+            t_ms:entry.responseEnd, epoch_ms:Math.round(timeOrigin + entry.responseEnd),
             duration_ms:entry.duration, status:entry.responseStatus || null});
     }
     resources.sort((a,b) => Number(b.status >= 400) - Number(a.status >= 400) ||
         b.duration_ms - a.duration_ms);
     return {resources:resources.slice(0,25), long_tasks:observer ? longTasks : null,
-        sampled_ms:performance.now() - start};
+        clock_origin_epoch_ms:Math.round(timeOrigin),
+        epoch_ms:Math.round(timeOrigin + performance.now()), sampled_ms:performance.now() - start};
 }
 "#;
 
 const TIMELINE: &str = r#"(() => {
     const events = window.__zeusQaYtTimeline?.events;
-    if (!Array.isArray(events)) return [];
-    return events.slice(-200).map(e => ({
+    const yt = Array.isArray(events) ? events.slice(-200).map(e => ({
         kind: typeof e?.kind === 'string' ? e.kind.slice(0,32) : null,
         t_ms: typeof e?.t_ms === 'number' ? e.t_ms : null,
+        epoch_ms: typeof e?.epoch_ms === 'number' ? e.epoch_ms : null,
         ev: typeof e?.ev === 'string' ? e.ev.slice(0,32) : null,
         path: typeof e?.path === 'string' ? e.path.slice(0,64) : null,
         rs: typeof e?.rs === 'number' ? e.rs : null,
@@ -1340,7 +1352,11 @@ const TIMELINE: &str = r#"(() => {
         ad_showing: e?.ad_showing === true, ad_interrupting: e?.ad_interrupting === true,
         dur_ms: typeof e?.dur_ms === 'number' ? e.dur_ms : null,
         status: typeof e?.status === 'number' ? e.status : null
-    }));
+    })) : null;
+    const st = window.__zeusQaScriptletTrace;
+    const scriptlet = Array.isArray(st?.events) ? st.events.slice(-120) : [];
+    const scriptlet_dropped = typeof st?.dropped === 'number' ? st.dropped : 0;
+    return { yt, scriptlet, scriptlet_dropped };
 })()"#;
 
 fn metrics(raw: Value) -> Option<Value> {
@@ -1386,17 +1402,21 @@ fn observation_payload(raw: Value, requested_ms: u64) -> Option<Value> {
                 .filter(|code| (100..=599).contains(code));
             Some(json!({
                 "path":path,"duration_ms":duration_ms,"status":status,
+                "t_ms":number(item,"t_ms"),"epoch_ms":item["epoch_ms"].as_u64(),
                 "slow":duration_ms >= 500.0,"http_error":status.map(|code| code >= 400)
             }))
         })
         .collect();
     let long_tasks = raw.get("long_tasks")?.as_array().map(|items| {
         items.iter().take(25).filter_map(|item| {
-            Some(json!({"start_ms":number(item,"start_ms")?, "duration_ms":number(item,"duration_ms")?}))
+            Some(json!({"start_ms":number(item,"start_ms")?, "duration_ms":number(item,"duration_ms")?,
+                "t_ms":number(item,"t_ms"), "epoch_ms":item["epoch_ms"].as_u64()}))
         }).collect::<Vec<_>>()
     });
     Some(json!({
         "ok":true,"requested_ms":requested_ms,"sampled_ms":number(&raw,"sampled_ms")?,
+        "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),
+        "epoch_ms":raw["epoch_ms"].as_u64(),
         "resources":resources,"long_tasks":long_tasks
     }))
 }
@@ -1589,46 +1609,88 @@ impl Observation {
         let sample = self.clone();
         self.target.command("Performance.getMetrics", json!({}), move |reply| {
             payload["metrics"] = json!(reply.and_then(metrics));
-            if !is_youtube {
-                sample.deliver(payload, None);
-                return;
-            }
             let last = sample.clone();
             sample.target.command("Runtime.evaluate", json!({
                 "expression":TIMELINE,"returnByValue":true,"silent":true,
                 "timeout":sample.target.deadline.saturating_duration_since(Instant::now()).as_millis() as u64
-            }), move |reply| last.deliver(payload, reply));
+            }), move |reply| last.deliver(payload, reply, is_youtube));
         });
     }
 
-    fn deliver(&self, mut payload: Value, timeline: Option<Value>) {
-        let events = timeline
+    fn deliver(&self, mut payload: Value, timeline: Option<Value>, is_youtube: bool) {
+        let val = timeline
             .as_ref()
             .filter(|value| value.get("exceptionDetails").is_none())
-            .and_then(|value| value.pointer("/result/value")?.as_array())
+            .and_then(|value| value.pointer("/result/value"));
+        let yt_events = is_youtube
+            .then(|| {
+                val.and_then(|v| v.get("yt")?.as_array()).map(|events| {
+                    events
+                        .iter()
+                        .take(200)
+                        .filter_map(youtube_timeline_event)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .flatten();
+        let scriptlet_events: Vec<Value> = val
+            .and_then(|v| v.get("scriptlet")?.as_array())
             .map(|events| {
                 events
                     .iter()
-                    .take(200)
-                    .filter_map(youtube_timeline_event)
-                    .collect::<Vec<_>>()
-            });
-        payload["youtube_timeline"] = json!(events);
+                    .take(120)
+                    .filter_map(scriptlet_trace_event)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let scriptlet_dropped = val
+            .and_then(|v| v.get("scriptlet_dropped")?.as_u64())
+            .unwrap_or(0);
+        let yt_len = yt_events.as_ref().map_or(0, Vec::len);
+        let st_len = scriptlet_events.len();
+        payload["youtube_timeline"] = json!(yt_events);
+        payload["scriptlet_trace"] = json!(scriptlet_events);
+        payload["scriptlet_trace_dropped"] = json!(scriptlet_dropped);
         // Fixed classifications avoid sharing console arguments, text, stack,
         // URLs or object previews, all of which can contain credentials.
-        payload["console"] = json!(self.console_enabled.get().then(|| self.console.take()));
+        let console_events = self.console_enabled.get().then(|| self.console.take());
+        let console_len = console_events.as_ref().map_or(0, Vec::len);
+        payload["console"] = json!(console_events);
         payload["network_loading_failed_events"] = json!(self
             .network_enabled
             .get()
             .then(|| self.loading_failed.get()));
         let (events, failures) = self.network_trace.borrow_mut().take();
+        let net_ev_len = events.len();
+        let net_fail_len = failures.len();
+        let adblock = self.adblock_scope.recent();
+        let adblock_len = adblock.len();
         payload["network_events"] = json!(events);
         payload["network_failures"] = json!(failures);
-        payload["adblock_decisions"] = json!(self.adblock_scope.recent());
+        payload["adblock_decisions"] = json!(adblock);
         let bodies = self.captured_bodies.take();
         if !bodies.is_empty() {
             payload["captured_bodies"] = json!(bodies);
         }
+        payload["completeness"] = json!({
+            "ended_epoch_ms": epoch_ms(),
+            "clock_origin_epoch_ms": payload.get("clock_origin_epoch_ms").cloned().unwrap_or(Value::Null),
+            "recorded_counts": {
+                "resources": payload.get("resources").and_then(Value::as_array).map_or(0, Vec::len),
+                "long_tasks": payload.get("long_tasks").and_then(Value::as_array).map_or(0, Vec::len),
+                "network_events": net_ev_len,
+                "network_failures": net_fail_len,
+                "adblock_decisions": adblock_len,
+                "scriptlet_trace": st_len,
+                "youtube_timeline": yt_len,
+                "console": console_len
+            },
+            "dropped_counts": {
+                "scriptlet_trace": scriptlet_dropped
+            },
+            "truncated": false,
+            "stop_reason": "completed"
+        });
         self.settle(
             self.target
                 .active()
@@ -1640,6 +1702,7 @@ impl Observation {
                             "network_events",
                             "network_failures",
                             "adblock_decisions",
+                            "scriptlet_trace",
                             "resources",
                             "long_tasks",
                             "console",
@@ -1657,7 +1720,8 @@ fn console_event(raw: &str, start: f64) -> Option<Value> {
         return None;
     }
     let item: Value = serde_json::from_str(raw).ok()?;
-    let elapsed_ms = item.get("timestamp")?.as_f64()? - start;
+    let timestamp = item.get("timestamp")?.as_f64()?;
+    let elapsed_ms = timestamp - start;
     if !(0.0..=MAX_OBSERVE_MS as f64).contains(&elapsed_ms) {
         return None;
     }
@@ -1666,7 +1730,9 @@ fn console_event(raw: &str, start: f64) -> Option<Value> {
         "error" | "assert" => "error",
         _ => return None,
     };
-    Some(json!({"level":level, "at_ms":elapsed_ms.round()}))
+    Some(
+        json!({"level":level, "at_ms":elapsed_ms.round(), "t_ms":elapsed_ms.round(), "epoch_ms":timestamp.round() as u64,"clock_origin_epoch_ms":start.round() as u64}),
+    )
 }
 
 fn capture_console(
@@ -1800,6 +1866,7 @@ fn capture_loading_finished(
                 v
             };
             bodies.push(json!({
+                "epoch_ms": epoch_ms(),
                 "url": meta.url,
                 "status": meta.status,
                 "mime_type": meta.mime_type,
@@ -1847,7 +1914,9 @@ pub(crate) fn observe(
         performance_enabled: Cell::new(false),
         network_enabled: Cell::new(false),
         domains: RefCell::new(Vec::new()),
-        network_trace: RefCell::new(network::Trace::default()),
+        network_trace: RefCell::new(network::Trace::for_scope(
+            super::content_filter::AdblockViewScope::new(view),
+        )),
         adblock_scope: super::content_filter::AdblockViewScope::new(view),
         loading_failed: Cell::new(0),
         capture_patterns: effective_patterns,
@@ -2206,7 +2275,9 @@ mod tests {
                 r#"{"type":"warning","timestamp":100,"args":[{"value":"secret"}]}"#,
                 90.0
             ),
-            Some(json!({"level":"warning","at_ms":10.0}))
+            Some(
+                json!({"level":"warning","at_ms":10.0,"t_ms":10.0,"epoch_ms":100,"clock_origin_epoch_ms":90})
+            )
         );
         assert!(console_event(r#"{"type":"warning","timestamp":89}"#, 90.0).is_none());
         let path = format!(
