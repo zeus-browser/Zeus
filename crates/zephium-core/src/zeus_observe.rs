@@ -65,6 +65,8 @@ impl BrowseDocument {
 pub enum DirectUserConsent {
     No,
     SelectedBrowseTab,
+    /// Developer full permission and browser control cover this regular-profile tab.
+    SameProfileBrowseTab,
 }
 
 /// The receipt is never serialized or logged and grants no methods itself.
@@ -128,7 +130,10 @@ impl ObserveAuthority {
             return Err(StartRefusal::AnotherTabAlreadyObserved);
         }
         self.active = None;
-        if consent != DirectUserConsent::SelectedBrowseTab {
+        if !matches!(
+            consent,
+            DirectUserConsent::SelectedBrowseTab | DirectUserConsent::SameProfileBrowseTab
+        ) {
             return Err(StartRefusal::NoUserConsent);
         }
         if document.source != BrowseSource::Regular {

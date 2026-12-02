@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[cfg(feature = "zeus")]
+const ZEUS_BROWSE_TAB_LIMIT: usize = 50;
+
 impl Shell {
     /// QA-only authoritative selected ordinary Browse scope, with no page
     /// bytes, URL, navigation identity, consent or model-visible output.
@@ -12,26 +15,11 @@ impl Shell {
         &self,
         require_foreground: bool,
     ) -> Option<crate::ZeusSelectedBrowseScope> {
-        if !self.window_visible
-            || (require_foreground && !self.window_focused)
-            // Work's *chrome-owned* canvas may sit above or beside the selected
-            // ordinary tab. All other browser-owned pages reject Observe preflight.
-            || self
-                .active_browser_page()
-                .is_some_and(|page| page != crate::BrowserPage::Work)
-        {
+        if require_foreground && !self.window_focused {
             return None;
         }
         let window = self.windows.focused()?;
-        if !matches!(window.kind, zephium_core::windows::WindowKind::Main)
-            || window.splits.is_some()
-            || self.profile_deletion_quarantines(window.profile)
-            || self.profiles.get(window.profile).is_none_or(|profile| {
-                matches!(profile.kind, zephium_core::profiles::ProfileKind::Incognito)
-            })
-        {
-            return None;
-        }
+        self.zeus_browse_window(window.profile)?;
         let tab = window.active?;
         if self
             .work_pane
@@ -40,13 +28,119 @@ impl Shell {
         {
             return None;
         }
-        if !self.item_in_scope(tab, window.profile, window.space) {
+        self.zeus_committed_browse_scope(window, window.space, tab)
+    }
+
+    #[cfg(feature = "zeus")]
+    pub(super) fn zeus_browse_scope_for_tab(
+        &self,
+        profile: ProfileId,
+        tab: ItemId,
+    ) -> Option<crate::ZeusSelectedBrowseScope> {
+        let focused = self.zeus_browse_window(profile)?;
+        if self
+            .work_pane
+            .as_ref()
+            .is_some_and(|pane| pane.owned && pane.tab == tab)
+        {
+            return None;
+        }
+        let (Placement::Favorites { space } | Placement::Space { space, .. }) =
+            self.items.get(tab)?.placement;
+        let other_main_windows = || {
+            self.windows.iter().filter(|window| {
+                window.id != focused.id
+                    && window.profile == profile
+                    && matches!(window.kind, zephium_core::windows::WindowKind::Main)
+            })
+        };
+        let window = if focused.space == space {
+            focused
+        } else if let Some(window) = other_main_windows().find(|window| window.space == space) {
+            window
+        } else {
+            // A Space can retain live views when the only main window shows
+            // another Space. Refuse when its window identity is ambiguous.
+            if other_main_windows().next().is_some() {
+                return None;
+            }
+            focused
+        };
+        self.zeus_committed_browse_scope(window, space, tab)
+    }
+
+    #[cfg(feature = "zeus")]
+    pub(super) fn zeus_browse_tabs(&self, profile: ProfileId) -> Option<Vec<crate::ZeusBrowseTab>> {
+        let focused = self.zeus_browse_window(profile)?;
+        let mut tabs = Vec::new();
+        for space in std::iter::once(focused.space).chain(
+            self.spaces
+                .iter()
+                .filter(|space| space.profile == profile && space.id != focused.space)
+                .map(|space| space.id),
+        ) {
+            for tab in self.keyboard_tabs(space) {
+                let Some(scope) = self.zeus_browse_scope_for_tab(profile, tab) else {
+                    continue;
+                };
+                let state = self.items.tab(tab)?;
+                let url = state.url.as_ref()?;
+                let origin_path = format!("{}{}", url.origin().ascii_serialization(), url.path());
+                let title = if state.title == url.as_str() {
+                    &origin_path
+                } else {
+                    &state.title
+                };
+                tabs.push(crate::ZeusBrowseTab {
+                    tab_id: tab,
+                    window: scope.window,
+                    space: scope.space,
+                    title: zephium_core::work::agent::clip_text(title, 160),
+                    url_origin_path: zephium_core::work::agent::clip_text(&origin_path, 2048),
+                    selected: focused.active == Some(tab),
+                });
+                if tabs.len() == ZEUS_BROWSE_TAB_LIMIT {
+                    return Some(tabs);
+                }
+            }
+        }
+        Some(tabs)
+    }
+
+    #[cfg(feature = "zeus")]
+    fn zeus_browse_window(&self, profile: ProfileId) -> Option<&zephium_core::windows::Window> {
+        self.windows.focused().filter(|window| {
+            self.window_visible
+                && window.profile == profile
+                && matches!(window.kind, zephium_core::windows::WindowKind::Main)
+                && window.splits.is_none()
+                && !self.profile_deletion_quarantines(profile)
+                && self.profiles.get(profile).is_some_and(|profile| {
+                    profile.kind != zephium_core::profiles::ProfileKind::Incognito
+                })
+                // Work chrome may sit above the Browse tab.
+                && self.active_browser_page().is_none_or(|page| page == crate::BrowserPage::Work)
+        })
+    }
+
+    #[cfg(feature = "zeus")]
+    fn zeus_committed_browse_scope(
+        &self,
+        window: &zephium_core::windows::Window,
+        space: SpaceId,
+        tab: ItemId,
+    ) -> Option<crate::ZeusSelectedBrowseScope> {
+        if !matches!(window.kind, zephium_core::windows::WindowKind::Main)
+            || window.splits.is_some()
+            || !self.item_in_scope(tab, window.profile, space)
+        {
             return None;
         }
         let state = self.items.tab(tab)?;
         if state.content != zephium_core::item::TabContent::Web
             || !state.has_view()
             || state.loading
+            || self.items.pending_navigation_request(tab).is_some()
             || state.failure.is_some()
             || state
                 .url
@@ -57,7 +151,7 @@ impl Shell {
         }
         Some(crate::ZeusSelectedBrowseScope {
             profile: window.profile,
-            space: window.space,
+            space,
             tab,
             window: window.id,
         })

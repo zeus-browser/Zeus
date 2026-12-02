@@ -891,7 +891,7 @@ impl WorkArtifactField {
             Self::AnswerFence => "answer code fences open with ``` and a language from the code language list, and close",
             Self::AnswerNesting => "answer lists nest one level at most",
             Self::ReplyHeadline => "reply headline is one line of 1 to 80 characters",
-            Self::ReplyText => "reply text is 1 to 480 characters (about 70 words)",
+            Self::ReplyText => "reply text is 1 to 4000 characters",
             Self::ReplyMarkup => "reply text is plain sentences with **bold** or `code` only: no headings, lists, links, images or HTML; put lists in points",
             Self::ReplyFigures => "reply has at most 4 figures",
             Self::ReplyFigure => "each reply figure has a label of at most 24 characters, a value of at most 20 and an optional note of at most 40",

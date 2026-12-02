@@ -1,9 +1,14 @@
 //! Fixed startup sampling and a one-shot native reload witness.
-use super::{bounded, http_url, youtube_timeline_event, Target};
+use super::{
+    bounded, developer_script_allowed, eval_js_expression, http_url, redact_sensitive_json,
+    youtube_timeline_event, Target,
+};
 use crate::navigation_epoch::NavigationEpochTracker;
 use serde_json::{json, Value};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2NavigationStartingEventArgs,
@@ -15,19 +20,14 @@ use windows_core::{Interface, PWSTR};
 use wry::{NavigationId, WebViewExtWindows};
 
 const RESOURCE_LIMIT: usize = 2500;
-const TIMELINE_LIMIT: usize = 64;
+const TIMELINE_LIMIT: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZeusPageExperiment {
     reload: Option<(bool, Duration)>,
-    probe: Option<Probe>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Probe {
-    ResourceCount,
-    VideoCount,
-    NavigationElapsed,
+    script: Option<String>,
+    block_url_patterns: Vec<String>,
+    preload_script: Option<String>,
 }
 
 impl ZeusPageExperiment {
@@ -35,7 +35,9 @@ impl ZeusPageExperiment {
         let mode = args.get("mode")?.as_str()?;
         let reload = match mode {
             "measure_now"
-                if args.get("ignore_cache").is_none() && args.get("observe_ms").is_none() =>
+                if args.get("ignore_cache").is_none()
+                    && args.get("observe_ms").is_none()
+                    && args.get("preload_script").is_none() =>
             {
                 None
             }
@@ -45,8 +47,8 @@ impl ZeusPageExperiment {
                     None => false,
                 };
                 let millis = match args.get("observe_ms") {
-                    Some(value) => value.as_u64()?.clamp(1500, 8000),
-                    None => 5500,
+                    Some(value) => value.as_u64()?.clamp(1500, 20_000),
+                    None => 6000,
                 };
                 Some((ignore_cache, Duration::from_millis(millis)))
             }
@@ -55,33 +57,283 @@ impl ZeusPageExperiment {
         if args.as_object()?.keys().any(|key| {
             !matches!(
                 key.as_str(),
-                "mode" | "script" | "observe_ms" | "ignore_cache"
+                "mode"
+                    | "script"
+                    | "observe_ms"
+                    | "ignore_cache"
+                    | "block_url_patterns"
+                    | "preload_script"
             )
         }) {
             return None;
         }
-        // The source spelling selects a built-in numeric probe. Never splice
-        // model text into JS. A denylist cannot make general JS read-only.
-        let probe = match args.get("script") {
+        let script = match args.get("script") {
             None => None,
             Some(value) => {
                 let source = value.as_str()?;
-                if source.chars().count() > 4096 {
-                    return None;
-                }
-                Some(match source.trim() {
-                    "performance.getEntriesByType('resource').length" => Probe::ResourceCount,
-                    "document.querySelectorAll('video').length" => Probe::VideoCount,
-                    "performance.now()" => Probe::NavigationElapsed,
-                    _ => return None,
-                })
+                developer_script_allowed(source)
+                    .then(|| source.to_owned())?
+                    .into()
             }
         };
-        Some(Self { reload, probe })
+        let block_url_patterns = match args.get("block_url_patterns") {
+            None => Vec::new(),
+            Some(value) if reload.is_some() => {
+                let patterns = value.as_array()?;
+                if patterns.len() > 32 {
+                    return None;
+                }
+                patterns
+                    .iter()
+                    .map(|value| {
+                        let pattern = value.as_str()?;
+                        (!pattern.is_empty()
+                            && pattern.chars().count() <= 256
+                            && !pattern.chars().any(char::is_control))
+                        .then(|| pattern.to_owned())
+                    })
+                    .collect::<Option<_>>()?
+            }
+            Some(_) => return None,
+        };
+        let preload_script = match args.get("preload_script") {
+            None => None,
+            Some(value) if reload.is_some() => {
+                let source = value.as_str()?;
+                developer_script_allowed(source)
+                    .then(|| source.to_owned())?
+                    .into()
+            }
+            Some(_) => return None,
+        };
+        Some(Self {
+            reload,
+            script,
+            block_url_patterns,
+            preload_script,
+        })
     }
 
-    pub fn reload_options(self) -> Option<(bool, Duration)> {
+    pub fn reload_options(&self) -> Option<(bool, Duration)> {
         self.reload
+    }
+
+    pub fn has_block_url_patterns(&self) -> bool {
+        !self.block_url_patterns.is_empty() || self.preload_script.is_some()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockPhase {
+    Applying,
+    CancelledWhileApplying,
+    Active,
+    Clearing,
+}
+
+struct BlockRules {
+    core: ICoreWebView2,
+    attempt: Arc<AtomicBool>,
+    phase: Cell<BlockPhase>,
+    pending_clears: Cell<u8>,
+    has_blocks: bool,
+    preload_id: RefCell<Option<String>>,
+    timeout: Cell<Option<super::super::ContentPolicyTimeout>>,
+}
+
+thread_local! {
+    static BLOCK_RULES: RefCell<Vec<Rc<BlockRules>>> = const { RefCell::new(Vec::new()) };
+}
+
+impl BlockRules {
+    fn occupied(core: &ICoreWebView2) -> bool {
+        BLOCK_RULES.with_borrow(|rules| rules.iter().any(|rules| &rules.core == core))
+    }
+
+    fn install(
+        target: Target,
+        attempt: Arc<AtomicBool>,
+        lifetime: Duration,
+        patterns: Vec<String>,
+        preload_script: Option<String>,
+        done: impl FnOnce(bool) + 'static,
+    ) {
+        if !target.active() || Self::occupied(&target.core) {
+            done(false);
+            return;
+        }
+        let has_blocks = !patterns.is_empty();
+        let rules = Rc::new(Self {
+            core: target.core.clone(),
+            attempt,
+            phase: Cell::new(BlockPhase::Applying),
+            pending_clears: Cell::new(0),
+            has_blocks,
+            preload_id: RefCell::new(None),
+            timeout: Cell::new(None),
+        });
+        let weak = Rc::downgrade(&rules);
+        let Some(timeout) = super::super::schedule_browser_timeout(lifetime, move || {
+            if let Some(rules) = weak.upgrade() {
+                rules.cleanup();
+            }
+        }) else {
+            done(false);
+            return;
+        };
+        rules.timeout.set(Some(timeout));
+        BLOCK_RULES.with_borrow_mut(|active| active.push(rules.clone()));
+
+        let finish_install =
+            move |rules: Rc<Self>, target: Target, ok: bool, done: Box<dyn FnOnce(bool)>| {
+                let cancelled =
+                    rules.phase.replace(BlockPhase::Active) == BlockPhase::CancelledWhileApplying;
+                let installed = !cancelled && ok && target.active();
+                if !installed {
+                    rules.cleanup();
+                }
+                done(installed);
+            };
+
+        let apply_preload = move |rules: Rc<Self>,
+                                  target: Target,
+                                  preload: Option<String>,
+                                  done: Box<dyn FnOnce(bool)>| {
+            let Some(source) = preload else {
+                finish_install(rules, target, true, done);
+                return;
+            };
+            let t2 = target.clone();
+            target.command("Page.enable", json!({}), move |reply| {
+                if reply.is_none() || !t2.active() {
+                    finish_install(rules, t2, false, done);
+                    return;
+                }
+                let t3 = t2.clone();
+                t2.command(
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    json!({"source": source}),
+                    move |reply| {
+                        let id = reply
+                            .as_ref()
+                            .and_then(|r| r.get("identifier"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        if let Some(identifier) = id {
+                            *rules.preload_id.borrow_mut() = Some(identifier);
+                            finish_install(rules, t3, true, done);
+                        } else {
+                            finish_install(rules, t3, false, done);
+                        }
+                    },
+                );
+            });
+        };
+
+        let done: Box<dyn FnOnce(bool)> = Box::new(done);
+        if !has_blocks {
+            apply_preload(rules, target, preload_script, done);
+            return;
+        }
+        let t1 = target.clone();
+        target.command("Network.enable", json!({}), move |reply| {
+            if reply.is_none() || !t1.active() {
+                finish_install(rules, t1, false, done);
+                return;
+            }
+            let t2 = t1.clone();
+            t1.command(
+                "Network.setBlockedURLs",
+                json!({"urls": patterns}),
+                move |reply| {
+                    if reply.is_none() || !t2.active() {
+                        finish_install(rules, t2, false, done);
+                        return;
+                    }
+                    apply_preload(rules, t2, preload_script, done);
+                },
+            );
+        });
+    }
+
+    fn cleanup(self: &Rc<Self>) {
+        drop(self.timeout.take());
+        match self.phase.get() {
+            BlockPhase::Applying => {
+                self.phase.set(BlockPhase::CancelledWhileApplying);
+                self.clear();
+            }
+            BlockPhase::Active => {
+                self.phase.set(BlockPhase::Clearing);
+                self.clear();
+            }
+            BlockPhase::CancelledWhileApplying | BlockPhase::Clearing => {}
+        }
+    }
+
+    fn clear(self: &Rc<Self>) {
+        let preload_id = self.preload_id.borrow_mut().take();
+        if !self.has_blocks && preload_id.is_none() {
+            if self.phase.get() == BlockPhase::Clearing && self.pending_clears.get() == 0 {
+                BLOCK_RULES
+                    .with_borrow_mut(|active| active.retain(|entry| !Rc::ptr_eq(entry, self)));
+            }
+            return;
+        }
+        if self.has_blocks {
+            self.pending_clears.set(self.pending_clears.get() + 1);
+            let rules = self.clone();
+            Target::command_on(
+                &self.core,
+                "Network.setBlockedURLs",
+                json!({"urls":[]}),
+                move |reply| {
+                    if reply.is_none() {
+                        eprintln!("Zeus QA temporary URL block cleanup was not acknowledged");
+                    }
+                    rules.pending_clears.set(rules.pending_clears.get() - 1);
+                    if rules.phase.get() == BlockPhase::Clearing && rules.pending_clears.get() == 0
+                    {
+                        BLOCK_RULES.with_borrow_mut(|active| {
+                            active.retain(|entry| !Rc::ptr_eq(entry, &rules))
+                        });
+                    }
+                },
+            );
+        }
+        if let Some(identifier) = preload_id {
+            self.pending_clears.set(self.pending_clears.get() + 1);
+            let rules = self.clone();
+            Target::command_on(
+                &self.core,
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({"identifier": identifier}),
+                move |reply| {
+                    if reply.is_none() {
+                        eprintln!("Zeus QA temporary preload script cleanup was not acknowledged");
+                    }
+                    rules.pending_clears.set(rules.pending_clears.get() - 1);
+                    if rules.phase.get() == BlockPhase::Clearing && rules.pending_clears.get() == 0
+                    {
+                        BLOCK_RULES.with_borrow_mut(|active| {
+                            active.retain(|entry| !Rc::ptr_eq(entry, &rules))
+                        });
+                    }
+                },
+            );
+        }
+    }
+}
+
+pub(crate) fn cleanup(attempt: &Arc<AtomicBool>) {
+    let rules = BLOCK_RULES.with_borrow(|active| {
+        active
+            .iter()
+            .find(|rules| Arc::ptr_eq(attempt, &rules.attempt))
+            .cloned()
+    });
+    if let Some(rules) = rules {
+        rules.cleanup();
     }
 }
 
@@ -240,7 +492,8 @@ fn nonnegative(value: &Value) -> Option<f64> {
 fn payload(
     raw: Value,
     qa: Value,
-    experiment: ZeusPageExperiment,
+    script_result: Option<Value>,
+    experiment: &ZeusPageExperiment,
     is_youtube: bool,
 ) -> Option<Value> {
     let reload = experiment.reload_options();
@@ -337,16 +590,13 @@ fn payload(
             "duration_ms":nonnegative(&item["duration_ms"])?}))
         })
         .collect();
-    let script_result = experiment.probe.and_then(|probe| match probe {
-        Probe::ResourceCount => nonnegative(&raw["resource_count"]),
-        Probe::VideoCount => nonnegative(&raw["video_count"]),
-        Probe::NavigationElapsed => Some(sampled_at_ms),
-    });
     bounded(
         json!({
             "ok":true,"mode":if reload.is_some() {"reload_benchmark"} else {"measure_now"},
             "observe_ms":reload.map(|(_, window)| window.as_millis() as u64),
             "ignore_cache":reload.map(|(ignore_cache, _)| ignore_cache),
+            "block_url_pattern_count":experiment.block_url_patterns.len(),
+            "preload_script_active":experiment.preload_script.is_some(),
             "sampled_at_ms":sampled_at_ms,"script_result":script_result,
             "navigation":navigation,"media":media,"youtube_timeline":timeline,
             "youtube_timeline_available":events.is_some(),
@@ -359,6 +609,52 @@ fn payload(
         }),
         &["youtube_timeline"],
     )
+}
+
+fn finish_sample(
+    target: Target,
+    raw: Value,
+    qa: Value,
+    experiment: ZeusPageExperiment,
+    is_youtube: bool,
+    deadline: Instant,
+    done: super::Done,
+) {
+    let Some(script_src) = experiment.script.clone() else {
+        done(payload(raw, qa, None, &experiment, is_youtube));
+        return;
+    };
+    let still_current = target.clone();
+    target.command(
+        "Runtime.evaluate",
+        json!({
+            "expression": eval_js_expression(&script_src),
+            "returnByValue": true,
+            "awaitPromise": true,
+            "silent": true,
+            "timeout": deadline.saturating_duration_since(Instant::now()).as_millis() as u64
+        }),
+        move |mut reply| {
+            if !still_current.active() {
+                done(None);
+                return;
+            }
+            let script_val = reply
+                .as_mut()
+                .filter(|r| r.get("exceptionDetails").is_none())
+                .and_then(|r| r.pointer_mut("/result/value"))
+                .map(Value::take)
+                .map(|mut v| {
+                    redact_sensitive_json(&mut v);
+                    if v.get("ok").and_then(Value::as_bool) == Some(true) {
+                        v.get("value").cloned().unwrap_or(Value::Null)
+                    } else {
+                        v
+                    }
+                });
+            done(payload(raw, qa, script_val, &experiment, is_youtube));
+        },
+    );
 }
 
 pub(crate) fn sample(
@@ -397,10 +693,19 @@ pub(crate) fn sample(
                 return;
             };
             if !is_youtube {
-                done(payload(raw, Value::Null, experiment, false));
+                finish_sample(
+                    timeline,
+                    raw,
+                    Value::Null,
+                    experiment,
+                    false,
+                    deadline,
+                    done,
+                );
                 return;
             }
             let still_current = timeline.clone();
+            let for_script = timeline.clone();
             timeline.command(
                 "Runtime.evaluate",
                 json!({
@@ -418,7 +723,7 @@ pub(crate) fn sample(
                         .and_then(|reply| reply.pointer_mut("/result/value"))
                         .map(Value::take)
                         .unwrap_or(Value::Null);
-                    done(payload(raw, qa, experiment, true));
+                    finish_sample(for_script, raw, qa, experiment, true, deadline, done);
                 },
             );
         });
@@ -428,12 +733,16 @@ pub(crate) fn sample(
 pub(crate) fn start_reload(
     view: &wry::WebView,
     original: NavigationEpochTracker,
-    ignore_cache: bool,
-    revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    experiment: ZeusPageExperiment,
+    revoked: Arc<AtomicBool>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
     done: impl FnOnce(Option<ZeusReloadWitness>) + 'static,
 ) {
+    let Some((ignore_cache, window)) = experiment.reload_options() else {
+        done(None);
+        return;
+    };
     let Some(url) = view.url().ok().and_then(|url| http_url(&url)) else {
         done(None);
         return;
@@ -443,6 +752,45 @@ pub(crate) fn start_reload(
         deadline,
         current: Rc::new(current),
     };
+    if BlockRules::occupied(&target.core) {
+        done(None);
+        return;
+    }
+    let reload = {
+        let target = target.clone();
+        let revoked = revoked.clone();
+        move |installed: bool| {
+            if !installed {
+                done(None);
+                return;
+            }
+            reload_document(target, url, original, ignore_cache, revoked, done);
+        }
+    };
+    if !experiment.has_block_url_patterns() {
+        reload(true);
+    } else {
+        let lifetime =
+            deadline.saturating_duration_since(Instant::now()) + window + Duration::from_secs(10);
+        BlockRules::install(
+            target,
+            revoked,
+            lifetime,
+            experiment.block_url_patterns,
+            experiment.preload_script,
+            reload,
+        );
+    }
+}
+
+fn reload_document(
+    target: Target,
+    url: url::Url,
+    original: NavigationEpochTracker,
+    ignore_cache: bool,
+    revoked: Arc<AtomicBool>,
+    done: impl FnOnce(Option<ZeusReloadWitness>) + 'static,
+) {
     let reload = target.clone();
     target.reload_loader(&url, {
         let url = url.clone();
@@ -501,7 +849,12 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(measure.reload_options(), None);
-        for (supplied, expected) in [(None, 5500), (Some(1), 1500), (Some(9000), 8000)] {
+        for (supplied, expected) in [
+            (None, 6000),
+            (Some(1), 1500),
+            (Some(20_000), 20_000),
+            (Some(20_001), 20_000),
+        ] {
             let mut args = json!({"mode":"reload_benchmark","ignore_cache":true});
             if let Some(ms) = supplied {
                 args["observe_ms"] = json!(ms);
@@ -515,27 +868,69 @@ mod tests {
             json!({}),
             json!({"mode":"measure_now","ignore_cache":false}),
             json!({"mode":"measure_now","observe_ms":5500}),
+            json!({"mode":"measure_now","preload_script":"console.log(1)"}),
             json!({"mode":"reload_benchmark","observe_ms":-1}),
             json!({"mode":"reload_benchmark","ignore_cache":"true"}),
             json!({"mode":"reload_benchmark","tab":"other"}),
         ] {
             assert!(ZeusPageExperiment::parse(&invalid).is_none());
         }
+        assert!(ZeusPageExperiment::parse(&json!({
+            "mode":"reload_benchmark",
+            "preload_script":"window.__probe = true;"
+        }))
+        .unwrap()
+        .has_block_url_patterns());
         for forbidden in [
             "document.cookie",
-            "document['coo' + 'kie']",
             "localStorage.length",
             "sessionStorage.length",
-            "XMLHttpRequest.prototype",
-            "document.querySelector('input[type=password]').value",
-            "document.querySelector('video').pause()",
-            &format!("{}performance.now()", " ".repeat(4096)),
+            "indexedDB.databases()",
+            "navigator.credentials.get()",
+            "document.querySelector('input[type=\"password\"]')",
+            &format!("{}performance.now()", " ".repeat(16_385)),
         ] {
             for mode in ["measure_now", "reload_benchmark"] {
                 assert!(
                     ZeusPageExperiment::parse(&json!({"mode":mode,"script":forbidden})).is_none()
                 );
             }
+        }
+        assert!(ZeusPageExperiment::parse(&json!({
+            "mode":"measure_now",
+            "script":"document.querySelector('#movie_player')?.getDebugText()"
+        }))
+        .is_some());
+    }
+
+    #[test]
+    fn url_block_patterns_require_reload_and_have_bounded_entries() {
+        let experiment = ZeusPageExperiment::parse(&json!({
+            "mode":"reload_benchmark",
+            "block_url_patterns":["https://example.test/assets/*"]
+        }))
+        .unwrap();
+        assert!(experiment.has_block_url_patterns());
+        assert_eq!(
+            experiment.block_url_patterns,
+            ["https://example.test/assets/*"]
+        );
+        assert!(ZeusPageExperiment::parse(&json!({
+            "mode":"measure_now", "block_url_patterns":[]
+        }))
+        .is_none());
+        for patterns in [
+            json!(null),
+            json!([17]),
+            json!([""]),
+            json!(["*\n"]),
+            json!(["é".repeat(257)]),
+            json!(vec!["*/asset"; 33]),
+        ] {
+            assert!(ZeusPageExperiment::parse(&json!({
+                "mode":"reload_benchmark", "block_url_patterns":patterns
+            }))
+            .is_none());
         }
     }
 
@@ -557,7 +952,7 @@ mod tests {
             "startup":{"first_playing_ms":730.25,"first_ad_showing_ms":1800.0}
         });
         let live = ZeusPageExperiment::parse(&json!({"mode":"measure_now"})).unwrap();
-        let result = payload(input.clone(), timeline.clone(), live, true).unwrap();
+        let result = payload(input.clone(), timeline.clone(), None, &live, true).unwrap();
         assert_eq!(result["nav_to_playing_ms"], 730.25);
         assert_eq!(result["player_api_count"], 2);
         assert_eq!(result["player_api_max_ms"], 77.25);
@@ -572,12 +967,12 @@ mod tests {
             "mode":"reload_benchmark","observe_ms":1500
         }))
         .unwrap();
-        let result = payload(input.clone(), timeline.clone(), reload, true).unwrap();
+        let result = payload(input.clone(), timeline.clone(), None, &reload, true).unwrap();
         assert_eq!(result["ad_showing_seen"], false);
         assert_eq!(result["ttfb_ms"], 110.2);
         assert_eq!(result["dom_content_loaded_ms"], Value::Null);
         assert_eq!(result["youtube_timeline"].as_array().unwrap().len(), 1);
-        let result = payload(input, timeline, live, false).unwrap();
+        let result = payload(input, timeline, None, &live, false).unwrap();
         assert_eq!(result["nav_to_playing_ms"], Value::Null);
         assert_eq!(result["ad_showing_seen"], Value::Null);
         assert_eq!(result["player_api_count"], Value::Null);

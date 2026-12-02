@@ -1381,7 +1381,12 @@ fn command_is_critical(command: &Command) -> bool {
 
 fn command_is_observational_query(command: &Command) -> bool {
     #[cfg(feature = "zeus")]
-    if matches!(command, Command::ZeusSelectedBrowseScope { .. }) {
+    if matches!(
+        command,
+        Command::ZeusSelectedBrowseScope { .. }
+            | Command::ZeusBrowseScopeForTab { .. }
+            | Command::ZeusBrowseTabs { .. }
+    ) {
         return true;
     }
     #[cfg(feature = "work-execution")]

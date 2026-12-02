@@ -214,6 +214,17 @@ pub struct ZeusSelectedBrowseScope {
     pub window: zephium_core::ids::WindowId,
 }
 
+#[cfg(feature = "zeus")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZeusBrowseTab {
+    pub tab_id: ItemId,
+    pub window: zephium_core::ids::WindowId,
+    pub space: zephium_core::ids::SpaceId,
+    pub title: String,
+    pub url_origin_path: String,
+    pub selected: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkPaneTarget {
     Tab(ItemId),
@@ -803,6 +814,27 @@ pub enum Command {
     ZeusSelectedBrowseScope {
         require_foreground: bool,
         reply: SyncSender<Option<ZeusSelectedBrowseScope>>,
+    },
+    #[cfg(feature = "zeus")]
+    ZeusBrowseScopeForTab {
+        profile: ProfileId,
+        tab: ItemId,
+        reply: SyncSender<Option<ZeusSelectedBrowseScope>>,
+    },
+    #[cfg(feature = "zeus")]
+    ZeusBrowseTabs {
+        profile: ProfileId,
+        reply: SyncSender<Option<Vec<ZeusBrowseTab>>>,
+    },
+    #[cfg(feature = "zeus")]
+    ZeusOpenBrowseTab {
+        source: ZeusSelectedBrowseScope,
+        selected_source: bool,
+        url: String,
+        background: bool,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: TabCompletion,
     },
     /// Title and URL of Space tabs owned by `profile`, for context admission.
     /// Never page content; a page read is a separately authorized capability.

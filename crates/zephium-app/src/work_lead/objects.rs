@@ -1448,14 +1448,27 @@ mod tests {
     }
 
     #[test]
+    fn a_4000_character_technical_reply_keeps_paragraphs_and_validates() {
+        let opening = "The first frame took 1,480 ms. Two player requests overlapped.\n\n";
+        let text = format!("{opening}{}", "測".repeat(4000 - opening.chars().count()));
+        let mut data = json!({"headline":"Playback diagnosis","text":text});
+        normalize("reply", &mut data);
+        assert_eq!(data["text"], text);
+        data["kind"] = json!("reply");
+        let reply: WorkArtifactDataV1 = serde_json::from_value(data).unwrap();
+        assert!(reply.lead_fault(0).is_none());
+    }
+
+    #[test]
     fn a_long_reply_ends_at_a_sentence_and_the_rest_become_points() {
         let sentence =
             "The updater checks a signed manifest on every launch and installs in the background.";
-        let text = [sentence; 8].join(" ");
+        let text = [sentence; 50].join(" ");
         let mut data = json!({"headline":"Tauri updater","text":text});
         normalize("reply", &mut data);
         let text = data["text"].as_str().unwrap();
-        assert!(text.chars().count() <= 480 && text.ends_with('.'));
+        assert!(text.chars().count() <= 4000 && text.ends_with('.'));
+        assert!((4000 - text.chars().count()) <= sentence.len());
         let points = data["points"].as_array().unwrap();
         assert!(!points.is_empty() && points.len() <= 5);
         assert!(points

@@ -18,14 +18,106 @@ use super::zeus_developer_telemetry::{origin_path, youtube_timeline_event};
 
 pub(crate) mod experiment;
 
-const MAX_REPLY_BYTES: usize = 96 * 1024;
-const MAX_OUTPUT_BYTES: usize = 12 * 1024;
-const MAX_SELECTOR_BYTES: usize = 512;
+const MAX_REPLY_BYTES: usize = 512 * 1024;
+const MAX_OUTPUT_BYTES: usize = 96 * 1024;
+const MAX_SELECTOR_BYTES: usize = 1024;
+const MAX_SCRIPT_CHARS: usize = 16_384;
+const MAX_OBSERVE_MS: u64 = 20_000;
+const MAX_CAPTURED_BODIES: usize = 8;
+const MAX_BODY_BYTES: usize = 20 * 1024;
 const MAX_COORDINATE: f64 = 32_768.0;
 const CREDENTIAL: &str = r#"input[type="password" i], [autocomplete*="password" i], [autocomplete~="one-time-code" i], [autocomplete~="username" i]"#;
 
 type Done = Box<dyn FnOnce(Option<Value>)>;
 type Completion = Rc<RefCell<Option<Done>>>;
+
+pub(crate) fn developer_script_allowed(script: &str) -> bool {
+    if script.chars().count() > MAX_SCRIPT_CHARS || script.contains('\0') {
+        return false;
+    }
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const BLOCKED: &[&str] = &[
+        "document.cookie",
+        "localstorage",
+        "sessionstorage",
+        "indexeddb",
+        "navigator.credentials",
+        "type=\"password\"",
+        "type='password'",
+    ];
+    !BLOCKED.iter().any(|needle| lower.contains(needle))
+}
+
+pub(crate) fn redact_sensitive_json(value: &mut Value) {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "cookie",
+        "set-cookie",
+        "authorization",
+        "password",
+        "passwd",
+        "secret",
+        "sapisid",
+        "hsid",
+        "ssid",
+        "apisid",
+        "auth_token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+    ];
+    match value {
+        Value::Object(map) => {
+            for (key, entry) in map.iter_mut() {
+                let lower = key.to_ascii_lowercase();
+                if SENSITIVE_KEYS.iter().any(|needle| lower.contains(needle)) {
+                    *entry = Value::String("[redacted]".into());
+                } else {
+                    redact_sensitive_json(entry);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_sensitive_json(item);
+            }
+        }
+        Value::String(text) => {
+            let lower = text.to_ascii_lowercase();
+            if lower.contains("bearer ")
+                || lower.contains("sapisid=")
+                || lower.contains("sapisidhash ")
+            {
+                *text = "[redacted]".into();
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn eval_js_expression(source: &str) -> String {
+    let encoded = serde_json::to_string(source).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        r#"(async () => {{
+  const __src = {encoded};
+  try {{
+    let __fn;
+    try {{
+      __fn = new Function('return (async () => (' + __src + '))()');
+    }} catch {{
+      __fn = new Function('return (async () => {{ ' + __src + ' }})()');
+    }}
+    const __res = await __fn();
+    return {{ ok: true, value: __res === undefined ? null : __res }};
+  }} catch (err) {{
+    return {{ ok: false, error: String(err && err.message ? err.message : err) }};
+  }}
+}})()"#
+    )
+}
 
 #[derive(Debug)]
 enum Action<'a> {
@@ -34,23 +126,24 @@ enum Action<'a> {
     Type(&'a str, &'a str),
     Navigate(url::Url),
     Reload(bool),
-    Query(&'a str),
+    Query(&'a str, usize),
+    EvalJs(&'a str),
 }
 
 impl<'a> Action<'a> {
     fn parse(args: &'a Value) -> Option<Self> {
         let fields = args.as_object()?;
         let name = args.get("action")?.as_str()?;
-        let selector = || {
+        let selector = |max_bytes| {
             let selector = args.get("selector")?.as_str()?;
             (!selector.trim().is_empty()
-                && selector.len() <= MAX_SELECTOR_BYTES
+                && selector.len() <= max_bytes
                 && !selector.chars().any(char::is_control))
             .then_some(selector)
         };
         let (action, allowed): (_, &[_]) = match name {
             "click" if fields.contains_key("selector") => {
-                (Self::ClickSelector(selector()?), &["selector"])
+                (Self::ClickSelector(selector(512)?), &["selector"])
             }
             "click" => {
                 let (x, y) = point(args)?;
@@ -62,7 +155,7 @@ impl<'a> Action<'a> {
                 {
                     return None;
                 }
-                (Self::Type(selector()?, text), &["selector", "text"])
+                (Self::Type(selector(512)?, text), &["selector", "text"])
             }
             "navigate" => (
                 Self::Navigate(http_url(args.get("url")?.as_str()?)?),
@@ -78,11 +171,22 @@ impl<'a> Action<'a> {
             // Attribute and state selectors must not be used as a credential
             // oracle (e.g. report a parent only when an input value matches).
             "query_dom" => {
-                let selector = selector()?;
-                if selector.contains(['[', '\\', ':']) {
+                let selector = selector(MAX_SELECTOR_BYTES)?;
+                let limit = match args.get("limit") {
+                    Some(value) => value.as_u64().filter(|n| (1..=100).contains(n))? as usize,
+                    None => 40,
+                };
+                if !query_selector_allowed(selector) {
                     return None;
                 }
-                (Self::Query(selector), &["selector"])
+                (Self::Query(selector, limit), &["selector", "limit"])
+            }
+            "eval_js" => {
+                let source = args.get("script")?.as_str()?;
+                if !developer_script_allowed(source) {
+                    return None;
+                }
+                (Self::EvalJs(source), &["script"])
             }
             _ => return None,
         };
@@ -91,6 +195,42 @@ impl<'a> Action<'a> {
             .all(|key| key == "action" || allowed.contains(&key.as_str()))
             .then_some(action)
     }
+}
+
+fn query_selector_allowed(selector: &str) -> bool {
+    // Attribute predicates can reveal data from descendants that the payload
+    // excludes. Admit only public structural attributes, including inside :has.
+    let mut chars = selector.char_indices().peekable();
+    let mut quote = None;
+    while let Some((index, ch)) = chars.next() {
+        if ch == '\\' {
+            chars.next();
+        } else if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '/' && chars.peek().is_some_and(|&(_, next)| next == '*') {
+            return false;
+        } else if ch == '[' {
+            let attribute = selector[index + 1..].trim_start_matches(' ');
+            let end = attribute
+                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')
+                .unwrap_or(attribute.len());
+            let suffix = attribute[end..].trim_start_matches(' ');
+            if !matches!(
+                attribute[..end].to_ascii_lowercase().as_str(),
+                "id" | "class" | "role" | "aria-label" | "data-video-id"
+            ) || !["]", "=", "~=", "|=", "^=", "$=", "*="]
+                .iter()
+                .any(|operator| suffix.starts_with(operator))
+            {
+                return false;
+            }
+        }
+    }
+    quote.is_none()
 }
 
 fn http_url(raw: &str) -> Option<url::Url> {
@@ -145,11 +285,20 @@ impl Target {
         params: Value,
         done: impl FnOnce(Option<Value>) + 'static,
     ) {
-        let done: Completion = Rc::new(RefCell::new(Some(Box::new(done))));
         if !self.active() {
-            settle(&done, None);
+            done(None);
             return;
         }
+        Self::command_on(&self.core, method, params, done);
+    }
+
+    fn command_on(
+        core: &ICoreWebView2,
+        method: &'static str,
+        params: Value,
+        done: impl FnOnce(Option<Value>) + 'static,
+    ) {
+        let done: Completion = Rc::new(RefCell::new(Some(Box::new(done))));
         let reply = done.clone();
         let handler =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, data| {
@@ -162,7 +311,7 @@ impl Target {
             }));
         // SAFETY: the core and all continuation handlers are confined to the WebView2 STA.
         if unsafe {
-            self.core.CallDevToolsProtocolMethod(
+            core.CallDevToolsProtocolMethod(
                 &HSTRING::from(method),
                 &HSTRING::from(params.to_string()),
                 &handler,
@@ -200,7 +349,6 @@ impl Target {
             );
         });
     }
-
     fn evaluate(
         &self,
         context: i64,
@@ -288,22 +436,38 @@ return document.activeElement === el && !credential(el) &&
 
 const QUERY: &str = r#"
 const elements = [];
+const privateContent = 'input,textarea,select,form,[contenteditable],script,style,template';
+const attribute = (el, name, length) => el.getAttribute(name)?.slice(0,length) ?? null;
+const link = (el, name) => {
+    const raw = el.getAttribute(name);
+    if (!raw) return null;
+    try {
+        const url = new URL(raw, document.baseURI);
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+        return (url.origin + url.pathname).slice(0,512);
+    } catch { return null; }
+};
 for (const el of matches(a.selector)) {
-    if (credential(el) || !onscreen(el) ||
-        el.closest('input,textarea,select,form,[contenteditable],script,style,template')) continue;
+    if (credential(el) || el.closest(privateContent)) continue;
     const {x,y,width:w,height:h} = el.getBoundingClientRect();
-    const text = el.querySelector('input,textarea,select,form,[contenteditable],script,style,template')
-        ? '' : el.innerText?.slice(0,120) ?? '';
-    elements.push({tag:el.localName.slice(0,40), id:el.id.slice(0,120),
-        class_name:(el.getAttribute('class') ?? '').slice(0,120), text, rect:{x,y,w,h}});
-    if (elements.length >= 15) break;
+    const visible = onscreen(el);
+    const text = !visible || el.querySelector(privateContent)
+        ? '' : el.innerText?.slice(0,300) ?? '';
+    elements.push({tag:el.localName.slice(0,40), id:visible ? el.id.slice(0,120) : '',
+        className:visible ? attribute(el,'class',120) ?? '' : '', text,
+        href:visible ? link(el,'href') : null, visible, rect:{x,y,w,h},
+        role:visible ? attribute(el,'role',120) : null,
+        'aria-label':visible ? attribute(el,'aria-label',300) : null,
+        'data-video-id':visible ? attribute(el,'data-video-id',120) : null,
+        src:visible ? link(el,'src') : null});
+    if (elements.length >= a.limit) break;
 }
 return elements;
 "#;
 
-fn query_payload(raw: Value) -> Option<Value> {
+fn query_payload(raw: Value, limit: usize) -> Option<Value> {
     let mut elements = Vec::new();
-    for item in raw.as_array()?.iter().take(15) {
+    for item in raw.as_array()?.iter().take(limit) {
         let text = |key: &str, count| -> Option<String> {
             Some(item.get(key)?.as_str()?.chars().take(count).collect())
         };
@@ -318,9 +482,13 @@ fn query_payload(raw: Value) -> Option<Value> {
             continue;
         }
         let rect = item.get("rect")?;
+        let link = |key| origin_path(item.get(key)?.as_str()?);
         elements.push(json!({
-            "tag": tag, "id": text("id", 120)?, "class_name": text("class_name", 120)?,
-            "text": text("text", 120)?, "rect": {
+            "tag": tag, "id": text("id", 120)?, "className": text("className", 120)?,
+            "text": text("text", 300)?, "href": link("href"), "visible": item.get("visible")?.as_bool()?,
+            "role": text("role", 120), "aria-label": text("aria-label", 300),
+            "data-video-id": text("data-video-id", 120), "src": link("src"),
+            "rect": {
                 "x": rect.get("x")?.as_f64()?, "y": rect.get("y")?.as_f64()?,
                 "w": rect.get("w")?.as_f64()?, "h": rect.get("h")?.as_f64()?,
             }
@@ -434,6 +602,50 @@ pub(crate) fn page_action(
                 );
             });
         }
+        Action::EvalJs(source) => {
+            let expression = eval_js_expression(source);
+            let timeout = target
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            target.command(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "returnByValue": true,
+                    "awaitPromise": true,
+                    "silent": true,
+                    "timeout": timeout
+                }),
+                move |mut reply| {
+                    let Some(mut val) = reply
+                        .as_mut()
+                        .filter(|r| r.get("exceptionDetails").is_none())
+                        .and_then(|r| r.pointer_mut("/result/value"))
+                        .map(Value::take)
+                    else {
+                        done(None);
+                        return;
+                    };
+                    redact_sensitive_json(&mut val);
+                    let mut out = if val.get("ok").and_then(Value::as_bool) == Some(true) {
+                        json!({"ok": true, "action": "eval_js", "result": val.get("value").cloned().unwrap_or(Value::Null)})
+                    } else {
+                        json!({"ok": false, "action": "eval_js", "error": val.get("error").cloned().unwrap_or(Value::String("evaluation failed".into()))})
+                    };
+                    let serialized = out.to_string();
+                    if serialized.len() > MAX_OUTPUT_BYTES {
+                        let preview: String = out["result"]
+                            .to_string()
+                            .chars()
+                            .take(MAX_OUTPUT_BYTES.saturating_sub(256))
+                            .collect();
+                        out = json!({"ok": true, "action": "eval_js", "result_truncated": preview, "truncated": true});
+                    }
+                    done(Some(out));
+                },
+            );
+        }
         _ => {
             let (expression, text) = match action {
                 Action::ClickPoint(x, y) => (script(POINT_CLICK, json!({"x":x,"y":y})), None),
@@ -444,10 +656,16 @@ pub(crate) fn page_action(
                     script(FOCUS, json!({"selector":selector})),
                     Some(text.to_owned()),
                 ),
-                Action::Query(selector) => (script(QUERY, json!({"selector":selector})), None),
+                Action::Query(selector, limit) => (
+                    script(QUERY, json!({"selector":selector,"limit":limit})),
+                    None,
+                ),
                 _ => unreachable!("navigation and reload handled above"),
             };
-            let query = matches!(action, Action::Query(_));
+            let query_limit = match action {
+                Action::Query(_, limit) => Some(limit),
+                _ => None,
+            };
             let world = target.clone();
             target.world(move |context| {
                 let Some(context) = context else {
@@ -456,8 +674,8 @@ pub(crate) fn page_action(
                 };
                 let input = world.clone();
                 world.evaluate(context, expression, false, move |result| {
-                    if query {
-                        done(result.and_then(query_payload));
+                    if let Some(limit) = query_limit {
+                        done(result.and_then(|raw| query_payload(raw, limit)));
                     } else if let Some(text) = text {
                         if result != Some(Value::Bool(true)) {
                             done(None);
@@ -519,7 +737,7 @@ async duration => {
 const TIMELINE: &str = r#"(() => {
     const events = window.__zeusQaYtTimeline?.events;
     if (!Array.isArray(events)) return [];
-    return events.slice(-48).map(e => ({
+    return events.slice(-200).map(e => ({
         kind: typeof e?.kind === 'string' ? e.kind.slice(0,32) : null,
         t_ms: typeof e?.t_ms === 'number' ? e.t_ms : null,
         ev: typeof e?.ev === 'string' ? e.ev.slice(0,32) : null,
@@ -606,6 +824,12 @@ impl Drop for Receiver {
     }
 }
 
+struct TrackedResponse {
+    url: String,
+    status: u16,
+    mime_type: String,
+}
+
 struct Observation {
     target: Target,
     done: Completion,
@@ -616,6 +840,9 @@ struct Observation {
     performance_enabled: Cell<bool>,
     network_enabled: Cell<bool>,
     loading_failed: Cell<u16>,
+    capture_patterns: Vec<String>,
+    tracked_responses: RefCell<std::collections::HashMap<String, TrackedResponse>>,
+    captured_bodies: RefCell<Vec<Value>>,
     timer: RefCell<Option<super::ContentPolicyTimeout>>,
 }
 
@@ -776,7 +1003,7 @@ impl Observation {
             .map(|events| {
                 events
                     .iter()
-                    .take(48)
+                    .take(200)
                     .filter_map(youtube_timeline_event)
                     .collect::<Vec<_>>()
             });
@@ -788,13 +1015,23 @@ impl Observation {
             .network_enabled
             .get()
             .then(|| self.loading_failed.get()));
+        let bodies = self.captured_bodies.take();
+        if !bodies.is_empty() {
+            payload["captured_bodies"] = json!(bodies);
+        }
         self.settle(
             self.target
                 .active()
                 .then(|| {
                     bounded(
                         payload,
-                        &["resources", "long_tasks", "console", "youtube_timeline"],
+                        &[
+                            "captured_bodies",
+                            "resources",
+                            "long_tasks",
+                            "console",
+                            "youtube_timeline",
+                        ],
                     )
                 })
                 .flatten(),
@@ -808,7 +1045,7 @@ fn console_event(raw: &str, start: f64) -> Option<Value> {
     }
     let item: Value = serde_json::from_str(raw).ok()?;
     let elapsed_ms = item.get("timestamp")?.as_f64()? - start;
-    if !(0.0..=8_000.0).contains(&elapsed_ms) {
+    if !(0.0..=MAX_OBSERVE_MS as f64).contains(&elapsed_ms) {
         return None;
     }
     let level = match item.get("type")?.as_str()? {
@@ -837,14 +1074,156 @@ fn capture_console(
     }
 }
 
+fn is_text_or_json_mime(mime: &str) -> bool {
+    let lower = mime.to_ascii_lowercase();
+    lower.contains("json") || lower.contains("javascript") || lower.starts_with("text/")
+}
+
+fn capture_response_received(
+    sample: &Observation,
+    _: f64,
+    args: Option<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>,
+) {
+    if sample.capture_patterns.is_empty() {
+        return;
+    }
+    let Some(args) = args else {
+        return;
+    };
+    let mut params = windows_core::PWSTR::null();
+    if unsafe { args.ParameterObjectAsJson(&mut params) }.is_err() {
+        return;
+    }
+    let raw = webview2_com::take_pwstr(params);
+    if raw.len() > 64 * 1024 {
+        return;
+    }
+    let Ok(item) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(req_id) = item.get("requestId").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(url) = item.pointer("/response/url").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(mime) = item.pointer("/response/mimeType").and_then(Value::as_str) else {
+        return;
+    };
+    if !is_text_or_json_mime(mime)
+        || !sample
+            .capture_patterns
+            .iter()
+            .any(|pattern| url.contains(pattern.as_str()))
+    {
+        return;
+    }
+    let status = item
+        .pointer("/response/status")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u16;
+    let Some(safe_url) = origin_path(url) else {
+        return;
+    };
+    let mut tracked = sample.tracked_responses.borrow_mut();
+    if tracked.len() < 32 {
+        tracked.insert(
+            req_id.to_owned(),
+            TrackedResponse {
+                url: safe_url,
+                status,
+                mime_type: mime.chars().take(80).collect(),
+            },
+        );
+    }
+}
+
+fn capture_loading_finished(
+    sample: &Rc<Observation>,
+    args: Option<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>,
+) {
+    if sample.captured_bodies.borrow().len() >= MAX_CAPTURED_BODIES {
+        return;
+    }
+    let Some(args) = args else {
+        return;
+    };
+    let mut params = windows_core::PWSTR::null();
+    if unsafe { args.ParameterObjectAsJson(&mut params) }.is_err() {
+        return;
+    }
+    let raw = webview2_com::take_pwstr(params);
+    let Ok(item) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(req_id) = item.get("requestId").and_then(Value::as_str) else {
+        return;
+    };
+    let Some(meta) = sample.tracked_responses.borrow_mut().remove(req_id) else {
+        return;
+    };
+    let obs = sample.clone();
+    let req_id_owned = req_id.to_owned();
+    sample.target.command(
+        "Network.getResponseBody",
+        json!({"requestId": req_id_owned}),
+        move |reply| {
+            let Some(reply) = reply else {
+                return;
+            };
+            if reply.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
+                return;
+            }
+            let Some(body_str) = reply.get("body").and_then(Value::as_str) else {
+                return;
+            };
+            let mut bodies = obs.captured_bodies.borrow_mut();
+            if bodies.len() >= MAX_CAPTURED_BODIES {
+                return;
+            }
+            let mut truncated = false;
+            let body_value = if meta.mime_type.to_ascii_lowercase().contains("json") {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(body_str) {
+                    redact_sensitive_json(&mut parsed);
+                    let serialized = parsed.to_string();
+                    if serialized.len() > MAX_BODY_BYTES {
+                        truncated = true;
+                        Value::String(serialized.chars().take(MAX_BODY_BYTES).collect())
+                    } else {
+                        parsed
+                    }
+                } else {
+                    truncated = body_str.len() > MAX_BODY_BYTES;
+                    let mut v = Value::String(body_str.chars().take(MAX_BODY_BYTES).collect());
+                    redact_sensitive_json(&mut v);
+                    v
+                }
+            } else {
+                truncated = body_str.len() > MAX_BODY_BYTES;
+                let mut v = Value::String(body_str.chars().take(MAX_BODY_BYTES).collect());
+                redact_sensitive_json(&mut v);
+                v
+            };
+            bodies.push(json!({
+                "url": meta.url,
+                "status": meta.status,
+                "mime_type": meta.mime_type,
+                "body": body_value,
+                "truncated": truncated
+            }));
+        },
+    );
+}
+
 pub(crate) fn observe(
     view: &wry::WebView,
     duration_ms: u64,
+    capture_body_patterns: Vec<String>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
     done: Done,
 ) {
-    let duration_ms = duration_ms.clamp(500, 6000);
+    let duration_ms = duration_ms.clamp(500, MAX_OBSERVE_MS);
     let target = Target {
         core: view.webview(),
         deadline,
@@ -855,16 +1234,27 @@ pub(crate) fn observe(
         .ok()
         .and_then(|url| http_url(&url))
         .is_some_and(|url| matches!(url.host_str(), Some("www.youtube.com" | "m.youtube.com")));
+    let effective_patterns = if capture_body_patterns.is_empty() && is_youtube {
+        vec![
+            "/youtubei/v1/player".to_owned(),
+            "/youtubei/v1/next".to_owned(),
+        ]
+    } else {
+        capture_body_patterns
+    };
     let sample = Rc::new(Observation {
         target,
         done: Rc::new(RefCell::new(Some(done))),
         console: RefCell::new(Vec::with_capacity(25)),
-        receivers: RefCell::new(Vec::with_capacity(2)),
+        receivers: RefCell::new(Vec::with_capacity(4)),
         window_start: Cell::new(None),
         console_enabled: Cell::new(false),
         performance_enabled: Cell::new(false),
         network_enabled: Cell::new(false),
         loading_failed: Cell::new(0),
+        capture_patterns: effective_patterns,
+        tracked_responses: RefCell::new(std::collections::HashMap::new()),
+        captured_bodies: RefCell::new(Vec::new()),
         timer: RefCell::new(None),
     });
     sample.watch();
@@ -878,11 +1268,19 @@ pub(crate) fn observe(
             return;
         };
         let console = pending.listen("Runtime.consoleAPICalled", capture_console);
-        let network = pending.listen("Network.loadingFailed", |sample, _, _| {
+        let network_failed = pending.listen("Network.loadingFailed", |sample, _, _| {
             sample
                 .loading_failed
                 .set(sample.loading_failed.get().saturating_add(1));
         });
+        let network_resp = pending.listen("Network.responseReceived", capture_response_received);
+        let pending_for_finish = Rc::downgrade(&pending);
+        let network_done = pending.listen("Network.loadingFinished", move |_, _, args| {
+            if let Some(obs) = pending_for_finish.upgrade() {
+                capture_loading_finished(&obs, args);
+            }
+        });
+        let network = network_failed || network_resp || network_done;
         let after_performance = pending.clone();
         pending.enable("Performance", move || {
             let after_runtime = after_performance.clone();
@@ -940,16 +1338,64 @@ mod tests {
     }
 
     #[test]
+    fn query_accepts_structural_css_and_bounds_results() {
+        let selector = r#"main:has([role="navigation"]) > #item\:1:is(.active, [data-video-id]), li:nth-child(2)"#;
+        for (requested, expected) in [(None, 40), (Some(1), 1), (Some(100), 100)] {
+            let mut args = json!({"action":"query_dom","selector":selector});
+            if let Some(limit) = requested {
+                args["limit"] = json!(limit);
+            }
+            assert!(matches!(Action::parse(&args), Some(Action::Query(s, n))
+                if s == selector && n == expected));
+        }
+        for selector in [
+            "",
+            "a\nb",
+            r#"form:has(input[type="password"])"#,
+            r#"input[type='password']"#,
+            "input[autocomplete]",
+            "input[value = secret]",
+            r#"form:has(input[\76 alue^=secret])"#,
+            "a[href*=token]",
+            "div[data-token]",
+            "form:is(/*'*/ input[value], p)",
+            &"x".repeat(MAX_SELECTOR_BYTES + 1),
+        ] {
+            assert!(!valid_action(
+                &json!({"action":"query_dom","selector":selector})
+            ));
+        }
+        for limit in [json!(0), json!(101), json!(1.5), json!(null)] {
+            assert!(!valid_action(
+                &json!({"action":"query_dom","selector":"a","limit":limit})
+            ));
+        }
+    }
+
+    #[test]
     fn credential_fields_do_not_leave_the_dom_payload() {
         assert!(CREDENTIAL.contains(r#"input[type="password" i]"#));
         assert!(CREDENTIAL.contains(r#"[autocomplete*="password" i]"#));
         assert!(FOCUS.contains("!credential(el)"));
-        let payload = query_payload(json!([{
-            "tag":"INPUT", "id":"secret", "text":"secret", "class_name":"secret",
+        let link = json!({
+            "tag":"a", "id":"link", "className":"link", "text":"x".repeat(301),
+            "href":"https://example.test/watch?token=secret#secret",
+            "src":"data:text/plain,secret", "visible":true, "role":"button",
+            "aria-label":"Watch", "data-video-id":"example",
             "rect":{"x":1,"y":2,"w":3,"h":4}
-        }]))
+        });
+        let payload = query_payload(
+            json!([{"tag":"INPUT","text":"secret"}, link.clone(), link]),
+            2,
+        )
         .unwrap();
-        assert_eq!(payload["elements"], json!([]));
+        let elements = payload["elements"].as_array().unwrap();
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0]["text"].as_str().unwrap().len(), 300);
+        assert_eq!(elements[0]["href"], "https://example.test/watch");
+        assert_eq!(elements[0]["src"], Value::Null);
+        assert_eq!(elements[0]["aria-label"], "Watch");
+        assert!(!payload.to_string().contains("secret"));
     }
 
     #[test]
@@ -971,7 +1417,7 @@ mod tests {
         let payload = observation_payload(raw, 3000).unwrap();
         assert_eq!(payload["resources"].as_array().unwrap().len(), 25);
         let result = bounded(payload, &["resources"]).unwrap().to_string();
-        assert!(result.len() <= 12 * 1024);
+        assert!(result.len() <= MAX_OUTPUT_BYTES);
         assert!(!result.contains("secret"));
         assert!(result.contains("\"http_error\":true"));
     }

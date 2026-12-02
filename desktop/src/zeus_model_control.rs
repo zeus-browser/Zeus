@@ -22,7 +22,7 @@ use zephium_engine::{
     WebviewEngine, ZeusNativeDocumentWitness, ZeusPageExperiment, ZeusScrollTarget,
 };
 
-use super::zeus_work_observe::{query_engine, query_shell};
+use super::zeus_work_observe::{query_engine, query_shell, BrowseTarget};
 mod focus;
 use focus::{main_foreground, FocusWatch};
 
@@ -30,10 +30,10 @@ const TOOL_NAME: &str = "zeus_scroll_selected_page";
 const DIALOG_TITLE: &str = "Zeus QA — スクロールの確認";
 const MAX_DELTA_PX: i32 = 480;
 const MAX_ATTEMPTS: usize = 256;
-const MAX_LIVE_ACTIONS_PER_RUN: usize = 12;
+const MAX_LIVE_ACTIONS_PER_RUN: usize = 36;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(30);
-const APPLY_TIMEOUT: Duration = Duration::from_secs(3);
+const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +68,7 @@ struct Pending {
     run: WorkScope,
     revoked: Arc<AtomicBool>,
     selected: Option<ZeusSelectedBrowseScope>,
+    explicit_tab: bool,
     modal_pending: bool,
     undo: Option<ZeusScrollTarget>,
     live_page_action: bool,
@@ -131,6 +132,7 @@ impl ControlState {
             run,
             revoked: revoked.clone(),
             selected: None,
+            explicit_tab: false,
             modal_pending: false,
             undo: None,
             live_page_action,
@@ -277,7 +279,11 @@ impl WorkControlOwner {
         self.revoke(
             |action| {
                 !(action.benchmark_reload && matches!(projection, zephium_ipc::Projection::Tab(_)))
-                    && super::zeus_work_observe::shell_scope_affected(projection, action.selected)
+                    && super::zeus_work_observe::shell_scope_affected(
+                        projection,
+                        action.selected,
+                        action.explicit_tab,
+                    )
             },
             false,
         );
@@ -339,12 +345,14 @@ impl ControlCall<'_> {
     }
 
     fn select(&self, scope: ZeusSelectedBrowseScope) -> Option<()> {
-        self.owner
-            .state
-            .lock()
-            .ok()?
-            .action(&self.revoked)?
-            .selected = Some(scope);
+        self.select_target(scope, false)
+    }
+
+    fn select_target(&self, scope: ZeusSelectedBrowseScope, explicit_tab: bool) -> Option<()> {
+        let mut state = self.owner.state.lock().ok()?;
+        let action = state.action(&self.revoked)?;
+        action.selected = Some(scope);
+        action.explicit_tab = explicit_tab;
         Some(())
     }
 
@@ -535,11 +543,11 @@ async fn matches_scope(
     engine: &WebviewEngine,
     scope: ZeusSelectedBrowseScope,
     identity: ZeusNativeDocumentWitness,
-    require_foreground: bool,
+    target: BrowseTarget,
 ) -> bool {
-    query_shell(shell, require_foreground).await == Some(scope)
+    target.query(shell).await == Some(scope)
         && witness(engine, scope).await == Some(identity)
-        && query_shell(shell, require_foreground).await == Some(scope)
+        && target.query(shell).await == Some(scope)
 }
 
 async fn wait_approval(
@@ -561,12 +569,14 @@ async fn wait_approval(
 pub(crate) enum LivePageOperation {
     Action(serde_json::Value),
     Benchmark(ZeusPageExperiment),
+    OpenTab { url: String, background: bool },
 }
 
 pub(crate) async fn live_page_action(
     work: &super::work_product::WorkProductState,
     shell: &Handle,
     context: LeadToolContext<'_>,
+    target: BrowseTarget,
     operation: LivePageOperation,
 ) -> LeadToolOutcome {
     let owner = &work.developer_control;
@@ -578,19 +588,24 @@ pub(crate) async fn live_page_action(
     let Some(call) = owner.begin_live_action(run) else {
         return denied("unavailable");
     };
-    let Some(scope) = query_shell(shell, false)
+    let Some(scope) = target
+        .query(shell)
         .await
         .filter(|scope| scope.profile == run.profile)
     else {
         return denied("scope_changed");
     };
-    if call.select(scope).is_none() {
+    let opens_tab = matches!(operation, LivePageOperation::OpenTab { .. });
+    if call
+        .select_target(scope, target.explicit_tab() || opens_tab)
+        .is_none()
+    {
         return denied("scope_changed");
     }
     let Some(identity) = witness(engine, scope).await else {
         return denied("scope_changed");
     };
-    if !matches_scope(shell, engine, scope, identity, false).await
+    if !matches_scope(shell, engine, scope, identity, target).await
         || context.cancelled().await
         || !live_control_allowed(work)
         || !call.current()
@@ -600,11 +615,39 @@ pub(crate) async fn live_page_action(
     let arguments = match operation {
         LivePageOperation::Action(arguments) => arguments,
         LivePageOperation::Benchmark(experiment) => {
-            return reload_benchmark(&call, shell, context, (scope, identity), experiment, work)
+            return reload_benchmark(&call, shell, context, (target, scope, identity), experiment, work)
                 .await.map_or_else(
                     || LeadToolOutcome::error("Reload benchmark was interrupted or could not be verified. Check the page before trying again."),
                     |value| LeadToolOutcome::ok(value.to_string()),
                 );
+        }
+        LivePageOperation::OpenTab { url, background } => {
+            let deadline = Instant::now() + APPLY_TIMEOUT;
+            let open = shell.zeus_open_browse_tab(
+                scope,
+                !target.explicit_tab(),
+                url,
+                background,
+                call.revoked.clone(),
+                deadline,
+            );
+            let tab = tokio::select! {
+                biased;
+                _ = context.probe().wait_cancelled() => return denied("cancelled"),
+                result = tokio::time::timeout_at(deadline.into(), open) => result.ok().flatten(),
+            };
+            if context.cancelled().await || !live_control_allowed(work) || !call.current() {
+                return denied("scope_changed");
+            }
+            return match tab {
+                Some(tab) => LeadToolOutcome::ok(
+                    json!({
+                        "ok": true, "action": "open_tab", "tab_id": tab,
+                    })
+                    .to_string(),
+                ),
+                None => denied("unavailable"),
+            };
         }
     };
     let deadline = Instant::now() + APPLY_TIMEOUT;
@@ -625,7 +668,7 @@ pub(crate) async fn live_page_action(
     };
     // Navigation and reload can replace their own document. Only a command
     // acknowledgement crosses this boundary, with no post-navigation data.
-    if query_shell(shell, false).await != Some(scope)
+    if target.query(shell).await != Some(scope)
         || context.cancelled().await
         || !live_control_allowed(work)
     {
@@ -643,23 +686,42 @@ fn live_control_allowed(work: &super::work_product::WorkProductState) -> bool {
         && work.operations.native_developer_operations_available()
 }
 
+struct ReloadCleanup<'a> {
+    engine: &'a WebviewEngine,
+    attempt: Arc<AtomicBool>,
+}
+
+impl Drop for ReloadCleanup<'_> {
+    fn drop(&mut self) {
+        self.engine.zeus_experiment_cleanup(self.attempt.clone());
+    }
+}
+
 async fn reload_benchmark(
     call: &ControlCall<'_>,
     shell: &Handle,
     context: LeadToolContext<'_>,
-    target: (ZeusSelectedBrowseScope, ZeusNativeDocumentWitness),
+    target: (
+        BrowseTarget,
+        ZeusSelectedBrowseScope,
+        ZeusNativeDocumentWitness,
+    ),
     experiment: ZeusPageExperiment,
     work: &super::work_product::WorkProductState,
 ) -> Option<serde_json::Value> {
-    let (scope, identity) = target;
-    let (ignore_cache, window) = experiment.reload_options()?;
+    let (target, scope, identity) = target;
+    let (_, window) = experiment.reload_options()?;
     call.arm_benchmark_reload()?;
     let engine = work.developer_engine();
+    let _cleanup = experiment.has_block_url_patterns().then(|| ReloadCleanup {
+        engine,
+        attempt: call.revoked.clone(),
+    });
     let deadline = Instant::now() + APPLY_TIMEOUT;
     let (send, receive) = tokio::sync::oneshot::channel();
     engine.zeus_experiment_reload(
         identity,
-        ignore_cache,
+        experiment.clone(),
         call.revoked.clone(),
         deadline,
         move |result| {
@@ -680,11 +742,11 @@ async fn reload_benchmark(
             tokio::time::sleep_until((reload.started_at() + window).into()).await;
             let deadline = Instant::now() + APPLY_TIMEOUT;
             tokio::time::timeout_at(deadline.into(), async {
-                if query_shell(shell, false).await != Some(scope) {
+                if target.query(shell).await != Some(scope) {
                     return None;
                 }
                 let fresh = witness(engine, scope).await.filter(|fresh| *fresh != identity)?;
-                if !matches_scope(shell, engine, scope, fresh, false).await || !call.current()
+                if !matches_scope(shell, engine, scope, fresh, target).await || !call.current()
                     || !live_control_allowed(work) || context.cancelled().await
                 {
                     return None;
@@ -694,7 +756,7 @@ async fn reload_benchmark(
                     let _ = send.send(result);
                 });
                 let value = receive.await.ok()??;
-                (matches_scope(shell, engine, scope, fresh, false).await && !context.cancelled().await
+                (matches_scope(shell, engine, scope, fresh, target).await && !context.cancelled().await
                     && call.current() && live_control_allowed(work)).then_some(value)
             }).await.ok().flatten()
         } => value,
@@ -721,6 +783,9 @@ impl NativeControlTool {
         };
         let owner = &work.developer_control;
         let engine = work.developer_engine();
+        let browse_target = BrowseTarget::Selected {
+            require_foreground: true,
+        };
         if !work.operations.native_developer_operations_available() || !owner.enabled() {
             return denied("not_enabled");
         }
@@ -753,7 +818,7 @@ impl NativeControlTool {
             return denied("scope_changed");
         };
         if context.cancelled().await
-            || !matches_scope(&shell, engine, scope, identity, true).await
+            || !matches_scope(&shell, engine, scope, identity, browse_target).await
             || !main_foreground(&main)
             || !work.operations.native_developer_operations_available()
         {
@@ -807,7 +872,7 @@ impl NativeControlTool {
         }
         if call.finish_prompt().is_none()
             || !main_foreground(&main)
-            || !matches_scope(&shell, engine, scope, identity, true).await
+            || !matches_scope(&shell, engine, scope, identity, browse_target).await
             || context.cancelled().await
             || Instant::now() >= deadline
             || !main_foreground(&main)
@@ -837,7 +902,7 @@ impl NativeControlTool {
         let Some(result) = result else {
             return denied("unavailable");
         };
-        if !matches_scope(&shell, engine, scope, identity, true).await
+        if !matches_scope(&shell, engine, scope, identity, browse_target).await
             || context.cancelled().await
             || !work.operations.native_developer_operations_available()
             || !main_foreground(&main)
@@ -935,7 +1000,7 @@ mod tests {
         drop(scroll);
         assert!(owner.begin(run).is_none());
 
-        for _ in 0..MAX_LIVE_ACTIONS_PER_RUN {
+        for _ in 0..36 {
             let action = owner.begin_live_action(run).unwrap();
             assert!(owner.begin_live_action(run).is_none());
             assert!(owner.begin_live_action(scope()).is_none());
@@ -950,6 +1015,11 @@ mod tests {
         let state = owner.state.lock().unwrap();
         assert!(!state.live_actions.contains_key(&run));
         assert!(!state.prompted.contains(&run));
+    }
+
+    #[test]
+    fn applies_and_recovers_with_a_ten_second_deadline() {
+        assert_eq!(APPLY_TIMEOUT, Duration::from_secs(10));
     }
 
     #[test]

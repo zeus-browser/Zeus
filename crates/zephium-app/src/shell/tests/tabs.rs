@@ -86,6 +86,135 @@ fn opening_new_tabs_from_settings_waits_for_exact_restore_then_lays_out_once() {
 
 #[cfg(feature = "zeus")]
 #[test]
+fn zeus_same_profile_scope_lists_and_resolves_only_committed_ordinary_tabs() {
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let selected = active_id(&screen);
+    let (profile, space) = focused_scope(&shell);
+    navigate_and_commit(&mut shell, selected, "https://example.test/selected");
+    let background_url = "https://example.test/watch?token=secret#fragment";
+    let private_url = "https://name:secret@example.test/watch?token=secret#fragment";
+    let background = shell
+        .open_background_tab(profile, space, Some(selected), background_url)
+        .unwrap();
+    assert_eq!(shell.zeus_browse_scope_for_tab(profile, background), None);
+    commit_url(&mut shell, background, background_url);
+    present_committed(&mut shell, background, background_url);
+    for id in [selected, background] {
+        shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+            id,
+            loading: false,
+        }));
+    }
+    assert!(shell
+        .items
+        .set_committed_url(background, url::Url::parse(private_url).unwrap()));
+    shell.items.set_title(background, private_url.into());
+    let scope = shell
+        .zeus_browse_scope_for_tab(profile, background)
+        .unwrap();
+    assert_eq!(
+        (scope.profile, scope.space, scope.tab),
+        (profile, space, background)
+    );
+    assert_eq!(scope.window, shell.windows.focused().unwrap().id);
+    assert_eq!(active_id(&screen), selected);
+    let tabs = shell.zeus_browse_tabs(profile).unwrap();
+    assert_eq!(
+        tabs.iter()
+            .map(|tab| (tab.tab_id, tab.selected))
+            .collect::<Vec<_>>(),
+        vec![(selected, true), (background, false)]
+    );
+    assert_eq!(tabs[1].url_origin_path, "https://example.test/watch");
+    assert_eq!(tabs[1].title, tabs[1].url_origin_path);
+    assert_eq!(
+        shell.zeus_browse_scope_for_tab(ProfileId::from(999), background),
+        None
+    );
+
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: background,
+        loading: true,
+    }));
+    assert_eq!(shell.zeus_browse_scope_for_tab(profile, background), None);
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: background,
+        loading: false,
+    }));
+    assert!(shell
+        .items
+        .set_committed_url(background, url::Url::parse("about:blank").unwrap()));
+    assert_eq!(shell.zeus_browse_scope_for_tab(profile, background), None);
+
+    shell.handle(Command::Space(Box::new(crate::SpaceCommand::Create {
+        name: "Comparison".into(),
+        look: Default::default(),
+    })));
+    let selected_scope = shell.zeus_browse_scope_for_tab(profile, selected).unwrap();
+    assert_eq!(selected_scope.space, space);
+    assert_eq!(selected_scope.window, scope.window);
+    let tabs = shell.zeus_browse_tabs(profile).unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].tab_id, selected);
+    assert!(!tabs[0].selected);
+
+    shell.handle(Command::Run("window.newPrivate".into()));
+    let private = focused_scope(&shell).0;
+    let private_tab = active_id(&screen);
+    navigate_and_commit(&mut shell, private_tab, "https://example.test/private");
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: private_tab,
+        loading: false,
+    }));
+    assert_eq!(shell.zeus_browse_scope_for_tab(private, private_tab), None);
+    assert_eq!(shell.zeus_browse_tabs(private), None);
+    assert_eq!(shell.zeus_browse_scope_for_tab(profile, selected), None);
+}
+
+#[cfg(feature = "zeus")]
+#[test]
+fn zeus_open_tab_rechecks_scope_and_stop_at_shell_dispatch() {
+    use std::sync::atomic::AtomicBool;
+
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let active = active_id(&screen);
+    navigate_and_commit(&mut shell, active, "https://example.test/active");
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: active,
+        loading: false,
+    }));
+    let source = shell.zeus_selected_browse_scope(false).unwrap();
+    let open = |shell: &mut Shell, source, revoked, background| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        shell.handle(Command::ZeusOpenBrowseTab {
+            source,
+            selected_source: true,
+            url: "https://example.test/comparison".into(),
+            background,
+            revoked: std::sync::Arc::new(AtomicBool::new(revoked)),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+            done: crate::TabCompletion::new(move |tab| send.send(tab).unwrap()),
+        });
+        receive.try_recv().unwrap()
+    };
+    assert_eq!(open(&mut shell, source, true, true), None);
+    let mismatched = crate::ZeusSelectedBrowseScope {
+        profile: ProfileId::from(999),
+        ..source
+    };
+    assert_eq!(open(&mut shell, mismatched, false, true), None);
+    let background = open(&mut shell, source, false, true).unwrap();
+    assert_ne!(background, active);
+    assert_eq!(active_id(&screen), active);
+    let foreground = open(&mut shell, source, false, false).unwrap();
+    assert_eq!(active_id(&screen), foreground);
+    assert_eq!(open(&mut shell, source, false, false), None);
+}
+
+#[cfg(feature = "zeus")]
+#[test]
 fn zeus_shell_witness_requires_focused_regular_committed_browser_tab() {
     let (mut shell, _engine, screen) = setup();
     shell.handle(Command::Bootstrap);

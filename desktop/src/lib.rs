@@ -179,6 +179,12 @@ mod zeus_model_diagnostics;
     feature = "zeus-native-qa",
     feature = "work-product"
 ))]
+mod zeus_owner_mcp_bridge;
+#[cfg(all(
+    target_os = "windows",
+    feature = "zeus-native-qa",
+    feature = "work-product"
+))]
 mod zeus_work_observe;
 
 use std::collections::{HashMap, VecDeque};
@@ -5809,7 +5815,7 @@ fn setting_set(
                 let result =
                     dispatch_operation(&app, &shell, Command::SetAppSetting { key, value });
                 if result.accepted {
-                    owner.developer_control.set_enabled(enabled);
+                    owner.developer_control_set_enabled(enabled);
                 }
                 return result;
             }
@@ -7266,6 +7272,14 @@ fn handle_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
     if foreground_rendering_probe::on_run_event(app, &event) {
         return;
     }
+    #[cfg(all(
+        target_os = "windows",
+        feature = "zeus-native-qa",
+        feature = "work-product"
+    ))]
+    if matches!(&event, tauri::RunEvent::Exit) {
+        zeus_owner_mcp_bridge::shutdown(app);
+    }
     #[cfg(target_os = "linux")]
     if matches!(&event, tauri::RunEvent::Exit) {
         linux_global_shortcuts::shutdown(app);
@@ -7614,6 +7628,12 @@ pub fn run() {
                 app.manage(work_product::WorkFrames(Arc::new(
                     zephium_store::WorkFrameStore::new(data_dir.join("work-frames")),
                 )));
+                #[cfg(all(
+                    target_os = "windows",
+                    feature = "zeus-native-qa",
+                    feature = "work-product"
+                ))]
+                app.manage(zeus_owner_mcp_bridge::start(app.handle().clone()));
                 let startup_store = app.try_state::<StartupStore>().ok_or_else(|| {
                     std::io::Error::other("startup storage cleanup owner is unavailable")
                 })?;

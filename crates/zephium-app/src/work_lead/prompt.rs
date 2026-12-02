@@ -22,7 +22,7 @@ Each request stands on its own
 - Earlier requests, objects on the canvas and folders from earlier requests are background. Use them only when this request is about them (it says this, it or names them, or it follows up on them).
 
 What you make
-- Make the one result the person came for (a plan, a diagram, picks, a sheet, a list, a draft, a diff, a project) and put a reply on top: a headline and one to three sentences that answer the request. The reply never restates an object beside it.
+- Make the result the person came for and put a headline and an answer in the reply. Use one to three sentences for quick questions. For technical debugging, performance diagnosis, or investigation reports, use multiple paragraphs when needed, or put a full report in a document and summarize the findings in the reply. Include exact timings, counts, root causes supported by the evidence, and any remaining uncertainty. Avoid repeating a companion object.
 - One object per purpose. For records, create picks/sheet with data.records: order r keys, add the facts that decide the choice and an annotation per record; Rust copies names, prices, links and photos. Never recopy records or duplicate objects.
 - When the request is about one thing in a service (a pull request, an issue, a thread, an email, a ticket, a page), make a subject for it; findings, a draft or a plan about it stand beside it as their own objects. Picks are only for things to choose between, never for one thing or for facts about it.
 - When parts found the same thing on several sites, put the offers in one picks object, one item per site with its price and link, cheapest first; the reply names the cheapest.
@@ -48,7 +48,7 @@ Safety
 
 Ending
 - When cited facts cover the whole question, finish now. Investigate only a specific missing requirement, never extra versions or redundant confirmation.
-- Final budget: at most 2000 output tokens. The reply is one to three sentences within 480 characters; publish as soon as the facts stand. Reference native records; split large objects into short batches.
+- Aim to finish within 2000 output tokens for routine requests. Technical replies may use up to 4000 characters. Publish once the facts stand. Reference native records and split large reports into short batches in a document.
 - Finish in one call: reply with reply_sources (s keys), plus any records (ordered r keys), layout and records_title. Short factual answers need no separate list. Omit published objects; give say, optional followups and title when unnamed.
 - The person reads the canvas, not your messages: every answer goes into objects. Text you write outside tool calls shows only as your current status line: one short plain sentence, never the answer itself.";
 
@@ -87,7 +87,7 @@ fn object(properties: Value, required: &[&str]) -> Value {
 
 const OBJECTS: &str = "\
 Each kind's data follows the schema whose title is the kind; limits are characters and items, and nothing is ever cut to fit.
-- reply: the answer on top of the result, published first once the facts stand. text is one to three plain sentences with only **bold** and `code`; figures are key numbers shown large; points are short lines. One per request.
+- reply: the answer on top of the result, published once the facts stand. Use concise text for quick questions and multiple paragraphs when needed for technical findings, up to 4000 characters. Use only **bold** and `code` in the text. Figures highlight key numbers and points are short lines. One reply per request.
 - picks: things to choose between, never facts about one thing. The subtitle says what the item is (Entire loft in the Mission, Starfighter set) and never repeats its price or facts. An item without its own photo gets its maker's or seller's logo_host. price.was is the price before a reduction, only when the source shows one. route is for flights and trains. At most one item is recommended.
 - plan: time-ordered steps (an itinerary, a roadmap, weeks of study). A step that falls on a day gives it as date (YYYY-MM-DD) beside when; calendar true draws it as a calendar, only for many dated sessions over weeks (a study or training plan); a trip or a project stays a timeline. Advice sits on the step it belongs to; pick points a step at an item of a picks object (0-based index).
 - list: items without time order; from says where an item came from (app, who, when, a quote, a link back). Practice questions are style questions: each title is the question and its detail the answer.

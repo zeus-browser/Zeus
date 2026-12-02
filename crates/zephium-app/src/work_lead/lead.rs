@@ -40,7 +40,7 @@ const MAX_IDLE: u8 = 4;
 /// Consecutive turns whose calls were all refused with feedback, or only
 /// read the canvas or a skill, before the run closes with what it has.
 const MAX_STUCK: u8 = 8;
-const MAX_FAILED_CALLS: u8 = 3;
+const MAX_FAILED_CALLS: u8 = 10;
 /// Conversation text past which older tool results are shortened.
 const CONVERSATION_CHARS: usize = 240_000;
 const KEEP_GOING: &str = "Keep going";
@@ -1508,7 +1508,7 @@ where
             };
             if refusals <= 2 {
                 return (
-                    "Not finished: make the reply first (kind reply: a headline and one to three sentences that answer the request), then finish.".into(),
+                    "Not finished: create a reply with a headline and text that answers the request, then finish.".into(),
                     true,
                 );
             }

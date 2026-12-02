@@ -2006,7 +2006,7 @@ impl WebviewEngine {
     pub fn zeus_experiment_reload(
         &self,
         document: ZeusNativeDocumentWitness,
-        ignore_cache: bool,
+        experiment: ZeusPageExperiment,
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         done: impl FnOnce(Option<ZeusReloadWitness>) + Send + 'static,
@@ -2027,16 +2027,19 @@ impl WebviewEngine {
                     return;
                 };
                 experiment::start_reload(
-                    view,
-                    original,
-                    ignore_cache,
-                    revoked,
-                    deadline,
-                    current,
-                    done,
+                    view, original, experiment, revoked, deadline, current, done,
                 );
             },
         );
+    }
+
+    /// End the temporary URL blocking owned by this exact QA reload attempt.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_experiment_cleanup(&self, attempt: Arc<std::sync::atomic::AtomicBool>) {
+        attempt.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.run(move || {
+            platform::windows::zeus_developer_actions::experiment::cleanup(&attempt);
+        });
     }
 
     /// Sample a fixed startup snapshot on the exact witnessed document. A
@@ -2084,6 +2087,7 @@ impl WebviewEngine {
         &self,
         document: ZeusNativeDocumentWitness,
         duration_ms: u64,
+        capture_body_patterns: Vec<String>,
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
@@ -2100,6 +2104,7 @@ impl WebviewEngine {
                 platform::windows::zeus_developer_actions::observe(
                     view,
                     duration_ms,
+                    capture_body_patterns,
                     deadline,
                     current,
                     Box::new(done),

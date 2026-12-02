@@ -535,7 +535,7 @@ redacted!(
 /// model sees state the same numbers.
 pub mod limit {
     pub const REPLY_HEADLINE: usize = 80;
-    pub const REPLY_TEXT: usize = 480;
+    pub const REPLY_TEXT: usize = 4000;
     pub const REPLY_FIGURES: usize = 4;
     pub const FIGURE_LABEL: usize = 24;
     pub const FIGURE_VALUE: usize = 20;

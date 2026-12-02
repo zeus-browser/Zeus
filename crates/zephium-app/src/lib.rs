@@ -95,7 +95,7 @@ pub use onboarding::{finish_onboarding, onboarding_due};
 #[cfg(feature = "work-planning")]
 pub mod work_context;
 #[cfg(feature = "zeus")]
-pub use api::ZeusSelectedBrowseScope;
+pub use api::{ZeusBrowseTab, ZeusSelectedBrowseScope};
 pub use shell::{Shell, WebExtensionStatus, WebExtensionTarget};
 
 #[doc(hidden)]

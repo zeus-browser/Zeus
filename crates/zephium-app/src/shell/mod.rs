@@ -1442,6 +1442,56 @@ impl Shell {
             } => {
                 let _ = reply.send(self.zeus_selected_browse_scope(require_foreground));
             }
+            #[cfg(feature = "zeus")]
+            Command::ZeusBrowseScopeForTab {
+                profile,
+                tab,
+                reply,
+            } => {
+                let _ = reply.send(self.zeus_browse_scope_for_tab(profile, tab));
+            }
+            #[cfg(feature = "zeus")]
+            Command::ZeusBrowseTabs { profile, reply } => {
+                let _ = reply.send(self.zeus_browse_tabs(profile));
+            }
+            #[cfg(feature = "zeus")]
+            Command::ZeusOpenBrowseTab {
+                source,
+                selected_source,
+                url,
+                background,
+                revoked,
+                deadline,
+                done,
+            } => {
+                let scope = if selected_source {
+                    self.zeus_selected_browse_scope(false)
+                } else {
+                    self.zeus_browse_scope_for_tab(source.profile, source.tab)
+                };
+                // Foreground opens use the focused window's native selection path.
+                let space = if background {
+                    Some(source.space)
+                } else {
+                    self.windows.focused().map(|window| window.space)
+                };
+                let tab = space
+                    .filter(|_| {
+                        scope == Some(source)
+                            && !revoked.load(std::sync::atomic::Ordering::Acquire)
+                            && std::time::Instant::now() < deadline
+                    })
+                    .and_then(|space| {
+                        self.open_page_tab(
+                            source.profile,
+                            space,
+                            Some(source.tab),
+                            &url,
+                            !background,
+                        )
+                    });
+                done.finish(tab);
+            }
             Command::TabMetadata {
                 profile,
                 ids,

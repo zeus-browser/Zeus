@@ -91,6 +91,14 @@ impl WorkProductState {
         }
     }
 
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn developer_control_set_enabled(&self, enabled: bool) {
+        self.developer_control.set_enabled(enabled);
+        if !enabled && self.developer_observe.stop_tab_tools() {
+            self.native_observe_engine.zeus_native_diagnostic_cancel();
+        }
+    }
+
     /// A QA-only local lease issued from the trusted Work chrome.
     /// The native owner checks a fresh selected browser document and holds
     /// its revocation mutex through issuance. No token reaches JS or Work AI.

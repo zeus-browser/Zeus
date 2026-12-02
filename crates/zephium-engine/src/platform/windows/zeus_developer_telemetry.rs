@@ -7,19 +7,19 @@ use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
 use windows_core::HSTRING;
 use wry::WebViewExtWindows;
 
-const MAX_REPLY_BYTES: usize = 48 * 1024;
+const MAX_REPLY_BYTES: usize = 256 * 1024;
 const MAX_PATH_LENGTH: usize = 512;
-const MAX_TIMELINE_EVENTS: usize = 48;
+const MAX_TIMELINE_EVENTS: usize = 160;
 // Work chrome embeds pretty JSON in a Work objective (8 KiB), alongside
 // the tab context, numeric summary, and the person's diagnostic request.
-const MAX_PRETTY_TELEMETRY_BYTES: usize = 5 * 1024;
+const MAX_PRETTY_TELEMETRY_BYTES: usize = 32 * 1024;
 
 pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     "use strict";
     if (window !== window.top ||
         (location.hostname !== "www.youtube.com" && location.hostname !== "m.youtube.com")) return;
 
-    const ring = new Array(64);
+    const ring = new Array(200);
     let next = 0;
     let size = 0;
     let firstPlaying = null;
@@ -175,7 +175,7 @@ const EXPRESSION: &str = r#"(() => {
     try {
         if (location.hostname === "www.youtube.com" || location.hostname === "m.youtube.com") {
             const events = window.__zeusQaYtTimeline?.events;
-            if (Array.isArray(events)) youtube_timeline = events.slice(-48);
+            if (Array.isArray(events)) youtube_timeline = events.slice(-160);
         }
     } catch {}
     const slow_resources = performance.getEntriesByType("resource").flatMap(entry => {
@@ -486,7 +486,7 @@ mod tests {
         }}});
         let telemetry = read_reply(&reply.to_string()).unwrap();
         let timeline = telemetry["youtube_timeline"].as_array().unwrap();
-        assert!(timeline.len() < MAX_TIMELINE_EVENTS);
+        assert_eq!(timeline.len(), MAX_TIMELINE_EVENTS - 3);
         assert_eq!(
             &timeline[timeline.len() - 4..],
             &[
@@ -538,7 +538,7 @@ mod tests {
             });
             21
         ];
-        let reply = json!({"result": {"value": {
+        let mut reply = json!({"result": {"value": {
             "origin_path": "https://example.test/page?secret#secret",
             "title": "t".repeat(130),
             "navigation": {"ttfb_ms": 20},
@@ -551,8 +551,20 @@ mod tests {
         assert_eq!(telemetry["title"].as_str().unwrap().len(), 120);
         assert_eq!(telemetry["navigation"]["ttfb_ms"], 20);
         assert_eq!(telemetry["slow_resources"][0]["status"], 503);
+        assert_eq!(telemetry["slow_resources"].as_array().unwrap().len(), 20);
+        assert!(!telemetry.to_string().contains("secret"));
+
+        reply["result"]["value"]["origin_path"] = json!("https://www.youtube.com/watch");
+        reply["result"]["value"]["youtube_timeline"] = json!(vec![
+            json!({"kind":"media_events","t_ms":20000,"ev":"loadedmetadata","rs":4,"ns":2,"ct":1.23});
+            MAX_TIMELINE_EVENTS
+        ]);
+        let telemetry = read_reply(&reply.to_string()).unwrap();
+        assert_eq!(
+            telemetry["youtube_timeline"].as_array().unwrap().len(),
+            MAX_TIMELINE_EVENTS
+        );
         assert!(telemetry["slow_resources"].as_array().unwrap().len() < 20);
         assert!(serde_json::to_vec_pretty(&telemetry).unwrap().len() <= MAX_PRETTY_TELEMETRY_BYTES);
-        assert!(!telemetry.to_string().contains("secret"));
     }
 }

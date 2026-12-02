@@ -1044,6 +1044,56 @@ impl Handle {
         receiver
     }
 
+    #[cfg(feature = "zeus")]
+    pub fn zeus_browse_scope_for_tab(
+        &self,
+        profile: ProfileId,
+        tab: ItemId,
+    ) -> Receiver<Option<crate::ZeusSelectedBrowseScope>> {
+        let (reply, receiver) = sync_channel(1);
+        let _ = self.queue.try_push(Command::ZeusBrowseScopeForTab {
+            profile,
+            tab,
+            reply,
+        });
+        receiver
+    }
+
+    #[cfg(feature = "zeus")]
+    pub fn zeus_browse_tabs(
+        &self,
+        profile: ProfileId,
+    ) -> Receiver<Option<Vec<crate::ZeusBrowseTab>>> {
+        let (reply, receiver) = sync_channel(1);
+        let _ = self
+            .queue
+            .try_push(Command::ZeusBrowseTabs { profile, reply });
+        receiver
+    }
+
+    #[cfg(feature = "zeus")]
+    pub async fn zeus_open_browse_tab(
+        &self,
+        source: crate::ZeusSelectedBrowseScope,
+        selected_source: bool,
+        url: String,
+        background: bool,
+        revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+    ) -> Option<ItemId> {
+        let (replier, reply) = crate::reply::channel();
+        let _ = self.queue.try_push(Command::ZeusOpenBrowseTab {
+            source,
+            selected_source,
+            url,
+            background,
+            revoked,
+            deadline,
+            done: crate::TabCompletion::new(move |tab| replier.send(tab)),
+        });
+        reply.await.flatten()
+    }
+
     /// The focused window's open tabs of `profile`, for consented context;
     /// an unprocessed request disconnects the receiver.
     pub fn window_tabs(
@@ -1280,7 +1330,12 @@ fn finish_unprocessed_command(command: Command, outcome: ShutdownOutcome) {
             let _ = reply.send(crate::AgentWorkProfileReadiness::Unavailable);
         }
         #[cfg(feature = "zeus")]
-        Command::ZeusSelectedBrowseScope { reply, .. } => {
+        Command::ZeusSelectedBrowseScope { reply, .. }
+        | Command::ZeusBrowseScopeForTab { reply, .. } => {
+            let _ = reply.try_send(None);
+        }
+        #[cfg(feature = "zeus")]
+        Command::ZeusBrowseTabs { reply, .. } => {
             let _ = reply.try_send(None);
         }
         Command::ResolveWebExtensionTarget { reply, .. } => {
