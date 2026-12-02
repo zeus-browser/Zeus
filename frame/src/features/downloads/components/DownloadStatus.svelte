@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { getContext, untrack } from "svelte";
+  import { ZEUS_UI_CONTEXT } from "$shared/lib/zeus-ui-context";
   import { Cancel01Icon, FolderOpenIcon, PauseIcon } from "@hugeicons/core-free-icons";
   import { DownloadSession, downloadProgress, formatDownloadBytes } from "$domain/downloads";
   import * as attention from "$session/attention.svelte";
@@ -45,16 +46,18 @@
   // A hidden column comes out as a download sets off, and stays while one
   // waits on a decision.
   // Bookkeeping only; nothing redraws from it.
+  const zeusUI = getContext<boolean>(ZEUS_UI_CONTEXT) === true;
   const announced: Record<string, true> = {};
   $effect(() => {
     for (const entry of active) {
       if (announced[entry.id]) continue;
       announced[entry.id] = true;
-      if (entry.state === "pending" || entry.state === "receiving") attention.pulse(3500);
+      if (!zeusUI && (entry.state === "pending" || entry.state === "receiving"))
+        attention.pulse(3500);
     }
   });
   $effect(() => {
-    if (active.some((entry) => entry.state === "held")) return attention.hold();
+    if (!zeusUI && active.some((entry) => entry.state === "held")) return attention.hold();
   });
   let problem = $derived(
     current?.state === "failed" ||

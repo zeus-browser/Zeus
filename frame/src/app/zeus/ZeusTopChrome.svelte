@@ -16,6 +16,7 @@
   import { tabs } from "$domain/tabs";
   import { surface } from "$domain/surface";
   import { preferences } from "$domain/preferences";
+  import { DownloadSession } from "$domain/downloads";
   import { commands } from "$shared/ipc/bindings";
   import { AddressField, SiteDetails, SiteHead } from "$features/address";
   import { BlockerShield } from "$features/blocker";
@@ -34,6 +35,46 @@
   let reduced = $derived(
     !zeusNativeAppearance.effectiveMotion || preferences.value("ui.reduce-motion") === "true",
   );
+
+  // Chrome-style top-bar download indicator (replaces intrusive left-sidebar auto-peek).
+  let downloadSession = $state.raw<DownloadSession | null>(null);
+  let downloadPulse = $state(false);
+  let downloadPulseTimer: ReturnType<typeof setTimeout> | null = null;
+  const seenDownloads: Record<string, true> = {};
+  $effect(() => {
+    const profileId = tabs.profile()?.id;
+    if (!profileId) {
+      downloadSession = null;
+      return;
+    }
+    const next = new DownloadSession(profileId);
+    downloadSession = next;
+    void next.start();
+    return () => {
+      next.stop();
+      if (downloadPulseTimer !== null) clearTimeout(downloadPulseTimer);
+    };
+  });
+  let downloading = $derived(
+    (downloadSession?.entries ?? []).some(
+      (entry) =>
+        entry.state === "pending" || entry.state === "receiving" || entry.state === "finalizing",
+    ),
+  );
+  $effect(() => {
+    const entries = downloadSession?.entries ?? [];
+    for (const entry of entries) {
+      if (seenDownloads[entry.id]) continue;
+      seenDownloads[entry.id] = true;
+      if (entry.state === "pending" || entry.state === "receiving") {
+        downloadPulse = true;
+        if (downloadPulseTimer !== null) clearTimeout(downloadPulseTimer);
+        downloadPulseTimer = setTimeout(() => {
+          downloadPulse = false;
+        }, 1200);
+      }
+    }
+  });
 
   // Svelte takes a function. Solve the x component of cubic-bezier(0.2, 0, 0, 1)
   // for its parameter, then evaluate the y component at the same parameter.
@@ -191,8 +232,10 @@
         onclick={() => void surface.open("history")}><History size={17} /></button
       >
       <button
-        class="zeus-top-action zeus-top-utility-secondary"
+        class="zeus-top-action zeus-top-utility-secondary zeus-top-download"
         type="button"
+        data-downloading={downloading ? "true" : "false"}
+        data-pulse={downloadPulse ? "true" : "false"}
         aria-label="ダウンロード"
         title="ダウンロード"
         onclick={() => void surface.open("downloads")}><Download size={17} /></button

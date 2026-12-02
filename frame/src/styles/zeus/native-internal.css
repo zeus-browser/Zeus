@@ -5,6 +5,7 @@
   --zeus-interior-gold: #8c7448;
   --zeus-interior-pane: rgb(252 249 243 / 82%);
   --zeus-interior-line: rgb(140 116 72 / 18%);
+  --zeus-day-bg: #f8f5ee;
 
   position: relative;
   isolation: isolate;
@@ -30,6 +31,7 @@
   --zeus-interior-gold: #d4bc8e;
   --zeus-interior-pane: rgb(15 19 29 / 76%);
   --zeus-interior-line: rgb(212 188 142 / 18%);
+  --zeus-day-bg: #141925;
 
   background: #0c1018;
   box-shadow: none;
@@ -93,7 +95,28 @@
   opacity: 0.5;
 }
 
-.shell[data-zeus-native="v1.5"] .library-content,
+.shell[data-zeus-native="v1.5"] .library-content {
+  position: relative;
+  z-index: 1;
+  max-width: 780px;
+  margin: 26px auto 48px;
+  padding: 34px 42px 44px;
+  border: 1px solid var(--zeus-interior-line);
+  border-radius: 22px;
+  background: rgb(252 249 243 / 92%);
+  backdrop-filter: blur(24px);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 72%),
+    0 24px 64px rgb(4 7 14 / 24%);
+}
+
+:root[data-theme="dark"] .shell[data-zeus-native="v1.5"] .library-content {
+  background: rgb(15 19 29 / 90%);
+  box-shadow:
+    inset 0 1px 0 rgb(255 250 238 / 14%),
+    0 32px 84px rgb(3 5 11 / 62%);
+}
+
 .shell[data-zeus-native="v1.5"] .settings-content {
   position: relative;
   z-index: 1;
@@ -110,6 +133,7 @@
 }
 
 .shell[data-zeus-native="v1.5"] .library-shell .visit {
+  color: var(--color-text);
   border-radius: 9px;
   transition: background-color 100ms ease;
 }
@@ -120,8 +144,12 @@
 }
 
 .shell[data-zeus-native="v1.5"] .library-shell .day {
-  background: transparent;
-  color: var(--color-muted);
+  position: sticky;
+  z-index: 4;
+  padding-block: 8px;
+  background: var(--zeus-day-bg);
+  color: var(--zeus-interior-gold);
+  border-bottom: 1px solid var(--zeus-interior-line);
 }
 
 .shell[data-zeus-native="v1.5"] .downloads-list li {
@@ -194,6 +222,16 @@
   border-top: 1px solid var(--zeus-interior-line);
   background: transparent;
   backdrop-filter: none;
+  box-shadow: none;
+}
+
+/* Flatten inner feature/promo cards so Settings never nests rounded boxes inside a rounded sheet. */
+.shell[data-zeus-native="v1.5"] .settings-shell :is(.feature.card, .default-browser) {
+  border: 0;
+  border-bottom: 1px solid var(--zeus-interior-line);
+  border-radius: 0;
+  background: transparent;
+  padding-inline: 0;
   box-shadow: none;
 }
 

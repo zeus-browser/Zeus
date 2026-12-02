@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { getContext } from "svelte";
+  import { ZEUS_UI_CONTEXT } from "$shared/lib/zeus-ui-context";
   import * as m from "$shared/i18n/messages";
   import { surface as browser } from "$domain/surface";
   import { tabs } from "$domain/tabs";
@@ -9,6 +11,7 @@
   import { Zap } from "@lucide/svelte";
   import "$styles/zeus/native-internal.css";
   let { kind }: { kind: "downloads" } = $props();
+  const zeusUI = getContext<boolean>(ZEUS_UI_CONTEXT) === true;
 </script>
 
 <section class="library-shell" data-library={kind}>
@@ -25,7 +28,7 @@
     <header class="settings-page-heading">
       <span class="zeus-internal-kicker">ZEUS / LIBRARY</span>
       <h1>{m.browser_downloads_title()}</h1>
-      <p>{m.browser_downloads_description()}</p>
+      {#if !zeusUI}<p>{m.browser_downloads_description()}</p>{/if}
     </header>
     {#if tabs.profile()?.id}{#key tabs.profile()?.id}<LazyView
           loader={loadDownloadsList}
