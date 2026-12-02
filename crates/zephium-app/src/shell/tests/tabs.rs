@@ -215,6 +215,32 @@ fn zeus_open_tab_rechecks_scope_and_stop_at_shell_dispatch() {
 
 #[cfg(feature = "zeus")]
 #[test]
+fn zeus_browse_profile_resolves_ordinary_tabs_when_new_tab_is_selected() {
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let tab = active_id(&screen);
+    navigate_and_commit(&mut shell, tab, "https://example.test/ordinary");
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: tab,
+        loading: false,
+    }));
+    let ordinary = shell.zeus_selected_browse_scope(false).unwrap();
+    shell.handle(Command::Open);
+    assert_ne!(active_id(&screen), tab);
+    assert!(shell.zeus_selected_browse_scope(false).is_none());
+    assert_eq!(shell.zeus_browse_profile(), Some((ordinary.profile, 2)));
+    assert_eq!(
+        shell.zeus_browse_scope_for_tab(ordinary.profile, tab),
+        Some(ordinary)
+    );
+    let tabs = shell.zeus_browse_tabs(ordinary.profile).unwrap();
+    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs[0].tab_id, tab);
+    assert!(!tabs[0].selected);
+}
+
+#[cfg(feature = "zeus")]
+#[test]
 fn zeus_shell_witness_requires_focused_regular_committed_browser_tab() {
     let (mut shell, _engine, screen) = setup();
     shell.handle(Command::Bootstrap);

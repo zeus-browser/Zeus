@@ -29,7 +29,10 @@ mod cdp;
 mod certificates;
 mod content_filter;
 #[cfg(feature = "zeus-qa-trace")]
-pub(crate) use content_filter::{clear_adblock_trace_for_view, recent_adblock_decisions};
+pub(crate) use content_filter::{
+    blocker_override_status, clear_adblock_trace_for_view, recent_adblock_decisions,
+    reset_blocker_override, set_blocker_override,
+};
 
 mod find;
 mod leftover_processes;

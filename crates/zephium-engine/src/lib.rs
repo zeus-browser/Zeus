@@ -2083,8 +2083,119 @@ impl WebviewEngine {
 
     /// Recent native blocker matcher decisions from ordinary Windows QA WebViews.
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
-    pub fn zeus_recent_adblock_decisions(&self, limit: usize) -> Vec<serde_json::Value> {
-        platform::windows::recent_adblock_decisions(limit)
+    pub fn zeus_recent_adblock_decisions(
+        &self,
+        profile: zephium_core::ids::ProfileId,
+        limit: usize,
+    ) -> Vec<serde_json::Value> {
+        platform::windows::recent_adblock_decisions(profile, limit)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_set_blocker_override(
+        &self,
+        profile: zephium_core::ids::ProfileId,
+        disable_network_blocking: bool,
+        bypass_hosts: Vec<String>,
+        ttl_ms: u64,
+    ) -> Option<serde_json::Value> {
+        platform::windows::set_blocker_override(
+            profile,
+            disable_network_blocking,
+            bypass_hosts,
+            ttl_ms,
+        )
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_reset_blocker_override(&self, profile: Option<zephium_core::ids::ProfileId>) {
+        platform::windows::reset_blocker_override(profile);
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_blocker_override_status(
+        &self,
+        profile: zephium_core::ids::ProfileId,
+    ) -> serde_json::Value {
+        platform::windows::blocker_override_status(profile)
+    }
+
+    /// Validate a generic CDP method name for Windows Native QA (`zeus_cdp`).
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_cdp_method_allowed(method: &str) -> bool {
+        platform::windows::zeus_developer_actions::cdp_method_allowed(method)
+    }
+
+    /// Validate a generic CDP domain name for Windows Native QA (`zeus_cdp`).
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_cdp_domain_allowed(domain: &str) -> bool {
+        platform::windows::zeus_developer_actions::cdp_domain_allowed(domain)
+    }
+
+    /// Dispatch a single redacted CDP method call on the witnessed document.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_developer_cdp_call(
+        &self,
+        document: ZeusNativeDocumentWitness,
+        method: String,
+        params: serde_json::Value,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                let Some((view, current)) = host.zeus_live_developer_target(document, revoked)
+                else {
+                    done(None);
+                    return;
+                };
+                platform::windows::zeus_developer_actions::cdp_call(
+                    view,
+                    method,
+                    params,
+                    deadline,
+                    current,
+                    Box::new(done),
+                );
+            },
+        );
+    }
+
+    /// Subscribe to arbitrary redacted CDP events on the witnessed document.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_developer_cdp_subscribe(
+        &self,
+        document: ZeusNativeDocumentWitness,
+        enable_domains: Vec<String>,
+        events: Vec<String>,
+        duration_ms: u64,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                let Some((view, current)) = host.zeus_live_developer_target(document, revoked)
+                else {
+                    done(None);
+                    return;
+                };
+                platform::windows::zeus_developer_actions::cdp_subscribe(
+                    view,
+                    enable_domains,
+                    events,
+                    duration_ms,
+                    deadline,
+                    current,
+                    Box::new(done),
+                );
+            },
+        );
     }
 
     /// Take a bounded CDP observation on exactly the witnessed document.

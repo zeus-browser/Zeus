@@ -9,7 +9,6 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::Notify;
 use zephium_app::{work_runtime::WorkAttemptProbe, Handle, ZeusSelectedBrowseScope};
 use zephium_core::{ids::ProfileId, work::WorkId};
-use zephium_engine::ZeusNativeDocumentWitness;
 
 pub(super) const NAME: &str = "zeus_observe_job";
 const KINDS: [&str; 8] = [
@@ -107,13 +106,7 @@ pub(super) fn schema() -> Value {
             "query":{"type":"string","maxLength":256},
             "offset":{"type":"integer","minimum":0,"default":0},
             "limit":{"type":"integer","minimum":1,"maximum":100,"default":30}
-        }, "required":["op"], "additionalProperties":false,
-        "allOf":[
-            {"if":{"properties":{"op":{"enum":["status","stop"]}}},"then":{"required":["job_id"]}},
-            {"if":{"properties":{"op":{"const":"start"}}},"then":{"properties":{"job_id":false,"kind":false,"query":false,"offset":false,"limit":false}}},
-            {"if":{"properties":{"op":{"enum":["status","stop"]}}},"then":{"properties":{"tab_id":false,"duration_ms":false,"capture_body_patterns":false}}},
-            {"if":{"properties":{"op":{"const":"stop"}}},"then":{"properties":{"kind":false,"query":false,"offset":false,"limit":false}}}
-        ]
+        }, "required":["op"], "additionalProperties":false
     })
 }
 
@@ -131,7 +124,6 @@ struct Job {
     owner: Owner,
     target: BrowseTarget,
     scope: ZeusSelectedBrowseScope,
-    document: ZeusNativeDocumentWitness,
     started: Instant,
     revoked: Arc<AtomicBool>,
     wake: Notify,
@@ -266,13 +258,6 @@ impl Job {
             self.wake.notify_one();
         }
     }
-
-    async fn current(&self, shell: &Handle, work: &WorkProductState) -> bool {
-        live_tools_allowed(work, self.target.explicit_tab())
-            && self.target.query(shell).await == Some(self.scope)
-            && witness(work.developer_engine(), self.scope).await == Some(self.document)
-            && live_tools_allowed(work, self.target.explicit_tab())
-    }
 }
 
 impl Jobs {
@@ -334,7 +319,7 @@ pub(super) async fn execute(
                 .query(shell)
                 .await
                 .filter(|scope| scope.profile == owner.profile)?;
-            let document = witness(work.developer_engine(), scope).await?;
+            witness(work.developer_engine(), scope).await?;
             if !live_tools_allowed(work, target.explicit_tab())
                 || target.query(shell).await != Some(scope)
             {
@@ -352,7 +337,6 @@ pub(super) async fn execute(
                 owner,
                 target,
                 scope,
-                document,
                 started: Instant::now(),
                 revoked: Arc::new(AtomicBool::new(false)),
                 wake: Notify::new(),
@@ -370,21 +354,15 @@ pub(super) async fn execute(
         }
         Request::Status { id, filter } => {
             let job = work.developer_jobs.get(&id, owner)?;
-            let current = job.current(shell, work).await;
-            if !current {
-                job.finish(Status::Stopped);
-            }
             let state = job.state.lock().ok()?;
             if !live_tools_allowed(work, job.target.explicit_tab()) {
                 return None;
             }
-            let empty = Store::default();
-            let store = if current { &state.store } else { &empty };
-            let (total, items) = store.page(&filter);
+            let (total, items) = state.store.page(&filter);
             Some(json!({
                 "ok":true,"job_id":id,"status":state.status.name(),
                 "elapsed_ms":state.elapsed.unwrap_or_else(|| job.started.elapsed()).as_millis(),
-                "counts":store.counts(),"total_matched":total,"offset":filter.offset,"items":items
+                "counts":state.store.counts(),"total_matched":total,"offset":filter.offset,"items":items
             }))
         }
         Request::Stop { id } => {
@@ -450,19 +428,38 @@ async fn collect(
     duration: Duration,
     patterns: Vec<String>,
 ) -> Status {
+    let mut consecutive_misses = 0u8;
     loop {
         let remaining = duration.saturating_sub(job.started.elapsed());
         if remaining < Duration::from_millis(500) {
             return Status::Completed;
         }
-        if !job.current(shell, work).await {
+        if job.revoked.load(Ordering::Acquire)
+            || !live_tools_allowed(work, job.target.explicit_tab())
+        {
             return Status::Stopped;
         }
+        let scope_ok = job.target.query(shell).await == Some(job.scope);
+        let current_doc = if scope_ok {
+            witness(work.developer_engine(), job.scope).await
+        } else {
+            None
+        };
+        let Some(doc) = current_doc else {
+            // Tolerate brief reload / navigation transitions before giving up.
+            consecutive_misses = consecutive_misses.saturating_add(1);
+            if consecutive_misses > 15 {
+                return Status::Stopped;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        consecutive_misses = 0;
         let slice = remaining.as_millis().min(10_000) as u64;
         let deadline = Instant::now() + Duration::from_millis(slice + 5000);
         let (send, receive) = tokio::sync::oneshot::channel();
         work.developer_engine().zeus_developer_cdp_observe(
-            job.document,
+            doc,
             slice,
             patterns.clone(),
             job.revoked.clone(),
@@ -476,12 +473,16 @@ async fn collect(
             .ok()
             .and_then(Result::ok)
             .flatten();
-        if !job.current(shell, work).await {
+        let Some(sample) = sample else {
+            // A reload or navigation can interrupt an in-flight slice; retry on the new document.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            continue;
+        };
+        if job.revoked.load(Ordering::Acquire)
+            || !live_tools_allowed(work, job.target.explicit_tab())
+        {
             return Status::Stopped;
         }
-        let Some(sample) = sample else {
-            return Status::Failed;
-        };
         let Ok(mut state) = job.state.lock() else {
             return Status::Failed;
         };

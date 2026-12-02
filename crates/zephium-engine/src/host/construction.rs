@@ -2527,7 +2527,9 @@ impl EngineHost {
         #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
         if !matches!(partition, Partition::Ephemeral(_)) {
             crate::platform::windows::clear_adblock_trace_for_view(&view);
-            site_scope.top_document.enable_adblock_trace();
+            site_scope
+                .top_document
+                .enable_adblock_trace(partition.profile());
         }
         // Native hardening and profile-storage attestation must precede
         // content-policy registration, while registration must precede every

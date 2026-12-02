@@ -249,6 +249,16 @@ with unrestricted file access, shell execution, or remote connections.
 Keep debugger coexistence, OOPIF, renderer restart and extension interaction
 in the negative/regression test matrix.
 
+With `work.native-diagnostics=full` and `work.native-control=confirm`,
+`zeus_native_control` is available to the Work lead and the owner bridge.
+Its network blocker override applies to the current regular QA profile.
+Host entries match the named host and its subdomains. The override expires
+after 30 seconds by default and at most 120 seconds. Reset, Native QA Stop,
+and revoking either required preference clear it. Bypassed network blocks
+are recorded as `bypassed_qa_override` when the trace buffer is available.
+The diagnostics operation reports recent blocker trace counts and observed
+filter-set versions for the current profile.
+
 ## Sequenced roadmap and stop conditions
 
 **Phase 0: Reuse / feasibility inventory.** Build & inspect the unchanged

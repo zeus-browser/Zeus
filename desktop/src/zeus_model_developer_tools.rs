@@ -7,7 +7,7 @@ use tauri::{AppHandle, Manager};
 use zephium_app::work_lead::tools::{
     LeadRunView, LeadScope, LeadToolContext, LeadToolFuture, LeadToolOutcome, LeadToolSet,
 };
-use zephium_core::ids::ItemId;
+use zephium_core::ids::{ItemId, ProfileId};
 use zephium_core::preferences::native_diagnostics_full_mode;
 use zephium_core::work::model::{WorkModelTool, WorkModelToolCall};
 use zephium_engine::{WebviewEngine, ZeusPageExperiment};
@@ -22,6 +22,8 @@ pub(crate) use jobs::Jobs;
 const ACTION: &str = "zeus_page_action";
 const OBSERVE: &str = "zeus_page_cdp_observe";
 const EXPERIMENT: &str = "zeus_page_experiment";
+const NATIVE_CONTROL: &str = "zeus_native_control";
+const CDP: &str = "zeus_cdp";
 const FULL_REQUIRED: &str = "Developer full permission (work.native-diagnostics=full) is required";
 const OPERATIONS_UNAVAILABLE: &str =
     "Work developer operations are currently unavailable (check that Work and AI are enabled).";
@@ -30,6 +32,8 @@ const SCRIPT_CONTROL_REQUIRED: &str = "Experiment scripts require work.native-co
 const RELOAD_CONTROL_REQUIRED: &str = "Reload benchmarks require work.native-control=confirm";
 const CANCELLED: &str = "The Work run stopped";
 const TAB_CONTROL_REQUIRED: &str = "Same-profile tab tools require work.native-control=confirm";
+const NATIVE_CONTROL_REQUIRED: &str =
+    "Native control requires Developer full permission and work.native-control=confirm.";
 const MAX_WAIT_MS: u64 = 20_000;
 const TAB_ID_DESCRIPTION: &str = "Optional tab ID from list_tabs or open_tab. Requires browser control. Defaults to the selected ordinary tab.";
 const SAVE_INVESTIGATION: &str = " During multi-step investigations, save measurements and hypotheses early with create on a canvas document. Use revise as evidence arrives so findings survive a pause or run limit.";
@@ -39,6 +43,91 @@ struct LiveLease<'a>(&'a WorkProductState, LocalLeaseExpiry);
 impl Drop for LiveLease<'_> {
     fn drop(&mut self) {
         self.0.developer_observe_stop_matching(self.1);
+    }
+}
+
+enum CdpRequest {
+    Call {
+        method: String,
+        params: Value,
+    },
+    Subscribe {
+        enable_domains: Vec<String>,
+        events: Vec<String>,
+        duration_ms: u64,
+    },
+}
+
+fn parse_cdp(args: &Value) -> Option<CdpRequest> {
+    let fields = args.as_object()?;
+    match args.get("op")?.as_str()? {
+        "call" => {
+            if fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "op" | "method" | "params"))
+            {
+                return None;
+            }
+            let method = args.get("method")?.as_str()?;
+            if !WebviewEngine::zeus_cdp_method_allowed(method) {
+                return None;
+            }
+            let params = match args.get("params") {
+                None => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => return None,
+            };
+            Some(CdpRequest::Call {
+                method: method.to_owned(),
+                params,
+            })
+        }
+        "subscribe" => {
+            if fields.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "op" | "events" | "enable_domains" | "duration_ms"
+                )
+            }) {
+                return None;
+            }
+            let events_arr = args.get("events")?.as_array()?;
+            if events_arr.is_empty() || events_arr.len() > 16 {
+                return None;
+            }
+            let events = events_arr
+                .iter()
+                .map(|v| {
+                    let s = v.as_str()?;
+                    WebviewEngine::zeus_cdp_method_allowed(s).then(|| s.to_owned())
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let enable_domains = match args.get("enable_domains") {
+                None => Vec::new(),
+                Some(v) => {
+                    let arr = v.as_array()?;
+                    if arr.len() > 8 {
+                        return None;
+                    }
+                    arr.iter()
+                        .map(|entry| {
+                            let s = entry.as_str()?;
+                            WebviewEngine::zeus_cdp_domain_allowed(s).then(|| s.to_owned())
+                        })
+                        .collect::<Option<Vec<_>>>()?
+                }
+            };
+            let duration_ms = match args.get("duration_ms") {
+                Some(v) => v.as_u64()?.clamp(500, 20_000),
+                None => 3000,
+            };
+            Some(CdpRequest::Subscribe {
+                enable_domains,
+                events,
+                duration_ms,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -58,6 +147,27 @@ enum Request {
     },
     Experiment(ZeusPageExperiment),
     Job(jobs::Request),
+    NativeControl(NativeControl),
+    Cdp(CdpRequest),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum NativeControl {
+    BlockerOverride {
+        #[serde(default)]
+        disable_network_blocking: bool,
+        #[serde(default)]
+        bypass_hosts: Vec<String>,
+        #[serde(default = "default_blocker_override_ttl_ms")]
+        ttl_ms: u64,
+    },
+    Reset {},
+    Diagnostics {},
+}
+
+const fn default_blocker_override_ttl_ms() -> u64 {
+    30_000
 }
 
 fn parse_observe(args: &Value) -> Option<(u64, Vec<String>)> {
@@ -166,6 +276,10 @@ fn request(call: &WorkModelToolCall) -> Option<Request> {
         }
         EXPERIMENT => ZeusPageExperiment::parse(args).map(Request::Experiment),
         jobs::NAME => jobs::parse(args).map(Request::Job),
+        NATIVE_CONTROL => serde_json::from_value(args.clone())
+            .ok()
+            .map(Request::NativeControl),
+        CDP => parse_cdp(args).map(Request::Cdp),
         _ => None,
     }
 }
@@ -323,12 +437,46 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
             },
             WorkModelTool {
                 name: jobs::NAME.into(),
-                description: "Start a background, 5 to 120 second observation of one ordinary Zeus QA document. Poll status to filter and page the local results, or stop by job ID. Results are bounded and kept in memory. Developer full permission is required. Explicit tab targeting for start also requires browser control.".into(),
+                description: "Start a background, 5 to 120 second observation of one ordinary Zeus QA tab. Brief reloads or navigations are retried on the same tab when its new document is committed. Poll status to filter and page the retained local results, or stop by job ID. Results are bounded and kept in memory. Developer full permission is required. Explicit tab targeting for start also requires browser control.".into(),
                 schema: jobs::schema(),
                 strict: false,
             },
         ];
-    if !browser_control {
+    if browser_control {
+        tools.push(WorkModelTool {
+            name: NATIVE_CONTROL.into(),
+            description: "Inspect Native QA diagnostics or temporarily bypass native network blocking in the regular Browse profile. Use blocker_override only when the person asks to change native blocking for QA. Host entries match the named host and its subdomains. Use reset to end the override immediately. Requires Developer full permission and browser control.".into(),
+            schema: json!({
+                "type":"object",
+                "properties":{
+                    "op":{"type":"string","enum":["blocker_override","reset","diagnostics"]},
+                    "disable_network_blocking":{"type":"boolean","default":false},
+                    "bypass_hosts":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":253}},
+                    "ttl_ms":{"type":"integer","minimum":1000,"maximum":120000,"default":default_blocker_override_ttl_ms()}
+                },
+                "required":["op"],"additionalProperties":false
+            }),
+            strict: false,
+        });
+        tools.push(WorkModelTool {
+            name: CDP.into(),
+            description: "Low-level Chrome DevTools Protocol (CDP) primitive for ordinary Zeus QA Browse tabs. Supports op='call' (any diagnostic/DOM/CSS/JS/Media/Debugger/Profiler/Emulation CDP method, with cookie exfiltration and browser-kill methods blocked and sensitive keys redacted) and op='subscribe' (temporarily subscribe to up to 16 CDP events for 500-20000 ms with optional enable_domains). Requires Developer full permission and browser control.".into(),
+            schema: json!({
+                "type":"object",
+                "properties":{
+                    "op":{"type":"string","enum":["call","subscribe"]},
+                    "tab_id":{"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION},
+                    "method":{"type":"string","maxLength":128,"description":"CDP method name (e.g. CSS.getComputedStyleForNode, Media.enable, DOM.getDocument)."},
+                    "params":{"type":"object","description":"Optional CDP method parameters object."},
+                    "events":{"type":"array","maxItems":16,"items":{"type":"string","minLength":3,"maxLength":128},"description":"CDP event names to subscribe to (op='subscribe')."},
+                    "enable_domains":{"type":"array","maxItems":8,"items":{"type":"string","minLength":2,"maxLength":64},"description":"Optional CDP domains to enable before subscribing (e.g. Network, Media, Debugger, Profiler, DOM, CSS)."},
+                    "duration_ms":{"type":"integer","minimum":500,"maximum":20000,"default":3000,"description":"Subscription duration in ms (op='subscribe')."}
+                },
+                "required":["op"],"additionalProperties":false
+            }),
+            strict: false,
+        });
+    } else {
         for tool in &mut tools {
             let Some(properties) = tool.schema["properties"].as_object_mut() else {
                 continue;
@@ -367,14 +515,30 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
 }
 
 fn permitted_tools(work: &WorkProductState) -> Vec<WorkModelTool> {
-    if !live_tools_allowed(work, false) {
+    developer_tool_definitions(
+        Some(work.native_diagnostic_preference()),
+        work.operations.native_developer_operations_available(),
+        work.developer_control.enabled(),
+    )
+}
+
+fn developer_tool_definitions(
+    mode: Option<&str>,
+    operations_available: bool,
+    browser_control: bool,
+) -> Vec<WorkModelTool> {
+    if require_full(mode).is_err() || !operations_available {
         return Vec::new();
     }
-    tool_definitions(work.developer_control.enabled())
+    tool_definitions(browser_control)
 }
 
 pub(crate) fn owner_bridge_tool_catalog(work: &WorkProductState) -> Vec<Value> {
-    permitted_tools(work).into_iter().filter_map(|tool| {
+    bridge_catalog(permitted_tools(work))
+}
+
+fn bridge_catalog(tools: Vec<WorkModelTool>) -> Vec<Value> {
+    tools.into_iter().filter_map(|tool| {
         let (read_only, destructive) = match tool.name.as_str() {
             ACTION => {
                 let control = tool.schema["properties"].get("format").is_some();
@@ -386,6 +550,8 @@ pub(crate) fn owner_bridge_tool_catalog(work: &WorkProductState) -> Vec<Value> {
                 (!reload, reload)
             }
             jobs::NAME => (false, false),
+            NATIVE_CONTROL => (false, true),
+            CDP => (false, true),
             _ => return None,
         };
         Some(json!({
@@ -428,6 +594,9 @@ impl LeadToolSet for NativeDeveloperTools {
             let Some(tab_id) = take_tab_id(&mut call.arguments) else {
                 return LeadToolOutcome::error("Invalid tab ID");
             };
+            if call.name == NATIVE_CONTROL && tab_id.is_some() {
+                return LeadToolOutcome::error("Native control does not accept a tab ID.");
+            }
             let target = match tab_id {
                 Some(tab) => BrowseTarget::Tab {
                     profile: context.profile(),
@@ -447,6 +616,9 @@ impl LeadToolSet for NativeDeveloperTools {
                 )
             {
                 return LeadToolOutcome::error("tab_id is only accepted when starting a job.");
+            }
+            if matches!(request, Request::NativeControl(_)) && !work.developer_control.enabled() {
+                return LeadToolOutcome::error(NATIVE_CONTROL_REQUIRED);
             }
             if (target.explicit_tab() || matches!(request, Request::ListTabs))
                 && !work.developer_control.enabled()
@@ -519,6 +691,28 @@ impl LeadToolSet for NativeDeveloperTools {
                         runtime_config_snapshot(&work, &shell).await.to_string(),
                     );
                 }
+                Request::NativeControl(request) => {
+                    let Some(generation) = work.native_control_generation() else {
+                        return LeadToolOutcome::error(OPERATIONS_UNAVAILABLE);
+                    };
+                    let browse = receive_shell(shell.zeus_browse_profile()).await;
+                    let Some((profile, open_tabs)) =
+                        browse.filter(|(profile, _)| *profile == context.profile())
+                    else {
+                        return LeadToolOutcome::error(
+                            "The regular Browse profile is unavailable.",
+                        );
+                    };
+                    if context.cancelled().await {
+                        return LeadToolOutcome::error(CANCELLED);
+                    }
+                    return execute_native_control(
+                        &self.0, &work, profile, open_tabs, request, generation,
+                    )
+                    .map_or_else(LeadToolOutcome::error, |value| {
+                        LeadToolOutcome::ok(value.to_string())
+                    });
+                }
                 Request::Control => LivePageOperation::Action(call.arguments),
                 Request::OpenTab { url, background } => {
                     LivePageOperation::OpenTab { url, background }
@@ -540,15 +734,86 @@ impl LeadToolSet for NativeDeveloperTools {
     }
 }
 
-async fn runtime_config_snapshot(work: &WorkProductState, shell: &zephium_app::Handle) -> Value {
-    let selected = super::zeus_work_observe::query_shell(shell, false).await;
-    let recent = work.developer_engine().zeus_recent_adblock_decisions(40);
+fn recent_blocker_summary(
+    work: &WorkProductState,
+    profile: ProfileId,
+    limit: usize,
+) -> (usize, Vec<String>) {
+    let recent = work
+        .developer_engine()
+        .zeus_recent_adblock_decisions(profile, limit);
     let mut versions: Vec<String> = recent
         .iter()
         .filter_map(|item| item.get("filter_set_version")?.as_str().map(str::to_owned))
         .collect();
     versions.sort();
     versions.dedup();
+    (recent.len(), versions)
+}
+
+fn execute_native_control(
+    app: &AppHandle,
+    work: &WorkProductState,
+    profile: ProfileId,
+    open_tabs: usize,
+    request: NativeControl,
+    generation: u64,
+) -> Result<Value, &'static str> {
+    let mut current_generation = work
+        .native_control_generation
+        .lock()
+        .map_err(|_| OPERATIONS_UNAVAILABLE)?;
+    if *current_generation != generation || super::shutdown_started(app) {
+        return Err(CANCELLED);
+    }
+    if !live_tools_allowed(work, true) {
+        return Err(NATIVE_CONTROL_REQUIRED);
+    }
+    let engine = work.developer_engine();
+    match request {
+        NativeControl::BlockerOverride {
+            disable_network_blocking,
+            bypass_hosts,
+            ttl_ms,
+        } => {
+            let status = engine
+                .zeus_set_blocker_override(profile, disable_network_blocking, bypass_hosts, ttl_ms)
+                .ok_or("Invalid blocker override or an override is active in another profile.")?;
+            Ok(json!({"ok":true,"op":"blocker_override","blocker_override":status}))
+        }
+        NativeControl::Reset {} => {
+            *current_generation = current_generation.wrapping_add(1);
+            engine.zeus_reset_blocker_override(Some(profile));
+            Ok(
+                json!({"ok":true,"op":"reset","blocker_override":engine.zeus_blocker_override_status(profile)}),
+            )
+        }
+        NativeControl::Diagnostics {} => {
+            let (count, versions) = recent_blocker_summary(work, profile, usize::MAX);
+            Ok(json!({
+                "ok":true,"op":"diagnostics","pid":std::process::id(),
+                "app_version":env!("CARGO_PKG_VERSION"),
+                "build_profile":if cfg!(debug_assertions) { "debug" } else { "release" },
+                "native_diagnostics":work.native_diagnostic_preference(),
+                "native_control":work.developer_control.enabled(),
+                "blocker_override":engine.zeus_blocker_override_status(profile),
+                "recent_adblock_decisions_count":count,"filter_set_versions":versions,
+                "open_tab_count":open_tabs
+            }))
+        }
+    }
+}
+
+async fn runtime_config_snapshot(work: &WorkProductState, shell: &zephium_app::Handle) -> Value {
+    let selected = super::zeus_work_observe::query_shell(shell, false).await;
+    let profile = receive_shell(shell.zeus_browse_profile())
+        .await
+        .map(|(profile, _)| profile);
+    let selected = selected.filter(|scope| Some(scope.profile) == profile);
+    let (count, versions) = profile.map_or_else(
+        || (0, Vec::new()),
+        |profile| recent_blocker_summary(work, profile, 40),
+    );
     json!({
         "ok": true,
         "action": "runtime_config",
@@ -560,7 +825,7 @@ async fn runtime_config_snapshot(work: &WorkProductState, shell: &zephium_app::H
         "operations_available": work.operations.native_developer_operations_available(),
         "active_tab_id": selected.map(|s| s.tab),
         "blocker": {
-            "recent_decision_count": recent.len(),
+            "recent_decision_count": count,
             "filter_set_versions": versions
         }
     })
@@ -606,8 +871,9 @@ async fn observe(
     request: Request,
     args: Value,
 ) -> Option<Value> {
-    let requires_control =
-        target.explicit_tab() || matches!(&request, Request::Experiment(exp) if exp.has_script());
+    let requires_control = target.explicit_tab()
+        || matches!(&request, Request::Cdp(_))
+        || matches!(&request, Request::Experiment(exp) if exp.has_script());
     let allowed = || live_tools_allowed(work, requires_control);
     let consent = work.developer_observe.begin_live_tool_consent(target)?;
     let engine = work.developer_engine();
@@ -644,6 +910,10 @@ async fn observe(
         Request::ReadDom => page_action_budget(&args),
         Request::Experiment(_) => Duration::from_secs(10),
         Request::Wait(duration) => *duration + Duration::from_secs(1),
+        Request::Cdp(CdpRequest::Call { .. }) => Duration::from_secs(10),
+        Request::Cdp(CdpRequest::Subscribe { duration_ms, .. }) => {
+            Duration::from_millis(duration_ms + 5000)
+        }
         _ => return None,
     };
     let deadline = expiry.deadline().min(Instant::now() + budget);
@@ -652,6 +922,27 @@ async fn observe(
         let _ = send.send(value);
     };
     match request {
+        Request::Cdp(CdpRequest::Call { method, params }) => engine.zeus_developer_cdp_call(
+            identity,
+            method,
+            params,
+            revoked.clone(),
+            deadline,
+            done,
+        ),
+        Request::Cdp(CdpRequest::Subscribe {
+            enable_domains,
+            events,
+            duration_ms,
+        }) => engine.zeus_developer_cdp_subscribe(
+            identity,
+            enable_domains,
+            events,
+            duration_ms,
+            revoked.clone(),
+            deadline,
+            done,
+        ),
         Request::Observe {
             duration_ms,
             capture_body_patterns,
@@ -740,6 +1031,9 @@ pub(crate) async fn execute_owner_bridge_tool(
     let Some(tab_id) = take_tab_id(&mut arguments) else {
         return Err("Invalid tab ID".to_owned());
     };
+    if name == NATIVE_CONTROL && tab_id.is_some() {
+        return Err("Native control does not accept a tab ID.".to_owned());
+    }
     let call = WorkModelToolCall {
         id: "owner-mcp-bridge".into(),
         name: name.to_owned(),
@@ -748,19 +1042,7 @@ pub(crate) async fn execute_owner_bridge_tool(
     let Some(req) = request(&call) else {
         return Err("Invalid page tool arguments".to_owned());
     };
-    let selected_scope = super::zeus_work_observe::query_shell(&shell, false)
-        .await
-        .ok_or_else(|| "No active ordinary browser tab in a regular profile.".to_owned())?;
-    let target = match tab_id {
-        Some(tab) => BrowseTarget::Tab {
-            profile: selected_scope.profile,
-            tab,
-        },
-        None => BrowseTarget::Selected {
-            require_foreground: false,
-        },
-    };
-    if target.explicit_tab()
+    if tab_id.is_some()
         && matches!(
             &req,
             Request::Job(jobs::Request::Status { .. } | jobs::Request::Stop { .. })
@@ -768,10 +1050,14 @@ pub(crate) async fn execute_owner_bridge_tool(
     {
         return Err("tab_id is only accepted when starting a job.".to_owned());
     }
-    let needs_control = target.explicit_tab()
+    let needs_control = tab_id.is_some()
         || matches!(
             req,
-            Request::Control | Request::ListTabs | Request::OpenTab { .. }
+            Request::Control
+                | Request::ListTabs
+                | Request::OpenTab { .. }
+                | Request::NativeControl(_)
+                | Request::Cdp(_)
         )
         || matches!(&req, Request::Experiment(exp) if exp.reload_options().is_some() || exp.has_script());
     if needs_control && !work.developer_control.enabled() {
@@ -779,9 +1065,35 @@ pub(crate) async fn execute_owner_bridge_tool(
             "Browser control (work.native-control=confirm) is required for this tool.".to_owned(),
         );
     }
+    if matches!(req, Request::RuntimeConfig) {
+        let snapshot = runtime_config_snapshot(&work, &shell).await;
+        return live_tools_allowed(&work, needs_control)
+            .then(|| snapshot.to_string())
+            .ok_or_else(|| "Runtime configuration permission changed.".to_owned());
+    }
+    if let Request::NativeControl(request) = req {
+        let generation = work
+            .native_control_generation()
+            .ok_or_else(|| OPERATIONS_UNAVAILABLE.to_owned())?;
+        let (profile, open_tabs) = receive_shell(shell.zeus_browse_profile())
+            .await
+            .ok_or_else(|| "No regular Browse profile is available.".to_owned())?;
+        return execute_native_control(app, &work, profile, open_tabs, request, generation)
+            .map(|value| value.to_string())
+            .map_err(str::to_owned);
+    }
+    let (profile, _) = receive_shell(shell.zeus_browse_profile())
+        .await
+        .ok_or_else(|| "No regular Browse profile is available.".to_owned())?;
+    let target = match tab_id {
+        Some(tab) => BrowseTarget::Tab { profile, tab },
+        None => BrowseTarget::Selected {
+            require_foreground: false,
+        },
+    };
     if let Request::Job(request) = req {
         let owner = jobs::Owner {
-            profile: selected_scope.profile,
+            profile,
             work: None,
         };
         return jobs::execute(app, &work, &shell, owner, target, request, None)
@@ -797,11 +1109,8 @@ pub(crate) async fn execute_owner_bridge_tool(
             json!({"ok": true, "action": "wait", "duration_ms": duration.as_millis()}).to_string(),
         );
     }
-    if matches!(req, Request::RuntimeConfig) {
-        return Ok(runtime_config_snapshot(&work, &shell).await.to_string());
-    }
     if matches!(req, Request::ListTabs) {
-        let tabs = receive_shell(shell.zeus_browse_tabs(selected_scope.profile))
+        let tabs = receive_shell(shell.zeus_browse_tabs(profile))
             .await
             .ok_or_else(|| "The same-profile tab list is unavailable.".to_owned())?;
         let items: Vec<_> = tabs
@@ -815,11 +1124,20 @@ pub(crate) async fn execute_owner_bridge_tool(
                 })
             })
             .collect();
+        if receive_shell(shell.zeus_browse_profile())
+            .await
+            .map(|(profile, _)| profile)
+            != Some(profile)
+            || !live_tools_allowed(&work, true)
+        {
+            return Err("Tab list scope or permission changed.".to_owned());
+        }
         return Ok(json!({"ok": true, "action": "list_tabs", "tabs": items}).to_string());
     }
     let scope = target
         .query(&shell)
         .await
+        .filter(|scope| scope.profile == profile)
         .ok_or_else(|| "Target browser tab could not be resolved.".to_owned())?;
     let engine = work.developer_engine();
     let revoked = Arc::new(AtomicBool::new(false));
@@ -850,6 +1168,10 @@ pub(crate) async fn execute_owner_bridge_tool(
         .ok_or_else(|| "Target tab has no committed document witness.".to_owned())?;
     let current = async |document| {
         live_tools_allowed(&work, needs_control)
+            && (!target.explicit_tab()
+                || receive_shell(shell.zeus_browse_profile())
+                    .await
+                    .is_some_and(|(current, _)| current == profile))
             && target.query(&shell).await == Some(scope)
             && witness(engine, scope).await == Some(document)
             && live_tools_allowed(&work, needs_control)
@@ -861,6 +1183,56 @@ pub(crate) async fn execute_owner_bridge_tool(
                 json!({"ok": true, "action": "wait", "duration_ms": duration.as_millis()})
                     .to_string(),
             )
+        }
+        Request::Cdp(cdp_req) => {
+            if !work.developer_control.enabled() {
+                return Err(NATIVE_CONTROL_REQUIRED.to_owned());
+            }
+            let (send, receive) = tokio::sync::oneshot::channel();
+            let deadline = match &cdp_req {
+                CdpRequest::Call { .. } => Instant::now() + Duration::from_secs(10),
+                CdpRequest::Subscribe { duration_ms, .. } => {
+                    Instant::now() + Duration::from_millis(duration_ms + 5000)
+                }
+            };
+            match cdp_req {
+                CdpRequest::Call { method, params } => {
+                    engine.zeus_developer_cdp_call(
+                        identity,
+                        method,
+                        params,
+                        revoked,
+                        deadline,
+                        move |v| {
+                            let _ = send.send(v);
+                        },
+                    );
+                }
+                CdpRequest::Subscribe {
+                    enable_domains,
+                    events,
+                    duration_ms,
+                } => {
+                    engine.zeus_developer_cdp_subscribe(
+                        identity,
+                        enable_domains,
+                        events,
+                        duration_ms,
+                        revoked,
+                        deadline,
+                        move |v| {
+                            let _ = send.send(v);
+                        },
+                    );
+                }
+            }
+            let out = tokio::time::timeout_at(deadline.into(), receive)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .ok_or_else(|| "CDP call/subscribe failed or timed out.".to_owned())?;
+            Ok(out.to_string())
         }
         Request::ReadDom | Request::Control => {
             let batch = call.arguments["action"] == "batch";
@@ -1037,7 +1409,11 @@ pub(crate) async fn execute_owner_bridge_tool(
                 Ok(out.to_string())
             }
         }
-        Request::ListTabs | Request::RuntimeConfig | Request::OpenTab { .. } | Request::Job(_) => {
+        Request::ListTabs
+        | Request::RuntimeConfig
+        | Request::OpenTab { .. }
+        | Request::Job(_)
+        | Request::NativeControl(_) => {
             unreachable!()
         }
     }
@@ -1046,6 +1422,43 @@ pub(crate) async fn execute_owner_bridge_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeus_model_owner_catalog_gates_native_control() {
+        for (mode, available, control, expected) in [
+            ("ask", true, true, false),
+            ("always", true, true, false),
+            ("full", false, true, false),
+            ("full", true, false, false),
+            ("full", true, true, true),
+        ] {
+            let tools = developer_tool_definitions(Some(mode), available, control);
+            assert_eq!(
+                tools.iter().any(|tool| tool.name == NATIVE_CONTROL),
+                expected
+            );
+            let catalog = bridge_catalog(tools);
+            assert_eq!(
+                catalog.iter().any(|tool| tool["name"] == NATIVE_CONTROL),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn zeus_model_native_control_rejects_cross_operation_arguments() {
+        assert!(matches!(
+            parse(NATIVE_CONTROL, json!({"op":"diagnostics"})),
+            Some(Request::NativeControl(NativeControl::Diagnostics {}))
+        ));
+        assert!(parse(NATIVE_CONTROL, json!({"op":"reset","ttl_ms":30000})).is_none());
+        assert!(parse(NATIVE_CONTROL, json!({"op":"blocker_override","profile":1})).is_none());
+        assert!(parse(
+            NATIVE_CONTROL,
+            json!({"op":"blocker_override","ttl_ms":null})
+        )
+        .is_none());
+    }
 
     #[test]
     fn only_full_authorizes_live_tools() {
@@ -1264,5 +1677,44 @@ mod tests {
         assert_eq!(take_tab_id(&mut args), Some(None));
         assert!(take_tab_id(&mut json!({"tab_id":null})).is_none());
         assert!(take_tab_id(&mut json!({"tab_id":"bogus"})).is_none());
+    }
+
+    #[test]
+    fn cdp_tool_blocks_cookies_and_exposes_general_diagnostics() {
+        for allowed in [
+            "CSS.getComputedStyleForNode",
+            "DOM.getDocument",
+            "Media.enable",
+            "Debugger.enable",
+            "Profiler.start",
+            "Network.emulateNetworkConditions",
+        ] {
+            assert!(matches!(
+                parse(CDP, json!({"op":"call","method":allowed})),
+                Some(Request::Cdp(CdpRequest::Call { .. }))
+            ));
+        }
+        for blocked in [
+            "Network.getCookies",
+            "Network.getAllCookies",
+            "Storage.getCookies",
+            "Browser.close",
+            "Browser.crash",
+            "invalid",
+        ] {
+            assert!(parse(CDP, json!({"op":"call","method":blocked})).is_none());
+        }
+        assert!(matches!(
+            parse(
+                CDP,
+                json!({"op":"subscribe","enable_domains":["Media","Network"],"events":["Media.playerEventsAdded"],"duration_ms":5000})
+            ),
+            Some(Request::Cdp(CdpRequest::Subscribe {
+                duration_ms: 5000,
+                ..
+            }))
+        ));
+        assert!(tool_definitions(false).iter().all(|t| t.name != CDP));
+        assert!(tool_definitions(true).iter().any(|t| t.name == CDP));
     }
 }

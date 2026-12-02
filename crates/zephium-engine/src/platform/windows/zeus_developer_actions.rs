@@ -425,6 +425,31 @@ impl Target {
         Self::command_on(&self.core, method, params, done);
     }
 
+    fn command_dyn(&self, method: &str, params: Value, done: impl FnOnce(Option<Value>) + 'static) {
+        if !self.active() {
+            done(None);
+            return;
+        }
+        let done: Completion = Rc::new(RefCell::new(Some(Box::new(done))));
+        let reply = done.clone();
+        let handler =
+            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, data| {
+                let value = (status.is_ok() && data.len() <= MAX_REPLY_BYTES)
+                    .then(|| serde_json::from_str::<Value>(&data).ok())
+                    .flatten();
+                settle(&reply, value);
+                Ok(())
+            }));
+        let params = HSTRING::from(params.to_string());
+        let result = unsafe {
+            self.core
+                .CallDevToolsProtocolMethod(&HSTRING::from(method), &params, &handler)
+        };
+        if result.is_err() {
+            settle(&done, None);
+        }
+    }
+
     fn command_on(
         core: &ICoreWebView2,
         method: &'static str,
@@ -1984,6 +2009,219 @@ pub(crate) fn observe(
             }
         });
     });
+}
+
+const MAX_CDP_OUTPUT_BYTES: usize = 256 * 1024;
+const MAX_CDP_SUBSCRIBED_EVENTS: usize = 200;
+
+pub(crate) fn cdp_method_allowed(method: &str) -> bool {
+    if method.is_empty() || method.len() > 128 {
+        return false;
+    }
+    let Some((domain, name)) = method.split_once('.') else {
+        return false;
+    };
+    if domain.is_empty()
+        || name.is_empty()
+        || !domain.bytes().all(|b| b.is_ascii_alphanumeric())
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    const BLOCKED: &[&str] = &[
+        "network.getcookies",
+        "network.getallcookies",
+        "storage.getcookies",
+        "network.setcookie",
+        "network.setcookies",
+        "page.getcookies",
+        "browser.close",
+        "browser.crash",
+        "browser.crashgpuprocess",
+    ];
+    let lower = method.to_ascii_lowercase();
+    !BLOCKED.iter().any(|b| *b == lower)
+}
+
+pub(crate) fn cdp_domain_allowed(domain: &str) -> bool {
+    !domain.is_empty() && domain.len() <= 64 && domain.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub(crate) fn cdp_call(
+    view: &wry::WebView,
+    method: String,
+    params: Value,
+    deadline: Instant,
+    current: impl Fn() -> bool + 'static,
+    done: Done,
+) {
+    if !cdp_method_allowed(&method) || !params.is_object() {
+        done(None);
+        return;
+    }
+    let target = Target {
+        core: view.webview(),
+        deadline,
+        current: Rc::new(current),
+    };
+    let method_name = method.clone();
+    target.command_dyn(&method, params, move |reply| {
+        let Some(mut val) = reply else {
+            done(None);
+            return;
+        };
+        redact_sensitive_json(&mut val);
+        let mut out = json!({
+            "ok": true,
+            "method": method_name,
+            "epoch_ms": epoch_ms(),
+            "result": val
+        });
+        let serialized = out.to_string();
+        if serialized.len() > MAX_CDP_OUTPUT_BYTES {
+            let preview: String = out["result"]
+                .to_string()
+                .chars()
+                .take(MAX_CDP_OUTPUT_BYTES.saturating_sub(256))
+                .collect();
+            out = json!({
+                "ok": true,
+                "method": method_name,
+                "epoch_ms": epoch_ms(),
+                "result_truncated": preview,
+                "truncated": true
+            });
+        }
+        done(Some(out));
+    });
+}
+
+pub(crate) fn cdp_subscribe(
+    view: &wry::WebView,
+    enable_domains: Vec<String>,
+    event_names: Vec<String>,
+    duration_ms: u64,
+    deadline: Instant,
+    current: impl Fn() -> bool + 'static,
+    done: Done,
+) {
+    if event_names.is_empty()
+        || event_names.len() > 16
+        || enable_domains.len() > 8
+        || !event_names.iter().all(|e| cdp_method_allowed(e))
+        || !enable_domains.iter().all(|d| cdp_domain_allowed(d))
+    {
+        done(None);
+        return;
+    }
+    let duration_ms = duration_ms.clamp(500, MAX_OBSERVE_MS);
+    let target = Target {
+        core: view.webview(),
+        deadline,
+        current: Rc::new(current),
+    };
+    let done: Completion = Rc::new(RefCell::new(Some(done)));
+    let events: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
+    let truncated: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let receivers: Rc<RefCell<Vec<Receiver>>> = Rc::new(RefCell::new(Vec::new()));
+    let timer_slot: Rc<RefCell<Option<super::ContentPolicyTimeout>>> = Rc::new(RefCell::new(None));
+
+    for ev_name in &event_names {
+        let Ok(receiver) = (unsafe {
+            target
+                .core
+                .GetDevToolsProtocolEventReceiver(&HSTRING::from(ev_name.as_str()))
+        }) else {
+            continue;
+        };
+        let ev_name_owned = ev_name.clone();
+        let events_ref = events.clone();
+        let truncated_ref = truncated.clone();
+        let target_ref = target.clone();
+        let handler =
+            DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                if !target_ref.active() {
+                    return Ok(());
+                }
+                let Some(args) = args else {
+                    return Ok(());
+                };
+                let mut buf = events_ref.borrow_mut();
+                if buf.len() >= MAX_CDP_SUBSCRIBED_EVENTS {
+                    truncated_ref.set(true);
+                    return Ok(());
+                }
+                let mut params = windows_core::PWSTR::null();
+                if unsafe { args.ParameterObjectAsJson(&mut params) }.is_ok() {
+                    let raw = webview2_com::take_pwstr(params);
+                    let mut parsed = serde_json::from_str::<Value>(&raw)
+                        .unwrap_or_else(|_| Value::String(raw.chars().take(4096).collect()));
+                    redact_sensitive_json(&mut parsed);
+                    buf.push(json!({
+                        "method": ev_name_owned,
+                        "epoch_ms": epoch_ms(),
+                        "params": parsed
+                    }));
+                }
+                Ok(())
+            }));
+        let mut token = 0;
+        if unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.is_ok() {
+            receivers.borrow_mut().push(Receiver { receiver, token });
+        }
+    }
+
+    for domain in &enable_domains {
+        let method = format!("{domain}.enable");
+        let completion =
+            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let _ = unsafe {
+            target.core.CallDevToolsProtocolMethod(
+                &HSTRING::from(method.as_str()),
+                &HSTRING::from("{}"),
+                &completion,
+            )
+        };
+    }
+
+    let finish_done = done.clone();
+    let finish_events = events.clone();
+    let finish_truncated = truncated.clone();
+    let finish_receivers = receivers.clone();
+    let finish_timer = timer_slot.clone();
+    let finish_target = target.clone();
+    let timeout = super::schedule_browser_timeout(Duration::from_millis(duration_ms), move || {
+        finish_timer.borrow_mut().take();
+        finish_receivers.borrow_mut().clear();
+        if !finish_target.active() {
+            settle(&finish_done, None);
+            return;
+        }
+        let list = finish_events.take();
+        let was_truncated = finish_truncated.get();
+        let mut out = json!({
+            "ok": true,
+            "duration_ms": duration_ms,
+            "epoch_ms": epoch_ms(),
+            "count": list.len(),
+            "truncated": was_truncated,
+            "events": list
+        });
+        while out.to_string().len() > MAX_CDP_OUTPUT_BYTES {
+            if out["events"].as_array_mut().and_then(Vec::pop).is_none() {
+                break;
+            }
+            out["truncated"] = json!(true);
+            out["count"] = json!(out["events"].as_array().map_or(0, Vec::len));
+        }
+        settle(&finish_done, Some(out));
+    });
+    if let Some(t) = timeout {
+        *timer_slot.borrow_mut() = Some(t);
+    } else {
+        receivers.borrow_mut().clear();
+        settle(&done, None);
+    }
 }
 
 #[cfg(test)]

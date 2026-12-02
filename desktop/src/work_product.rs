@@ -15,6 +15,8 @@ pub(crate) struct WorkProductState {
     pub(crate) developer_control: super::zeus_model_control::WorkControlOwner,
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) developer_jobs: super::zeus_model_developer_tools::Jobs,
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) native_control_generation: std::sync::Mutex<u64>,
     // Borrow the SAME engine as Work providers; no second WebView, profile,
     // background window or native diagnostics worker is created.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
@@ -69,6 +71,7 @@ impl WorkProductState {
     /// no data can pass the Rust receipt check after the first operation.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) fn developer_observe_stop(&self) {
+        self.reset_native_blocker_override();
         self.developer_observe.stop();
         self.developer_jobs.revoke(false);
         self.native_observe_engine.zeus_native_diagnostic_cancel();
@@ -98,11 +101,30 @@ impl WorkProductState {
     pub(crate) fn developer_control_set_enabled(&self, enabled: bool) {
         self.developer_control.set_enabled(enabled);
         if !enabled {
+            self.reset_native_blocker_override();
             self.developer_jobs.revoke(true);
         }
         if !enabled && self.developer_observe.stop_tab_tools() {
             self.native_observe_engine.zeus_native_diagnostic_cancel();
         }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn native_control_generation(&self) -> Option<u64> {
+        self.native_control_generation
+            .lock()
+            .ok()
+            .map(|generation| *generation)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    fn reset_native_blocker_override(&self) {
+        let mut generation = self
+            .native_control_generation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *generation = generation.wrapping_add(1);
+        self.native_observe_engine.zeus_reset_blocker_override(None);
     }
 
     /// A QA-only local lease issued from the trusted Work chrome.
@@ -329,6 +351,8 @@ pub(crate) fn install(
         native_observe_engine,
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         developer_jobs: Default::default(),
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        native_control_generation: Default::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         diagnostic_mode: std::sync::atomic::AtomicU8::new(diagnostics),
     })

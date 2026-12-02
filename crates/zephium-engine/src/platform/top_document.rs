@@ -10,17 +10,18 @@ use zephium_core::blocker::MAX_NETWORK_REQUEST_URL_BYTES;
 #[derive(Clone, Default)]
 pub(crate) struct TopDocument(
     Rc<Cell<Option<Rc<str>>>>,
-    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))] Rc<Cell<bool>>,
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    Rc<Cell<Option<zephium_core::ids::ProfileId>>>,
 );
 
 impl TopDocument {
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
-    pub(crate) fn enable_adblock_trace(&self) {
-        self.1.set(true);
+    pub(crate) fn enable_adblock_trace(&self, profile: zephium_core::ids::ProfileId) {
+        self.1.set(Some(profile));
     }
 
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
-    pub(crate) fn adblock_trace(&self) -> bool {
+    pub(crate) fn adblock_trace_profile(&self) -> Option<zephium_core::ids::ProfileId> {
         self.1.get()
     }
 

@@ -816,6 +816,10 @@ pub enum Command {
         reply: SyncSender<Option<ZeusSelectedBrowseScope>>,
     },
     #[cfg(feature = "zeus")]
+    ZeusBrowseProfile {
+        reply: SyncSender<Option<(ProfileId, usize)>>,
+    },
+    #[cfg(feature = "zeus")]
     ZeusBrowseScopeForTab {
         profile: ProfileId,
         tab: ItemId,

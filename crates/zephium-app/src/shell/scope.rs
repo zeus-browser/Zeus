@@ -18,7 +18,7 @@ impl Shell {
         if require_foreground && !self.window_focused {
             return None;
         }
-        let window = self.windows.focused()?;
+        let window = self.zeus_preferred_main_window(None, require_foreground)?;
         self.zeus_browse_window(window.profile)?;
         let tab = window.active?;
         if self
@@ -29,6 +29,46 @@ impl Shell {
             return None;
         }
         self.zeus_committed_browse_scope(window, window.space, tab)
+    }
+
+    #[cfg(feature = "zeus")]
+    pub(super) fn zeus_browse_profile(&self) -> Option<(ProfileId, usize)> {
+        let focused_profile = self.windows.focused().map(|window| window.profile);
+        let window = self.zeus_preferred_main_window(focused_profile, false)?;
+        self.zeus_browse_window(window.profile)?;
+        let open_tabs = self
+            .spaces
+            .iter()
+            .filter(|space| space.profile == window.profile)
+            .map(|space| self.keyboard_tabs(space.id).len())
+            .sum();
+        Some((window.profile, open_tabs))
+    }
+
+    #[cfg(feature = "zeus")]
+    fn zeus_preferred_main_window(
+        &self,
+        profile: Option<ProfileId>,
+        require_focused: bool,
+    ) -> Option<&zephium_core::windows::Window> {
+        let valid = |window: &&zephium_core::windows::Window| {
+            self.window_visible
+                && profile.is_none_or(|p| window.profile == p)
+                && matches!(window.kind, zephium_core::windows::WindowKind::Main)
+                && window.splits.is_none()
+                && !self.profile_deletion_quarantines(window.profile)
+                && self
+                    .profiles
+                    .get(window.profile)
+                    .is_some_and(|prof| prof.kind != zephium_core::profiles::ProfileKind::Incognito)
+        };
+        if let Some(focused) = self.windows.focused().filter(valid) {
+            return Some(focused);
+        }
+        if require_focused {
+            return None;
+        }
+        self.windows.iter().find(valid)
     }
 
     #[cfg(feature = "zeus")]
@@ -109,18 +149,12 @@ impl Shell {
 
     #[cfg(feature = "zeus")]
     fn zeus_browse_window(&self, profile: ProfileId) -> Option<&zephium_core::windows::Window> {
-        self.windows.focused().filter(|window| {
-            self.window_visible
-                && window.profile == profile
-                && matches!(window.kind, zephium_core::windows::WindowKind::Main)
-                && window.splits.is_none()
-                && !self.profile_deletion_quarantines(profile)
-                && self.profiles.get(profile).is_some_and(|profile| {
-                    profile.kind != zephium_core::profiles::ProfileKind::Incognito
-                })
+        self.zeus_preferred_main_window(Some(profile), false)
+            .filter(|_| {
                 // Work chrome may sit above the Browse tab.
-                && self.active_browser_page().is_none_or(|page| page == crate::BrowserPage::Work)
-        })
+                self.active_browser_page()
+                    .is_none_or(|page| page == crate::BrowserPage::Work)
+            })
     }
 
     #[cfg(feature = "zeus")]

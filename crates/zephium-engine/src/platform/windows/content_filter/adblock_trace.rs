@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use zephium_core::blocker::{
     NetworkDecision, NetworkDecisionTrace, NetworkRequest, NetworkResourceType,
 };
+use zephium_core::ids::ProfileId;
 
 use super::super::zeus_developer_telemetry::{
     classify_diagnostic_query, diagnostic_method, diagnostic_path, diagnostic_request_key, epoch_ms,
@@ -15,12 +16,145 @@ const CAPACITY: usize = 160;
 const RECENT: Duration = Duration::from_secs(120);
 static EVENTS: Mutex<(u64, VecDeque<AdblockDecisionEvent>)> = Mutex::new((0, VecDeque::new()));
 static CLOCK_ORIGIN: LazyLock<u64> = LazyLock::new(epoch_ms);
+static BLOCKER_OVERRIDE: Mutex<Option<BlockerOverride>> = Mutex::new(None);
+
+struct BlockerOverride {
+    profile: ProfileId,
+    disable_network_blocking: bool,
+    bypass_hosts: Vec<url::Host<String>>,
+    expires_at: Instant,
+}
+
+fn active_override(state: &mut Option<BlockerOverride>, now: Instant) -> Option<&BlockerOverride> {
+    if state
+        .as_ref()
+        .is_some_and(|active| now >= active.expires_at)
+    {
+        *state = None;
+    }
+    state.as_ref()
+}
+
+fn normalized_override_host(host: &str) -> Option<url::Host<String>> {
+    if host.len() > 253
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "/\\@?#%".contains(c))
+    {
+        return None;
+    }
+    let host = url::Host::parse(host.strip_suffix('.').unwrap_or(host)).ok()?;
+    let url::Host::Domain(domain) = &host else {
+        return Some(host);
+    };
+    let valid = domain.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    });
+    valid.then_some(host)
+}
+
+impl BlockerOverride {
+    fn bypasses(&self, profile: ProfileId, request_url: &str) -> bool {
+        self.profile == profile
+            && (self.disable_network_blocking
+                || http_url(request_url)
+                    .and_then(|url| url.host().map(|host| host.to_owned()))
+                    .is_some_and(|host| {
+                        self.bypass_hosts
+                            .iter()
+                            .any(|allowed| match (&host, allowed) {
+                                (url::Host::Domain(host), url::Host::Domain(allowed)) => {
+                                    let host = host.trim_end_matches('.');
+                                    host == allowed
+                                        || host
+                                            .strip_suffix(allowed)
+                                            .is_some_and(|prefix| prefix.ends_with('.'))
+                                }
+                                _ => &host == allowed,
+                            })
+                    }))
+    }
+
+    fn status(&self, now: Instant) -> Value {
+        let hosts: Vec<_> = self.bypass_hosts.iter().map(ToString::to_string).collect();
+        json!({
+            "active": true, "disable_network_blocking":self.disable_network_blocking,
+            "bypass_hosts":hosts, "expires_in_ms":self.expires_at.saturating_duration_since(now).as_millis()
+        })
+    }
+}
+
+pub(crate) fn set_blocker_override(
+    profile: ProfileId,
+    disable_network_blocking: bool,
+    bypass_hosts: Vec<String>,
+    ttl_ms: u64,
+) -> Option<Value> {
+    if !(1000..=120_000).contains(&ttl_ms) || bypass_hosts.len() > 16 {
+        return None;
+    }
+    let mut bypass_hosts = bypass_hosts
+        .iter()
+        .map(|host| normalized_override_host(host))
+        .collect::<Option<Vec<_>>>()?;
+    bypass_hosts.sort_by_cached_key(ToString::to_string);
+    bypass_hosts.dedup();
+    let mut state = BLOCKER_OVERRIDE.lock().ok()?;
+    let now = Instant::now();
+    if active_override(&mut state, now).is_some_and(|active| active.profile != profile) {
+        return None;
+    }
+    let active = BlockerOverride {
+        profile,
+        disable_network_blocking,
+        bypass_hosts,
+        expires_at: now + Duration::from_millis(ttl_ms),
+    };
+    let status = active.status(now);
+    *state = Some(active);
+    Some(status)
+}
+
+pub(crate) fn reset_blocker_override(profile: Option<ProfileId>) {
+    if let Ok(mut state) = BLOCKER_OVERRIDE.lock() {
+        if state
+            .as_ref()
+            .is_some_and(|active| profile.is_none_or(|profile| active.profile == profile))
+        {
+            *state = None;
+        }
+    }
+}
+
+pub(crate) fn blocker_override_status(profile: ProfileId) -> Value {
+    let now = Instant::now();
+    BLOCKER_OVERRIDE.lock().ok().and_then(|mut state| {
+        active_override(&mut state, now)
+            .filter(|active| active.profile == profile)
+            .map(|active| active.status(now))
+    }).unwrap_or_else(|| json!({"active":false,"disable_network_blocking":false,"bypass_hosts":[],"expires_in_ms":0}))
+}
+
+pub(super) fn bypasses_block(profile: ProfileId, request_url: &str) -> bool {
+    // The native request callback never waits for a QA control operation.
+    BLOCKER_OVERRIDE.try_lock().ok().is_some_and(|mut state| {
+        active_override(&mut state, Instant::now())
+            .is_some_and(|active| active.bypasses(profile, request_url))
+    })
+}
 
 pub(super) struct AdblockDecisionEvent {
     at: Instant,
     seq_id: u64,
     epoch_ms: u64,
     scope: AdblockViewScope,
+    profile: ProfileId,
     host: String,
     path: String,
     method: Option<&'static str>,
@@ -99,17 +233,22 @@ fn http_url(raw: &str) -> Option<url::Url> {
 }
 
 pub(super) fn prepare(
-    view: &str,
-    source: &str,
+    (profile, view): (ProfileId, &str),
+    source: Option<&str>,
     request: &NetworkRequest<'_>,
     trace: NetworkDecisionTrace,
+    bypassed: bool,
 ) -> Option<AdblockDecisionEvent> {
     let decision = match trace.decision {
+        NetworkDecision::Block if bypassed => "bypassed_qa_override",
         NetworkDecision::Block => "blocked",
         NetworkDecision::Allow if trace.matched_exception => "allowed_exception",
         NetworkDecision::Allow => return None,
     };
-    let origin = http_url(source)?.origin();
+    let origin = source.and_then(http_url).map(|url| url.origin());
+    if origin.is_none() && !bypassed {
+        return None;
+    }
     let url = http_url(request.url())?;
     let host = url.host_str()?.to_owned();
     let _ = *CLOCK_ORIGIN;
@@ -119,8 +258,9 @@ pub(super) fn prepare(
         epoch_ms: epoch_ms(),
         scope: AdblockViewScope {
             view: view.to_owned(),
-            origin: Some(origin),
+            origin,
         },
+        profile,
         host,
         path: diagnostic_path(&url),
         method: diagnostic_method(request.method()),
@@ -158,8 +298,8 @@ pub(in crate::platform::windows) fn adblock_decisions_for_view(view: &wry::WebVi
     AdblockViewScope::new(view).recent()
 }
 
-pub(crate) fn recent_adblock_decisions(limit: usize) -> Vec<Value> {
-    recent(limit.min(CAPACITY), |_| true)
+pub(crate) fn recent_adblock_decisions(profile: ProfileId, limit: usize) -> Vec<Value> {
+    recent(limit.min(CAPACITY), |event| event.profile == profile)
 }
 
 fn recent(limit: usize, matches: impl Fn(&AdblockDecisionEvent) -> bool) -> Vec<Value> {
@@ -193,6 +333,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blocker_override_is_profile_scoped_and_supports_expiry_and_reset() {
+        let profile = ProfileId::from(1);
+        let other_profile = ProfileId::from(2);
+        assert_eq!(blocker_override_status(profile)["active"], false);
+        assert!(set_blocker_override(profile, true, vec![], 120_001).is_none());
+        assert!(
+            set_blocker_override(profile, false, vec!["https://example.test".into()], 1000)
+                .is_none()
+        );
+        let status =
+            set_blocker_override(profile, false, vec!["GOOGLEVIDEO.COM.".into()], 30_000).unwrap();
+        assert_eq!(status["bypass_hosts"], json!(["googlevideo.com"]));
+        assert_eq!(status["expires_in_ms"], 30_000);
+        assert!(bypasses_block(profile, "https://googlevideo.com/"));
+        assert!(bypasses_block(
+            profile,
+            "https://sub.googlevideo.com./media"
+        ));
+        assert!(!bypasses_block(profile, "https://notgooglevideo.com/"));
+        assert!(!bypasses_block(
+            profile,
+            "https://googlevideo.com.example.test/"
+        ));
+        assert!(!bypasses_block(other_profile, "https://googlevideo.com/"));
+        assert!(set_blocker_override(other_profile, true, vec![], 1000).is_none());
+        reset_blocker_override(Some(other_profile));
+        assert_eq!(blocker_override_status(profile)["active"], true);
+        {
+            let mut state = BLOCKER_OVERRIDE.lock().unwrap();
+            let expiry = state.as_ref().unwrap().expires_at;
+            assert!(active_override(&mut state, expiry - Duration::from_millis(1)).is_some());
+            assert!(active_override(&mut state, expiry).is_none());
+        }
+        assert!(!bypasses_block(profile, "https://googlevideo.com/"));
+        set_blocker_override(profile, true, vec![], 1000).unwrap();
+        assert!(bypasses_block(profile, "https://unrelated.example/"));
+        reset_blocker_override(Some(profile));
+        assert!(!bypasses_block(profile, "https://unrelated.example/"));
+        assert_eq!(blocker_override_status(profile)["expires_in_ms"], 0);
+    }
+
+    #[test]
     fn correlation_requires_an_applied_block_in_the_same_scope_and_time_window() {
         use zephium_core::blocker::NetworkRequestSourceKind;
         let top = "https://example.test/";
@@ -219,9 +401,17 @@ mod tests {
             origin,
         };
         let key = diagnostic_request_key(&http_url(blocked_url).unwrap(), "GET");
-        record(prepare(&scope.view, top, &request, trace()).unwrap(), false);
+        let profile = ProfileId::from(1);
+        let source = (profile, scope.view.as_str());
+        record(
+            prepare(source, Some(top), &request, trace(), false).unwrap(),
+            false,
+        );
         assert!(scope.matching_block(key, epoch_ms()).is_none());
-        record(prepare(&scope.view, top, &request, trace()).unwrap(), true);
+        record(
+            prepare(source, Some(top), &request, trace(), false).unwrap(),
+            true,
+        );
 
         let row = &scope.recent()[0];
         let now = row["epoch_ms"].as_u64().unwrap();
@@ -241,5 +431,14 @@ mod tests {
             origin: scope.origin.clone(),
         };
         assert!(other_scope.matching_block(key, now).is_none());
+        record(
+            prepare(source, Some(top), &request, trace(), true).unwrap(),
+            false,
+        );
+        let bypass = &scope.recent()[0];
+        assert_eq!(bypass["decision"], "bypassed_qa_override");
+        assert_eq!(bypass["applied"], false);
+        assert_eq!(recent_adblock_decisions(profile, 3).len(), 3);
+        assert!(recent_adblock_decisions(ProfileId::from(2), 3).is_empty());
     }
 }

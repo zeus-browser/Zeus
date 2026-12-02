@@ -1045,6 +1045,15 @@ impl Handle {
     }
 
     #[cfg(feature = "zeus")]
+    /// Current regular Browse profile and its open tab count, independent of
+    /// whether the selected tab has a committed Web document.
+    pub fn zeus_browse_profile(&self) -> Receiver<Option<(ProfileId, usize)>> {
+        let (reply, receiver) = sync_channel(1);
+        let _ = self.queue.try_push(Command::ZeusBrowseProfile { reply });
+        receiver
+    }
+
+    #[cfg(feature = "zeus")]
     pub fn zeus_browse_scope_for_tab(
         &self,
         profile: ProfileId,
@@ -1332,6 +1341,10 @@ fn finish_unprocessed_command(command: Command, outcome: ShutdownOutcome) {
         #[cfg(feature = "zeus")]
         Command::ZeusSelectedBrowseScope { reply, .. }
         | Command::ZeusBrowseScopeForTab { reply, .. } => {
+            let _ = reply.try_send(None);
+        }
+        #[cfg(feature = "zeus")]
+        Command::ZeusBrowseProfile { reply } => {
             let _ = reply.try_send(None);
         }
         #[cfg(feature = "zeus")]

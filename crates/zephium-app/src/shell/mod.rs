@@ -1443,6 +1443,10 @@ impl Shell {
                 let _ = reply.send(self.zeus_selected_browse_scope(require_foreground));
             }
             #[cfg(feature = "zeus")]
+            Command::ZeusBrowseProfile { reply } => {
+                let _ = reply.send(self.zeus_browse_profile());
+            }
+            #[cfg(feature = "zeus")]
             Command::ZeusBrowseScopeForTab {
                 profile,
                 tab,
