@@ -5801,11 +5801,11 @@ fn setting_set(
                 let Some(owner) = app.try_state::<work_product::WorkProductState>() else {
                     return rejected_operation();
                 };
-                let disabling = value == "off";
+                let enabled = value == "confirm";
                 let result =
                     dispatch_operation(&app, &shell, Command::SetAppSetting { key, value });
-                if result.accepted && disabling {
-                    owner.developer_control.disable();
+                if result.accepted {
+                    owner.developer_control.set_enabled(enabled);
                 }
                 return result;
             }

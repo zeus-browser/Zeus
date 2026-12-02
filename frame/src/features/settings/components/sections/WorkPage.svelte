@@ -56,7 +56,7 @@
       </SettingsRow>
       <SettingsRow
         settingId="work.native-control"
-        title="AI によるページ操作（Lv.2〜Lv.4）"
+        title="AI によるページ操作"
         description="有効にすると、開発者フル権限時に AI が選択中タブのクリック・入力・リロード・再計測ベンチマークを実行できます（パスワード欄・Cookie は常に除外）。"
       >
         <Switch

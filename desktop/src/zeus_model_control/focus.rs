@@ -10,8 +10,8 @@ use tauri::{AppHandle, Manager, WebviewWindow};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindow, GetWindowThreadProcessId, InternalGetWindowText,
-    EVENT_SYSTEM_FOREGROUND, GW_OWNER, WINEVENT_OUTOFCONTEXT,
+    GetAncestor, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, InternalGetWindowText,
+    EVENT_SYSTEM_FOREGROUND, GA_ROOT, GA_ROOTOWNER, GW_OWNER, WINEVENT_OUTOFCONTEXT,
 };
 
 use super::PROBE_TIMEOUT;
@@ -84,9 +84,17 @@ fn same_consent_foreground(owner: HWND, foreground: HWND, dialog_title: &str) ->
 }
 
 pub(crate) fn main_foreground(main: &WebviewWindow) -> bool {
-    // SAFETY: the foreground HWND is an opaque value used only for equality.
-    main.hwnd()
-        .is_ok_and(|window| unsafe { GetForegroundWindow().0 == window.0 })
+    main.hwnd().is_ok_and(|window| {
+        let owner = HWND(window.0);
+        // SAFETY: these queries only read opaque HWNDs to compare ancestry.
+        unsafe {
+            let foreground = GetForegroundWindow();
+            !foreground.0.is_null()
+                && (foreground == owner
+                    || GetAncestor(foreground, GA_ROOT) == owner
+                    || GetAncestor(foreground, GA_ROOTOWNER) == owner)
+        }
+    })
 }
 
 pub(super) struct FocusWatch {

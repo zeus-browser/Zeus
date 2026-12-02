@@ -1,5 +1,4 @@
-//! Isolated, one-shot Work Control for the inert Windows QA scroll fixture.
-//! Use the shared selected-document witnesses without an Observe grant.
+//! Revocable Work Control for the selected Windows QA Browse tab.
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -29,10 +28,10 @@ pub(crate) use focus::main_foreground;
 use focus::FocusWatch;
 
 const TOOL_NAME: &str = "zeus_scroll_selected_page";
-const PAGE_ACTION_DIALOG_TITLE: &str = "Zeus QA — ページ操作の確認";
 const DIALOG_TITLE: &str = "Zeus QA — スクロールの確認";
 const MAX_DELTA_PX: i32 = 480;
 const MAX_ATTEMPTS: usize = 256;
+const MAX_LIVE_ACTIONS_PER_RUN: usize = 12;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(30);
 const APPLY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -47,7 +46,7 @@ fn valid_delta(value: i32) -> bool {
     value != 0 && (-MAX_DELTA_PX..=MAX_DELTA_PX).contains(&value)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct WorkScope {
     profile: ProfileId,
     work: WorkId,
@@ -79,6 +78,7 @@ struct Pending {
 struct ControlState {
     enabled: bool,
     prompted: Vec<WorkScope>,
+    live_actions: std::collections::HashMap<WorkScope, usize>,
     pending: Option<Pending>,
     dialog_open: bool,
     recovery: Option<(Arc<AtomicBool>, Instant)>,
@@ -89,6 +89,7 @@ impl ControlState {
         Self {
             enabled,
             prompted: Vec::new(),
+            live_actions: std::collections::HashMap::new(),
             pending: None,
             dialog_open: false,
             recovery: None,
@@ -96,6 +97,25 @@ impl ControlState {
     }
 
     fn begin(&mut self, run: WorkScope) -> Option<Arc<AtomicBool>> {
+        if self.prompted.contains(&run) || self.prompted.len() >= MAX_ATTEMPTS {
+            return None;
+        }
+        self.begin_pending(run, false)
+    }
+
+    fn begin_live_action(&mut self, run: WorkScope) -> Option<Arc<AtomicBool>> {
+        let count = self.live_actions.get(&run).copied().unwrap_or_default();
+        if count >= MAX_LIVE_ACTIONS_PER_RUN
+            || (count == 0 && self.live_actions.len() >= MAX_ATTEMPTS)
+        {
+            return None;
+        }
+        let revoked = self.begin_pending(run, true)?;
+        self.live_actions.insert(run, count + 1);
+        Some(revoked)
+    }
+
+    fn begin_pending(&mut self, run: WorkScope, live_page_action: bool) -> Option<Arc<AtomicBool>> {
         if !self.enabled
             || self
                 .recovery
@@ -103,8 +123,6 @@ impl ControlState {
                 .is_some_and(|(_, until)| Instant::now() < *until)
             || self.dialog_open
             || self.pending.is_some()
-            || self.prompted.contains(&run)
-            || self.prompted.len() == MAX_ATTEMPTS
         {
             return None;
         }
@@ -116,7 +134,7 @@ impl ControlState {
             selected: None,
             modal_pending: false,
             undo: None,
-            live_page_action: false,
+            live_page_action,
             benchmark_reload: false,
         });
         Some(revoked)
@@ -157,15 +175,19 @@ impl ControlState {
     }
 }
 
+type ScrollRollback = dyn Fn(ZeusScrollTarget, Box<dyn FnOnce(bool) + Send>) + Send + Sync;
+
 pub(crate) struct WorkControlOwner {
-    engine: Arc<WebviewEngine>,
+    rollback: Box<ScrollRollback>,
     state: Arc<Mutex<ControlState>>,
 }
 
 impl WorkControlOwner {
     pub(crate) fn new(engine: Arc<WebviewEngine>, enabled: bool) -> Self {
         Self {
-            engine,
+            rollback: Box::new(move |target, done| {
+                engine.zeus_native_scroll_rollback(target, done)
+            }),
             state: Arc::new(Mutex::new(ControlState::new(enabled))),
         }
     }
@@ -180,9 +202,7 @@ impl WorkControlOwner {
     }
 
     fn begin_live_action(&self, run: WorkScope) -> Option<ControlCall<'_>> {
-        let mut state = self.state.lock().ok()?;
-        let revoked = state.begin(run)?;
-        state.action(&revoked)?.live_page_action = true;
+        let revoked = self.state.lock().ok()?.begin_live_action(run)?;
         Some(ControlCall {
             owner: self,
             revoked,
@@ -198,9 +218,15 @@ impl WorkControlOwner {
         self.state.lock().is_ok_and(|state| state.enabled)
     }
 
-    /// Enabling uses the persisted setting on application restart. Disabling
-    /// revokes immediately even if a Store write is still settling.
-    pub(crate) fn disable(&self) {
+    pub(crate) fn set_enabled(&self, enabled: bool) {
+        if !enabled {
+            self.disable();
+        } else if let Ok(mut state) = self.state.lock() {
+            state.enabled = true;
+        }
+    }
+
+    fn disable(&self) {
         self.revoke(|_| true, true);
     }
 
@@ -225,6 +251,7 @@ impl WorkControlOwner {
         }
         if let Ok(mut state) = self.state.lock() {
             state.prompted.retain(|prompted| *prompted != scope);
+            state.live_actions.remove(&scope);
         }
     }
 
@@ -274,11 +301,14 @@ impl WorkControlOwner {
             let state = self.state.clone();
             // The native host validates the same UUID and native epoch. The
             // target is retained before dispatch, even if apply never replies.
-            self.engine.zeus_native_scroll_rollback(target, move |_| {
-                if let Ok(mut state) = state.lock() {
-                    state.finish_recovery(&revoked);
-                }
-            });
+            (self.rollback)(
+                target,
+                Box::new(move |_| {
+                    if let Ok(mut state) = state.lock() {
+                        state.finish_recovery(&revoked);
+                    }
+                }),
+            );
         }
     }
 }
@@ -316,18 +346,16 @@ impl ControlCall<'_> {
         Some(())
     }
 
-    fn begin_prompt(&self, run: WorkScope, once_per_run: bool) -> Option<ControlDialog> {
+    fn begin_prompt(&self, run: WorkScope) -> Option<ControlDialog> {
         let mut state = self.owner.state.lock().ok()?;
         if state.dialog_open
-            || (once_per_run
-                && (state.prompted.len() >= MAX_ATTEMPTS || state.prompted.contains(&run)))
+            || state.prompted.len() >= MAX_ATTEMPTS
+            || state.prompted.contains(&run)
         {
             return None;
         }
         state.action(&self.revoked)?.modal_pending = true;
-        if once_per_run {
-            state.prompted.push(run);
-        }
+        state.prompted.push(run);
         state.dialog_open = true;
         Some(ControlDialog(self.owner.state.clone()))
     }
@@ -525,8 +553,8 @@ async fn wait_approval(
     }
 }
 
-/// Live page control reuses the foreground watch, native modal slot, selected
-/// document checks and synchronous Stop fence of the QA scroll tool.
+/// Live operations use the Full and Control settings as consent and share
+/// the selected-document checks and synchronous Stop fence of QA scroll.
 pub(crate) enum LivePageOperation {
     Action(serde_json::Value),
     Benchmark(ZeusPageExperiment),
@@ -540,12 +568,9 @@ pub(crate) async fn live_page_action(
     operation: LivePageOperation,
 ) -> LeadToolOutcome {
     let owner = &work.developer_control;
-    let allowed = || {
-        work.native_diagnostic_preference() == "full"
-            && work.operations.native_developer_operations_available()
-    };
+    let engine = work.developer_engine();
     if !owner.enabled() {
-        return LeadToolOutcome::error("Browser control requires work.native-control=confirm and native approval for this action");
+        return LeadToolOutcome::error("Browser control requires work.native-control=confirm");
     }
     let run = WorkScope::from(context);
     let Some(call) = owner.begin_live_action(run) else {
@@ -560,89 +585,30 @@ pub(crate) async fn live_page_action(
     if call.select(scope).is_none() {
         return denied("scope_changed");
     }
-    let Some(identity) = witness(&owner.engine, scope).await else {
+    let Some(identity) = witness(engine, scope).await else {
         return denied("scope_changed");
     };
-    if !allowed()
+    if !matches_scope(shell, engine, scope, identity).await
         || context.cancelled().await
-        || !matches_scope(shell, &owner.engine, scope, identity).await
+        || !live_control_allowed(work)
         || !main_foreground(main)
-    {
-        return denied("scope_changed");
-    }
-    let Some(_focus_watch) =
-        FocusWatch::attach(main, call.revoked.clone(), PAGE_ACTION_DIALOG_TITLE).await
-    else {
-        return denied("unavailable");
-    };
-    let Some(dialog) = call.begin_prompt(run, false) else {
-        return denied("unavailable");
-    };
-    if !allowed() || !call.current() {
-        return denied("scope_changed");
-    }
-    let deadline = Instant::now() + CONSENT_TIMEOUT;
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let description = match &operation {
-        LivePageOperation::Action(arguments) => arguments.to_string(),
-        LivePageOperation::Benchmark(experiment) => {
-            let Some((ignore_cache, window)) = experiment.reload_options() else {
-                return denied("invalid_arguments");
-            };
-            format!("Reload the selected tab once and share up to {} ms of startup timings with the Work AI. Bypass cache: {ignore_cache}.", window.as_millis())
-        }
-    };
-    main.dialog()
-        .message(format!(
-            "Work AI requests this browser action on the selected Zeus tab. Allow this action once?\n\n{description}",
-        ))
-        .title(PAGE_ACTION_DIALOG_TITLE)
-        .kind(MessageDialogKind::Info)
-        .buttons(MessageDialogButtons::OkCancel)
-        .parent(main)
-        .show(move |confirmed| {
-            drop(dialog);
-            let _ = send.send(confirmed);
-        });
-    let cancelled = async {
-        tokio::select! {
-            _ = context.probe().wait_cancelled() => {},
-            _ = async {
-                while call.current() && allowed() {
-                    tokio::time::sleep(Duration::from_millis(25)).await;
-                }
-            } => {},
-        }
-    };
-    if !wait_approval(receive, deadline, cancelled).await {
-        return denied("not_approved");
-    }
-    let focus_deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
-    while !main_foreground(main) && call.current() && Instant::now() < focus_deadline {
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    if call.finish_prompt().is_none()
-        || !matches_scope(shell, &owner.engine, scope, identity).await
-        || context.cancelled().await
         || !call.current()
-        || !allowed()
-        || !main_foreground(main)
     {
         return denied("scope_changed");
     }
     let arguments = match operation {
         LivePageOperation::Action(arguments) => arguments,
         LivePageOperation::Benchmark(experiment) => {
-            return reload_benchmark(&call, main, shell, context, (scope, identity), experiment, allowed)
+            return reload_benchmark(&call, main, shell, context, (scope, identity), experiment, work)
                 .await.map_or_else(
                     || LeadToolOutcome::error("Reload benchmark was interrupted or could not be verified. Check the page before trying again."),
                     |value| LeadToolOutcome::ok(value.to_string()),
                 );
         }
     };
-    let deadline = deadline.min(Instant::now() + APPLY_TIMEOUT);
+    let deadline = Instant::now() + APPLY_TIMEOUT;
     let (send, receive) = tokio::sync::oneshot::channel();
-    owner.engine.zeus_developer_page_action(
+    engine.zeus_developer_page_action(
         identity,
         arguments,
         call.revoked.clone(),
@@ -660,8 +626,7 @@ pub(crate) async fn live_page_action(
     // acknowledgement crosses this boundary, with no post-navigation data.
     if query_shell(shell).await != Some(scope)
         || context.cancelled().await
-        || !allowed()
-        || !owner.enabled()
+        || !live_control_allowed(work)
         || !main_foreground(main)
     {
         return denied("scope_changed");
@@ -672,6 +637,12 @@ pub(crate) async fn live_page_action(
     )
 }
 
+fn live_control_allowed(work: &super::work_product::WorkProductState) -> bool {
+    work.developer_control.enabled()
+        && work.native_diagnostic_preference() == "full"
+        && work.operations.native_developer_operations_available()
+}
+
 async fn reload_benchmark(
     call: &ControlCall<'_>,
     main: &tauri::WebviewWindow,
@@ -679,12 +650,12 @@ async fn reload_benchmark(
     context: LeadToolContext<'_>,
     target: (ZeusSelectedBrowseScope, ZeusNativeDocumentWitness),
     experiment: ZeusPageExperiment,
-    allowed: impl Fn() -> bool,
+    work: &super::work_product::WorkProductState,
 ) -> Option<serde_json::Value> {
     let (scope, identity) = target;
     let (ignore_cache, window) = experiment.reload_options()?;
     call.arm_benchmark_reload()?;
-    let engine = &call.owner.engine;
+    let engine = work.developer_engine();
     let deadline = Instant::now() + APPLY_TIMEOUT;
     let (send, receive) = tokio::sync::oneshot::channel();
     engine.zeus_experiment_reload(
@@ -697,7 +668,7 @@ async fn reload_benchmark(
         },
     );
     let interrupted = async {
-        while call.current() && allowed() && main_foreground(main) {
+        while call.current() && live_control_allowed(work) && main_foreground(main) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
@@ -715,7 +686,7 @@ async fn reload_benchmark(
                 }
                 let fresh = witness(engine, scope).await.filter(|fresh| *fresh != identity)?;
                 if !matches_scope(shell, engine, scope, fresh).await || !call.current()
-                    || !allowed() || !main_foreground(main) || context.cancelled().await
+                    || !live_control_allowed(work) || !main_foreground(main) || context.cancelled().await
                 {
                     return None;
                 }
@@ -725,7 +696,7 @@ async fn reload_benchmark(
                 });
                 let value = receive.await.ok()??;
                 (matches_scope(shell, engine, scope, fresh).await && !context.cancelled().await
-                    && call.current() && allowed() && main_foreground(main)).then_some(value)
+                    && call.current() && live_control_allowed(work) && main_foreground(main)).then_some(value)
             }).await.ok().flatten()
         } => value,
     }
@@ -750,6 +721,7 @@ impl NativeControlTool {
             return denied("unavailable");
         };
         let owner = &work.developer_control;
+        let engine = work.developer_engine();
         if !work.operations.native_developer_operations_available() || !owner.enabled() {
             return denied("not_enabled");
         }
@@ -766,11 +738,11 @@ impl NativeControlTool {
         if call.select(scope).is_none() {
             return denied("cancelled");
         }
-        let Some(identity) = witness(&owner.engine, scope).await else {
+        let Some(identity) = witness(engine, scope).await else {
             return denied("scope_changed");
         };
         let (send, receive) = tokio::sync::oneshot::channel();
-        owner.engine.zeus_native_scroll_prepare(
+        engine.zeus_native_scroll_prepare(
             scope.tab,
             scope.profile,
             identity.committed_epoch,
@@ -782,7 +754,7 @@ impl NativeControlTool {
             return denied("scope_changed");
         };
         if context.cancelled().await
-            || !matches_scope(&shell, &owner.engine, scope, identity).await
+            || !matches_scope(&shell, engine, scope, identity).await
             || !main_foreground(&main)
             || !work.operations.native_developer_operations_available()
         {
@@ -793,7 +765,7 @@ impl NativeControlTool {
         else {
             return denied("unavailable");
         };
-        let Some(dialog) = call.begin_prompt(run, true) else {
+        let Some(dialog) = call.begin_prompt(run) else {
             return denied("cancelled");
         };
         if !call.current() {
@@ -836,7 +808,7 @@ impl NativeControlTool {
         }
         if call.finish_prompt().is_none()
             || !main_foreground(&main)
-            || !matches_scope(&shell, &owner.engine, scope, identity).await
+            || !matches_scope(&shell, engine, scope, identity).await
             || context.cancelled().await
             || Instant::now() >= deadline
             || !main_foreground(&main)
@@ -847,7 +819,7 @@ impl NativeControlTool {
         }
         let (send, receive) = tokio::sync::oneshot::channel();
         let action_deadline = deadline.min(Instant::now() + APPLY_TIMEOUT);
-        owner.engine.zeus_native_scroll_apply(
+        engine.zeus_native_scroll_apply(
             target,
             delta_px,
             call.revoked.clone(),
@@ -866,7 +838,7 @@ impl NativeControlTool {
         let Some(result) = result else {
             return denied("unavailable");
         };
-        if !matches_scope(&shell, &owner.engine, scope, identity).await
+        if !matches_scope(&shell, engine, scope, identity).await
             || context.cancelled().await
             || !work.operations.native_developer_operations_available()
             || !main_foreground(&main)
@@ -899,6 +871,68 @@ mod tests {
             execution: WorkExecutionId::generate(),
             attempt: WorkAttemptId::generate(),
         }
+    }
+
+    fn control_owner(enabled: bool) -> WorkControlOwner {
+        WorkControlOwner {
+            rollback: Box::new(|_, _| panic!("no scroll rollback should be needed")),
+            state: Arc::new(Mutex::new(ControlState::new(enabled))),
+        }
+    }
+
+    #[test]
+    fn settings_toggle_control_immediately_and_disabling_revokes_pending_action() {
+        let owner = control_owner(false);
+        let run = scope();
+        assert!(!owner.enabled());
+        assert!(owner.begin_live_action(run).is_none());
+
+        owner.set_enabled(true);
+        assert!(owner.enabled());
+        let pending = owner.begin_live_action(run).unwrap();
+        owner.set_enabled(true);
+        assert!(pending.current());
+
+        owner.set_enabled(false);
+        assert!(!owner.enabled());
+        assert!(!pending.current());
+        assert!(owner.begin_live_action(run).is_none());
+
+        owner.set_enabled(true);
+        let next = owner.begin_live_action(run).unwrap();
+        drop(pending);
+        assert!(next.current());
+        owner.stop_live_action();
+        assert!(!next.current());
+    }
+
+    #[test]
+    fn live_actions_are_sequential_and_bounded_independently_of_legacy_scroll() {
+        let owner = control_owner(true);
+        let run = scope();
+        let scroll = owner.begin(run).unwrap();
+        let modal = scroll.begin_prompt(run).unwrap();
+        assert!(owner.begin_live_action(run).is_none());
+        drop(modal);
+        scroll.finish_prompt().unwrap();
+        drop(scroll);
+        assert!(owner.begin(run).is_none());
+
+        for _ in 0..MAX_LIVE_ACTIONS_PER_RUN {
+            let action = owner.begin_live_action(run).unwrap();
+            assert!(owner.begin_live_action(run).is_none());
+            assert!(owner.begin_live_action(scope()).is_none());
+            assert!(owner.begin(scope()).is_none());
+            drop(action);
+        }
+        assert!(owner.begin_live_action(run).is_none());
+        assert!(owner.begin(run).is_none());
+        assert!(owner.begin_live_action(scope()).is_some());
+
+        owner.finish_run(run, false);
+        let state = owner.state.lock().unwrap();
+        assert!(!state.live_actions.contains_key(&run));
+        assert!(!state.prompted.contains(&run));
     }
 
     #[test]

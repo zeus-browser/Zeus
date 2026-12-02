@@ -13,8 +13,9 @@
   `zeus_scroll_selected_page` performs one bounded vertical scroll on the
   selected ordinary tab's dedicated loopback fixture. The independent
   `work.native-control` preference defaults to OFF. The enabled value
-  `confirm` takes effect on QA app restart and requires native confirmation
-  within 30 seconds for each operation. Setting `off` revokes immediately.
+  `confirm` takes effect when the settings command is accepted. The legacy
+  scroll still requires native confirmation within 30 seconds. Setting
+  `off` revokes immediately.
   The fixture accepts exactly `http://127.0.0.1:18718/control-scroll` or
   `http://localhost:18718/control-scroll`. The tool accepts one nonzero
   signed vertical delta of at most 480 pixels.
@@ -22,9 +23,13 @@
   pending authority. Recovery can restore the captured position only when
   the original native document and fixture token still match and the
   scroll position still reflects that operation.
-- **Native behavior NOT_TESTED for Phase 3.** Offline contracts and unit
-  tests exercise refusal and rollback conditions. Further Control actions,
-  arbitrary script/selector input and external MCP are outside this slice.
+- **Live page control is available in Windows Native QA for gpt-6.2-sol.**
+  With both Developer full and browser control enabled, Work can issue
+  up to 12 sequential live actions, including reload benchmarks, per
+  attempt without a per-action popup. Each action rechecks the selected
+  document and foreground window. Stop and permission changes revoke
+  pending actions. Arbitrary script input and external MCP remain outside
+  this scope.
 
 ## Historical source checkpoints
 

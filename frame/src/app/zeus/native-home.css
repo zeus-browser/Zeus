@@ -133,7 +133,6 @@
 
 /* Solid opaque obsidian dropdown above shortcuts so nothing bleeds through. */
 .zeus-native-home .zeus-native-search .sheet {
-  position: relative;
   z-index: 40;
   border: 1px solid rgb(212 188 142 / 26%);
   border-radius: 16px;
