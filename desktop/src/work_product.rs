@@ -18,6 +18,8 @@ pub(crate) struct WorkProductState {
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) developer_ab_experiments: super::zeus_model_developer_tools::Experiments,
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) developer_runs: super::zeus_model_developer_tools::RunsStore,
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) native_control_generation: std::sync::Mutex<u64>,
     // Borrow the SAME engine as Work providers; no second WebView, profile,
     // background window or native diagnostics worker is created.
@@ -357,6 +359,8 @@ pub(crate) fn install(
         developer_jobs: Default::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         developer_ab_experiments: Default::default(),
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        developer_runs: Default::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         native_control_generation: Default::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]

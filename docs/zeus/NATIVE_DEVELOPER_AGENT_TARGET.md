@@ -68,9 +68,13 @@
   records to CDP requests in the same WebView and page origin within two
   seconds, using an in-process key that is excluded from the output. For
   overlapping identical requests the attribution is a time-based estimate.
-  Network rows carry the CDP request ID and allowlisted structural media
-  fields. Unix epoch timestamps support comparison across traces. The
-  observation and benchmark return the document's performance time origin.
+  Network rows carry the CDP request ID, bounded `initiator_stack` when
+  available, and a structural `media_role` with `query_class.media_role_reason`
+  and `query_class.ad_signals`. The role `ump_stream` identifies multiplexed
+  traffic without explicit ad signals. Observation and reload benchmark
+  `completeness` report collection limits, including dropped network records.
+  The document's performance time origin and Unix epoch timestamps support
+  comparison across traces.
 - **The owner-only localhost bridge exposes API version 2.** Its
   Bearer-authenticated `GET /tools` returns the currently permitted QA
   tool schemas. `GET /health` and `GET /tools` expose the same catalog hash
@@ -80,9 +84,13 @@
 - **Windows Native QA statistical experiments.** With `full` and `confirm`,
   Work AI and the owner bridge can start, poll and stop a background
   `zeus_ab_experiment` on one witnessed Browse tab. Arms can set different
-  cache and blocker conditions. Trials alternate arms by default, and the
-  first arm is the baseline. Status reports missing samples, per-arm
-  statistics and baseline deltas, with optional compact trial summaries.
+  cache and blocker conditions. Use `clear_cache` before reload,
+  `disable_cache` during the trial, and `capture_body_url_patterns` for
+  matching responses. `metric_script` collects custom metrics and a truthy
+  `stop_condition_script` ends the trial early. Trials alternate arms by
+  default, and the first arm is the baseline. Status reports missing samples,
+  per-arm statistics and baseline deltas, including numeric and boolean
+  `custom_metrics_stats`, with optional compact trial summaries.
   The runner waits for native rollback between trials and reports whether
   restoration was confirmed. Live WebView2 qualification remains open.
 - **Future roadmap goal (owner note 2026-12-02):** Stagehand-inspired local
@@ -266,23 +274,42 @@ trace buffer is available.
 The diagnostics operation reports recent blocker trace counts and observed
 filter-set versions for the current profile.
 
-CDP observation returns compact previews and body IDs for matching responses.
-The in-memory ring holds up to 32 redacted bodies, with a 2 MiB per-body limit
-and a 16 MiB store budget. With both developer permissions, the Work lead and
-the owner bridge can use the read-only `zeus_data` tool to list, search,
-page, project, or diff bodies captured within their respective QA scopes.
-Its `query_timeline` operation combines the regular profile's native
-blocker decisions with captured-body metadata and observation job events
-from the current caller's scope. It returns timestamped rows in ascending
-Unix epoch order and supports inclusive time bounds, layer filters,
-case-sensitive substring search over row data, and pagination. It defaults
-to 50 rows, allows up to 200 rows, and can shorten a page at the byte
-budget. Advance by the number of returned rows.
+CDP observation and reload benchmarks capture matching redacted responses
+in the same scoped `body_store` and return body IDs. The process-local ring
+holds up to 32 bodies, with a 2 MiB per-body limit and a 16 MiB store budget.
+The process-local `runs_store` retains metadata and bounded summaries for up
+to 48 runs per scope across up to 48 scopes, including `observe`,
+`experiment`, and `ab_experiment`. Run summaries can mark
+`history_truncated`. Evicting a scope also discards its drop counter.
+
+With both developer permissions, the Work lead and owner bridge can use
+read-only `zeus_data` within their respective scopes. `list` filters body
+metadata by URL, MIME type or body ID. `get` and `diff` read or compare
+captured bodies. `list_runs` filters run metadata by kind and substring.
+`get_run` pages a run as UTF-8 JSON text, with optional dot-path projection
+and numeric array indices. Invalid arguments return specific errors for
+unknown fields, operations, IDs, limits and reversed time bounds.
+
+`query_timeline` merges `adblock`, `bodies`, `jobs` and `runs` rows in
+ascending Unix epoch order. Adblock is regular-profile scoped. The other
+layers use the current caller scope. Timeline and `aggregate` accept
+inclusive time bounds and case-sensitive substring search over row JSON.
+List and timeline pages default to 50 items and allow up to 200. Timeline
+`completeness` reports `total_matched`, `returned`,
+`truncated_by_byte_budget` and `layers_queried`. Advance the offset by
+`returned`. `aggregate` counts matching rows in one layer and optionally
+returns the 50 largest groups by a JSON dot path, such as `media_role`,
+`status`, `kind`, or `event.failure_source`. Missing group values use null.
 
 `zeus_capabilities` requires developer full permission and is also
 available with browser control off. It reports the current tool catalog,
-permission state, CDP availability, supported native controls, scoped
-observability counters, and known boundaries for Work and the owner bridge.
+permission state, CDP availability, supported native controls, and known
+boundaries. `observability_health` reports scope availability and stats for
+`body_store`, `adblock_trace` and `runs_store`. Run stats include
+`stored_runs`, `dropped_runs` from the retained scope's ring and `capacity`.
+An unavailable scope has null store stats. `data_ops`, `data_layers` and
+`self_discovery_hints` expose stored-data queries, diagnostic CDP methods and
+A/B experiment options.
 
 ## Sequenced roadmap and stop conditions
 

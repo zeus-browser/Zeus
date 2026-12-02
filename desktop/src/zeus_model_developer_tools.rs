@@ -21,6 +21,8 @@ mod data;
 pub(crate) use ab_experiment::Experiments;
 mod jobs;
 pub(crate) use jobs::Jobs;
+mod runs_store;
+pub(crate) use runs_store::RunsStore;
 
 const ACTION: &str = "zeus_page_action";
 const OBSERVE: &str = "zeus_page_cdp_observe";
@@ -248,7 +250,14 @@ fn optional_duration(args: &Value, default: u64, min: u64, max: u64) -> Option<u
     })
 }
 
-fn request(call: &WorkModelToolCall) -> Option<Request> {
+fn request(call: &WorkModelToolCall) -> Result<Request, String> {
+    if call.name == data::NAME {
+        return data::parse(&call.arguments).map(Request::Data);
+    }
+    page_request(call).ok_or_else(|| "Invalid page tool arguments".to_owned())
+}
+
+fn page_request(call: &WorkModelToolCall) -> Option<Request> {
     let args = &call.arguments;
     match call.name.as_str() {
         ACTION if args.get("action").and_then(Value::as_str) == Some("wait") => {
@@ -307,7 +316,6 @@ fn request(call: &WorkModelToolCall) -> Option<Request> {
             .ok()
             .map(Request::NativeControl),
         CDP => parse_cdp(args).map(Request::Cdp),
-        data::NAME => data::parse(args).map(Request::Data),
         CAPABILITIES if args.as_object().is_some_and(|fields| fields.is_empty()) => {
             Some(Request::Capabilities)
         }
@@ -326,6 +334,39 @@ fn take_tab_id(args: &mut Value) -> Option<Option<ItemId>> {
         }
         None => Some(None),
     }
+}
+
+pub(super) async fn reload_sample_document(
+    shell: &zephium_app::Handle,
+    engine: &WebviewEngine,
+    target: BrowseTarget,
+    scope: zephium_app::ZeusSelectedBrowseScope,
+    original: zephium_engine::ZeusNativeDocumentWitness,
+    observe_until: Instant,
+    early: bool,
+) -> Option<zephium_engine::ZeusNativeDocumentWitness> {
+    if !early {
+        tokio::time::sleep_until(observe_until.into()).await;
+    }
+    tokio::time::timeout_at((observe_until + Duration::from_secs(2)).into(), async {
+        loop {
+            if let Some(current) = target.query(shell).await {
+                if current != scope {
+                    return None;
+                }
+                if let Some(fresh) = witness(engine, scope)
+                    .await
+                    .filter(|fresh| *fresh != original)
+                {
+                    return Some(fresh);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 fn require_experiment(
@@ -463,6 +504,11 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
                         "mode":{"enum":["measure_now","reload_benchmark"]},
                         "tab_id":{"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION},
                         "ignore_cache":{"type":"boolean","description":"Reload only"},
+                        "clear_cache":{"type":"boolean","default":false,"description":"Reload only. Clear the browser cache before reloading."},
+                        "disable_cache":{"type":"boolean","default":false,"description":"Reload only. Temporarily disable the cache for this trial."},
+                        "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Reload only. Capture matching response bodies."},
+                        "metric_script":{"type":"string","maxLength":16384,"description":"Reload only. Return a diagnostic metrics object at sample time."},
+                        "stop_condition_script":{"type":"string","maxLength":8192,"description":"Reload only. End sampling early when this diagnostic script returns a truthy value."},
                         "observe_ms":{"type":"integer","minimum":1500,"maximum":20000,"description":"Reload only"},
                         "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Reload only. Temporarily block matching resource URLs for a live A/B comparison. Automatically cleared on finish."},
                         "preload_script":{"type":"string","maxLength":16384,"description":"Reload only. Temporary document_start JS injected before reload and automatically removed on finish."},
@@ -669,8 +715,9 @@ impl LeadToolSet for NativeDeveloperTools {
                     require_foreground: false,
                 },
             };
-            let Some(request) = request(&call) else {
-                return LeadToolOutcome::error("Invalid page tool arguments");
+            let request = match request(&call) {
+                Ok(request) => request,
+                Err(message) => return LeadToolOutcome::error(message),
             };
             if target.explicit_tab()
                 && matches!(
@@ -818,6 +865,7 @@ impl LeadToolSet for NativeDeveloperTools {
                     let value = data::execute(
                         work.developer_engine(),
                         &work.developer_jobs,
+                        &work.developer_runs,
                         jobs::Owner {
                             profile,
                             work: Some(context.work()),
@@ -870,10 +918,12 @@ impl LeadToolSet for NativeDeveloperTools {
                     LivePageOperation::Benchmark(experiment)
                 }
                 request => {
-                    return match observe(&work, &shell, context, target, request, call.arguments).await {
+                    return match observe(&work, &shell, context, target, request, call.arguments)
+                        .await
+                    {
                         Some(payload) => LeadToolOutcome::ok(payload.to_string()),
                         None => LeadToolOutcome::error(
-                            "The page sample expired, was revoked, or could not be obtained. Treat the page state as unknown."
+                            "The page sample expired, was revoked, or could not be obtained. Treat the page state as unknown.",
                         ),
                     };
                 }
@@ -1058,6 +1108,31 @@ fn capabilities_snapshot(
     let native_diagnostics = work.native_diagnostic_preference();
     let operations_available = work.operations.native_developer_operations_available();
     let browser_control = work.developer_control.enabled();
+    let engine = work.developer_engine();
+    let health = scope.map(|(profile, work_id)| {
+        (
+            engine.zeus_body_store_list((profile, work_id)).len(),
+            engine
+                .zeus_recent_adblock_decisions(profile, usize::MAX)
+                .len(),
+            engine.zeus_blocker_override_status(profile)["active"] == true,
+            work.developer_runs.stats((profile, work_id)),
+        )
+    });
+    capabilities_report(
+        native_diagnostics,
+        operations_available,
+        browser_control,
+        health,
+    )
+}
+
+fn capabilities_report(
+    native_diagnostics: &str,
+    operations_available: bool,
+    browser_control: bool,
+    health: Option<(usize, usize, bool, Value)>,
+) -> Value {
     let tools: Vec<_> = developer_tool_definitions(
         Some(native_diagnostics),
         operations_available,
@@ -1066,17 +1141,9 @@ fn capabilities_snapshot(
     .into_iter()
     .map(|tool| tool.name)
     .collect();
-    let engine = work.developer_engine();
-    let (stored_bodies_count, recent_adblock_decisions_count, active_blocker_override) = scope
-        .map_or((0, 0, false), |(profile, work_id)| {
-            (
-                engine.zeus_body_store_list((profile, work_id)).len(),
-                engine
-                    .zeus_recent_adblock_decisions(profile, usize::MAX)
-                    .len(),
-                engine.zeus_blocker_override_status(profile)["active"] == true,
-            )
-        });
+    let scope_available = health.is_some();
+    let (stored_bodies_count, recent_adblock_decisions_count, active_blocker_override, runs_store) =
+        health.unwrap_or_default();
     json!({
         "ok":true,
         "app_version":env!("CARGO_PKG_VERSION"),
@@ -1088,6 +1155,15 @@ fn capabilities_snapshot(
             "operations_available":operations_available
         },
         "tools":tools,
+        "data_ops":data::OPS,
+        "data_layers":data::layers(),
+        "self_discovery_hints":{
+            "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*"],
+            "zeus_ab_experiment":[
+                "metric_script","stop_condition_script","clear_cache","disable_cache",
+                "capture_body_url_patterns"
+            ]
+        },
         "cdp":{
             "generic_call_available":browser_control,
             "generic_subscribe_available":browser_control,
@@ -1103,9 +1179,16 @@ fn capabilities_snapshot(
             "ab_experiment_runner":true
         },
         "observability_health":{
+            "scope_available":scope_available,
             "stored_bodies_count":stored_bodies_count,
             "recent_adblock_decisions_count":recent_adblock_decisions_count,
-            "active_blocker_override":active_blocker_override
+            "active_blocker_override":active_blocker_override,
+            "body_store":scope_available.then(|| json!({"stored_bodies":stored_bodies_count})),
+            "adblock_trace":scope_available.then(|| json!({
+                "recent_decisions":recent_adblock_decisions_count,
+                "active_override":active_blocker_override
+            })),
+            "runs_store":runs_store
         },
         "known_boundaries":[
             "cookies_and_auth_tokens_redacted","drm_decrypted_media_frames_unavailable",
@@ -1154,6 +1237,11 @@ async fn observe(
     request: Request,
     args: Value,
 ) -> Option<Value> {
+    let run_kind = match &request {
+        Request::Observe { .. } => Some(runs_store::Kind::Observe),
+        Request::Experiment(_) => Some(runs_store::Kind::Experiment),
+        _ => None,
+    };
     let requires_control = target.explicit_tab()
         || matches!(&request, Request::Cdp(_))
         || matches!(&request, Request::Experiment(exp) if exp.has_script());
@@ -1273,6 +1361,10 @@ async fn observe(
     {
         return None;
     }
+    if let Some(kind) = run_kind {
+        work.developer_runs
+            .record((context.profile(), Some(context.work())), kind, &payload);
+    }
     Some(payload)
 }
 
@@ -1322,9 +1414,7 @@ pub(crate) async fn execute_owner_bridge_tool(
         name: name.to_owned(),
         arguments,
     };
-    let Some(req) = request(&call) else {
-        return Err("Invalid page tool arguments".to_owned());
-    };
+    let req = request(&call)?;
     if tab_id.is_some()
         && matches!(
             &req,
@@ -1400,6 +1490,7 @@ pub(crate) async fn execute_owner_bridge_tool(
         let value = data::execute(
             work.developer_engine(),
             &work.developer_jobs,
+            &work.developer_runs,
             jobs::Owner {
                 profile,
                 work: None,
@@ -1667,6 +1758,8 @@ pub(crate) async fn execute_owner_bridge_tool(
             if !current(identity).await {
                 return Err("Observation scope or permission changed.".to_owned());
             }
+            work.developer_runs
+                .record((scope.profile, None), runs_store::Kind::Observe, &out);
             Ok(out.to_string())
         }
         Request::Experiment(experiment) => {
@@ -1689,6 +1782,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                 engine.zeus_experiment_reload(
                     identity,
                     experiment.clone(),
+                    (scope.profile, None),
                     revoked.clone(),
                     reload_deadline,
                     move |result| {
@@ -1701,14 +1795,20 @@ pub(crate) async fn execute_owner_bridge_tool(
                     .and_then(Result::ok)
                     .flatten()
                     .ok_or_else(|| "Reload benchmark failed to start.".to_owned())?;
-                tokio::time::sleep_until((reload.started_at() + window).into()).await;
-                let sample_deadline = Instant::now() + Duration::from_secs(10);
-                let fresh = witness(engine, scope)
-                    .await
-                    .filter(|fresh| *fresh != identity)
-                    .ok_or_else(|| {
-                        "Reloaded document witness could not be confirmed.".to_owned()
-                    })?;
+                let observe_until = reload.started_at() + window;
+                let early = experiment.stop_condition_script.is_some();
+                let fresh = reload_sample_document(
+                    &shell,
+                    engine,
+                    target,
+                    scope,
+                    identity,
+                    observe_until,
+                    early,
+                )
+                .await
+                .ok_or_else(|| "Reloaded document witness could not be confirmed.".to_owned())?;
+                let sample_deadline = Instant::now().max(observe_until) + Duration::from_secs(10);
                 if !current(fresh).await {
                     return Err("Experiment scope or permission changed.".to_owned());
                 }
@@ -1732,6 +1832,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                 if !current(fresh).await {
                     return Err("Experiment scope or permission changed.".to_owned());
                 }
+                record_page_experiment(&work, (scope.profile, None), &out);
                 Ok(out.to_string())
             } else {
                 let deadline = Instant::now() + Duration::from_secs(10);
@@ -1755,6 +1856,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                 if !current(identity).await {
                     return Err("Experiment scope or permission changed.".to_owned());
                 }
+                record_page_experiment(&work, (scope.profile, None), &out);
                 Ok(out.to_string())
             }
         }
@@ -1769,6 +1871,15 @@ pub(crate) async fn execute_owner_bridge_tool(
             unreachable!()
         }
     }
+}
+
+pub(super) fn record_page_experiment(
+    work: &WorkProductState,
+    scope: (ProfileId, Option<zephium_core::work::WorkId>),
+    payload: &Value,
+) {
+    work.developer_runs
+        .record(scope, runs_store::Kind::Experiment, payload);
 }
 
 #[cfg(test)]
@@ -1896,6 +2007,36 @@ mod tests {
     }
 
     #[test]
+    fn zeus_model_page_experiment_exposes_and_validates_reload_trial_options() {
+        let tool = tool_definitions(true)
+            .into_iter()
+            .find(|tool| tool.name == EXPERIMENT)
+            .unwrap();
+        let properties = &tool.schema["properties"];
+        assert_eq!(properties["clear_cache"]["default"], false);
+        assert_eq!(properties["disable_cache"]["default"], false);
+        assert_eq!(properties["capture_body_url_patterns"]["maxItems"], 8);
+        assert_eq!(
+            properties["capture_body_url_patterns"]["items"]["maxLength"],
+            256
+        );
+        assert_eq!(properties["metric_script"]["maxLength"], 16384);
+        assert_eq!(properties["stop_condition_script"]["maxLength"], 8192);
+        let mut args = json!({"mode":"reload_benchmark","clear_cache":true,"disable_cache":true,
+            "capture_body_url_patterns":["/data.json"],"metric_script":"({duration: 5})",
+            "stop_condition_script":"true"});
+        let Some(Request::Experiment(experiment)) = parse(EXPERIMENT, args.clone()) else {
+            panic!("valid reload experiment");
+        };
+        assert!(experiment.clear_cache && experiment.disable_cache);
+        assert_eq!(experiment.capture_body_url_patterns, ["/data.json"]);
+        assert_eq!(experiment.metric_script.as_deref(), Some("({duration: 5})"));
+        assert_eq!(experiment.stop_condition_script.as_deref(), Some("true"));
+        args["mode"] = json!("measure_now");
+        assert!(parse(EXPERIMENT, args).is_none());
+    }
+
+    #[test]
     fn experiment_requires_full_and_only_reload_needs_control() {
         let Some(Request::Experiment(measure)) = parse(EXPERIMENT, json!({"mode":"measure_now"}))
         else {
@@ -1935,6 +2076,7 @@ mod tests {
             name: name.into(),
             arguments,
         })
+        .ok()
     }
 
     #[test]
@@ -2119,5 +2261,66 @@ mod tests {
         ));
         assert!(tool_definitions(false).iter().all(|t| t.name != CDP));
         assert!(tool_definitions(true).iter().any(|t| t.name == CDP));
+    }
+
+    #[test]
+    fn zeus_model_capabilities_report_run_health_and_data_discovery() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(1), None);
+        runs.record(scope, runs_store::Kind::Observe, &json!({}));
+        let report =
+            capabilities_report("full", true, true, Some((2, 3, false, runs.stats(scope))));
+        assert_eq!(
+            report["observability_health"]["runs_store"],
+            json!({
+                "stored_runs":1,"dropped_runs":0,"capacity":48,"observe":1,"experiment":0,"ab_experiment":0
+            })
+        );
+        assert_eq!(
+            report["observability_health"]["body_store"]["stored_bodies"],
+            2
+        );
+        assert_eq!(
+            report["observability_health"]["adblock_trace"]["recent_decisions"],
+            3
+        );
+        assert_eq!(
+            report["data_ops"],
+            json!([
+                "list",
+                "get",
+                "diff",
+                "list_runs",
+                "get_run",
+                "query_timeline",
+                "aggregate"
+            ])
+        );
+        assert_eq!(
+            report["data_layers"],
+            json!(["adblock", "bodies", "jobs", "runs"])
+        );
+        assert_eq!(
+            report["self_discovery_hints"]["zeus_cdp"][0],
+            "Target.getTargets"
+        );
+        let unavailable = capabilities_report("full", true, false, None);
+        assert_eq!(
+            unavailable["observability_health"]["scope_available"],
+            false
+        );
+        assert!(unavailable["observability_health"]["runs_store"].is_null());
+    }
+
+    #[test]
+    fn zeus_model_tool_request_preserves_data_validation_errors() {
+        let error = request(&WorkModelToolCall {
+            id: "test".into(),
+            name: data::NAME.into(),
+            arguments: json!({"op":"get_run","run_id":"r0"}),
+        })
+        .err()
+        .expect("expected a run ID error");
+        assert!(error.starts_with("Invalid run_id:"));
     }
 }

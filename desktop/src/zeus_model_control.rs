@@ -647,7 +647,12 @@ pub(crate) async fn live_page_action(
             return reload_benchmark(&call, shell, context, (target, scope, identity), experiment, work)
                 .await.map_or_else(
                     || LeadToolOutcome::error("Reload benchmark was interrupted or could not be verified. Check the page before trying again."),
-                    |value| LeadToolOutcome::ok(value.to_string()),
+                    |value| {
+                        super::zeus_model_developer_tools::record_page_experiment(
+                            work, (context.profile(), Some(context.work())), &value,
+                        );
+                        LeadToolOutcome::ok(value.to_string())
+                    },
                 );
         }
         LivePageOperation::OpenTab { url, background } => {
@@ -761,6 +766,7 @@ async fn reload_benchmark(
     engine.zeus_experiment_reload(
         identity,
         experiment.clone(),
+        (scope.profile, Some(context.work())),
         call.revoked.clone(),
         deadline,
         move |result| {
@@ -778,13 +784,13 @@ async fn reload_benchmark(
         _ = interrupted => None,
         value = async {
             let reload = tokio::time::timeout_at(deadline.into(), receive).await.ok()?.ok()??;
-            tokio::time::sleep_until((reload.started_at() + window).into()).await;
-            let deadline = Instant::now() + APPLY_TIMEOUT;
+            let observe_until = reload.started_at() + window;
+            let fresh = super::zeus_model_developer_tools::reload_sample_document(
+                shell, engine, target, scope, identity, observe_until,
+                experiment.stop_condition_script.is_some(),
+            ).await?;
+            let deadline = Instant::now().max(observe_until) + APPLY_TIMEOUT;
             tokio::time::timeout_at(deadline.into(), async {
-                if target.query(shell).await != Some(scope) {
-                    return None;
-                }
-                let fresh = witness(engine, scope).await.filter(|fresh| *fresh != identity)?;
                 if !matches_scope(shell, engine, scope, fresh, target).await || !call.current()
                     || !live_control_allowed(work) || context.cancelled().await
                 {

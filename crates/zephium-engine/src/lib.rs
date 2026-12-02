@@ -2012,6 +2012,10 @@ impl WebviewEngine {
         &self,
         document: ZeusNativeDocumentWitness,
         experiment: ZeusPageExperiment,
+        body_scope: (
+            zephium_core::ids::ProfileId,
+            Option<zephium_core::ids::WorkId>,
+        ),
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         done: impl FnOnce(Option<ZeusReloadWitness>) + Send + 'static,
@@ -2021,6 +2025,10 @@ impl WebviewEngine {
             done,
             |done| done(None),
             move |host, done| {
+                if body_scope.0 != document.profile {
+                    done(None);
+                    return;
+                }
                 let Some((view, current)) =
                     host.zeus_live_developer_target(document, revoked.clone())
                 else {
@@ -2032,7 +2040,13 @@ impl WebviewEngine {
                     return;
                 };
                 experiment::start_reload(
-                    view, original, experiment, revoked, deadline, current, done,
+                    view,
+                    original,
+                    (experiment, body_scope),
+                    revoked,
+                    deadline,
+                    current,
+                    done,
                 );
             },
         );
@@ -2085,7 +2099,8 @@ impl WebviewEngine {
                 let valid = match (experiment.reload_options(), reload.as_ref()) {
                     (None, None) => true,
                     (Some((_, window)), Some(reload)) => {
-                        reload.started_at().elapsed() >= window
+                        (experiment.stop_condition_script.is_some()
+                            || reload.started_at().elapsed() >= window)
                             && host.zeus_experiment_reload_committed(document, reload)
                     }
                     _ => false,

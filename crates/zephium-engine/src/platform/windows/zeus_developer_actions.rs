@@ -773,13 +773,22 @@ fn query_payload(raw: Value, limit: usize) -> Option<Value> {
 fn bounded(mut value: Value, arrays: &[&str]) -> Option<Value> {
     let mut arrays = arrays.iter();
     while value.to_string().len() > MAX_OUTPUT_BYTES {
-        let key = arrays.clone().next()?;
+        let key = *arrays.clone().next()?;
         if value
-            .get_mut(*key)
+            .get_mut(key)
             .and_then(Value::as_array_mut)
             .and_then(Vec::pop)
-            .is_none()
+            .is_some()
         {
+            if let Some(completeness) = value
+                .get_mut("completeness")
+                .filter(|entry| entry.is_object())
+            {
+                let dropped = &mut completeness["output_dropped_counts"][key];
+                *dropped = json!(dropped.as_u64().unwrap_or(0) + 1);
+                completeness["truncated"] = json!(true);
+            }
+        } else {
             arrays.next();
         }
         value["truncated"] = json!(true);
@@ -1698,7 +1707,10 @@ impl Observation {
             .network_enabled
             .get()
             .then(|| self.loading_failed.get()));
-        let (events, failures) = self.network_trace.borrow_mut().take();
+        let mut trace = self.network_trace.borrow_mut();
+        let network_completeness = self.network_enabled.get().then(|| trace.completeness());
+        let (events, failures) = trace.take();
+        drop(trace);
         let net_ev_len = events.len();
         let net_fail_len = failures.len();
         let adblock = self.adblock_scope.recent();
@@ -1726,7 +1738,8 @@ impl Observation {
             "dropped_counts": {
                 "scriptlet_trace": scriptlet_dropped
             },
-            "truncated": false,
+            "truncated": network_completeness.as_ref().is_some_and(|network| network["truncated"] == true),
+            "network": network_completeness,
             "stop_reason": "completed"
         });
         self.settle(
@@ -1806,45 +1819,53 @@ fn is_text_or_json_mime(mime: &str) -> bool {
     lower.contains("json") || lower.contains("javascript") || lower.starts_with("text/")
 }
 
+fn matching_body_response(patterns: &[String], item: &Value) -> Option<(String, TrackedResponse)> {
+    if patterns.is_empty() {
+        return None;
+    }
+    let req_id = network::request_id(item)?;
+    let response = &item["response"];
+    let url = response["url"].as_str()?;
+    let mime = response["mimeType"].as_str()?;
+    if !is_text_or_json_mime(mime) || !patterns.iter().any(|pattern| url.contains(pattern)) {
+        return None;
+    }
+    Some((
+        req_id.to_owned(),
+        TrackedResponse {
+            url: origin_path(url)?,
+            status: response["status"]
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .unwrap_or(0),
+            mime_type: mime.chars().take(80).collect(),
+        },
+    ))
+}
+
 fn capture_response_received(sample: &Observation, item: &Value) {
-    if sample.capture_patterns.is_empty() {
-        return;
-    }
-    let Some(req_id) = item.get("requestId").and_then(Value::as_str) else {
-        return;
-    };
-    let Some(url) = item.pointer("/response/url").and_then(Value::as_str) else {
-        return;
-    };
-    let Some(mime) = item.pointer("/response/mimeType").and_then(Value::as_str) else {
-        return;
-    };
-    if !is_text_or_json_mime(mime)
-        || !sample
-            .capture_patterns
-            .iter()
-            .any(|pattern| url.contains(pattern.as_str()))
-    {
-        return;
-    }
-    let status = item
-        .pointer("/response/status")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u16;
-    let Some(safe_url) = origin_path(url) else {
-        return;
-    };
     let mut tracked = sample.tracked_responses.borrow_mut();
     if tracked.len() < 32 {
-        tracked.insert(
-            req_id.to_owned(),
-            TrackedResponse {
-                url: safe_url,
-                status,
-                mime_type: mime.chars().take(80).collect(),
-            },
-        );
+        if let Some((id, response)) = matching_body_response(&sample.capture_patterns, item) {
+            tracked.insert(id, response);
+        }
     }
+}
+
+fn response_body_text(mut reply: Value) -> Option<String> {
+    let Value::String(text) = reply["body"].take() else {
+        return None;
+    };
+    if reply["base64Encoded"] != true {
+        return Some(text);
+    }
+    if text.len() > body_store::MAX_SINGLE_BODY_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .ok()?;
+    String::from_utf8(bytes).ok()
 }
 
 fn capture_loading_finished(
@@ -1886,24 +1907,8 @@ fn capture_loading_finished(
             if !obs.target.active() || obs.done.borrow().is_none() {
                 return;
             }
-            let Some(text) = reply.get("body").and_then(Value::as_str) else {
+            let Some(text) = response_body_text(reply) else {
                 return;
-            };
-            let decoded;
-            let text = if reply["base64Encoded"] == true {
-                if text.len() > body_store::MAX_SINGLE_BODY_BYTES.div_ceil(3) * 4 {
-                    return;
-                }
-                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text) else {
-                    return;
-                };
-                let Ok(utf8) = String::from_utf8(bytes) else {
-                    return;
-                };
-                decoded = utf8;
-                decoded.as_str()
-            } else {
-                text
             };
             let mut bodies = obs.captured_bodies.borrow_mut();
             if let Some(preview) = body_store::capture(
@@ -1911,7 +1916,7 @@ fn capture_loading_finished(
                 epoch_ms(),
                 meta,
                 req_id_owned,
-                text,
+                &text,
                 MAX_BODY_PREVIEW_BYTES,
             ) {
                 bodies.push(preview);

@@ -339,7 +339,33 @@ pub(super) fn diagnostic_request_key(url: &url::Url, method: &str) -> u64 {
 pub(super) fn classify_diagnostic_query(url: &url::Url) -> Option<Value> {
     use serde_json::Map;
     let mut class = Map::new();
+    let mut signals = [false; 6];
+    let mut mime_kind = None;
     for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "oad" => signals[0] = true,
+            "acont" if value == "1" => signals[1] = true,
+            "ctier" if value == "L" => signals[2] = true,
+            "mime" if mime_kind.is_none() => {
+                mime_kind = if value.starts_with("video/") {
+                    Some(("main_video", "video_mime_no_ad_signals"))
+                } else if value.starts_with("audio/") {
+                    Some(("main_audio", "audio_mime_no_ad_signals"))
+                } else {
+                    None
+                };
+            }
+            "adformat" | "ad_type" => {
+                signals[if key == "adformat" { 3 } else { 4 }] = true;
+                class.insert(key.into_owned(), json!(true));
+                continue;
+            }
+            "source" => {
+                let source = value.to_ascii_lowercase();
+                signals[5] |= source.contains("ad") || source.contains("promo");
+            }
+            _ => {}
+        }
         if matches!(key.as_ref(), "cpn" | "oad") {
             if key == "cpn" {
                 class.insert("cpn_present".into(), json!(true));
@@ -418,22 +444,31 @@ pub(super) fn classify_diagnostic_query(url: &url::Url) -> Option<Value> {
                 .or_insert_with(|| json!(&*value));
         }
     }
-    if class.is_empty() {
+    let ad_signals: Vec<_> = [
+        "oad",
+        "acont=1",
+        "ctier=L",
+        "adformat",
+        "ad_type",
+        "source_ad",
+    ]
+    .into_iter()
+    .zip(signals)
+    .filter_map(|(name, matched)| matched.then_some(name))
+    .collect();
+    if class.is_empty() && ad_signals.is_empty() && mime_kind.is_none() {
         return None;
     }
-    let role = if class.contains_key("oad")
-        || class.get("acont").and_then(Value::as_str) == Some("1")
-        || class.get("ctier").and_then(Value::as_str) == Some("L")
-    {
-        "ad"
+    let (role, reason) = if !ad_signals.is_empty() {
+        ("ad", "ad_query_signals")
+    } else if class.get("ump").and_then(Value::as_str) == Some("1") {
+        ("ump_stream", "ump_multiplexed_without_ad_signals")
     } else {
-        match class.get("mime").and_then(Value::as_str) {
-            Some(mime) if mime.starts_with("video/") => "main_video",
-            Some(mime) if mime.starts_with("audio/") => "main_audio",
-            _ => "unknown",
-        }
+        mime_kind.unwrap_or(("unknown", "insufficient_signals"))
     };
     class.insert("media_role".into(), json!(role));
+    class.insert("media_role_reason".into(), json!(reason));
+    class.insert("ad_signals".into(), json!(ad_signals));
     Some(Value::Object(class))
 }
 
@@ -741,7 +776,8 @@ mod tests {
             )),
             Some(json!({
                 "mime":"video/mp4","itag":"137","oad":"1","ctier":"L","source":"youtube",
-                "c":"WEB","dur":"10.52","cpn_present":true,"media_role":"ad"
+                "c":"WEB","dur":"10.52","cpn_present":true,"media_role":"ad",
+                "media_role_reason":"ad_query_signals","ad_signals":["oad","ctier=L"]
             }))
         );
         assert_eq!(
@@ -756,12 +792,25 @@ mod tests {
         assert_eq!(parse("ctier=L").unwrap()["media_role"], "ad");
         assert_eq!(
             parse("oad=secret").unwrap(),
-            json!({"oad":null,"media_role":"ad"})
+            json!({"oad":null,"media_role":"ad","media_role_reason":"ad_query_signals","ad_signals":["oad"]})
+        );
+        assert_eq!(
+            parse("mime=video%2Fwebm&ump=1").unwrap()["media_role_reason"],
+            "ump_multiplexed_without_ad_signals"
+        );
+        assert_eq!(
+            parse("ump=1&adformat=secret&ad_type=&source=yt_promo").unwrap(),
+            json!({"ump":"1","adformat":true,"ad_type":true,"media_role":"ad",
+                "media_role_reason":"ad_query_signals","ad_signals":["adformat","ad_type","source_ad"]})
+        );
+        assert_eq!(
+            parse("mime=video%2Funlisted").unwrap(),
+            json!({"media_role":"main_video","media_role_reason":"video_mime_no_ad_signals","ad_signals":[]})
         );
         assert_eq!(parse("itag=140").unwrap()["media_role"], "unknown");
         assert_eq!(
             parse(
-                "cpn_present=1&sig=secret&mime=video%2Fsecret&source=1.2.3.4&itag=1.2.3.4&c=secret"
+                "cpn_present=1&sig=secret&mime=secret%2Fvideo&source=1.2.3.4&itag=1.2.3.4&c=secret"
             ),
             None
         );

@@ -4,10 +4,10 @@ use super::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager};
 use tokio::sync::{oneshot, Notify};
 use zephium_app::{work_runtime::WorkAttemptProbe, Handle, ZeusSelectedBrowseScope};
@@ -16,11 +16,15 @@ use zephium_engine::{
     WebviewEngine, ZeusBlockerOverride, ZeusNativeDocumentWitness, ZeusPageExperiment,
 };
 
+use super::runs_store::{epoch_ms, Kind, RunsStore};
+
 pub(super) const NAME: &str = "zeus_ab_experiment";
 const MAX_EXPERIMENTS: usize = 6;
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
 const SCOPE_CHANGED: &str = "The experiment tab or document changed.";
 const UNAVAILABLE: &str = "The experiment is unavailable or outside the current scope.";
+const ARM_OVERRIDES: &[&str] = &["clear_cache", "disable_cache", "capture_body_url_patterns"];
+const PLAN_SCRIPTS: &[&str] = &["metric_script", "stop_condition_script"];
 
 pub(super) fn definition() -> WorkModelTool {
     WorkModelTool {
@@ -42,8 +46,16 @@ pub(super) fn definition() -> WorkModelTool {
                         "bypass_hosts":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":253}},
                         "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256}},
                         "preload_script":{"type":"string","maxLength":16384},
+                        "clear_cache":{"type":"boolean"},
+                        "disable_cache":{"type":"boolean"},
+                        "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256}},
                         "ignore_cache":{"type":"boolean","default":false}
                     }}},
+                "clear_cache":{"type":"boolean","default":false,"description":"Default for all arms."},
+                "disable_cache":{"type":"boolean","default":false,"description":"Default for all arms."},
+                "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Default for all arms. An empty array on an arm disables capture for that arm."},
+                "metric_script":{"type":"string","maxLength":16384,"description":"Shared diagnostic metrics script evaluated at sample time."},
+                "stop_condition_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. A truthy result ends the trial early."},
                 "trials_per_arm":{"type":"integer","minimum":1,"maximum":10,"default":3},
                 "observe_ms":{"type":"integer","minimum":1500,"maximum":20000,"default":6000},
                 "interleave":{"type":"boolean","default":true},
@@ -92,16 +104,29 @@ pub(super) fn parse(args: &Value) -> Option<Request> {
             .then(|| id.to_ascii_lowercase())
     };
     match args["op"].as_str()? {
-        "start" if keys(&["arms", "trials_per_arm", "observe_ms", "interleave"]) => {
+        "start" => {
+            let mut allowed = vec!["arms", "trials_per_arm", "observe_ms", "interleave"];
+            allowed.extend_from_slice(ARM_OVERRIDES);
+            allowed.extend_from_slice(PLAN_SCRIPTS);
+            if !keys(&allowed) {
+                return None;
+            }
             let arms = args["arms"].as_array()?;
             if !(2..=6).contains(&arms.len()) {
                 return None;
             }
             let trials_per_arm = bounded_number(args, "trials_per_arm", 3, 1..=10)? as usize;
             let observe_ms = bounded_number(args, "observe_ms", 6000, 1500..=20_000)?;
+            let mut defaults = json!({"mode":"reload_benchmark","observe_ms":observe_ms});
+            for &key in ARM_OVERRIDES.iter().chain(PLAN_SCRIPTS) {
+                if let Some(value) = args.get(key) {
+                    defaults[key] = value.clone();
+                }
+            }
+            ZeusPageExperiment::parse(&defaults)?;
             let arms = arms
                 .iter()
-                .map(|arm| parse_arm(arm, observe_ms))
+                .map(|arm| parse_arm(arm, defaults.clone()))
                 .collect::<Option<Vec<_>>>()?;
             if arms
                 .iter()
@@ -142,14 +167,18 @@ fn bounded_number(
     range.contains(&number).then_some(number)
 }
 
-fn parse_arm(value: &Value, observe_ms: u64) -> Option<Arm> {
+fn parse_arm(value: &Value, mut reload: Value) -> Option<Arm> {
     let fields = value.as_object()?;
-    let mut reload = json!({"mode":"reload_benchmark","observe_ms":observe_ms});
     let mut blocker = json!({"op":"blocker_override"});
     for (key, value) in fields {
         match key.as_str() {
             "name" => {}
-            "ignore_cache" | "block_url_patterns" | "preload_script" => reload[key] = value.clone(),
+            "ignore_cache"
+            | "block_url_patterns"
+            | "preload_script"
+            | "clear_cache"
+            | "disable_cache"
+            | "capture_body_url_patterns" => reload[key] = value.clone(),
             "raw_mode"
             | "disable_network_blocking"
             | "disable_scriptlets"
@@ -231,16 +260,17 @@ struct TrialOutcome {
     player_api_max_ms: Option<f64>,
     ad_showing_seen: Option<bool>,
     network_failure_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    captured_body_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    captured_bodies: Vec<Value>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    custom_metrics: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_condition_matched_ms: Option<u64>,
     adblock_blocked_count: usize,
     adblock_bypassed_count: usize,
     error: Option<&'static str>,
-}
-
-fn epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 impl TrialOutcome {
@@ -279,6 +309,18 @@ impl TrialOutcome {
             player_api_max_ms: sample["player_api_max_ms"].as_f64(),
             ad_showing_seen: sample["ad_showing_seen"].as_bool(),
             network_failure_count: sample["network_failures"].as_array().map_or(0, Vec::len),
+            captured_body_ids: sample["captured_bodies"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|body| body["body_id"].as_str().map(str::to_owned))
+                .collect(),
+            captured_bodies: sample["captured_bodies"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            custom_metrics: sample["custom_metrics"].clone(),
+            stop_condition_matched_ms: sample["stop_condition_matched_ms"].as_u64(),
             adblock_blocked_count: adblock_count("blocked", true),
             adblock_bypassed_count: adblock_count("bypassed_qa_override", false),
             error,
@@ -305,9 +347,25 @@ fn summarize(mut values: Vec<f64>, trials: usize) -> MetricStats {
         let rank = p * n.checked_sub(1)? as f64;
         let low = rank.floor() as usize;
         let high = rank.ceil() as usize;
-        Some(values[low] + (values[high] - values[low]) * rank.fract())
+        let span = values[high] - values[low];
+        Some(if span.is_finite() {
+            values[low] + span * rank.fract()
+        } else {
+            values[low] * (1.0 - rank.fract()) + values[high] * rank.fract()
+        })
     };
-    let mean = (n > 0).then(|| values.iter().sum::<f64>() / n as f64);
+    let mean = (n > 0).then(|| {
+        let sum = values.iter().sum::<f64>();
+        if sum.is_finite() {
+            sum / n as f64
+        } else {
+            values
+                .iter()
+                .map(|value| value / n as f64)
+                .sum::<f64>()
+                .clamp(values[0], values[n - 1])
+        }
+    });
     MetricStats {
         n,
         missing: trials - n,
@@ -318,14 +376,136 @@ fn summarize(mut values: Vec<f64>, trials: usize) -> MetricStats {
         max: values.last().copied(),
         // Population standard deviation of the recorded trials.
         stddev: mean.map(|mean| {
-            (values
-                .iter()
-                .map(|value| (value - mean).powi(2))
-                .sum::<f64>()
-                / n as f64)
-                .sqrt()
+            let deviation = |scale: f64| {
+                (values
+                    .iter()
+                    .map(|value| (value / scale - mean / scale).powi(2))
+                    .sum::<f64>()
+                    / n as f64)
+                    .sqrt()
+            };
+            let direct = deviation(1.0);
+            if direct.is_finite() && direct != 0.0 {
+                return direct;
+            }
+            let scale = values[0].abs().max(values[n - 1].abs());
+            if scale == 0.0 {
+                0.0
+            } else {
+                deviation(scale).min(1.0) * scale
+            }
         }),
     }
+}
+
+fn delta(treatment: Option<f64>, baseline: Option<f64>) -> Option<f64> {
+    let value = treatment? - baseline?;
+    value.is_finite().then_some(value)
+}
+
+fn numeric_summary(stats: &MetricStats, baseline: Option<&MetricStats>) -> Value {
+    let mut summary = json!(stats);
+    let fields = summary
+        .as_object_mut()
+        .expect("metric statistics are an object");
+    fields.remove("n");
+    fields.insert("count".into(), json!(stats.n));
+    if let Some(base) = baseline {
+        summary["deltas_vs_baseline"] = json!({
+            "min": delta(stats.min, base.min),
+            "median": delta(stats.median, base.median),
+            "mean": delta(stats.mean, base.mean),
+            "p95": delta(stats.p95, base.p95),
+            "max": delta(stats.max, base.max),
+            "stddev": delta(stats.stddev, base.stddev)
+        });
+    }
+    summary
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MetricType {
+    Number,
+    Boolean,
+    Mixed,
+}
+
+fn number(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|value| value.is_finite())
+}
+
+fn custom_metric_types(outcomes: &[TrialOutcome]) -> BTreeMap<&str, MetricType> {
+    let mut types = BTreeMap::new();
+    for trial in outcomes {
+        for (key, value) in trial.custom_metrics.as_object().into_iter().flatten() {
+            let kind = if number(value).is_some() {
+                MetricType::Number
+            } else if value.is_boolean() {
+                MetricType::Boolean
+            } else {
+                continue;
+            };
+            types
+                .entry(key.as_str())
+                .and_modify(|existing| {
+                    if *existing != kind {
+                        *existing = MetricType::Mixed;
+                    }
+                })
+                .or_insert(kind);
+        }
+    }
+    types
+}
+
+fn custom_metrics_stats(
+    trials: &[&TrialOutcome],
+    baseline: Option<&[&TrialOutcome]>,
+    types: &BTreeMap<&str, MetricType>,
+) -> Value {
+    let mut metrics = serde_json::Map::new();
+    for (&key, kind) in types {
+        let numeric = |rows: &[&TrialOutcome]| {
+            summarize(
+                rows.iter()
+                    .filter_map(|trial| trial.custom_metrics.get(key).and_then(number))
+                    .collect(),
+                rows.len(),
+            )
+        };
+        let boolean = |rows: &[&TrialOutcome]| {
+            let (mut count, mut true_count) = (0, 0);
+            for value in rows
+                .iter()
+                .filter_map(|trial| trial.custom_metrics[key].as_bool())
+            {
+                count += 1;
+                true_count += usize::from(value);
+            }
+            (
+                count,
+                true_count,
+                (count > 0).then(|| true_count as f64 / count as f64),
+            )
+        };
+        let summary = match kind {
+            MetricType::Number => numeric_summary(&numeric(trials), baseline.map(numeric).as_ref()),
+            MetricType::Boolean => {
+                let (count, true_count, rate) = boolean(trials);
+                let mut summary = json!({
+                    "count":count,"true_count":true_count,"true_rate":rate,"missing":trials.len() - count
+                });
+                if let Some(base) = baseline {
+                    summary["delta_true_rate"] = json!(delta(rate, boolean(base).2));
+                }
+                summary
+            }
+            // A metric whose script changes its result type has no comparable statistic.
+            MetricType::Mixed => continue,
+        };
+        metrics.insert(key.to_owned(), summary);
+    }
+    Value::Object(metrics)
 }
 
 #[derive(Serialize)]
@@ -340,12 +520,30 @@ struct ArmStats<'a> {
     dom_content_loaded_ms: MetricStats,
     player_api_max_ms: MetricStats,
     ad_showing_rate: Option<f64>,
+    stop_condition_matched_ms: Value,
+    custom_metrics_stats: Value,
 }
 
 fn compute_arm_stats<'a>(arms: &'a [String], outcomes: &[TrialOutcome]) -> Vec<ArmStats<'a>> {
+    let by_arm: Vec<Vec<_>> = arms
+        .iter()
+        .map(|arm| outcomes.iter().filter(|trial| &trial.arm == arm).collect())
+        .collect();
+    let types = custom_metric_types(outcomes);
+    let stop = |trials: &[&TrialOutcome]| {
+        summarize(
+            trials
+                .iter()
+                .filter_map(|trial| trial.stop_condition_matched_ms.map(|ms| ms as f64))
+                .collect(),
+            trials.len(),
+        )
+    };
+    let baseline_stop = by_arm.first().map(|trials| stop(trials));
     arms.iter()
-        .map(|arm| {
-            let trials: Vec<_> = outcomes.iter().filter(|trial| &trial.arm == arm).collect();
+        .zip(&by_arm)
+        .enumerate()
+        .map(|(index, (arm, trials))| {
             let n = trials.len();
             let rate = |count| (n > 0).then(|| count as f64 / n as f64);
             let metric = |get: fn(&TrialOutcome) -> Option<f64>| {
@@ -362,6 +560,15 @@ fn compute_arm_stats<'a>(arms: &'a [String], outcomes: &[TrialOutcome]) -> Vec<A
                 ttfb_ms: metric(|trial| trial.ttfb_ms),
                 dom_content_loaded_ms: metric(|trial| trial.dom_content_loaded_ms),
                 player_api_max_ms: metric(|trial| trial.player_api_max_ms),
+                stop_condition_matched_ms: numeric_summary(
+                    &stop(trials),
+                    baseline_stop.as_ref().filter(|_| index != 0),
+                ),
+                custom_metrics_stats: custom_metrics_stats(
+                    trials,
+                    (index != 0).then(|| by_arm[0].as_slice()),
+                    &types,
+                ),
                 ad_showing_rate: rate(
                     trials
                         .iter()
@@ -377,7 +584,6 @@ fn compute_deltas(stats: &[ArmStats<'_>]) -> Vec<Value> {
     let Some((baseline, treatments)) = stats.split_first() else {
         return Vec::new();
     };
-    let delta = |treatment: Option<f64>, baseline: Option<f64>| Some(treatment? - baseline?);
     treatments.iter().map(|treatment| json!({
         "arm": treatment.arm, "vs": baseline.arm,
         "delta_nav_to_playing_median_ms": delta(treatment.nav_to_playing_ms.median, baseline.nav_to_playing_ms.median),
@@ -405,6 +611,7 @@ struct Progress {
 struct Experiment {
     id: String,
     owner: Owner,
+    runs: RunsStore,
     arms: Vec<String>,
     total_trials: usize,
     generation: u64,
@@ -434,6 +641,9 @@ impl Experiment {
 
     fn finish(&self, status: Status, restored: bool) {
         let mut progress = self.progress();
+        if progress.status != Status::Running {
+            return;
+        }
         progress.restored = restored;
         progress.status = if !restored {
             Status::Failed
@@ -442,10 +652,24 @@ impl Experiment {
         } else {
             status
         };
+        let mut summary = self.summarize_progress(&progress, false);
+        summary["captured_body_ids"] = json!(progress
+            .trials
+            .iter()
+            .flat_map(|trial| &trial.captured_body_ids)
+            .collect::<Vec<_>>());
+        self.runs.record(
+            (self.owner.profile, self.owner.work),
+            Kind::AbExperiment,
+            &summary,
+        );
     }
 
     fn summary(&self, include_raw_trials: bool) -> Value {
-        let progress = self.progress();
+        self.summarize_progress(&self.progress(), include_raw_trials)
+    }
+
+    fn summarize_progress(&self, progress: &Progress, include_raw_trials: bool) -> Value {
         let stats = compute_arm_stats(&self.arms, &progress.trials);
         let status = if progress.status == Status::Running && self.cancelled.load(Ordering::Acquire)
         {
@@ -459,7 +683,31 @@ impl Experiment {
             "arms":stats,"comparisons":compute_deltas(&stats),"restored":progress.restored
         });
         if include_raw_trials {
-            value["raw_trials"] = json!(progress.trials);
+            let mut remaining_metrics_bytes = 48 * 1024;
+            let mut omitted = 0;
+            let rows: Vec<_> = progress
+                .trials
+                .iter()
+                .map(|trial| {
+                    let mut row = json!(trial);
+                    if !trial.custom_metrics.is_null() {
+                        let size = trial.custom_metrics.to_string().len();
+                        if size > remaining_metrics_bytes {
+                            row.as_object_mut()
+                                .expect("serialized trial is an object")
+                                .remove("custom_metrics");
+                            omitted += 1;
+                        } else {
+                            remaining_metrics_bytes -= size;
+                        }
+                    }
+                    row
+                })
+                .collect();
+            value["raw_trials"] = json!(rows);
+            if omitted > 0 {
+                value["raw_trial_metrics_omitted"] = json!(omitted);
+            }
         }
         value
     }
@@ -554,6 +802,7 @@ pub(super) async fn execute(
             let experiment = Arc::new(Experiment {
                 id: id.clone(),
                 owner,
+                runs: work.developer_runs.clone(),
                 arms: arms.clone(),
                 total_trials,
                 generation,
@@ -768,7 +1017,7 @@ async fn run(
                         return Err(SCOPE_CHANGED);
                     }
                     reload_dispatched = true;
-                    sample_trial(&shell, target, scope, current, &cleanup, &arm.reload, &permitted).await
+                    sample_trial(&shell, target, scope, current, &cleanup, (&arm.reload, experiment.owner), &permitted).await
                 } => Some(result),
             };
             if result.is_none() {
@@ -890,7 +1139,7 @@ async fn sample_trial(
     scope: ZeusSelectedBrowseScope,
     original: ZeusNativeDocumentWitness,
     cleanup: &TrialCleanup<'_>,
-    options: &ZeusPageExperiment,
+    (options, owner): (&ZeusPageExperiment, Owner),
     permitted: impl Fn() -> bool,
 ) -> Result<(ZeusNativeDocumentWitness, Value), &'static str> {
     let engine = cleanup.engine;
@@ -901,6 +1150,7 @@ async fn sample_trial(
     engine.zeus_experiment_reload(
         original,
         options.clone(),
+        (owner.profile, owner.work),
         attempt.clone(),
         deadline,
         move |reply| {
@@ -910,15 +1160,22 @@ async fn sample_trial(
     let reload = native_reply(deadline, receive)
         .await
         .ok_or("The trial reload did not start.")?;
-    tokio::time::sleep_until((reload.started_at() + window).into()).await;
-    let fresh = wait_for_document(shell, engine, target, scope)
-        .await
-        .filter(|fresh| *fresh != original)
-        .ok_or(SCOPE_CHANGED)?;
+    let observe_until = reload.started_at() + window;
+    let fresh = super::reload_sample_document(
+        shell,
+        engine,
+        target,
+        scope,
+        original,
+        observe_until,
+        options.stop_condition_script.is_some(),
+    )
+    .await
+    .ok_or(SCOPE_CHANGED)?;
     if !permitted() {
         return Err(super::CANCELLED);
     }
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now().max(observe_until) + Duration::from_secs(5);
     let (send, receive) = oneshot::channel();
     engine.zeus_experiment_sample(
         fresh,
@@ -1012,6 +1269,118 @@ mod tests {
             matches!(parse(&json!({"op":"status","experiment_id":"F".repeat(32),"include_raw_trials":true})),
             Some(Request::Status { id, include_raw_trials: true }) if id == "f".repeat(32))
         );
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_inherits_reload_options_with_explicit_overrides() {
+        let args = json!({
+            "op":"start",
+            "clear_cache":true,"disable_cache":true,
+            "capture_body_url_patterns":["/metrics.json"],
+            "metric_script":"({duration: 5})","stop_condition_script":"true",
+            "arms":[{"name":"baseline"},{"name":"treatment","clear_cache":false,
+                "disable_cache":false,"capture_body_url_patterns":[]}]
+        });
+        let Some(Request::Start(plan)) = parse(&args) else {
+            panic!("valid plan");
+        };
+        let baseline = &plan.arms[0].reload;
+        let treatment = &plan.arms[1].reload;
+        assert!(baseline.clear_cache && baseline.disable_cache);
+        assert_eq!(baseline.capture_body_url_patterns, ["/metrics.json"]);
+        assert!(!treatment.clear_cache && !treatment.disable_cache);
+        assert!(treatment.capture_body_url_patterns.is_empty());
+        for arm in &plan.arms {
+            assert_eq!(arm.reload.metric_script.as_deref(), Some("({duration: 5})"));
+            assert_eq!(arm.reload.stop_condition_script.as_deref(), Some("true"));
+        }
+        for (key, value) in [
+            ("clear_cache", json!("true")),
+            ("capture_body_url_patterns", json!(vec!["pattern"; 9])),
+            ("metric_script", json!("document.cookie")),
+            ("stop_condition_script", json!("x".repeat(8193))),
+        ] {
+            let mut invalid = args.clone();
+            invalid[key] = value;
+            assert!(parse(&invalid).is_none(), "{key}");
+        }
+        let mut invalid = args;
+        invalid["arms"][1]["metric_script"] = json!("true");
+        assert!(parse(&invalid).is_none());
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_aggregates_numeric_boolean_and_stop_metrics() {
+        let arms = ["baseline", "treatment", "unstarted"].map(str::to_owned);
+        let trial = |arm, index, custom, stop| {
+            TrialOutcome::new(
+                arm,
+                index,
+                Ok(json!({
+                    "ok":true,"custom_metrics":custom,"stop_condition_matched_ms":stop,
+                    "captured_bodies":[{"body_id":"b2","mime_type":"application/json"}]
+                })),
+            )
+        };
+        let outcomes = [
+            trial(
+                "baseline",
+                1,
+                json!({"duration":10,"ready":true,"mixed":3}),
+                Some(100),
+            ),
+            trial(
+                "baseline",
+                2,
+                json!({"duration":30,"ready":false,"mixed":true}),
+                Some(300),
+            ),
+            TrialOutcome::new("baseline", 3, Err("failed")),
+            trial(
+                "treatment",
+                1,
+                json!({"duration":15,"ready":true,"treatment_only":2}),
+                Some(150),
+            ),
+            trial("treatment", 2, json!({"duration":"unknown"}), None),
+        ];
+        let stats = json!(compute_arm_stats(&arms, &outcomes));
+        let base = &stats[0]["custom_metrics_stats"];
+        let treatment = &stats[1]["custom_metrics_stats"];
+        assert_eq!(
+            base["duration"],
+            json!({
+                "count":2,"missing":1,"min":10.0,"median":20.0,"mean":20.0,"p95":29.0,"max":30.0,"stddev":10.0
+            })
+        );
+        assert_eq!(
+            base["ready"],
+            json!({"count":2,"true_count":1,"true_rate":0.5,"missing":1})
+        );
+        assert_eq!(treatment["duration"]["missing"], 1);
+        assert_eq!(
+            treatment["duration"]["deltas_vs_baseline"],
+            json!({
+                "min":5.0,"median":-5.0,"mean":-5.0,"p95":-14.0,"max":-15.0,"stddev":-10.0
+            })
+        );
+        assert_eq!(
+            treatment["ready"],
+            json!({
+                "count":1,"true_count":1,"true_rate":1.0,"missing":1,"delta_true_rate":0.5
+            })
+        );
+        assert!(base.get("mixed").is_none());
+        assert_eq!(base["treatment_only"]["missing"], 3);
+        assert!(treatment["treatment_only"]["deltas_vs_baseline"]["median"].is_null());
+        assert!(stats[2]["custom_metrics_stats"]["ready"]["delta_true_rate"].is_null());
+        assert_eq!(stats[0]["stop_condition_matched_ms"]["median"], 200.0);
+        assert_eq!(stats[1]["stop_condition_matched_ms"]["missing"], 1);
+        assert_eq!(
+            stats[1]["stop_condition_matched_ms"]["deltas_vs_baseline"]["median"],
+            -50.0
+        );
+        assert_eq!(json!(outcomes[0])["captured_bodies"][0]["body_id"], "b2");
     }
 
     #[test]
@@ -1118,10 +1487,12 @@ mod tests {
             work: None,
         };
         let trial_attempt = Arc::new(AtomicBool::new(false));
+        let runs = RunsStore::default();
         let make = |id: usize| {
             Arc::new(Experiment {
                 id: id.to_string(),
                 owner,
+                runs: runs.clone(),
                 arms: vec!["baseline".into(), "treatment".into()],
                 total_trials: 6,
                 generation: 0,
@@ -1143,8 +1514,14 @@ mod tests {
         assert_eq!(active.summary(false)["status"], "stopping");
         assert!(active.summary(false).get("raw_trials").is_none());
         active.finish(Status::Stopped, true);
+        active.finish(Status::Failed, false);
         assert_eq!(active.summary(true)["restored"], true);
         assert_eq!(active.summary(true)["raw_trials"], json!([]));
+        assert_eq!(runs.stats((owner.profile, owner.work))["ab_experiment"], 1);
+        assert_eq!(
+            json!(runs.get((owner.profile, owner.work), "r1").unwrap())["summary"]["status"],
+            "stopped"
+        );
         for id in 1..=MAX_EXPERIMENTS {
             let experiment = make(id);
             registry.insert(experiment.clone()).unwrap();

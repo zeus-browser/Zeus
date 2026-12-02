@@ -61,6 +61,11 @@ pub(super) struct Trace {
     failures: Vec<Value>,
     scope: Option<AdblockViewScope>,
     clock_origin_epoch_ms: Option<u64>,
+    dropped_requests: usize,
+    dropped_responses: usize,
+    dropped_failures: usize,
+    responses_without_request: usize,
+    failures_without_request: usize,
 }
 
 struct Request {
@@ -72,6 +77,7 @@ struct Request {
     started_epoch_ms: u64,
     initiator_type: &'static str,
     initiator_url: Option<String>,
+    initiator_stack: Vec<Value>,
     start_ms: Option<f64>,
 }
 
@@ -156,6 +162,50 @@ fn media_role(query: Option<&Value>) -> &str {
         .unwrap_or("unknown")
 }
 
+pub(super) fn request_id(item: &Value) -> Option<&str> {
+    item["requestId"].as_str().filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-_:".contains(&byte))
+    })
+}
+
+fn initiator_stack(item: &Value) -> Vec<Value> {
+    item.pointer("/initiator/stack/callFrames")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(5)
+        .filter(|frame| frame.is_object())
+        .map(|frame| {
+            let mut row = json!({
+                "url": frame["url"].as_str().and_then(origin_path),
+                "line": frame["lineNumber"].as_u64(),
+                "col": frame["columnNumber"].as_u64(),
+            });
+            if let Some(name) = frame["functionName"]
+                .as_str()
+                .filter(|name| !name.is_empty())
+            {
+                row["fn"] = if super::body_store::text_has_credentials(name) {
+                    json!("[redacted]")
+                } else {
+                    json!(name.chars().take(64).collect::<String>())
+                };
+            }
+            row
+        })
+        .collect()
+}
+
+fn attach_stack(row: &mut Value, request: Option<&Request>) {
+    if let Some(entry) = request.filter(|entry| !entry.initiator_stack.is_empty()) {
+        row["initiator_stack"] = json!(entry.initiator_stack);
+    }
+}
+
 impl Trace {
     pub(super) fn for_scope(scope: AdblockViewScope) -> Self {
         Self {
@@ -165,13 +215,7 @@ impl Trace {
     }
 
     pub(super) fn record(&mut self, method: &str, item: &Value, reload: bool) {
-        let Some(id) = item["requestId"].as_str().filter(|id| {
-            !id.is_empty()
-                && id.len() <= 128
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b".-_:".contains(&byte))
-        }) else {
+        let Some(id) = request_id(item) else {
             return;
         };
         let received_epoch_ms = epoch_ms();
@@ -201,6 +245,7 @@ impl Trace {
                     if self.order.len() >= 512 {
                         if let Some(old) = self.order.pop_front() {
                             self.requests.remove(&old);
+                            self.dropped_requests += 1;
                         }
                     }
                     self.order.push_back(id.to_owned());
@@ -238,6 +283,7 @@ impl Trace {
                             _ => "other",
                         },
                         initiator_url: source.and_then(Value::as_str).and_then(origin_path),
+                        initiator_stack: initiator_stack(item),
                         start_ms: timestamp_ms,
                     },
                 );
@@ -252,6 +298,7 @@ impl Trace {
                 };
                 let timing = &response["timing"];
                 let request = self.requests.get(id);
+                self.responses_without_request += usize::from(request.is_none());
                 let status = response["status"].as_u64();
                 let elapsed = request
                     .and_then(|entry| entry.start_ms)
@@ -289,7 +336,7 @@ impl Trace {
                 let origin = response_origin(matched.is_some(), response);
                 let response_query = response_url.as_ref().and_then(classify_diagnostic_query);
                 let query = response_query.as_ref();
-                let row = json!({
+                let mut row = json!({
                     "request_id":id,
                     "method":request.and_then(|entry| entry.method),
                     "redirect_from":request.and_then(|entry| entry.redirect_from.as_deref()),
@@ -319,9 +366,14 @@ impl Trace {
                         "ttfb_ms":phase(timing,"sendEnd","receiveHeadersStart"),
                     }
                 });
+                attach_stack(&mut row, request);
                 if self.responses.len() < if reload { 40 } else { 60 } {
                     self.responses.push((priority, elapsed, row));
-                } else if reload {
+                } else {
+                    self.dropped_responses += 1;
+                    if !reload {
+                        return;
+                    }
                     let worst = self
                         .responses
                         .iter()
@@ -337,10 +389,11 @@ impl Trace {
             }
             FAILED if self.failures.len() < 40 => {
                 let request = self.requests.get(id);
+                self.failures_without_request += usize::from(request.is_none());
                 let epoch = row_epoch(request);
                 let matched = matching_block(request);
                 let query = request.and_then(|entry| entry.query_class.as_ref());
-                self.failures.push(json!({
+                let mut row = json!({
                     "request_id":id,
                     "method":request.and_then(|entry| entry.method),
                     "redirect_from":request.and_then(|entry| entry.redirect_from.as_deref()),
@@ -356,10 +409,28 @@ impl Trace {
                     "canceled":item["canceled"].as_bool().unwrap_or(false),
                     "blocked_reason":label(&item["blockedReason"]),
                     "resource_type":label(&item["type"])
-                }));
+                });
+                attach_stack(&mut row, request);
+                self.failures.push(row);
             }
+            FAILED => self.dropped_failures += 1,
             _ => {}
         }
+    }
+
+    pub(super) fn completeness(&self) -> Value {
+        json!({
+            "recorded_counts": {
+                "responses": self.responses.len(),
+                "failures": self.failures.len(),
+            },
+            "dropped_requests": self.dropped_requests,
+            "dropped_responses": self.dropped_responses,
+            "dropped_failures": self.dropped_failures,
+            "responses_without_request": self.responses_without_request,
+            "failures_without_request": self.failures_without_request,
+            "truncated": self.dropped_requests + self.dropped_responses + self.dropped_failures > 0,
+        })
     }
 
     pub(super) fn take(&mut self) -> (Vec<Value>, Vec<Value>) {
@@ -437,7 +508,8 @@ mod tests {
         assert_eq!(row["redirect_from"], "https://example.test/initial");
         assert_eq!(
             row["query_class"],
-            json!({"mime":"audio/mp4","itag":"140","media_role":"main_audio"})
+            json!({"mime":"audio/mp4","itag":"140","media_role":"main_audio",
+                "media_role_reason":"audio_mime_no_ad_signals","ad_signals":[]})
         );
         assert_eq!(row["epoch_ms"], 1_700_000_000_250u64);
         assert_eq!(row["t_ms"], 250);
@@ -461,10 +533,59 @@ mod tests {
             "requestId":"player","type":"XHR",
             "response":{"url":"https://www.youtube.com/youtubei/v1/player?key=redacted","status":403}
         }), true);
+        assert_eq!(trace.completeness()["dropped_responses"], 6);
         let (events, _) = trace.take();
         assert_eq!(events.len(), 40);
         assert!(events.iter().any(|event| event["status"] == 403
             && event["url"] == "https://www.youtube.com/youtubei/v1/player"));
+    }
+
+    #[test]
+    fn bounds_initiator_stack_and_distinguishes_evicted_request_metadata() {
+        let mut trace = Trace::default();
+        let frame = json!({
+            "functionName":"f".repeat(70),"url":"https://user:pass@example.test/app.js?token=secret#private",
+            "lineNumber":12,"columnNumber":3
+        });
+        let url = "https://example.test/media?mime=video%2Fwebm&ump=1";
+        trace.record(
+            REQUEST,
+            &json!({
+                "requestId":"first", "request":{"url":url},
+                "initiator":{"type":"script","stack":{"callFrames":vec![frame; 6]}}
+            }),
+            true,
+        );
+        trace.record(
+            RESPONSE,
+            &json!({
+                "requestId":"first","response":{"url":url,"status":200}
+            }),
+            true,
+        );
+        trace.record(FAILED, &json!({"requestId":"first"}), true);
+        for id in 0..512 {
+            trace.record(REQUEST, &json!({"requestId":id.to_string()}), true);
+        }
+        trace.record(FAILED, &json!({"requestId":"first"}), true);
+        let completeness = trace.completeness();
+        assert_eq!(completeness["dropped_requests"], 1);
+        assert_eq!(completeness["failures_without_request"], 1);
+        assert_eq!(completeness["truncated"], true);
+        let (responses, failures) = trace.take();
+        let stack = &responses[0]["initiator_stack"];
+        assert_eq!(stack.as_array().unwrap().len(), 5);
+        assert_eq!(
+            stack[0],
+            json!({"fn":"f".repeat(64),"url":"https://example.test/app.js","line":12,"col":3})
+        );
+        assert_eq!(&failures[0]["initiator_stack"], stack);
+        assert!(failures[1].get("initiator_stack").is_none());
+        assert_eq!(responses[0]["media_role"], "ump_stream");
+        assert_eq!(
+            responses[0]["query_class"]["media_role_reason"],
+            "ump_multiplexed_without_ad_signals"
+        );
     }
 
     #[test]
