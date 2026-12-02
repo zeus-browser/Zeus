@@ -56,7 +56,7 @@
 <div data-setting="work.screenshot-sites">
   <SettingsRow
     title={m.settings_work_screenshot_sites()}
-    description={m.settings_work_screenshot_sites_desc()}
+    description="ページの画像送信を許可したサイトです。"
   >
     {#if failed}
       <Button size="compact" disabled={pending} onclick={() => void load()}

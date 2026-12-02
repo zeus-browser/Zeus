@@ -8,9 +8,22 @@ use std::rc::Rc;
 use zephium_core::blocker::MAX_NETWORK_REQUEST_URL_BYTES;
 
 #[derive(Clone, Default)]
-pub(crate) struct TopDocument(Rc<Cell<Option<Rc<str>>>>);
+pub(crate) struct TopDocument(
+    Rc<Cell<Option<Rc<str>>>>,
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))] Rc<Cell<bool>>,
+);
 
 impl TopDocument {
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub(crate) fn enable_adblock_trace(&self) {
+        self.1.set(true);
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub(crate) fn adblock_trace(&self) -> bool {
+        self.1.get()
+    }
+
     /// Follows a main-frame commit. The previous document stays the source
     /// until then, so its late requests are not judged against the next site.
     /// A commit to anything but an HTTP(S) document leaves requests without a

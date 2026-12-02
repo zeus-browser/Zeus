@@ -1,4 +1,4 @@
-//! Fixed, QA-only CDP recipes. Neither a protocol method nor JavaScript comes from Work.
+//! QA-only CDP recipes with fixed protocol methods and explicitly gated diagnostic JavaScript.
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,9 +17,11 @@ use wry::WebViewExtWindows;
 use super::zeus_developer_telemetry::{origin_path, youtube_timeline_event};
 
 pub(crate) mod experiment;
+mod network;
 
 const MAX_REPLY_BYTES: usize = 512 * 1024;
 const MAX_OUTPUT_BYTES: usize = 96 * 1024;
+const MAX_BATCH_STEPS: usize = 12;
 const MAX_SELECTOR_BYTES: usize = 1024;
 const MAX_SCRIPT_CHARS: usize = 16_384;
 const MAX_OBSERVE_MS: u64 = 20_000;
@@ -123,15 +125,40 @@ pub(crate) fn eval_js_expression(source: &str) -> String {
 enum Action<'a> {
     ClickSelector(&'a str),
     ClickPoint(f64, f64),
+    ClickRef(&'a str),
     Type(&'a str, &'a str),
+    TypeRef(&'a str, &'a str),
+    AxSnapshot {
+        limit: usize,
+    },
     Navigate(url::Url),
     Reload(bool),
     Query(&'a str, usize),
+    Wait(u64),
+    WaitForSelector {
+        selector: &'a str,
+        timeout_ms: u64,
+        visible: bool,
+    },
+    Batch {
+        steps: &'a [Value],
+        stop_on_error: bool,
+    },
     EvalJs(&'a str),
+    Screenshot {
+        format: &'static str,
+        quality: u8,
+        selector: Option<&'a str>,
+    },
+    AdblockLog,
 }
 
 impl<'a> Action<'a> {
     fn parse(args: &'a Value) -> Option<Self> {
+        Self::parse_inner(args, true)
+    }
+
+    fn parse_inner(args: &'a Value, allow_batch: bool) -> Option<Self> {
         let fields = args.as_object()?;
         let name = args.get("action")?.as_str()?;
         let selector = |max_bytes| {
@@ -142,6 +169,7 @@ impl<'a> Action<'a> {
             .then_some(selector)
         };
         let (action, allowed): (_, &[_]) = match name {
+            "click" if fields.contains_key("ref") => (Self::ClickRef(element_ref(args)?), &["ref"]),
             "click" if fields.contains_key("selector") => {
                 (Self::ClickSelector(selector(512)?), &["selector"])
             }
@@ -155,8 +183,21 @@ impl<'a> Action<'a> {
                 {
                     return None;
                 }
-                (Self::Type(selector(512)?, text), &["selector", "text"])
+                if fields.contains_key("ref") {
+                    (Self::TypeRef(element_ref(args)?, text), &["ref", "text"])
+                } else {
+                    (Self::Type(selector(512)?, text), &["selector", "text"])
+                }
             }
+            "ax_snapshot" => (
+                Self::AxSnapshot {
+                    limit: match args.get("limit") {
+                        Some(value) => value.as_u64().filter(|n| (1..=150).contains(n))? as usize,
+                        None => 80,
+                    },
+                },
+                &["limit"],
+            ),
             "navigate" => (
                 Self::Navigate(http_url(args.get("url")?.as_str()?)?),
                 &["url"],
@@ -180,6 +221,85 @@ impl<'a> Action<'a> {
                     return None;
                 }
                 (Self::Query(selector, limit), &["selector", "limit"])
+            }
+            "wait" => (
+                Self::Wait(match args.get("duration_ms") {
+                    Some(duration) => duration.as_u64()?.clamp(100, 20_000),
+                    None => 1000,
+                }),
+                &["duration_ms"],
+            ),
+            "wait_for_selector" => {
+                let selector = selector(MAX_SELECTOR_BYTES)?;
+                if !query_selector_allowed(selector) {
+                    return None;
+                }
+                let timeout_ms = match args.get("timeout_ms") {
+                    Some(timeout) => timeout.as_u64().filter(|n| (200..=15_000).contains(n))?,
+                    None => 5000,
+                };
+                let visible = match args.get("visible") {
+                    Some(visible) => visible.as_bool()?,
+                    None => true,
+                };
+                (
+                    Self::WaitForSelector {
+                        selector,
+                        timeout_ms,
+                        visible,
+                    },
+                    &["selector", "timeout_ms", "visible"],
+                )
+            }
+            "batch" if allow_batch => {
+                let steps = args.get("steps")?.as_array()?;
+                if !(1..=MAX_BATCH_STEPS).contains(&steps.len())
+                    || steps
+                        .iter()
+                        .any(|step| Self::parse_inner(step, false).is_none())
+                {
+                    return None;
+                }
+                let stop_on_error = match args.get("stop_on_error") {
+                    Some(flag) => flag.as_bool()?,
+                    None => true,
+                };
+                (
+                    Self::Batch {
+                        steps,
+                        stop_on_error,
+                    },
+                    &["steps", "stop_on_error"],
+                )
+            }
+            "adblock_log" => (Self::AdblockLog, &[]),
+            "screenshot" => {
+                let format = match args.get("format").map(Value::as_str) {
+                    None | Some(Some("jpeg")) => "jpeg",
+                    Some(Some("png")) => "png",
+                    _ => return None,
+                };
+                let quality = match args.get("quality") {
+                    None => 65,
+                    Some(n) => n.as_u64().filter(|n| (30..=90).contains(n))? as u8,
+                };
+                let selector = if fields.contains_key("selector") {
+                    let value = selector(MAX_SELECTOR_BYTES)?;
+                    if !query_selector_allowed(value) {
+                        return None;
+                    }
+                    Some(value)
+                } else {
+                    None
+                };
+                (
+                    Self::Screenshot {
+                        format,
+                        quality,
+                        selector,
+                    },
+                    &["format", "quality", "selector"],
+                )
             }
             "eval_js" => {
                 let source = args.get("script")?.as_str()?;
@@ -251,6 +371,13 @@ pub(crate) fn valid_action(args: &Value) -> bool {
     Action::parse(args).is_some()
 }
 
+fn element_ref(args: &Value) -> Option<&str> {
+    let reference = args.get("ref")?.as_str()?;
+    let digits = reference.strip_prefix('e')?;
+    ((1..=4).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(reference)
+}
+
 fn point(args: &Value) -> Option<(f64, f64)> {
     let coordinate = |key| {
         args.get(key)?
@@ -279,6 +406,10 @@ impl Target {
         Instant::now() < self.deadline && (self.current)()
     }
 
+    fn url(&self) -> Option<String> {
+        super::current_url_core(&self.core).and_then(|url| origin_path(&url))
+    }
+
     fn command(
         &self,
         method: &'static str,
@@ -302,6 +433,15 @@ impl Target {
         let reply = done.clone();
         let handler =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, data| {
+                // Screenshot replies can exceed the normal JSON parsing cap. A
+                // successful oversized native reply maps straight to the size error.
+                if status.is_ok()
+                    && method == "Page.captureScreenshot"
+                    && data.len() > MAX_REPLY_BYTES
+                {
+                    settle(&reply, Some(json!({"oversized":true})));
+                    return Ok(());
+                }
                 let value = (status.is_ok() && data.len() <= MAX_REPLY_BYTES)
                     .then(|| serde_json::from_str::<Value>(&data).ok())
                     .flatten()
@@ -349,6 +489,14 @@ impl Target {
             );
         });
     }
+    fn with_world(&self, context: Option<i64>, done: impl FnOnce(Option<i64>) + 'static) {
+        if context.is_some() {
+            done(context);
+        } else {
+            self.world(done);
+        }
+    }
+
     fn evaluate(
         &self,
         context: i64,
@@ -396,6 +544,12 @@ const onscreen = el => {
         style.visibility === 'visible' && style.display !== 'none';
 };
 const matches = selector => document.querySelectorAll(selector);
+const refEligible = el => el?.isConnected && el.ownerDocument === document &&
+    onscreen(el) && !credential(el) && (el.checkVisibility?.({checkOpacity:true}) ?? true);
+const resolveRef = ref => {
+    const el = window.__zeusQaRefs?.get(ref);
+    return refEligible(el) ? el : null;
+};
 "#;
 
 fn script(recipe: &str, args: Value) -> String {
@@ -406,14 +560,20 @@ fn script(recipe: &str, args: Value) -> String {
 }
 
 const SELECTOR_CLICK: &str = r#"
-for (const el of matches(a.selector)) {
-    if (!onscreen(el)) continue;
+const coordinates = el => {
     const r = el.getBoundingClientRect();
     const x = (Math.max(0, r.left) + Math.min(innerWidth, r.right)) / 2;
     const y = (Math.max(0, r.top) + Math.min(innerHeight, r.bottom)) / 2;
     const hit = document.elementFromPoint(x,y);
     if (credential(el) || !hit || credential(hit) || hit.shadowRoot || !el.contains(hit)) return null;
     return {x,y};
+};
+if (a.ref !== undefined) {
+    const el = resolveRef(a.ref);
+    return el ? coordinates(el) : null;
+}
+for (const el of matches(a.selector)) {
+    if (onscreen(el)) return coordinates(el);
 }
 return null;
 "#;
@@ -424,7 +584,7 @@ return hit && !credential(hit) && !hit.shadowRoot ? a : null;
 "#;
 
 const FOCUS: &str = r#"
-const el = document.querySelector(a.selector);
+const el = a.ref === undefined ? document.querySelector(a.selector) : resolveRef(a.ref);
 if (!el || !onscreen(el) || credential(el) ||
     !(el instanceof HTMLTextAreaElement ||
       el instanceof HTMLInputElement && ['text','search','url','tel','email','number'].includes(el.type)) ||
@@ -432,6 +592,86 @@ if (!el || !onscreen(el) || credential(el) ||
 el.focus({preventScroll:true});
 return document.activeElement === el && !credential(el) &&
     !el.form?.querySelector(sensitive) && !(el instanceof HTMLInputElement && el.type === 'password');
+"#;
+
+const AX_SNAPSHOT: &str = r#"
+const refs = window.__zeusQaRefs = new Map();
+const elements = [];
+const selector = 'a[href],button,[role="button"],[role="link"],[role="tab"],' +
+    '[role="menuitem"],[role="textbox"],[role="searchbox"],input:not([type="hidden"]),' +
+    'textarea,select,summary,video,h1,h2,h3,[data-video-id]';
+const nativeRole = {
+    a:'link', button:'button', textarea:'textbox', select:'combobox', summary:'button',
+    h1:'heading', h2:'heading', h3:'heading', video:'video'
+};
+const inputRole = {
+    button:'button', submit:'button', reset:'button', image:'button', checkbox:'checkbox',
+    radio:'radio', range:'slider', number:'spinbutton', search:'searchbox'
+};
+const crop = (text, max) => text.slice(0,max).toWellFormed();
+const normalize = text => crop(text, 480).replace(/\s+/g, ' ').trim();
+const privateText = sensitive + ',textarea,select,[contenteditable]';
+const textOf = el => el && !el.matches('input') &&
+    !el.closest(privateText) && !el.querySelector(privateText)
+    ? normalize(el.textContent ?? '') : '';
+for (const el of matches(selector)) {
+    if (elements.length === a.limit) break;
+    if (!refEligible(el)) continue;
+    const tag = el.localName;
+    const implicit = tag === 'input' ? inputRole[el.type] ?? 'textbox' :
+        tag === 'select' && (el.multiple || el.size > 1) ? 'listbox' :
+        Object.hasOwn(nativeRole,tag) ? nativeRole[tag] : 'generic';
+    const role = normalize(el.getAttribute('role') ?? '').split(' ')[0] || implicit;
+    const ids = crop(el.getAttribute('aria-labelledby') ?? '', 512).trim().split(/\s+/).slice(0, 8);
+    const labelledBy = ids.map(id => textOf(document.getElementById(id))).filter(Boolean).join(' ');
+    const label = el.labels?.length ? textOf(el.labels[0]) : '';
+    const name = labelledBy || normalize(el.getAttribute('aria-label') ?? '') || label ||
+        textOf(el) || normalize(el.getAttribute('alt') ?? el.getAttribute('title') ??
+            el.getAttribute('placeholder') ?? '');
+    const {x,y,width:w,height:h} = el.getBoundingClientRect();
+    const ref = 'e' + (elements.length + 1);
+    refs.set(ref, el);
+    elements.push({ref, role:crop(role,40), tag:crop(tag,40), name:crop(name,160),
+        rect:{x:Math.round(x), y:Math.round(y), w:Math.round(w), h:Math.round(h)}});
+}
+return {ok:true, action:'ax_snapshot', url:location.origin + location.pathname,
+    title:crop(document.title,160), ready_state:document.readyState, elements};
+"#;
+
+const WAIT_FOR_SELECTOR: &str = r#"
+const started = performance.now();
+const check = () => {
+    const el = document.querySelector(a.selector);
+    if (!el || credential(el)) return null;
+    const {x,y,width:w,height:h} = el.getBoundingClientRect();
+    if (a.visible && !(w > 0 && h > 0 && getComputedStyle(el).visibility !== 'hidden')) return null;
+    return {x,y,w,h};
+};
+const matched = (rect, elapsed_ms) =>
+    ({ok:true, action:'wait_for_selector', matched:true, elapsed_ms, rect});
+const immediate = check();
+if (immediate) return matched(immediate, 0);
+return new Promise(resolve => {
+    let timeout, interval;
+    const finish = rect => {
+        observer.disconnect();
+        clearTimeout(timeout);
+        clearInterval(interval);
+        const elapsed = Math.round(performance.now() - started);
+        resolve(rect ? matched(rect, elapsed) : {
+            ok:false, action:'wait_for_selector', matched:false, timed_out:true, elapsed_ms:elapsed
+        });
+    };
+    const probe = () => {
+        const rect = check();
+        if (rect) finish(rect);
+    };
+    const observer = new MutationObserver(probe);
+    observer.observe(document.documentElement || document,
+        {childList:true, subtree:true, attributes:true});
+    timeout = setTimeout(() => finish(check()), a.timeout_ms);
+    interval = setInterval(probe, 100);
+});
 "#;
 
 const QUERY: &str = r#"
@@ -517,6 +757,37 @@ fn bounded(mut value: Value, arrays: &[&str]) -> Option<Value> {
     Some(value)
 }
 
+fn snapshot_payload(mut value: Value) -> Option<Value> {
+    value["url"] = json!(origin_path(value.get("url")?.as_str()?));
+    redact_sensitive_json(&mut value);
+    bounded(value, &["elements"])
+}
+
+fn action_after(target: Target, context: i64, done: Done) -> Done {
+    Box::new(move |result| {
+        let Some(mut result) = result else {
+            done(None);
+            return;
+        };
+        let sample = target.clone();
+        // Sample the existing document once. If it was replaced, the native
+        // Source still supplies the address without reading the new DOM.
+        target.evaluate(
+            context,
+            "({title:document.title.slice(0,160).toWellFormed(), ready_state:document.readyState})"
+                .into(),
+            false,
+            move |state| {
+                let mut after = state.unwrap_or_else(|| json!({"title":null,"ready_state":null}));
+                after["url"] = json!(sample.url());
+                redact_sensitive_json(&mut after);
+                result["after"] = after;
+                done(Some(result));
+            },
+        );
+    })
+}
+
 fn click(target: Target, coordinates: Option<Value>, done: Done) {
     let Some((x, y)) = coordinates.as_ref().and_then(point) else {
         done(None);
@@ -548,6 +819,76 @@ fn click(target: Target, coordinates: Option<Value>, done: Done) {
     );
 }
 
+const SCREENSHOT_AREA: &str = r#"
+const el = a.selector === null ? null : document.querySelector(a.selector);
+if (a.selector !== null && (!el || !onscreen(el))) return null;
+const r = el ? el.getBoundingClientRect() :
+    {left:0, top:0, right:innerWidth, bottom:innerHeight};
+const left = Math.max(r.left,0), top = Math.max(r.top,0);
+const right = Math.min(r.right,innerWidth), bottom = Math.min(r.bottom,innerHeight);
+if (right <= left || bottom <= top) return null;
+// Pixels cannot be scrubbed with JSON redaction. Refuse sensitive surfaces
+// and embedded documents that cannot be checked by the main-frame recipe.
+if (/(?:^|\.)(?:accounts|login|auth|checkout|payments?)\./i.test(location.hostname) ||
+    /(?:^|[/_-])(?:login|log-in|signin|sign-in|checkout|payment|oauth|password|2fa)(?:$|[/_-])/i.test(location.pathname)) return null;
+const privatePixels = sensitive + ',[autocomplete^="cc-" i],[autocomplete="webauthn" i],' +
+    'input[type=email i],input[type=tel i],textarea,[contenteditable],iframe,frame,embed,object';
+const controls = document.querySelectorAll(privatePixels);
+if (controls.length > 500) return null;
+for (const node of controls) {
+    const box = node.getBoundingClientRect();
+    if (box.right > left && box.left < right && box.bottom > top && box.top < bottom &&
+        getComputedStyle(node).visibility !== 'hidden') return null;
+}
+return {x:left + scrollX, y:top + scrollY, width:right-left, height:bottom-top, scale:1};
+"#;
+
+fn screenshot(
+    target: Target,
+    context: Option<i64>,
+    format: &'static str,
+    quality: u8,
+    selector: Option<&str>,
+    done: Done,
+) {
+    let expression = script(SCREENSHOT_AREA, json!({"selector":selector}));
+    let clip = selector.is_some();
+    let capture = target.clone();
+    target.with_world(context, move |context| {
+        let Some(context) = context else {
+            done(None);
+            return;
+        };
+        let next = capture.clone();
+        capture.evaluate(context, expression, false, move |area| {
+            let Some(area) = area.filter(Value::is_object) else {
+                done(Some(json!({"ok":false,"error":"Screenshot area is unavailable or contains sensitive controls"})));
+                return;
+            };
+            let mut params = json!({"format":format,"quality":quality,"fromSurface":true});
+            if clip {
+                params["clip"] = area;
+            }
+            let current = next.clone();
+            next.command("Page.captureScreenshot", params, move |reply| {
+                done(reply.filter(|_| current.active()).and_then(|mut reply| {
+                    let oversized = reply["oversized"] == true ||
+                        reply["data"].as_str().is_some_and(|data| data.len() > 384 * 1024);
+                    if oversized {
+                        return Some(json!({"ok":false,"error":"screenshot exceeds 384 KiB; retry with format=jpeg or lower quality"}));
+                    }
+                    let data = reply.get_mut("data")?;
+                    let encoded = data.as_str()?;
+                    let bytes = (encoded.len() / 4 * 3)
+                        .checked_sub(encoded.bytes().rev().take_while(|b| *b == b'=').count())?;
+                    let mime_type = if format == "png" { "image/png" } else { "image/jpeg" };
+                    Some(json!({"ok":true,"action":"screenshot","mime_type":mime_type,"bytes":bytes,"base64":data.take()}))
+                }));
+            });
+        });
+    });
+}
+
 pub(crate) fn page_action(
     view: &wry::WebView,
     args: Value,
@@ -559,16 +900,102 @@ pub(crate) fn page_action(
         done(None);
         return;
     }
-    let target = Target {
-        core: view.webview(),
-        deadline,
-        current: Rc::new(current),
-    };
     let Some(action) = Action::parse(&args) else {
         done(None);
         return;
     };
     match action {
+        Action::Batch {
+            steps,
+            stop_on_error,
+        } => {
+            page_action_batch(view, steps, stop_on_error, deadline, current, done);
+        }
+        action => {
+            let target = Target {
+                core: view.webview(),
+                deadline,
+                current: Rc::new(current),
+            };
+            if matches!(action, Action::AdblockLog) {
+                done(
+                    target.active().then(|| {
+                        adblock_log(super::content_filter::adblock_decisions_for_view(view))
+                    }),
+                );
+            } else {
+                execute_action(target, None, action, done);
+            }
+        }
+    }
+}
+
+fn adblock_log(decisions: Vec<Value>) -> Value {
+    json!({"ok":true,"action":"adblock_log","adblock_decisions":decisions})
+}
+
+fn execute_action(target: Target, context: Option<i64>, action: Action<'_>, done: Done) {
+    match action {
+        Action::Screenshot {
+            format,
+            quality,
+            selector,
+        } => screenshot(target, context, format, quality, selector, done),
+        Action::Wait(duration_ms) => {
+            if !target.active()
+                || target.deadline.saturating_duration_since(Instant::now())
+                    <= Duration::from_millis(duration_ms)
+            {
+                done(None);
+                return;
+            }
+            let pending = Rc::new(RefCell::new(Some(done)));
+            let completion = pending.clone();
+            // Retain the timer until its callback fires.
+            let timer = Rc::new(RefCell::new(None));
+            let armed = timer.clone();
+            *timer.borrow_mut() =
+                super::schedule_browser_timeout(Duration::from_millis(duration_ms), move || {
+                    armed.borrow_mut().take();
+                    settle(
+                        &completion,
+                        target
+                            .active()
+                            .then(|| json!({"ok":true,"action":"wait","duration_ms":duration_ms})),
+                    );
+                });
+            if timer.borrow().is_none() {
+                settle(&pending, None);
+            }
+        }
+        Action::WaitForSelector {
+            selector,
+            timeout_ms,
+            visible,
+        } => {
+            let selector = selector.to_owned();
+            let wait = target.clone();
+            target.with_world(context, move |context| {
+                let Some(context) = context else {
+                    done(None);
+                    return;
+                };
+                let remaining_ms = wait
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                let timeout_ms = timeout_ms.min(remaining_ms.saturating_sub(100));
+                if timeout_ms == 0 {
+                    done(None);
+                    return;
+                }
+                let expression = script(
+                    WAIT_FOR_SELECTOR,
+                    json!({ "selector":selector, "timeout_ms":timeout_ms, "visible":visible }),
+                );
+                wait.evaluate(context, expression, true, done);
+            });
+        }
         Action::Navigate(url) => {
             target.command("Page.navigate", json!({"url":url.as_str()}), move |reply| {
                 done(
@@ -603,6 +1030,9 @@ pub(crate) fn page_action(
             });
         }
         Action::EvalJs(source) => {
+            // Diagnostic scripts intentionally see page-world globals. Keep
+            // them outside the isolated world used by the guarded recipes.
+            let current = target.clone();
             let expression = eval_js_expression(source);
             let timeout = target
                 .deadline
@@ -620,7 +1050,7 @@ pub(crate) fn page_action(
                 move |mut reply| {
                     let Some(mut val) = reply
                         .as_mut()
-                        .filter(|r| r.get("exceptionDetails").is_none())
+                        .filter(|r| current.active() && r.get("exceptionDetails").is_none())
                         .and_then(|r| r.pointer_mut("/result/value"))
                         .map(Value::take)
                     else {
@@ -652,10 +1082,18 @@ pub(crate) fn page_action(
                 Action::ClickSelector(selector) => {
                     (script(SELECTOR_CLICK, json!({"selector":selector})), None)
                 }
+                Action::ClickRef(reference) => {
+                    (script(SELECTOR_CLICK, json!({"ref":reference})), None)
+                }
                 Action::Type(selector, text) => (
                     script(FOCUS, json!({"selector":selector})),
                     Some(text.to_owned()),
                 ),
+                Action::TypeRef(reference, text) => (
+                    script(FOCUS, json!({"ref":reference})),
+                    Some(text.to_owned()),
+                ),
+                Action::AxSnapshot { limit } => (script(AX_SNAPSHOT, json!({"limit":limit})), None),
                 Action::Query(selector, limit) => (
                     script(QUERY, json!({"selector":selector,"limit":limit})),
                     None,
@@ -666,8 +1104,9 @@ pub(crate) fn page_action(
                 Action::Query(_, limit) => Some(limit),
                 _ => None,
             };
+            let snapshot = matches!(action, Action::AxSnapshot { .. });
             let world = target.clone();
-            target.world(move |context| {
+            target.with_world(context, move |context| {
                 let Some(context) = context else {
                     done(None);
                     return;
@@ -676,22 +1115,175 @@ pub(crate) fn page_action(
                 world.evaluate(context, expression, false, move |result| {
                     if let Some(limit) = query_limit {
                         done(result.and_then(|raw| query_payload(raw, limit)));
+                    } else if snapshot {
+                        done(result.and_then(snapshot_payload));
                     } else if let Some(text) = text {
                         if result != Some(Value::Bool(true)) {
                             done(None);
                             return;
                         }
                         let chars = text.chars().count();
+                        let done = action_after(input.clone(), context, done);
                         input.command("Input.insertText", json!({"text":text}), move |reply| {
                             done(reply.map(|_| json!({"ok":true,"action":"type","chars":chars})));
                         });
                     } else {
+                        let done = action_after(input.clone(), context, done);
                         click(input, result, done);
                     }
                 });
             });
         }
     }
+}
+
+struct Batch {
+    target: Target,
+    context: Option<i64>,
+    steps: Vec<Value>,
+    stop_on_error: bool,
+    adblock_scope: super::content_filter::AdblockViewScope,
+}
+
+fn page_action_batch(
+    view: &wry::WebView,
+    steps: &[Value],
+    stop_on_error: bool,
+    deadline: Instant,
+    current: impl Fn() -> bool + 'static,
+    done: Done,
+) {
+    let target = Target {
+        core: view.webview(),
+        deadline,
+        current: Rc::new(current),
+    };
+    let mut batch = Batch {
+        target: target.clone(),
+        context: None,
+        steps: steps.to_vec(),
+        stop_on_error,
+        adblock_scope: super::content_filter::AdblockViewScope::new(view),
+    };
+    let needs_world = steps
+        .iter()
+        .take_while(|step| !matches!(step["action"].as_str(), Some("navigate" | "reload")))
+        .any(|step| {
+            matches!(
+                step["action"].as_str(),
+                Some(
+                    "click"
+                        | "type"
+                        | "ax_snapshot"
+                        | "query_dom"
+                        | "wait_for_selector"
+                        | "screenshot"
+                )
+            )
+        });
+    let start = move |context: Option<i64>| {
+        if needs_world && context.is_none() {
+            done(None);
+            return;
+        }
+        batch.context = context;
+        Rc::new(batch).run(Vec::new(), done);
+    };
+    if needs_world {
+        target.world(start);
+    } else {
+        start(None);
+    }
+}
+
+impl Batch {
+    fn run(self: Rc<Self>, mut results: Vec<Value>, done: Done) {
+        if !self.target.active() {
+            done(None);
+            return;
+        }
+        let Some(step) = self.steps.get(results.len()) else {
+            done(Some(batch_reply(
+                results,
+                self.steps.len(),
+                false,
+                self.target.url(),
+            )));
+            return;
+        };
+        let action = Action::parse_inner(step, false).expect("batch steps were validated");
+        let name = step["action"]
+            .as_str()
+            .expect("validated action")
+            .to_owned();
+        let navigation = matches!(action, Action::Navigate(_) | Action::Reload(_));
+        let batch = self.clone();
+        let complete = move |result: Option<Value>| {
+            if !navigation && !batch.target.active() {
+                done(None);
+                return;
+            }
+            let result = result.unwrap_or_else(|| json!({
+                "ok":false,"action":name,"error":"Page action was refused or could not be confirmed"
+            }));
+            let failed = result["ok"] != true;
+            if navigation {
+                // Only fixed acknowledgements may leave a replaced document.
+                for entry in &mut results {
+                    *entry = batch_step_receipt(entry);
+                }
+            }
+            results.push(result);
+            if navigation || (failed && batch.stop_on_error) {
+                done(Some(batch_reply(
+                    results,
+                    batch.steps.len(),
+                    navigation,
+                    batch.target.url(),
+                )));
+            } else {
+                batch.run(results, done);
+            }
+        };
+        if matches!(action, Action::AdblockLog) {
+            complete(Some(adblock_log(self.adblock_scope.recent())));
+        } else {
+            execute_action(
+                self.target.clone(),
+                self.context,
+                action,
+                Box::new(complete),
+            );
+        }
+    }
+}
+
+fn batch_step_receipt(result: &Value) -> Value {
+    json!({"ok": result["ok"], "action": result["action"], "payload_omitted":true})
+}
+
+fn batch_reply(
+    mut results: Vec<Value>,
+    total: usize,
+    navigation: bool,
+    url: Option<String>,
+) -> Value {
+    let completed = results.len();
+    let ok = completed == total && results.iter().all(|result| result["ok"] == true);
+    // Reserve room for the envelope and a receipt for each remaining slot.
+    let mut remaining = MAX_OUTPUT_BYTES - 2048;
+    for result in &mut results {
+        let bytes = result.to_string().len();
+        if bytes > remaining {
+            *result = batch_step_receipt(result);
+        } else {
+            remaining -= bytes;
+        }
+    }
+    json!({
+        "ok":ok, "action":"batch", "completed":completed, "total":total,
+        "navigation_boundary":navigation, "results":results, "after":{"url":url}
+    })
 }
 
 const LIVE_SAMPLE: &str = r#"
@@ -824,6 +1416,39 @@ impl Drop for Receiver {
     }
 }
 
+thread_local! {
+    static USERS: RefCell<Vec<(ICoreWebView2, &'static str)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Multiple QA collectors may share a CDP domain in one WebView.
+struct Domain(ICoreWebView2, &'static str);
+
+impl Domain {
+    fn acquire(core: &ICoreWebView2, disable: &'static str) -> Self {
+        USERS.with_borrow_mut(|users| users.push((core.clone(), disable)));
+        Self(core.clone(), disable)
+    }
+}
+
+impl Drop for Domain {
+    fn drop(&mut self) {
+        let last = USERS.with_borrow_mut(|users| {
+            if let Some(index) = users
+                .iter()
+                .position(|(core, method)| *core == self.0 && *method == self.1)
+            {
+                users.swap_remove(index);
+            }
+            !users
+                .iter()
+                .any(|(core, method)| *core == self.0 && *method == self.1)
+        });
+        if last {
+            Target::command_on(&self.0, self.1, json!({}), |_| {});
+        }
+    }
+}
+
 struct TrackedResponse {
     url: String,
     status: u16,
@@ -839,6 +1464,9 @@ struct Observation {
     console_enabled: Cell<bool>,
     performance_enabled: Cell<bool>,
     network_enabled: Cell<bool>,
+    domains: RefCell<Vec<Domain>>,
+    network_trace: RefCell<network::Trace>,
+    adblock_scope: super::content_filter::AdblockViewScope,
     loading_failed: Cell<u16>,
     capture_patterns: Vec<String>,
     tracked_responses: RefCell<std::collections::HashMap<String, TrackedResponse>>,
@@ -850,29 +1478,9 @@ impl Observation {
     fn settle(&self, result: Option<Value>) {
         self.timer.borrow_mut().take();
         self.receivers.borrow_mut().clear();
-        if self.console_enabled.replace(false) {
-            self.disable("Runtime.disable");
-        }
-        if self.performance_enabled.replace(false) {
-            self.disable("Performance.disable");
-        }
-        if self.network_enabled.replace(false) {
-            self.disable("Network.disable");
-        }
+        let domains = self.domains.take();
+        drop(domains);
         settle(&self.done, result);
-    }
-
-    fn disable(&self, method: &'static str) {
-        let completion =
-            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
-        // SAFETY: fixed domain cleanup on the same native target and STA.
-        let _ = unsafe {
-            self.target.core.CallDevToolsProtocolMethod(
-                &HSTRING::from(method),
-                &HSTRING::from("{}"),
-                &completion,
-            )
-        };
     }
 
     fn watch(self: &Rc<Self>) {
@@ -956,27 +1564,25 @@ impl Observation {
 
     fn enable(self: &Rc<Self>, domain: &'static str, next: impl FnOnce() + 'static) {
         let sample = self.clone();
-        let (method, enabled) = self.domain(domain);
-        enabled.set(true);
-        self.target.command(method, json!({}), move |reply| {
-            if reply.is_none() {
-                sample.domain(domain).1.set(false);
-            }
+        let (enable, disable, enabled): (_, _, fn(&Self) -> &Cell<bool>) = match domain {
+            "Performance" => ("Performance.enable", "Performance.disable", |s| {
+                &s.performance_enabled
+            }),
+            "Runtime" => ("Runtime.enable", "Runtime.disable", |s| &s.console_enabled),
+            "Network" => ("Network.enable", "Network.disable", |s| &s.network_enabled),
+            _ => unreachable!("closed CDP domain list"),
+        };
+        self.domains
+            .borrow_mut()
+            .push(Domain::acquire(&self.target.core, disable));
+        self.target.command(enable, json!({}), move |reply| {
+            enabled(&sample).set(reply.is_some());
             if sample.target.active() {
                 next();
             } else {
                 sample.settle(None);
             }
         });
-    }
-
-    fn domain(&self, domain: &str) -> (&'static str, &Cell<bool>) {
-        match domain {
-            "Performance" => ("Performance.enable", &self.performance_enabled),
-            "Runtime" => ("Runtime.enable", &self.console_enabled),
-            "Network" => ("Network.enable", &self.network_enabled),
-            _ => unreachable!("closed CDP domain list"),
-        }
     }
 
     fn finish(self: &Rc<Self>, mut payload: Value, is_youtube: bool) {
@@ -1015,6 +1621,10 @@ impl Observation {
             .network_enabled
             .get()
             .then(|| self.loading_failed.get()));
+        let (events, failures) = self.network_trace.borrow_mut().take();
+        payload["network_events"] = json!(events);
+        payload["network_failures"] = json!(failures);
+        payload["adblock_decisions"] = json!(self.adblock_scope.recent());
         let bodies = self.captured_bodies.take();
         if !bodies.is_empty() {
             payload["captured_bodies"] = json!(bodies);
@@ -1027,6 +1637,9 @@ impl Observation {
                         payload,
                         &[
                             "captured_bodies",
+                            "network_events",
+                            "network_failures",
+                            "adblock_decisions",
                             "resources",
                             "long_tasks",
                             "console",
@@ -1079,28 +1692,10 @@ fn is_text_or_json_mime(mime: &str) -> bool {
     lower.contains("json") || lower.contains("javascript") || lower.starts_with("text/")
 }
 
-fn capture_response_received(
-    sample: &Observation,
-    _: f64,
-    args: Option<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>,
-) {
+fn capture_response_received(sample: &Observation, item: &Value) {
     if sample.capture_patterns.is_empty() {
         return;
     }
-    let Some(args) = args else {
-        return;
-    };
-    let mut params = windows_core::PWSTR::null();
-    if unsafe { args.ParameterObjectAsJson(&mut params) }.is_err() {
-        return;
-    }
-    let raw = webview2_com::take_pwstr(params);
-    if raw.len() > 64 * 1024 {
-        return;
-    }
-    let Ok(item) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
     let Some(req_id) = item.get("requestId").and_then(Value::as_str) else {
         return;
     };
@@ -1251,6 +1846,9 @@ pub(crate) fn observe(
         console_enabled: Cell::new(false),
         performance_enabled: Cell::new(false),
         network_enabled: Cell::new(false),
+        domains: RefCell::new(Vec::new()),
+        network_trace: RefCell::new(network::Trace::default()),
+        adblock_scope: super::content_filter::AdblockViewScope::new(view),
         loading_failed: Cell::new(0),
         capture_patterns: effective_patterns,
         tracked_responses: RefCell::new(std::collections::HashMap::new()),
@@ -1268,19 +1866,36 @@ pub(crate) fn observe(
             return;
         };
         let console = pending.listen("Runtime.consoleAPICalled", capture_console);
-        let network_failed = pending.listen("Network.loadingFailed", |sample, _, _| {
-            sample
-                .loading_failed
-                .set(sample.loading_failed.get().saturating_add(1));
-        });
-        let network_resp = pending.listen("Network.responseReceived", capture_response_received);
+        let mut network = false;
+        for method in [network::REQUEST, network::RESPONSE, network::FAILED] {
+            network |= pending.listen(method, move |sample, _, args| {
+                if method == network::FAILED {
+                    sample
+                        .loading_failed
+                        .set(sample.loading_failed.get().saturating_add(1));
+                }
+                if let Some(item) = network::event(args) {
+                    sample
+                        .network_trace
+                        .borrow_mut()
+                        .record(method, &item, false);
+                    if method == network::RESPONSE {
+                        capture_response_received(sample, &item);
+                    } else if method == network::FAILED {
+                        if let Some(id) = item["requestId"].as_str() {
+                            sample.tracked_responses.borrow_mut().remove(id);
+                        }
+                    }
+                }
+            });
+        }
         let pending_for_finish = Rc::downgrade(&pending);
         let network_done = pending.listen("Network.loadingFinished", move |_, _, args| {
             if let Some(obs) = pending_for_finish.upgrade() {
                 capture_loading_finished(&obs, args);
             }
         });
-        let network = network_failed || network_resp || network_done;
+        let network = network || network_done;
         let after_performance = pending.clone();
         pending.enable("Performance", move || {
             let after_runtime = after_performance.clone();
@@ -1305,6 +1920,192 @@ pub(crate) fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_for_selector_defaults_and_bounds() {
+        assert!(matches!(
+            Action::parse(&json!({"action":"wait_for_selector","selector":"#ready"})),
+            Some(Action::WaitForSelector {
+                selector: "#ready",
+                timeout_ms: 5000,
+                visible: true
+            })
+        ));
+        for timeout in [200, 15_000] {
+            assert!(matches!(
+                Action::parse(&json!({"action":"wait_for_selector","selector":"main","timeout_ms":timeout,"visible":false})),
+                Some(Action::WaitForSelector {timeout_ms, visible:false, ..}) if timeout_ms == timeout
+            ));
+        }
+        for args in [
+            json!({"timeout_ms":199}),
+            json!({"timeout_ms":15_001}),
+            json!({"timeout_ms":1000.5}),
+            json!({"timeout_ms":null}),
+            json!({"visible":1}),
+            json!({"selector":"form:has(input[value])"}),
+            json!({"selector":"x".repeat(MAX_SELECTOR_BYTES + 1)}),
+        ] {
+            let mut action = json!({"action":"wait_for_selector","selector":"main"});
+            action
+                .as_object_mut()
+                .unwrap()
+                .extend(args.as_object().unwrap().clone());
+            assert!(!valid_action(&action));
+        }
+    }
+
+    #[test]
+    fn ax_snapshot_defaults_and_bounds() {
+        assert!(matches!(
+            Action::parse(&json!({"action":"ax_snapshot"})),
+            Some(Action::AxSnapshot { limit: 80 })
+        ));
+        for limit in [1, 150] {
+            assert!(matches!(
+                Action::parse(&json!({"action":"ax_snapshot","limit":limit})),
+                Some(Action::AxSnapshot { limit: parsed }) if parsed == limit
+            ));
+        }
+        for limit in [json!(0), json!(151), json!(1.5), json!("80"), Value::Null] {
+            assert!(!valid_action(
+                &json!({"action":"ax_snapshot","limit":limit})
+            ));
+        }
+    }
+
+    #[test]
+    fn click_and_type_accept_only_unambiguous_element_refs() {
+        for reference in ["e1", "e150", "e9999"] {
+            assert!(matches!(
+                Action::parse(&json!({"action":"click","ref":reference})),
+                Some(Action::ClickRef(parsed)) if parsed == reference
+            ));
+            assert!(matches!(
+                Action::parse(&json!({"action":"type","ref":reference,"text":"word"})),
+                Some(Action::TypeRef(parsed, "word")) if parsed == reference
+            ));
+        }
+        for reference in ["", "e", "1", "E1", "e１２", "e-1", "e10000", "e1 "] {
+            assert!(!valid_action(&json!({"action":"click","ref":reference})));
+            assert!(!valid_action(
+                &json!({"action":"type","ref":reference,"text":"word"})
+            ));
+        }
+        for args in [
+            json!({"action":"click","ref":"e1","selector":"button"}),
+            json!({"action":"click","ref":"e1","x":1,"y":2}),
+            json!({"action":"type","ref":"e1","selector":"input","text":"word"}),
+            json!({"action":"type","ref":"e1"}),
+            json!({"action":"click","ref":1}),
+        ] {
+            assert!(!valid_action(&args), "{args}");
+        }
+    }
+
+    #[test]
+    fn batch_accepts_snapshot_and_ref_steps() {
+        let mut batch = json!({"action":"batch","steps":[
+            {"action":"ax_snapshot","limit":150},
+            {"action":"type","ref":"e1","text":"word"},
+            {"action":"click","ref":"e2"}
+        ]});
+        assert!(valid_action(&batch));
+        batch["steps"][2]["selector"] = json!("button");
+        assert!(!valid_action(&batch));
+    }
+
+    #[test]
+    fn batch_validates_every_step_before_dispatch() {
+        let step = json!({"action":"wait_for_selector","selector":"#ready"});
+        for count in [0, 1, 12, 13] {
+            let action = json!({"action":"batch","steps":vec![step.clone(); count]});
+            assert_eq!(valid_action(&action), (1..=12).contains(&count));
+        }
+        assert!(matches!(
+            Action::parse(&json!({"action":"batch","steps":[step]})),
+            Some(Action::Batch {
+                stop_on_error: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            Action::parse(&json!({"action":"batch","steps":[step],"stop_on_error":false})),
+            Some(Action::Batch {
+                stop_on_error: false,
+                ..
+            })
+        ));
+        for invalid in [
+            json!({"action":"batch","steps":[step]}),
+            json!({"action":"list_tabs"}),
+            json!({"action":"open_tab","url":"https://example.test"}),
+            json!({"action":"click","x":0}),
+            json!({"action":"wait_for_selector","selector":"input[type=password]"}),
+            json!({"action":"eval_js","script":"document.cookie"}),
+            json!({"action":"query_dom","selector":"a","tab_id":"another"}),
+            json!("wait"),
+        ] {
+            assert!(!valid_action(
+                &json!({"action":"batch","steps":[step,invalid]})
+            ));
+        }
+        assert!(!valid_action(
+            &json!({"action":"batch","steps":[step],"stop_on_error":null})
+        ));
+    }
+
+    #[test]
+    fn batch_reply_preserves_step_status_under_the_byte_cap() {
+        let results = vec![
+            json!({"ok":true,"action":"screenshot","base64":"x".repeat(MAX_OUTPUT_BYTES)}),
+            json!({"ok":false,"action":"wait_for_selector","timed_out":true}),
+        ];
+        let url = "https://example.test/done";
+        let reply = batch_reply(results, 3, false, Some(url.to_owned()));
+        assert_eq!(reply["after"]["url"], url);
+        assert_eq!(reply["completed"], 2);
+        assert_eq!(reply["total"], 3);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["results"][0]["ok"], true);
+        assert_eq!(reply["results"][0]["payload_omitted"], true);
+        assert_eq!(reply["results"][1]["timed_out"], true);
+        assert!(reply.to_string().len() <= MAX_OUTPUT_BYTES);
+    }
+
+    #[test]
+    fn screenshot_defaults_and_rejects_invalid_options() {
+        assert!(matches!(
+            Action::parse(&json!({"action":"screenshot"})),
+            Some(Action::Screenshot {
+                format: "jpeg",
+                quality: 65,
+                selector: None
+            })
+        ));
+        assert!(matches!(
+            Action::parse(
+                &json!({"action":"screenshot","format":"png","quality":30,"selector":"main > video"})
+            ),
+            Some(Action::Screenshot {
+                format: "png",
+                quality: 30,
+                selector: Some("main > video")
+            })
+        ));
+        for args in [
+            json!({"format":"gif"}),
+            json!({"format":null}),
+            json!({"quality":29}),
+            json!({"quality":91}),
+            json!({"selector":"input[value]"}),
+            json!({"selector":null}),
+        ] {
+            let mut args = args;
+            args["action"] = json!("screenshot");
+            assert!(!valid_action(&args));
+        }
+    }
 
     #[test]
     fn arguments_are_closed_and_urls_are_http_without_credentials() {

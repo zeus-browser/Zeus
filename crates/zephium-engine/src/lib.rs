@@ -2059,11 +2059,11 @@ impl WebviewEngine {
             done,
             |done| done(None),
             move |host, done| {
-                let valid = match (experiment.reload_options(), reload) {
+                let valid = match (experiment.reload_options(), reload.as_ref()) {
                     (None, None) => true,
                     (Some((_, window)), Some(reload)) => {
                         reload.started_at().elapsed() >= window
-                            && host.zeus_experiment_reload_committed(document, &reload)
+                            && host.zeus_experiment_reload_committed(document, reload)
                     }
                     _ => false,
                 };
@@ -2076,9 +2076,15 @@ impl WebviewEngine {
                     done(None);
                     return;
                 };
-                benchmark::sample(view, experiment, deadline, current, Box::new(done));
+                benchmark::sample(view, experiment, reload, deadline, current, Box::new(done));
             },
         );
+    }
+
+    /// Recent native blocker matcher decisions from ordinary Windows QA WebViews.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_recent_adblock_decisions(&self, limit: usize) -> Vec<serde_json::Value> {
+        platform::windows::recent_adblock_decisions(limit)
     }
 
     /// Take a bounded CDP observation on exactly the witnessed document.

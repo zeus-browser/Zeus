@@ -28,6 +28,9 @@ pub(crate) mod browsing_data;
 mod cdp;
 mod certificates;
 mod content_filter;
+#[cfg(feature = "zeus-qa-trace")]
+pub(crate) use content_filter::{clear_adblock_trace_for_view, recent_adblock_decisions};
+
 mod find;
 mod leftover_processes;
 #[cfg(feature = "zeus-qa-trace")]

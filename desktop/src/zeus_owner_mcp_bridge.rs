@@ -11,9 +11,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::work_product::WorkProductState;
-use super::zeus_model_developer_tools::execute_owner_bridge_tool;
+use super::zeus_model_developer_tools::{execute_owner_bridge_tool, owner_bridge_tool_catalog};
 
-const BRIDGE_VERSION: u32 = 1;
+const BRIDGE_VERSION: u32 = 2;
 const MAX_REQUEST_HEADERS_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 512 * 1024;
 const DISCOVERY_FILE_NAME: &str = "owner-mcp-bridge.json";
@@ -164,6 +164,7 @@ fn cleanup_discovery_file(path: &Path, expected_pid: u32) {
 #[derive(Debug, PartialEq, Eq)]
 enum ParsedRequest {
     Health,
+    Tools,
     Tool { name: String, arguments: Value },
 }
 
@@ -232,6 +233,7 @@ fn parse_http_request(raw: &[u8], expected_token: &str) -> Result<ParsedRequest,
 
     match (method, path) {
         ("GET", "/health") => Ok(ParsedRequest::Health),
+        ("GET", "/tools") => Ok(ParsedRequest::Tools),
         ("POST", "/tool") => {
             let body = &raw[header_end + 4..];
             if body.len() > MAX_BODY_BYTES {
@@ -273,7 +275,7 @@ fn parse_http_request(raw: &[u8], expected_token: &str) -> Result<ParsedRequest,
             }
             Ok(ParsedRequest::Tool { name, arguments })
         }
-        (_, "/health") | (_, "/tool") => Err(HttpRejection {
+        (_, "/health" | "/tool" | "/tools") => Err(HttpRejection {
             status: 405,
             reason: "Method Not Allowed",
             message: "Unsupported HTTP method",
@@ -359,6 +361,16 @@ async fn read_http_message(stream: &mut TcpStream) -> Result<Vec<u8>, HttpReject
     Ok(buf)
 }
 
+fn catalog_hash(tools: &[Value]) -> String {
+    let encoded = serde_json::to_vec(tools).expect("JSON values are serializable");
+    let hash = encoded
+        .into_iter()
+        .fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+    format!("{hash:016x}")
+}
+
 async fn handle_connection(mut stream: TcpStream, app: AppHandle, expected_token: Arc<String>) {
     let raw = match tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -402,31 +414,36 @@ async fn handle_connection(mut stream: TcpStream, app: AppHandle, expected_token
         }
     };
     match parsed {
-        ParsedRequest::Health => {
-            let (diag, control, ops) = app
+        ParsedRequest::Health | ParsedRequest::Tools => {
+            let (diag, control, ops, tools) = app
                 .try_state::<WorkProductState>()
-                .map(|w| {
+                .map(|work| {
                     (
-                        w.native_diagnostic_preference().to_owned(),
-                        w.developer_control.enabled(),
-                        w.operations.native_developer_operations_available(),
+                        work.native_diagnostic_preference(),
+                        work.developer_control.enabled(),
+                        work.operations.native_developer_operations_available(),
+                        owner_bridge_tool_catalog(&work),
                     )
                 })
-                .unwrap_or_else(|| ("unavailable".into(), false, false));
-            write_json_response(
-                &mut stream,
-                200,
-                "OK",
-                &json!({
-                    "ok": true,
-                    "pid": std::process::id(),
-                    "version": BRIDGE_VERSION,
-                    "native_diagnostics": diag,
-                    "native_control": control,
-                    "operations_available": ops,
-                }),
-            )
-            .await;
+                .unwrap_or_else(|| ("unavailable", false, false, Vec::new()));
+            let hash = catalog_hash(&tools);
+            let payload = if parsed == ParsedRequest::Tools {
+                json!({
+                    "ok": true, "api_version": BRIDGE_VERSION, "catalog_hash": hash,
+                    "permissions": {
+                        "native_diagnostics": diag, "native_control": control,
+                        "operations_available": ops
+                    },
+                    "tools": tools
+                })
+            } else {
+                json!({
+                    "ok": true, "api_version": BRIDGE_VERSION, "catalog_hash": hash,
+                    "pid": std::process::id(), "version": BRIDGE_VERSION,
+                    "native_diagnostics": diag, "native_control": control, "operations_available": ops
+                })
+            };
+            write_json_response(&mut stream, 200, "OK", &payload).await;
         }
         ParsedRequest::Tool { name, arguments } => {
             let result = execute_owner_bridge_tool(&app, &name, arguments).await;
@@ -529,6 +546,29 @@ mod tests {
                 name: "zeus_page_action".into(),
                 arguments: json!({"a": 1})
             })
+        );
+    }
+
+    #[test]
+    fn tools_route_requires_bearer_and_get() {
+        let parse = |method, auth| {
+            let raw = format!("{method} /tools HTTP/1.1\r\nAuthorization: Bearer {auth}\r\n\r\n");
+            parse_http_request(raw.as_bytes(), "owner")
+        };
+        assert_eq!(parse("GET", "owner"), Ok(ParsedRequest::Tools));
+        assert_eq!(parse("GET", "other").unwrap_err().status, 401);
+        assert_eq!(parse("POST", "owner").unwrap_err().status, 405);
+    }
+
+    #[test]
+    fn catalog_hash_is_deterministic_and_tracks_schema_changes() {
+        assert_eq!(catalog_hash(&[]), "09612b07b5ecb5a5");
+        let first = vec![json!({"name":"demo","inputSchema":{"type":"object","properties":{}}})];
+        let same = vec![json!({"inputSchema":{"properties":{},"type":"object"},"name":"demo"})];
+        assert_eq!(catalog_hash(&first), catalog_hash(&same));
+        assert_ne!(
+            catalog_hash(&first),
+            catalog_hash(&[json!({"name":"other"})])
         );
     }
 

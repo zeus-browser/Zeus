@@ -65,7 +65,7 @@ impl From<LeadToolContext<'_>> for WorkScope {
 }
 
 struct Pending {
-    run: WorkScope,
+    run: Option<WorkScope>,
     revoked: Arc<AtomicBool>,
     selected: Option<ZeusSelectedBrowseScope>,
     explicit_tab: bool,
@@ -100,22 +100,26 @@ impl ControlState {
         if self.prompted.contains(&run) || self.prompted.len() >= MAX_ATTEMPTS {
             return None;
         }
-        self.begin_pending(run, false)
+        self.begin_pending(Some(run), false)
     }
 
-    fn begin_live_action(&mut self, run: WorkScope) -> Option<Arc<AtomicBool>> {
+    fn begin_live_action(&mut self, run: WorkScope, steps: usize) -> Option<Arc<AtomicBool>> {
         let count = self.live_actions.get(&run).copied().unwrap_or_default();
-        if count >= MAX_LIVE_ACTIONS_PER_RUN
+        if count + steps > MAX_LIVE_ACTIONS_PER_RUN
             || (count == 0 && self.live_actions.len() >= MAX_ATTEMPTS)
         {
             return None;
         }
-        let revoked = self.begin_pending(run, true)?;
-        self.live_actions.insert(run, count + 1);
+        let revoked = self.begin_pending(Some(run), true)?;
+        self.live_actions.insert(run, count + steps);
         Some(revoked)
     }
 
-    fn begin_pending(&mut self, run: WorkScope, live_page_action: bool) -> Option<Arc<AtomicBool>> {
+    fn begin_pending(
+        &mut self,
+        run: Option<WorkScope>,
+        live_page_action: bool,
+    ) -> Option<Arc<AtomicBool>> {
         if !self.enabled
             || self
                 .recovery
@@ -202,13 +206,28 @@ impl WorkControlOwner {
         })
     }
 
-    fn begin_live_action(&self, run: WorkScope) -> Option<ControlCall<'_>> {
-        let revoked = self.state.lock().ok()?.begin_live_action(run)?;
+    fn begin_live_action(&self, run: WorkScope, steps: usize) -> Option<ControlCall<'_>> {
+        let revoked = self.state.lock().ok()?.begin_live_action(run, steps)?;
         Some(ControlCall {
             owner: self,
             revoked,
             retain_undo: false,
         })
+    }
+
+    pub(super) fn begin_owner_batch(
+        &self,
+        scope: ZeusSelectedBrowseScope,
+        explicit_tab: bool,
+    ) -> Option<ControlCall<'_>> {
+        let revoked = self.state.lock().ok()?.begin_pending(None, true)?;
+        let call = ControlCall {
+            owner: self,
+            revoked,
+            retain_undo: false,
+        };
+        call.select_target(scope, explicit_tab)?;
+        Some(call)
     }
 
     pub(crate) fn stop_live_action(&self) {
@@ -238,9 +257,9 @@ impl WorkControlOwner {
     pub(crate) fn stop_run(&self, profile: ProfileId, work: WorkId, execution: WorkExecutionId) {
         self.revoke(
             |action| {
-                action.run.profile == profile
-                    && action.run.work == work
-                    && action.run.execution == execution
+                action.run.is_some_and(|run| {
+                    run.profile == profile && run.work == work && run.execution == execution
+                })
             },
             false,
         );
@@ -248,7 +267,7 @@ impl WorkControlOwner {
 
     fn finish_run(&self, scope: WorkScope, retain_undo: bool) {
         if !retain_undo {
-            self.revoke(|action| action.run == scope, false);
+            self.revoke(|action| action.run == Some(scope), false);
         }
         if let Ok(mut state) = self.state.lock() {
             state.prompted.retain(|prompted| *prompted != scope);
@@ -321,7 +340,7 @@ impl WorkControlOwner {
     }
 }
 
-struct ControlCall<'a> {
+pub(super) struct ControlCall<'a> {
     owner: &'a WorkControlOwner,
     revoked: Arc<AtomicBool>,
     retain_undo: bool,
@@ -340,7 +359,11 @@ impl Drop for ControlDialog {
 }
 
 impl ControlCall<'_> {
-    fn current(&self) -> bool {
+    pub(super) fn revocation(&self) -> Arc<AtomicBool> {
+        self.revoked.clone()
+    }
+
+    pub(super) fn current(&self) -> bool {
         !self.revoked.load(Ordering::Acquire)
     }
 
@@ -585,7 +608,13 @@ pub(crate) async fn live_page_action(
         return LeadToolOutcome::error("Browser control requires work.native-control=confirm");
     }
     let run = WorkScope::from(context);
-    let Some(call) = owner.begin_live_action(run) else {
+    let steps = match &operation {
+        LivePageOperation::Action(args) if args["action"] == "batch" => {
+            args["steps"].as_array().expect("validated batch").len()
+        }
+        _ => 1,
+    };
+    let Some(call) = owner.begin_live_action(run, steps) else {
         return denied("unavailable");
     };
     let Some(scope) = target
@@ -650,7 +679,10 @@ pub(crate) async fn live_page_action(
             };
         }
     };
-    let deadline = Instant::now() + APPLY_TIMEOUT;
+    let batch = arguments["action"] == "batch";
+    let screenshot = arguments["action"] == "screenshot";
+    let deadline =
+        Instant::now() + super::zeus_model_developer_tools::page_action_budget(&arguments);
     let (send, receive) = tokio::sync::oneshot::channel();
     engine.zeus_developer_page_action(
         identity,
@@ -668,7 +700,14 @@ pub(crate) async fn live_page_action(
     };
     // Navigation and reload can replace their own document. Only a command
     // acknowledgement crosses this boundary, with no post-navigation data.
+    let witnessed_delivery = screenshot
+        || (batch
+            && value
+                .as_ref()
+                .is_some_and(|reply| reply["navigation_boundary"] != true));
     if target.query(shell).await != Some(scope)
+        || (witnessed_delivery
+            && (witness(engine, scope).await != Some(identity) || !call.current()))
         || context.cancelled().await
         || !live_control_allowed(work)
     {
@@ -713,10 +752,10 @@ async fn reload_benchmark(
     let (_, window) = experiment.reload_options()?;
     call.arm_benchmark_reload()?;
     let engine = work.developer_engine();
-    let _cleanup = experiment.has_block_url_patterns().then(|| ReloadCleanup {
+    let _cleanup = ReloadCleanup {
         engine,
         attempt: call.revoked.clone(),
-    });
+    };
     let deadline = Instant::now() + APPLY_TIMEOUT;
     let (send, receive) = tokio::sync::oneshot::channel();
     engine.zeus_experiment_reload(
@@ -945,6 +984,16 @@ mod tests {
     }
 
     #[test]
+    fn batch_steps_count_toward_the_existing_live_action_limit() {
+        let owner = control_owner(true);
+        let run = scope();
+        for _ in 0..3 {
+            drop(owner.begin_live_action(run, 12).unwrap());
+        }
+        assert!(owner.begin_live_action(run, 1).is_none());
+    }
+
+    #[test]
     fn focus_loss_preserves_live_actions_and_benchmarks_but_revokes_scroll() {
         let owner = control_owner(true);
         let run = scope();
@@ -952,7 +1001,7 @@ mod tests {
         owner.focus_lost();
         assert!(!scroll.current());
 
-        let live = owner.begin_live_action(run).unwrap();
+        let live = owner.begin_live_action(run, 1).unwrap();
         owner.focus_lost();
         assert!(live.current());
         live.arm_benchmark_reload().unwrap();
@@ -967,21 +1016,21 @@ mod tests {
         let owner = control_owner(false);
         let run = scope();
         assert!(!owner.enabled());
-        assert!(owner.begin_live_action(run).is_none());
+        assert!(owner.begin_live_action(run, 1).is_none());
 
         owner.set_enabled(true);
         assert!(owner.enabled());
-        let pending = owner.begin_live_action(run).unwrap();
+        let pending = owner.begin_live_action(run, 1).unwrap();
         owner.set_enabled(true);
         assert!(pending.current());
 
         owner.set_enabled(false);
         assert!(!owner.enabled());
         assert!(!pending.current());
-        assert!(owner.begin_live_action(run).is_none());
+        assert!(owner.begin_live_action(run, 1).is_none());
 
         owner.set_enabled(true);
-        let next = owner.begin_live_action(run).unwrap();
+        let next = owner.begin_live_action(run, 1).unwrap();
         drop(pending);
         assert!(next.current());
         owner.stop_live_action();
@@ -994,22 +1043,22 @@ mod tests {
         let run = scope();
         let scroll = owner.begin(run).unwrap();
         let modal = scroll.begin_prompt(run).unwrap();
-        assert!(owner.begin_live_action(run).is_none());
+        assert!(owner.begin_live_action(run, 1).is_none());
         drop(modal);
         scroll.finish_prompt().unwrap();
         drop(scroll);
         assert!(owner.begin(run).is_none());
 
         for _ in 0..36 {
-            let action = owner.begin_live_action(run).unwrap();
-            assert!(owner.begin_live_action(run).is_none());
-            assert!(owner.begin_live_action(scope()).is_none());
+            let action = owner.begin_live_action(run, 1).unwrap();
+            assert!(owner.begin_live_action(run, 1).is_none());
+            assert!(owner.begin_live_action(scope(), 1).is_none());
             assert!(owner.begin(scope()).is_none());
             drop(action);
         }
-        assert!(owner.begin_live_action(run).is_none());
+        assert!(owner.begin_live_action(run, 1).is_none());
         assert!(owner.begin(run).is_none());
-        assert!(owner.begin_live_action(scope()).is_some());
+        assert!(owner.begin_live_action(scope(), 1).is_some());
 
         owner.finish_run(run, false);
         let state = owner.state.lock().unwrap();

@@ -13,6 +13,8 @@ pub(crate) struct WorkProductState {
     pub(crate) developer_observe: super::zeus_work_observe::WorkObserveOwner,
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) developer_control: super::zeus_model_control::WorkControlOwner,
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) developer_jobs: super::zeus_model_developer_tools::Jobs,
     // Borrow the SAME engine as Work providers; no second WebView, profile,
     // background window or native diagnostics worker is created.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
@@ -68,6 +70,7 @@ impl WorkProductState {
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) fn developer_observe_stop(&self) {
         self.developer_observe.stop();
+        self.developer_jobs.revoke(false);
         self.native_observe_engine.zeus_native_diagnostic_cancel();
     }
 
@@ -94,6 +97,9 @@ impl WorkProductState {
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) fn developer_control_set_enabled(&self, enabled: bool) {
         self.developer_control.set_enabled(enabled);
+        if !enabled {
+            self.developer_jobs.revoke(true);
+        }
         if !enabled && self.developer_observe.stop_tab_tools() {
             self.native_observe_engine.zeus_native_diagnostic_cancel();
         }
@@ -321,6 +327,8 @@ pub(crate) fn install(
         ),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         native_observe_engine,
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        developer_jobs: Default::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         diagnostic_mode: std::sync::atomic::AtomicU8::new(diagnostics),
     })

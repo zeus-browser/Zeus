@@ -232,6 +232,42 @@ pub(super) fn origin_path(value: &str) -> Option<String> {
     Some(path.chars().take(MAX_PATH_LENGTH).collect())
 }
 
+/// Strip URL path credentials used by common auth routes and matrix parameters.
+pub(super) fn diagnostic_path(url: &url::Url) -> String {
+    let mut private_tail = false;
+    url.path()
+        .split('/')
+        .map(|part| {
+            let part = part.split_once(';').map_or(part, |(head, _)| head);
+            if private_tail {
+                return "[redacted]";
+            }
+            private_tail = matches!(
+                part.to_ascii_lowercase().as_str(),
+                "token"
+                    | "tokens"
+                    | "access_token"
+                    | "refresh_token"
+                    | "id_token"
+                    | "api-key"
+                    | "apikey"
+                    | "password"
+                    | "reset-password"
+                    | "authorization"
+            );
+            if part.starts_with("eyJ") && part.matches('.').count() >= 2 {
+                "[redacted]"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+        .chars()
+        .take(MAX_PATH_LENGTH)
+        .collect()
+}
+
 pub(super) fn youtube_timeline_event(item: &Value) -> Option<Value> {
     const MAX_MS: u64 = (1 << 53) - 1;
     let t_ms = opt_u64(item, "t_ms").filter(|n| *n <= MAX_MS)?;

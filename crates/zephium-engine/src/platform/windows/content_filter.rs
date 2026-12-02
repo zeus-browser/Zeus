@@ -32,6 +32,14 @@ use zephium_core::blocker::{
     MAX_NETWORK_REQUEST_METHOD_BYTES, MAX_NETWORK_REQUEST_URL_BYTES,
 };
 
+#[cfg(feature = "zeus-qa-trace")]
+#[path = "content_filter/adblock_trace.rs"]
+mod adblock_trace;
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) use adblock_trace::{adblock_decisions_for_view, AdblockViewScope};
+#[cfg(feature = "zeus-qa-trace")]
+pub(crate) use adblock_trace::{clear_adblock_trace_for_view, recent_adblock_decisions};
+
 const FILTER_PATTERNS: [PCWSTR; 2] = [windows_core::w!("https://*"), windows_core::w!("http://*")];
 const FILTER_CONTEXTS: [COREWEBVIEW2_WEB_RESOURCE_CONTEXT; 8] = [
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET,
@@ -297,6 +305,8 @@ pub(crate) fn install_scoped_on_view(
     let paused = pause.signal();
     let statistics = pause.statistics().cloned();
     let top_document = top_document.clone();
+    #[cfg(feature = "zeus-qa-trace")]
+    let trace_view = top_document.adblock_trace().then(|| view.id().to_owned());
     let handler = WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
         #[cfg(test)]
         let mut sample = qualification::CallbackSample::start();
@@ -314,7 +324,13 @@ pub(crate) fn install_scoped_on_view(
             let Some(args) = args else {
                 return Ok(());
             };
-            match decide_observed_request(&args, callback_policy.as_ref(), &top_document) {
+            match decide_observed_request(
+                &args,
+                callback_policy.as_ref(),
+                &top_document,
+                #[cfg(feature = "zeus-qa-trace")]
+                trace_view.as_deref(),
+            ) {
                 Some(NetworkDecision::Block) => {}
                 Some(NetworkDecision::Allow) => {
                     #[cfg(test)]
@@ -662,6 +678,7 @@ fn decide_observed_request(
     args: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2WebResourceRequestedEventArgs,
     policy: &dyn NetworkRequestPolicy,
     top_document: &crate::platform::top_document::TopDocument,
+    #[cfg(feature = "zeus-qa-trace")] trace_view: Option<&str>,
 ) -> Option<NetworkDecision> {
     REQUEST_BUFFERS
         .try_with(|buffers| {
@@ -691,7 +708,23 @@ fn decide_observed_request(
             }?;
             #[cfg(test)]
             let started = std::time::Instant::now();
+            #[cfg(not(feature = "zeus-qa-trace"))]
             let decision = policy.decide(&request);
+            #[cfg(feature = "zeus-qa-trace")]
+            let decision = if let (Some(view), Some(top)) = (trace_view, top.as_deref()) {
+                let (decision, exception) = policy.decide_with_exception(&request);
+                let label = match decision {
+                    NetworkDecision::Block => Some("blocked"),
+                    NetworkDecision::Allow if exception => Some("allowed_exception"),
+                    NetworkDecision::Allow => None,
+                };
+                if let Some(label) = label {
+                    adblock_trace::record(view, top, &buffers.url, resource_type, label);
+                }
+                decision
+            } else {
+                policy.decide(&request)
+            };
             #[cfg(test)]
             qualification::record_matcher(started.elapsed());
             Some(decision)

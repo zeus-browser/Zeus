@@ -525,6 +525,12 @@ impl NetworkPolicyDiagnostics {
 pub trait NetworkRequestPolicy: Send + Sync {
     fn decide(&self, request: &NetworkRequest<'_>) -> NetworkDecision;
 
+    /// For Windows QA logging, also report a matched exception on an allowed request.
+    #[cfg(target_os = "windows")]
+    fn decide_with_exception(&self, request: &NetworkRequest<'_>) -> (NetworkDecision, bool) {
+        (self.decide(request), false)
+    }
+
     /// Returns a lock-free snapshot of volatile aggregate matcher health.
     ///
     /// Policies which do not instrument runtime matching retain the explicit

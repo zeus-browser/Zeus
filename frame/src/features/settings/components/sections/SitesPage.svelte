@@ -50,7 +50,7 @@
 {#if !profile || profile.kind === "incognito"}
   <p class="sites-note">{m.work_regular_profile()}</p>
 {:else}
-  <SettingsGroup title={m.settings_sites_title()} description={m.settings_sites_help()}>
+  <SettingsGroup title={m.settings_sites_title()}>
     {#if session?.loaded && session.sites.length === 0}
       <p class="empty">{m.settings_sites_empty()}</p>
     {/if}

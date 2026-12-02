@@ -127,7 +127,7 @@
     title={m.settings_material()}
     description={fallback
       ? m.settings_material_fallback({ material: materials[material]?.() ?? "" })
-      : m.settings_material_desc()}
+      : undefined}
     ><Select
       label={m.settings_material()}
       labelHidden
@@ -175,10 +175,7 @@
   </SettingsRow>
 </SettingsGroup>
 
-<SettingsGroup
-  title="Zeus — Olympian Poise"
-  description="承認済みの荘厳な意匠。Zeusの画面にだけ適用され、閲覧中のWebサイトは変更しません。"
->
+<SettingsGroup title="Zeus — Olympian Poise">
   <SettingsRow
     settingId="appearance.zeus-motion"
     title="幾何学模様の浮遊アニメーション"

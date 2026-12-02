@@ -34,6 +34,18 @@
   comparison tab (in the background by default), and target a specific tab.
   Listed addresses omit credentials, query strings and fragments. Page
   operations recheck the target's Shell scope and native document witness.
+  Selector waits check immediately, then observe DOM changes and fall back to
+  polling for visibility changes. A page-action batch reserves up to 12 steps against the 36-action limit and
+  shares an isolated world for fixed DOM operations. Diagnostic JS keeps
+  access to page globals under the existing script guard and output redaction.
+  The compact `ax_snapshot` lists up to 150 visible elements. Use its refs
+  with click or type in the same tab and document, including within a batch.
+  A fresh snapshot replaces the refs. Click and type return an immediate
+  `after` address and, while the original document remains available, its
+  title and ready state. The batch reports the immediate address in `after`.
+  At navigate or reload it stops and reduces prior results to action receipts.
+  Unexpected document changes invalidate the batch. The batch deadline is
+  capped at 30 seconds and its response at 96 KiB.
   Stop and permission changes revoke pending work. Purchases and payments
   are always forbidden. Work AI must never read or enter passwords,
   cookies or authentication tokens, or submit external commitments on
@@ -41,6 +53,31 @@
   input, the tool instructs Work to pause, explain what the user needs
   to do in the browser, and wait for confirmation before resuming on the
   same tab.
+
+- **The Windows Native QA diagnostic suite offers screenshots, network
+  phases and failures, blocker decisions, and background observation jobs.**
+  Screenshots and experiment scripts require both developer full permission
+  and browser control. Screenshots are scoped to the witnessed page and
+  limited to 384 KiB of base64 for a single action. The default format is
+  JPEG at quality 65. Eligible screenshot regions exclude known credential
+  controls and visible embedded documents. Reload benchmarks
+  register Network CDP listeners before dispatching the reload. The native
+  Windows blocker reports blocks and matched exceptions. Its network policy
+  has no redirect disposition or filter-text output.
+- **The owner-only localhost bridge exposes API version 2.** Its
+  Bearer-authenticated `GET /tools` returns the currently permitted QA
+  tool schemas. `GET /health` and `GET /tools` expose the same catalog hash
+  for the same permissions. The bridge is compiled only for Windows Native
+  QA with Work. Observation jobs keep up to eight recent jobs in memory
+  and fence result delivery to the original regular profile and document.
+- **Future roadmap goal (owner note 2026-12-02):** Add a multi-trial
+  statistical A/B experiment runner (warm/cold separation, baseline vs
+  treatment iterations, median/percentile/variance reporting, missing-data
+  accounting, and guaranteed condition rollback) once current live YouTube
+  and browser stabilization priorities are settled.
+  - Pair it with Stagehand-inspired local action-sequence caching and AI
+    self-healing when a cached target becomes stale, under the same action
+    permissions.
 
 ## Historical source checkpoints
 
@@ -186,8 +223,9 @@ grant; UI state is not authority. Secrets must be redacted **before**
 sending observations to any model/provider. Preserve safe model-input
 provenance and page vs application trust separation.
 
-External localhost MCP is **future optional**, disabled by default,
-authenticated and scoped by the *same* policy. Never mix browser observation
+The owner-only Windows Native QA localhost bridge uses Bearer authentication
+and the same developer permission policy. External MCP for distributed
+builds remains deferred. Never mix browser observation
 with unrestricted file access, shell execution, or remote connections.
 Keep debugger coexistence, OOPIF, renderer restart and extension interaction
 in the negative/regression test matrix.

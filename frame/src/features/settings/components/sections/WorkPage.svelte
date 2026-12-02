@@ -37,7 +37,7 @@
       <SettingsRow
         settingId="work.native-diagnostics"
         title="AIページ診断の許可"
-        description="AI ページ診断の権限レベルを選びます。「開発者フル権限」では読み込み時間・動画再生状態・遅延リソースなどの詳細ログを AI へ渡せます（Cookie・パスワード・認証トークンは常に除外）。"
+        description="ページ診断で AI へ渡す情報の範囲を選びます（パスワード・Cookie は除外）。"
       >
         <Select
           label="AIページ診断の許可"
@@ -50,14 +50,14 @@
           options={[
             { value: "ask", label: "毎回確認（数値サマリー）" },
             { value: "always", label: "常に許可（数値サマリー）" },
-            { value: "full", label: "開発者フル権限（詳細ログ・タイミングをAIへ許可）" },
+            { value: "full", label: "開発者フル権限" },
           ]}
         />
       </SettingsRow>
       <SettingsRow
         settingId="work.native-control"
         title="AI によるページ操作"
-        description="有効にすると、開発者フル権限時に AI が選択中タブのクリック・入力・リロード・再計測ベンチマークを実行できます（パスワード欄・Cookie は常に除外）。"
+        description="開発者フル権限時に AI のページ操作・計測を許可します（パスワード・Cookie は除外）。"
       >
         <Switch
           label="AI によるページ操作"

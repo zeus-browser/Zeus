@@ -1941,8 +1941,8 @@ impl RuntimePolicy {
     }
 }
 
-impl NetworkRequestPolicy for RuntimePolicy {
-    fn decide(&self, request: &CoreRequest<'_>) -> CoreDecision {
+impl RuntimePolicy {
+    fn match_request(&self, request: &CoreRequest<'_>) -> (CoreDecision, bool) {
         self.counters.record_total();
         let attribution = request.attribution();
         let resource_type = map_resource_type(request.resource_type());
@@ -1953,7 +1953,7 @@ impl NetworkRequestPolicy for RuntimePolicy {
                 {
                     let Some(source_url) = request.source_url() else {
                         self.counters.record_attribution_unavailable();
-                        return CoreDecision::Allow;
+                        return (CoreDecision::Allow, false);
                     };
                     self.evaluate_from(request.url(), source_url, resource_type, method)
                 }
@@ -1964,7 +1964,7 @@ impl NetworkRequestPolicy for RuntimePolicy {
                     // it does not grant request attribution. Treat an unexpected
                     // exact request as a capability mismatch and fail open.
                     self.counters.record_attribution_unavailable();
-                    return CoreDecision::Allow;
+                    return (CoreDecision::Allow, false);
                 }
             }
             // The main document stands in for the frame WebView2 cannot
@@ -1973,7 +1973,7 @@ impl NetworkRequestPolicy for RuntimePolicy {
             NetworkAttribution::TopLevelApproximation => {
                 let Some(top_level_url) = request.source_url() else {
                     self.counters.record_attribution_unavailable();
-                    return CoreDecision::Allow;
+                    return (CoreDecision::Allow, false);
                 };
                 self.evaluate_from(request.url(), top_level_url, resource_type, method)
             }
@@ -1986,17 +1986,30 @@ impl NetworkRequestPolicy for RuntimePolicy {
             ),
             NetworkAttribution::Unavailable => {
                 self.counters.record_attribution_unavailable();
-                return CoreDecision::Allow;
+                return (CoreDecision::Allow, false);
             }
         };
         match decision {
-            Ok(decision) if decision.action() == NetworkAction::Block => CoreDecision::Block,
-            Ok(_) => CoreDecision::Allow,
+            Ok(decision) if decision.action() == NetworkAction::Block => {
+                (CoreDecision::Block, false)
+            }
+            Ok(decision) => (CoreDecision::Allow, decision.matched_exception()),
             Err(error) => {
                 self.counters.record_error(error);
-                CoreDecision::Allow
+                (CoreDecision::Allow, false)
             }
         }
+    }
+}
+
+impl NetworkRequestPolicy for RuntimePolicy {
+    fn decide(&self, request: &CoreRequest<'_>) -> CoreDecision {
+        self.match_request(request).0
+    }
+
+    #[cfg(target_os = "windows")]
+    fn decide_with_exception(&self, request: &CoreRequest<'_>) -> (CoreDecision, bool) {
+        self.match_request(request)
     }
 
     fn diagnostics(&self) -> NetworkPolicyDiagnostics {

@@ -1,14 +1,14 @@
 //! Fixed startup sampling and a one-shot native reload witness.
 use super::{
-    bounded, developer_script_allowed, eval_js_expression, http_url, redact_sensitive_json,
-    youtube_timeline_event, Target,
+    bounded, developer_script_allowed, eval_js_expression, http_url, network,
+    redact_sensitive_json, youtube_timeline_event, Receiver, Target,
 };
 use crate::navigation_epoch::NavigationEpochTracker;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2NavigationStartingEventArgs,
@@ -114,6 +114,10 @@ impl ZeusPageExperiment {
         })
     }
 
+    pub fn has_script(&self) -> bool {
+        self.script.is_some()
+    }
+
     pub fn reload_options(&self) -> Option<(bool, Duration)> {
         self.reload
     }
@@ -137,6 +141,7 @@ struct BlockRules {
     phase: Cell<BlockPhase>,
     pending_clears: Cell<u8>,
     has_blocks: bool,
+    _network: Option<super::Domain>,
     preload_id: RefCell<Option<String>>,
     timeout: Cell<Option<super::super::ContentPolicyTimeout>>,
 }
@@ -169,6 +174,7 @@ impl BlockRules {
             phase: Cell::new(BlockPhase::Applying),
             pending_clears: Cell::new(0),
             has_blocks,
+            _network: has_blocks.then(|| super::Domain::acquire(&target.core, "Network.disable")),
             preload_id: RefCell::new(None),
             timeout: Cell::new(None),
         });
@@ -342,11 +348,93 @@ pub struct ZeusReloadWitness {
     pub(crate) id: NavigationId,
     pub(crate) url: url::Url,
     started: Instant,
+    network: Arc<Mutex<network::Trace>>,
+    finished: Arc<AtomicBool>,
+}
+
+impl Drop for ZeusReloadWitness {
+    fn drop(&mut self) {
+        self.finished.store(true, Ordering::Release);
+    }
 }
 
 impl ZeusReloadWitness {
     pub fn started_at(&self) -> Instant {
         self.started
+    }
+}
+
+struct ReloadNetwork {
+    trace: Arc<Mutex<network::Trace>>,
+    finished: Arc<AtomicBool>,
+    started: Rc<Cell<Option<Instant>>>,
+    window: Duration,
+    revoked: Arc<AtomicBool>,
+    _receivers: Vec<Receiver>,
+    _domain: super::Domain,
+}
+
+impl ReloadNetwork {
+    fn install(
+        core: &ICoreWebView2,
+        window: Duration,
+        revoked: Arc<AtomicBool>,
+    ) -> Option<Rc<Self>> {
+        let trace = Arc::new(Mutex::new(network::Trace::default()));
+        let finished = Arc::new(AtomicBool::new(false));
+        let started = Rc::new(Cell::new(None::<Instant>));
+        let mut receivers = Vec::new();
+        for method in [network::REQUEST, network::RESPONSE, network::FAILED] {
+            let trace = trace.clone();
+            let armed = started.clone();
+            let stopped = revoked.clone();
+            let finished = finished.clone();
+            receivers.push(network::listen(core, method, move |args| {
+                if stopped.load(Ordering::Acquire)
+                    || finished.load(Ordering::Acquire)
+                    || !armed.get().is_some_and(|start| start.elapsed() <= window)
+                {
+                    return;
+                }
+                if let Some(item) = network::event(args) {
+                    if let Ok(mut trace) = trace.lock() {
+                        trace.record(method, &item, true);
+                    }
+                }
+            })?);
+        }
+        Some(Rc::new(Self {
+            trace,
+            finished,
+            started,
+            window,
+            revoked,
+            _receivers: receivers,
+            _domain: super::Domain::acquire(core, "Network.disable"),
+        }))
+    }
+
+    fn watch(self: Rc<Self>, deadline: Instant) -> bool {
+        if self.revoked.load(Ordering::Acquire)
+            || self.finished.load(Ordering::Acquire)
+            || self.started.get().map_or_else(
+                || Instant::now() >= deadline,
+                |start| start.elapsed() >= self.window,
+            )
+        {
+            return true;
+        }
+        let timer = Rc::new(Cell::new(None));
+        let fired = timer.clone();
+        let handle = super::super::schedule_browser_timeout(Duration::from_millis(25), move || {
+            fired.take();
+            if !self.clone().watch(deadline) {
+                self.finished.store(true, Ordering::Release);
+            }
+        });
+        let installed = handle.is_some();
+        timer.set(handle);
+        installed
     }
 }
 
@@ -393,6 +481,7 @@ struct PendingReload {
     target: Target,
     _listener: NavigationListener,
     ack: Rc<Cell<Option<bool>>>,
+    network: Rc<ReloadNetwork>,
     start: Rc<Cell<ReloadStart>>,
     original: NavigationEpochTracker,
     url: url::Url,
@@ -419,6 +508,8 @@ impl PendingReload {
                     id,
                     url: self.url.clone(),
                     started,
+                    network: self.network.trace.clone(),
+                    finished: self.network.finished.clone(),
                 }));
             }
             start => {
@@ -660,6 +751,7 @@ fn finish_sample(
 pub(crate) fn sample(
     view: &wry::WebView,
     experiment: ZeusPageExperiment,
+    reload: Option<ZeusReloadWitness>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
     done: super::Done,
@@ -668,6 +760,37 @@ pub(crate) fn sample(
         done(None);
         return;
     };
+    let (early_network_events, network_failures) = reload
+        .as_ref()
+        .map(|witness| {
+            witness.finished.store(true, Ordering::Release);
+            witness
+                .network
+                .lock()
+                .map(|mut trace| trace.take())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
+    let adblock = super::super::content_filter::AdblockViewScope::new(view);
+    let done: super::Done = Box::new(move |result| {
+        done(result.and_then(|mut payload| {
+            payload["adblock_decisions"] = json!(adblock.recent());
+            if reload.is_some() {
+                payload["early_network_events"] = json!(early_network_events);
+                payload["network_failures"] = json!(network_failures);
+            }
+            bounded(
+                payload,
+                &[
+                    "slow_resources",
+                    "youtube_timeline",
+                    "adblock_decisions",
+                    "early_network_events",
+                    "network_failures",
+                ],
+            )
+        }));
+    });
     let is_youtube = matches!(url.host_str(), Some("www.youtube.com" | "m.youtube.com"));
     let cutoff = experiment
         .reload_options()
@@ -764,7 +887,7 @@ pub(crate) fn start_reload(
                 done(None);
                 return;
             }
-            reload_document(target, url, original, ignore_cache, revoked, done);
+            reload_document(target, url, original, (ignore_cache, window), revoked, done);
         }
     };
     if !experiment.has_block_url_patterns() {
@@ -787,7 +910,7 @@ fn reload_document(
     target: Target,
     url: url::Url,
     original: NavigationEpochTracker,
-    ignore_cache: bool,
+    (ignore_cache, window): (bool, Duration),
     revoked: Arc<AtomicBool>,
     done: impl FnOnce(Option<ZeusReloadWitness>) + 'static,
 ) {
@@ -818,22 +941,39 @@ fn reload_document(
                 done(None);
                 return;
             }
+            let Some(network) = ReloadNetwork::install(&reload.core, window, revoked.clone())
+            else {
+                done(None);
+                return;
+            };
             let ack = Rc::new(Cell::new(None));
             let pending = PendingReload {
                 target: reload.clone(),
                 _listener: NavigationListener(reload.core.clone(), token),
                 ack: ack.clone(),
+                network,
                 start,
                 original,
                 url,
                 revoked,
             };
-            reload.command(
-                "Page.reload",
-                json!({"ignoreCache":ignore_cache,"loaderId":loader}),
-                move |reply| ack.set(Some(reply.is_some())),
-            );
-            pending.finish(done);
+            let ready = reload.clone();
+            reload.command("Network.enable", json!({}), move |reply| {
+                if reply.is_none()
+                    || !ready.active()
+                    || !pending.network.clone().watch(ready.deadline)
+                {
+                    done(None);
+                    return;
+                }
+                pending.network.started.set(Some(Instant::now()));
+                ready.command(
+                    "Page.reload",
+                    json!({"ignoreCache":ignore_cache,"loaderId":loader}),
+                    move |reply| ack.set(Some(reply.is_some())),
+                );
+                pending.finish(done);
+            });
         }
     });
 }
