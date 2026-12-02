@@ -1959,6 +1959,73 @@ impl WebviewEngine {
         );
     }
 
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    #[doc(hidden)]
+    pub fn zeus_validate_developer_page_action(action: &serde_json::Value) -> bool {
+        platform::windows::zeus_developer_actions::valid_action(action)
+    }
+
+    /// Execute one fixed operation under a separately authorized, revocable
+    /// Work scope. The witness pins the initial committed document.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_developer_page_action(
+        &self,
+        document: ZeusNativeDocumentWitness,
+        action_json: serde_json::Value,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                let Some((view, current)) = host.zeus_live_developer_target(document, revoked)
+                else {
+                    done(None);
+                    return;
+                };
+                platform::windows::zeus_developer_actions::page_action(
+                    view,
+                    action_json,
+                    deadline,
+                    current,
+                    Box::new(done),
+                );
+            },
+        );
+    }
+
+    /// Take a bounded CDP observation on exactly the witnessed document.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_developer_cdp_observe(
+        &self,
+        document: ZeusNativeDocumentWitness,
+        duration_ms: u64,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                let Some((view, current)) = host.zeus_live_developer_target(document, revoked)
+                else {
+                    done(None);
+                    return;
+                };
+                platform::windows::zeus_developer_actions::observe(
+                    view,
+                    duration_ms,
+                    deadline,
+                    current,
+                    Box::new(done),
+                );
+            },
+        );
+    }
+
     /// Revokes an in-flight Zeus QA CDP collection on its host STA. No
     /// credentials, IDs, sample contents, or result cross this command.
     #[cfg(all(target_os = "windows", feature = "zeus"))]

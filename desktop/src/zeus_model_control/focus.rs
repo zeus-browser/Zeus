@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, GW_OWNER, WINEVENT_OUTOFCONTEXT,
 };
 
-use super::{DIALOG_TITLE, PROBE_TIMEOUT};
+use super::PROBE_TIMEOUT;
 
 thread_local! {
     static PENDING: RefCell<Option<PendingFocus>> = const { RefCell::new(None) };
@@ -24,6 +24,7 @@ struct PendingFocus {
     hook: HWINEVENTHOOK,
     owner: HWND,
     revoked: Arc<AtomicBool>,
+    dialog_title: &'static str,
 }
 
 impl Drop for PendingFocus {
@@ -48,7 +49,7 @@ unsafe extern "system" fn foreground_changed(
         let _ = PENDING.try_with(|slot| {
             if let Ok(slot) = slot.try_borrow() {
                 if let Some(active) = slot.as_ref().filter(|active| active.hook == hook) {
-                    if !same_consent_foreground(active.owner, foreground) {
+                    if !same_consent_foreground(active.owner, foreground, active.dialog_title) {
                         active.revoked.store(true, Ordering::Release);
                     }
                 }
@@ -57,7 +58,7 @@ unsafe extern "system" fn foreground_changed(
     }
 }
 
-fn same_consent_foreground(owner: HWND, foreground: HWND) -> bool {
+fn same_consent_foreground(owner: HWND, foreground: HWND, dialog_title: &str) -> bool {
     if foreground == owner {
         return true;
     }
@@ -78,11 +79,11 @@ fn same_consent_foreground(owner: HWND, foreground: HWND) -> bool {
         let len = InternalGetWindowText(foreground, &mut title) as usize;
         title
             .get(..len)
-            .is_some_and(|title| title.iter().copied().eq(DIALOG_TITLE.encode_utf16()))
+            .is_some_and(|title| title.iter().copied().eq(dialog_title.encode_utf16()))
     }
 }
 
-pub(super) fn main_foreground(main: &WebviewWindow) -> bool {
+pub(crate) fn main_foreground(main: &WebviewWindow) -> bool {
     // SAFETY: the foreground HWND is an opaque value used only for equality.
     main.hwnd()
         .is_ok_and(|window| unsafe { GetForegroundWindow().0 == window.0 })
@@ -94,7 +95,11 @@ pub(super) struct FocusWatch {
 }
 
 impl FocusWatch {
-    pub(super) async fn attach(main: &WebviewWindow, revoked: Arc<AtomicBool>) -> Option<Self> {
+    pub(super) async fn attach(
+        main: &WebviewWindow,
+        revoked: Arc<AtomicBool>,
+        dialog_title: &'static str,
+    ) -> Option<Self> {
         let watch = Self {
             app: main.app_handle().clone(),
             revoked,
@@ -134,6 +139,7 @@ impl FocusWatch {
                         hook,
                         owner: HWND(owner.0),
                         revoked,
+                        dialog_title,
                     });
                     true
                 });

@@ -31,6 +31,8 @@ mod content_filter;
 mod find;
 mod leftover_processes;
 #[cfg(feature = "zeus-qa-trace")]
+pub(crate) mod zeus_developer_actions;
+#[cfg(feature = "zeus-qa-trace")]
 pub(crate) mod zeus_developer_telemetry;
 #[cfg(feature = "zeus")]
 pub(crate) mod zeus_diagnostics;

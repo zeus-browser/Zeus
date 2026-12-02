@@ -58,6 +58,9 @@ impl WorkProductState {
         if next == 0 || next < previous {
             self.developer_observe_stop();
         }
+        if previous == 2 && next != 2 {
+            self.developer_control.stop_live_action();
+        }
     }
     /// Synchronous Work-owner grant revocation followed by a queued native
     /// WebView2 STA collector cancellation. Even if the latter is delayed,
@@ -71,6 +74,11 @@ impl WorkProductState {
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) fn developer_observe_cancel_sample(&self) {
         self.native_observe_engine.zeus_native_diagnostic_cancel();
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn developer_engine(&self) -> &zephium_engine::WebviewEngine {
+        &self.native_observe_engine
     }
 
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]

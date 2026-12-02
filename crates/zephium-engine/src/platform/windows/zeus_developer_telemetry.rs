@@ -214,7 +214,7 @@ fn opt_f64(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64).filter(|n| n.is_finite())
 }
 
-fn origin_path(value: &str) -> Option<String> {
+pub(super) fn origin_path(value: &str) -> Option<String> {
     let url = url::Url::parse(value).ok()?;
     if !matches!(url.scheme(), "http" | "https") {
         return None;
@@ -223,7 +223,7 @@ fn origin_path(value: &str) -> Option<String> {
     Some(path.chars().take(MAX_PATH_LENGTH).collect())
 }
 
-fn youtube_timeline_event(item: &Value) -> Option<Value> {
+pub(super) fn youtube_timeline_event(item: &Value) -> Option<Value> {
     const MAX_MS: u64 = (1 << 53) - 1;
     let t_ms = opt_u64(item, "t_ms").filter(|n| *n <= MAX_MS)?;
     match item.get("kind")?.as_str()? {

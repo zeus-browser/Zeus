@@ -166,6 +166,8 @@ mod work_website_data;
     feature = "work-product"
 ))]
 mod zeus_model_control;
+#[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+mod zeus_model_developer_tools;
 #[cfg(all(
     target_os = "windows",
     feature = "zeus-native-qa",

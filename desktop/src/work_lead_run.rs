@@ -370,6 +370,12 @@ impl WorkProviders {
                 ),
             );
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        let service = if models.lead.entry.model.model == "gpt-6.2-sol" {
+            service.with_tool_set(self.native_developer_tools.clone())
+        } else {
+            service
+        };
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         let mut control_run = self.native_control_tool.watch_run(profile, work);
         let local_models = models.all_free();
         let projection = service

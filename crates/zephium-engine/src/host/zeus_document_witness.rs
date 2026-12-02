@@ -25,6 +25,26 @@ fn admits_document(
 
 impl EngineHost {
     #[cfg(feature = "zeus-qa-trace")]
+    pub(crate) fn zeus_live_developer_target(
+        &self,
+        expected: ZeusNativeDocumentWitness,
+        revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<(&wry::WebView, impl Fn() -> bool + 'static)> {
+        if self.zeus_native_document_witness(expected.tab, expected.profile) != Some(expected) {
+            return None;
+        }
+        let view = self.views.get(&expected.tab)?;
+        let navigation = view.navigation.clone();
+        let permit = view.presentation_permit.clone();
+        let current = move || {
+            !revoked.load(Ordering::Acquire)
+                && permit.load(Ordering::Acquire)
+                && navigation.zeus_observe_committed_epoch() == Some(expected.committed_epoch)
+        };
+        current().then_some((&view.view, current))
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
     pub(crate) fn zeus_native_developer_telemetry(
         &mut self,
         id: ItemId,

@@ -23,9 +23,11 @@ use zephium_engine::{WebviewEngine, ZeusNativeDocumentWitness, ZeusScrollTarget}
 
 use super::zeus_work_observe::{query_engine, query_shell};
 mod focus;
-use focus::{main_foreground, FocusWatch};
+pub(crate) use focus::main_foreground;
+use focus::FocusWatch;
 
 const TOOL_NAME: &str = "zeus_scroll_selected_page";
+const PAGE_ACTION_DIALOG_TITLE: &str = "Zeus QA — ページ操作の確認";
 const DIALOG_TITLE: &str = "Zeus QA — スクロールの確認";
 const MAX_DELTA_PX: i32 = 480;
 const MAX_ATTEMPTS: usize = 256;
@@ -68,6 +70,7 @@ struct Pending {
     selected: Option<ZeusSelectedBrowseScope>,
     modal_pending: bool,
     undo: Option<ZeusScrollTarget>,
+    live_page_action: bool,
 }
 
 struct ControlState {
@@ -110,6 +113,7 @@ impl ControlState {
             selected: None,
             modal_pending: false,
             undo: None,
+            live_page_action: false,
         });
         Some(revoked)
     }
@@ -169,6 +173,21 @@ impl WorkControlOwner {
             revoked,
             retain_undo: false,
         })
+    }
+
+    fn begin_live_action(&self, run: WorkScope) -> Option<ControlCall<'_>> {
+        let mut state = self.state.lock().ok()?;
+        let revoked = state.begin(run)?;
+        state.action(&revoked)?.live_page_action = true;
+        Some(ControlCall {
+            owner: self,
+            revoked,
+            retain_undo: false,
+        })
+    }
+
+    pub(crate) fn stop_live_action(&self) {
+        self.revoke(|pending| pending.live_page_action, false);
     }
 
     fn enabled(&self) -> bool {
@@ -278,16 +297,18 @@ impl ControlCall<'_> {
         Some(())
     }
 
-    fn begin_prompt(&self, run: WorkScope) -> Option<ControlDialog> {
+    fn begin_prompt(&self, run: WorkScope, once_per_run: bool) -> Option<ControlDialog> {
         let mut state = self.owner.state.lock().ok()?;
         if state.dialog_open
-            || state.prompted.len() >= MAX_ATTEMPTS
-            || state.prompted.contains(&run)
+            || (once_per_run
+                && (state.prompted.len() >= MAX_ATTEMPTS || state.prompted.contains(&run)))
         {
             return None;
         }
         state.action(&self.revoked)?.modal_pending = true;
-        state.prompted.push(run);
+        if once_per_run {
+            state.prompted.push(run);
+        }
         state.dialog_open = true;
         Some(ControlDialog(self.owner.state.clone()))
     }
@@ -438,7 +459,7 @@ fn denied(category: &'static str) -> LeadToolOutcome {
     LeadToolOutcome::error(json!({"status": "refused", "category": category}).to_string())
 }
 
-async fn witness(
+pub(crate) async fn witness(
     engine: &WebviewEngine,
     scope: ZeusSelectedBrowseScope,
 ) -> Option<ZeusNativeDocumentWitness> {
@@ -450,7 +471,7 @@ async fn witness(
         .then_some(identity)
 }
 
-async fn matches_scope(
+pub(crate) async fn matches_scope(
     shell: &Handle,
     engine: &WebviewEngine,
     scope: ZeusSelectedBrowseScope,
@@ -473,6 +494,129 @@ async fn wait_approval(
            Instant::now() < deadline && matches!(approved, Ok(Ok(true)))
         }
     }
+}
+
+/// Live page control reuses the foreground watch, native modal slot, selected
+/// document checks and synchronous Stop fence of the QA scroll tool.
+pub(crate) async fn live_page_action(
+    main: &tauri::WebviewWindow,
+    work: &super::work_product::WorkProductState,
+    shell: &Handle,
+    context: LeadToolContext<'_>,
+    arguments: serde_json::Value,
+) -> LeadToolOutcome {
+    let owner = &work.developer_control;
+    let allowed = || {
+        work.native_diagnostic_preference() == "full"
+            && work.operations.native_developer_operations_available()
+    };
+    if !owner.enabled() {
+        return LeadToolOutcome::error("Browser control requires work.native-control=confirm and native approval for this action");
+    }
+    let run = WorkScope::from(context);
+    let Some(call) = owner.begin_live_action(run) else {
+        return denied("unavailable");
+    };
+    let Some(scope) = query_shell(shell)
+        .await
+        .filter(|scope| scope.profile == run.profile)
+    else {
+        return denied("scope_changed");
+    };
+    if call.select(scope).is_none() {
+        return denied("scope_changed");
+    }
+    let Some(identity) = witness(&owner.engine, scope).await else {
+        return denied("scope_changed");
+    };
+    if !allowed()
+        || context.cancelled().await
+        || !matches_scope(shell, &owner.engine, scope, identity).await
+        || !main_foreground(main)
+    {
+        return denied("scope_changed");
+    }
+    let Some(_focus_watch) =
+        FocusWatch::attach(main, call.revoked.clone(), PAGE_ACTION_DIALOG_TITLE).await
+    else {
+        return denied("unavailable");
+    };
+    let Some(dialog) = call.begin_prompt(run, false) else {
+        return denied("unavailable");
+    };
+    if !allowed() || !call.current() {
+        return denied("scope_changed");
+    }
+    let deadline = Instant::now() + CONSENT_TIMEOUT;
+    let (send, receive) = tokio::sync::oneshot::channel();
+    main.dialog()
+        .message(format!(
+            "Work AI requests this browser action on the selected Zeus tab. Allow this action once?\n\n{arguments}",
+        ))
+        .title(PAGE_ACTION_DIALOG_TITLE)
+        .kind(MessageDialogKind::Info)
+        .buttons(MessageDialogButtons::OkCancel)
+        .parent(main)
+        .show(move |confirmed| {
+            drop(dialog);
+            let _ = send.send(confirmed);
+        });
+    let cancelled = async {
+        tokio::select! {
+            _ = context.probe().wait_cancelled() => {},
+            _ = async {
+                while call.current() && allowed() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            } => {},
+        }
+    };
+    if !wait_approval(receive, deadline, cancelled).await {
+        return denied("not_approved");
+    }
+    let focus_deadline = deadline.min(Instant::now() + PROBE_TIMEOUT);
+    while !main_foreground(main) && call.current() && Instant::now() < focus_deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    if call.finish_prompt().is_none()
+        || !matches_scope(shell, &owner.engine, scope, identity).await
+        || context.cancelled().await
+        || !call.current()
+        || !allowed()
+        || !main_foreground(main)
+    {
+        return denied("scope_changed");
+    }
+    let deadline = deadline.min(Instant::now() + APPLY_TIMEOUT);
+    let (send, receive) = tokio::sync::oneshot::channel();
+    owner.engine.zeus_developer_page_action(
+        identity,
+        arguments,
+        call.revoked.clone(),
+        deadline,
+        move |result| {
+            let _ = send.send(result);
+        },
+    );
+    let value = tokio::select! {
+        biased;
+        _ = context.probe().wait_cancelled() => return denied("cancelled"),
+        reply = tokio::time::timeout_at(deadline.into(), receive) => reply.ok().and_then(Result::ok).flatten()
+    };
+    // Navigation and reload can replace their own document. Only a command
+    // acknowledgement crosses this boundary, with no post-navigation data.
+    if query_shell(shell).await != Some(scope)
+        || context.cancelled().await
+        || !allowed()
+        || !owner.enabled()
+        || !main_foreground(main)
+    {
+        return denied("scope_changed");
+    }
+    value.map_or_else(
+        || LeadToolOutcome::error("Page action was refused or could not be confirmed. Check the current page state before issuing another action."),
+        |value| LeadToolOutcome::ok(value.to_string()),
+    )
 }
 
 impl NativeControlTool {
@@ -532,10 +676,12 @@ impl NativeControlTool {
         {
             return denied("scope_changed");
         }
-        let Some(_focus_watch) = FocusWatch::attach(&main, call.revoked.clone()).await else {
+        let Some(_focus_watch) =
+            FocusWatch::attach(&main, call.revoked.clone(), DIALOG_TITLE).await
+        else {
             return denied("unavailable");
         };
-        let Some(dialog) = call.begin_prompt(run) else {
+        let Some(dialog) = call.begin_prompt(run, true) else {
             return denied("cancelled");
         };
         if !call.current() {

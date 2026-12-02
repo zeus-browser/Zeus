@@ -8,7 +8,10 @@
 //! the owner has qualified the Windows Work/identity prerequisites, the
 //! production build intentionally has no way to issue a new Observe grant.
 
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 use zephium_app::ZeusSelectedBrowseScope;
@@ -226,6 +229,7 @@ struct Session {
     preflight: Option<ProbeScope>,
     lease: Option<LocalLease>,
     consent_pending: bool,
+    live_permit: Option<Arc<AtomicBool>>,
     /// Invalidates an in-flight read-only preflight immediately on Stop.
     revocations: u64,
     retired: bool,
@@ -343,6 +347,9 @@ impl WorkObserveOwner {
     }
 
     fn revoke(state: &mut Session) {
+        if let Some(permit) = state.live_permit.take() {
+            permit.store(true, Ordering::Release);
+        }
         state.authority.stop();
         state.evidence = None;
         state.preflight = None;
@@ -523,6 +530,22 @@ impl WorkObserveOwner {
         false
     }
 
+    pub(crate) fn live_permit(&self, ticket: LocalLeaseExpiry) -> Option<Arc<AtomicBool>> {
+        let mut state = self.0.lock().ok()?;
+        let lease = state.lease?;
+        if lease.receipt != ticket.receipt
+            || lease.expires_at != ticket.deadline
+            || Instant::now() >= ticket.deadline
+            || state.live_permit.is_some()
+            || state.preflight.is_some()
+        {
+            return None;
+        }
+        let permit = Arc::new(AtomicBool::new(false));
+        state.live_permit = Some(permit.clone());
+        Some(permit)
+    }
+
     /// An informational status check, not a data admission. A positive
     /// response contains no tab ID, receipt, URL or page content. A future
     /// collector MUST recheck the native document in its own delivery path.
@@ -560,7 +583,13 @@ impl WorkObserveOwner {
         engine: &zephium_engine::WebviewEngine,
         full: bool,
     ) -> Option<DiagnosticSnapshot> {
-        let expected = self.0.lock().ok()?.lease?;
+        let expected = {
+            let state = self.0.lock().ok()?;
+            if state.live_permit.is_some() {
+                return None;
+            }
+            state.lease?
+        };
         let guard = self.begin_preflight()?;
         let before = Self::attest_selected(&guard, shell, engine).await?;
         if before != expected.document || !guard.current() {

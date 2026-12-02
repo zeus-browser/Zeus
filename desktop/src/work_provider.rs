@@ -19,6 +19,8 @@ pub(crate) struct WorkProviders {
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     native_diagnostic_tool: Arc<super::zeus_model_diagnostics::NativeDiagnosticTool>,
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    native_developer_tools: Arc<super::zeus_model_developer_tools::NativeDeveloperTools>,
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     native_control_tool: Arc<super::zeus_model_control::NativeControlTool>,
 }
 impl WorkProviders {
@@ -64,6 +66,10 @@ impl WorkProviders {
             native_control_tool: Arc::new(super::zeus_model_control::NativeControlTool::new(
                 app.clone(),
             )),
+            #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+            native_developer_tools: Arc::new(
+                super::zeus_model_developer_tools::NativeDeveloperTools::new(app.clone()),
+            ),
             #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
             native_diagnostic_tool: Arc::new(
                 super::zeus_model_diagnostics::NativeDiagnosticTool::new(app),
