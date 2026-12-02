@@ -103,6 +103,8 @@ fn unchanged_install(slot: Option<&Installed>) -> InstallResult {
 #[derive(Default)]
 pub(super) struct Scriptlets {
     adds: u64,
+    #[cfg(feature = "zeus-qa-trace")]
+    override_expiries: HashMap<ProfileId, crate::platform::imp::ContentPolicyTimeout>,
     waits: HashMap<ProfileId, Wait>,
 }
 
@@ -113,8 +115,13 @@ struct Wait {
     adds: Vec<u64>,
     generation: Option<ContentPolicyGeneration>,
     sites: Vec<BlockerSiteCompletion>,
+    #[cfg(feature = "zeus-qa-trace")]
+    qa: Vec<QaWait>,
     timeout: Option<crate::platform::imp::ContentPolicyTimeout>,
 }
+
+#[cfg(feature = "zeus-qa-trace")]
+type QaWait = (Option<[u8; 32]>, Box<dyn FnOnce(bool) + Send>);
 
 /// The script one view runs.
 #[derive(Default)]
@@ -129,6 +136,8 @@ struct Installed {
 
 impl Scriptlets {
     pub(super) fn forget(&mut self, profile: ProfileId) {
+        #[cfg(feature = "zeus-qa-trace")]
+        self.override_expiries.remove(&profile);
         self.waits.remove(&profile);
     }
 }
@@ -288,6 +297,62 @@ impl EngineHost {
         }
     }
 
+    #[cfg(feature = "zeus-qa-trace")]
+    pub(crate) fn zeus_refresh_profile_scriptlets(
+        &mut self,
+        profile: ProfileId,
+        done: Box<dyn FnOnce(bool) + Send>,
+    ) {
+        use crate::platform::windows::{blocker_override_expiry, reset_blocker_override};
+
+        self.scriptlets.override_expiries.remove(&profile);
+        let mut expiry_armed = true;
+        if let Some(expiry) = blocker_override_expiry(profile) {
+            let delay = expiry
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1));
+            if let Some(timer) = crate::platform::imp::schedule_browser_timeout(delay, move || {
+                with_scriptlets(move |host| {
+                    host.zeus_refresh_profile_scriptlets(profile, Box::new(|_| {}))
+                });
+            }) {
+                self.scriptlets.override_expiries.insert(profile, timer);
+            } else {
+                reset_blocker_override(Some(profile));
+                expiry_armed = false;
+            }
+        }
+        self.refresh_profile_document_styles(profile);
+        let wanted = self.scriptlet_source(profile).as_deref().map(digest);
+        self.refresh_profile_scriptlets(profile);
+        if let Some(wait) = self
+            .scriptlets
+            .waits
+            .get_mut(&profile)
+            .filter(|w| w.timeout.is_some())
+        {
+            wait.qa
+                .push((wanted, Box::new(move |ready| done(ready && expiry_armed))));
+        } else {
+            done(expiry_armed && self.qa_scriptlets_ready(profile, wanted));
+        }
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    fn qa_scriptlets_ready(&self, profile: ProfileId, wanted: Option<[u8; 32]>) -> bool {
+        if self.scriptlet_source(profile).as_deref().map(digest) != wanted {
+            return false;
+        }
+        self.partitions
+            .iter()
+            .filter(|(_, partition)| partition.profile() == profile)
+            .filter_map(|(id, _)| self.views.get(id))
+            .all(|view| match view.scriptlet.0.borrow().as_ref() {
+                Some(slot) => slot.id.is_some() && Some(slot.digest) == wanted,
+                None => wanted.is_none(),
+            })
+    }
+
     /// Replaces the program on every view of the profile whose program
     /// changed; true while WebView2 is still taking one.
     pub(super) fn refresh_profile_scriptlets(&mut self, profile: ProfileId) -> bool {
@@ -430,6 +495,10 @@ impl EngineHost {
         if let Some(wait) = self.scriptlets.waits.remove(&profile) {
             if let Some(generation) = wait.generation {
                 self.settle_applied_content_policy(profile, generation);
+            }
+            #[cfg(feature = "zeus-qa-trace")]
+            for (wanted, done) in wait.qa {
+                done(self.qa_scriptlets_ready(profile, wanted));
             }
             for site in wait.sites {
                 site.finish(true);

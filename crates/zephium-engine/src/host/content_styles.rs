@@ -457,14 +457,23 @@ impl EngineHost {
         let Some(site) = BlockerSite::from_url(&url) else {
             return;
         };
-        let site_policy = sites.get(&site);
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+        let disabled = crate::platform::windows::cosmetics_disabled_for(profile);
+        #[cfg(not(all(target_os = "windows", feature = "zeus-qa-trace")))]
+        let disabled = false;
+        let site_policy = sites.get(&site).filter(|_| !disabled);
         let paused = site_policy.is_some_and(|p| p.paused);
         let provider = self
             .content_policies
             .get(&profile)
+            .filter(|_| !disabled)
             .and_then(|p| p.applied.as_ref())
             .and_then(|p| p.cosmetics.clone());
-        let page_style = self.page_style_for(profile, &url);
+        let page_style = if disabled {
+            Default::default()
+        } else {
+            self.page_style_for(profile, &url)
+        };
         let key = StyleKey {
             epoch,
             url: url.clone(),
@@ -645,6 +654,19 @@ impl EngineHost {
     }
 
     fn deliver_document_styles(&mut self, id: ItemId, delivery: Delivery, script: String) {
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+        if (delivery.key.subscription.is_some()
+            || delivery.key.personal.is_some()
+            || delivery.key.page_style.is_some())
+            && self
+                .partitions
+                .get(&id)
+                .is_some_and(|p| crate::platform::windows::cosmetics_disabled_for(p.profile()))
+        {
+            drop(delivery);
+            self.refresh_document_styles(id);
+            return;
+        }
         let restart = {
             let mut state = delivery.state.lock();
             if state.active != Some(delivery.sequence) {

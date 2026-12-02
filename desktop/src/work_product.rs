@@ -16,6 +16,8 @@ pub(crate) struct WorkProductState {
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) developer_jobs: super::zeus_model_developer_tools::Jobs,
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) developer_ab_experiments: super::zeus_model_developer_tools::Experiments,
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) native_control_generation: std::sync::Mutex<u64>,
     // Borrow the SAME engine as Work providers; no second WebView, profile,
     // background window or native diagnostics worker is created.
@@ -124,7 +126,9 @@ impl WorkProductState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *generation = generation.wrapping_add(1);
-        self.native_observe_engine.zeus_reset_blocker_override(None);
+        self.developer_ab_experiments.revoke();
+        self.native_observe_engine
+            .zeus_reset_blocker_override(None, |_| {});
     }
 
     /// A QA-only local lease issued from the trusted Work chrome.
@@ -351,6 +355,8 @@ pub(crate) fn install(
         native_observe_engine,
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         developer_jobs: Default::default(),
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        developer_ab_experiments: Default::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         native_control_generation: Default::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]

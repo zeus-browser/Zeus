@@ -30,6 +30,14 @@ mod supported {
     }
     impl Pull {
         fn attributed(&self, host: &EngineHost) -> bool {
+            #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+            if host
+                .partitions
+                .get(&self.id)
+                .is_some_and(|p| crate::platform::windows::cosmetics_disabled_for(p.profile()))
+            {
+                return false;
+            }
             host.views.get(&self.id).is_some_and(|view| {
                 super::super::permits::navigation_callback_matches(
                     &view.event_permit,
@@ -112,6 +120,10 @@ mod supported {
             let Some(profile) = self.partitions.get(&id).map(|p| p.profile()) else {
                 return;
             };
+            #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+            if crate::platform::windows::cosmetics_disabled_for(profile) {
+                return;
+            }
             if self.erasure_tombstones.contains(&profile) {
                 return;
             }

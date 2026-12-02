@@ -77,14 +77,17 @@
   for the same permissions. The bridge is compiled only for Windows Native
   QA with Work. Observation jobs keep up to eight recent jobs in memory
   and fence result delivery to the original regular profile and document.
-- **Future roadmap goal (owner note 2026-12-02):** Add a multi-trial
-  statistical A/B experiment runner (warm/cold separation, baseline vs
-  treatment iterations, median/percentile/variance reporting, missing-data
-  accounting, and guaranteed condition rollback) once current live YouTube
-  and browser stabilization priorities are settled.
-  - Pair it with Stagehand-inspired local action-sequence caching and AI
-    self-healing when a cached target becomes stale, under the same action
-    permissions.
+- **Windows Native QA statistical experiments.** With `full` and `confirm`,
+  Work AI and the owner bridge can start, poll and stop a background
+  `zeus_ab_experiment` on one witnessed Browse tab. Arms can set different
+  cache and blocker conditions. Trials alternate arms by default, and the
+  first arm is the baseline. Status reports missing samples, per-arm
+  statistics and baseline deltas, with optional compact trial summaries.
+  The runner waits for native rollback between trials and reports whether
+  restoration was confirmed. Live WebView2 qualification remains open.
+- **Future roadmap goal (owner note 2026-12-02):** Stagehand-inspired local
+  action-sequence caching and AI self-healing when a cached target becomes
+  stale, under the same action permissions.
 - **Pre-release final audit checklist (owner note 2026-12-02):** Before
   cutting the public Windows Release installer, run a dedicated
   refactoring & performance pass to:
@@ -251,13 +254,35 @@ in the negative/regression test matrix.
 
 With `work.native-diagnostics=full` and `work.native-control=confirm`,
 `zeus_native_control` is available to the Work lead and the owner bridge.
-Its network blocker override applies to the current regular QA profile.
-Host entries match the named host and its subdomains. The override expires
-after 30 seconds by default and at most 120 seconds. Reset, Native QA Stop,
-and revoking either required preference clear it. Bypassed network blocks
-are recorded as `bypassed_qa_override` when the trace buffer is available.
+Its blocker override applies to the current regular QA profile. Network
+bypass, named or all document-start scriptlets, and cosmetic styles can be
+controlled independently. Raw mode disables all three. Network bypass hosts
+match the named host and its subdomains. The override expires after 30
+seconds by default and at most 120 seconds. Reset, Native QA Stop, and
+revoking either required preference clear it. Override and reset wait for
+WebView2 to acknowledge the scriptlet program for the next document.
+Bypassed network blocks are recorded as `bypassed_qa_override` when the
+trace buffer is available.
 The diagnostics operation reports recent blocker trace counts and observed
 filter-set versions for the current profile.
+
+CDP observation returns compact previews and body IDs for matching responses.
+The in-memory ring holds up to 32 redacted bodies, with a 2 MiB per-body limit
+and a 16 MiB store budget. With both developer permissions, the Work lead and
+the owner bridge can use the read-only `zeus_data` tool to list, search,
+page, project, or diff bodies captured within their respective QA scopes.
+Its `query_timeline` operation combines the regular profile's native
+blocker decisions with captured-body metadata and observation job events
+from the current caller's scope. It returns timestamped rows in ascending
+Unix epoch order and supports inclusive time bounds, layer filters,
+case-sensitive substring search over row data, and pagination. It defaults
+to 50 rows, allows up to 200 rows, and can shorten a page at the byte
+budget. Advance by the number of returned rows.
+
+`zeus_capabilities` requires developer full permission and is also
+available with browser control off. It reports the current tool catalog,
+permission state, CDP availability, supported native controls, scoped
+observability counters, and known boundaries for Work and the owner bridge.
 
 ## Sequenced roadmap and stop conditions
 

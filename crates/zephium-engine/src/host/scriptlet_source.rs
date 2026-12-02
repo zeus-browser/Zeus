@@ -10,6 +10,13 @@ impl EngineHost {
     /// govern document-start scripts, including bundled Windows site adapters.
     /// None without an applied cosmetic policy or site preferences.
     pub(super) fn scriptlet_source(&self, profile: ProfileId) -> Option<String> {
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+        let (disable_all, disabled_names) =
+            crate::platform::windows::scriptlet_override_for(profile);
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+        if disable_all {
+            return Some("window.__zeusQaScriptletTrace?.record({scriptlet:'all',phase:'skipped',reason:'qa_override_raw_or_disabled'});".into());
+        }
         let sites = self
             .blocker_sites
             .get(&profile)
@@ -46,6 +53,10 @@ impl EngineHost {
             return bundled_scriptlet_source(
                 Some(scriptlets.as_deref().unwrap_or("")),
                 sites.paused_sites(),
+                #[cfg(feature = "zeus-qa-trace")]
+                &disabled_names,
+                #[cfg(not(feature = "zeus-qa-trace"))]
+                &[],
             );
         }
         #[cfg(not(all(target_os = "windows", feature = "zeus")))]
@@ -66,6 +77,7 @@ impl EngineHost {
 fn bundled_scriptlet_source<'a>(
     filter_scriptlets: Option<&str>,
     paused_sites: impl IntoIterator<Item = &'a BlockerSite>,
+    disabled_names: &[String],
 ) -> Option<String> {
     let filter_scriptlets = filter_scriptlets?;
     let program = {
@@ -84,12 +96,28 @@ fn bundled_scriptlet_source<'a>(
         let trace_fn = "const __zt = (n,p,r) => { try { window.__zeusQaScriptletTrace?.record({scriptlet:n,phase:p,reason:r??null}); } catch {} };\n";
         #[cfg(not(feature = "zeus-qa-trace"))]
         let trace_fn = "const __zt = () => {};\n";
-        format!(
-            "{trace_fn}__zt('filter_scriptlets','started');
+        let skipped = |name| format!("__zt('{name}','skipped','qa_override_disabled');");
+        let disabled = |name: &str| disabled_names.iter().any(|entry| entry == name);
+        let adapter = |name, source| {
+            if disabled(name) {
+                skipped(name)
+            } else {
+                format!("__run('{name}', () => {{\n{source}\n}});")
+            }
+        };
+        let filter = if disabled("filter_scriptlets") {
+            skipped("filter_scriptlets")
+        } else {
+            format!(
+                "__zt('filter_scriptlets','started');
 try {{
 {filter_scriptlets}
 __zt('filter_scriptlets','applied');
-}} catch (e) {{ __zt('filter_scriptlets','error', String(e && e.message ? e.message : e)); }}
+}} catch (e) {{ __zt('filter_scriptlets','error', String(e && e.message ? e.message : e)); }}"
+            )
+        };
+        format!(
+            "{trace_fn}{filter}
 (()=>{{
   'use strict';
   if (window.top !== window || location.protocol !== 'https:') return;
@@ -99,32 +127,26 @@ __zt('filter_scriptlets','applied');
   if (host === 'www.primevideo.com' ||
       ((host === 'www.amazon.co.jp' || host === 'www.amazon.com') &&
        (path === '/gp/video' || path.startsWith('/gp/video/')))) {{
-    __run('prime', () => {{
-{PRIME}
-    }});
+    {prime}
   }} else if (host === 'zeta-ai.io') {{
-    __run('zeta', () => {{
-{ZETA}
-    }});
+    {zeta}
   }} else if (host === 'www.twitch.tv') {{
-    __run('twitch', () => {{
-{TWITCH}
-    }});
+    {twitch}
   }} else if (host === 'abema.tv' || host.endsWith('.abema.tv')) {{
-    __run('abema', () => {{
-{ABEMA}
-    }});
+    {abema}
   }} else if (host === 'tver.jp') {{
-    __run('tver', () => {{
-{TVER}
-    }});
+    {tver}
   }} else if (host === 'www.youtube.com') {{
-    __run('youtube-midroll', () => {{
-{YOUTUBE_MIDROLL}
-    }});
+    {youtube_midroll}
   }}
 }})();
-"
+",
+            prime = adapter("prime", PRIME),
+            zeta = adapter("zeta", ZETA),
+            twitch = adapter("twitch", TWITCH),
+            abema = adapter("abema", ABEMA),
+            tver = adapter("tver", TVER),
+            youtube_midroll = adapter("youtube-midroll", YOUTUBE_MIDROLL),
         )
     };
     Some(scriptlet_program_with_pauses(&program, paused_sites))
@@ -137,7 +159,7 @@ mod tests {
     #[test]
     fn native_adapters_are_in_the_existing_pause_wrapper() {
         let site = BlockerSite::try_from("www.primevideo.com".to_owned()).unwrap();
-        let source = bundled_scriptlet_source(Some("filterScriptlet();"), [&site]).unwrap();
+        let source = bundled_scriptlet_source(Some("filterScriptlet();"), [&site], &[]).unwrap();
         assert!(source.contains(r#"new Set(["www.primevideo.com"])"#));
         assert!(source.find("new Set(").unwrap() < source.find("filterScriptlet();").unwrap());
         assert!(source.find("new Set(").unwrap() < source.find("const host =").unwrap());
@@ -152,10 +174,27 @@ mod tests {
         assert!(!source.contains("chrome.storage"));
     }
 
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn disabled_blocks_are_omitted_and_traced() {
+        let source = bundled_scriptlet_source(
+            Some("filterScriptlet();"),
+            [],
+            &["filter_scriptlets".into(), "youtube-midroll".into()],
+        )
+        .unwrap();
+        assert!(!source.contains("filterScriptlet();"));
+        assert!(!source.contains("__run('youtube-midroll'"));
+        assert!(source.contains("__run('prime'"));
+        for name in ["filter_scriptlets", "youtube-midroll"] {
+            assert!(source.contains(&format!("__zt('{name}','skipped','qa_override_disabled')")));
+        }
+    }
+
     #[test]
     fn source_without_filter_scriptlets_still_has_native_adapters() {
-        assert!(bundled_scriptlet_source(None, []).is_none());
-        let source = bundled_scriptlet_source(Some(""), []).unwrap();
+        assert!(bundled_scriptlet_source(None, [], &[]).is_none());
+        let source = bundled_scriptlet_source(Some(""), [], &[]).unwrap();
         assert!(source.contains("host === 'www.primevideo.com'"));
         assert!(source.contains("host === 'zeta-ai.io'"));
         assert!(source.contains("host === 'www.twitch.tv'"));

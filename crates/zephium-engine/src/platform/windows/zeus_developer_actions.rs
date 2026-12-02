@@ -3,6 +3,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2DevToolsProtocolEventReceivedEventArgs,
@@ -18,6 +19,7 @@ use super::zeus_developer_telemetry::{
     epoch_ms, origin_path, scriptlet_trace_event, youtube_timeline_event,
 };
 
+pub(crate) mod body_store;
 pub(crate) mod experiment;
 mod network;
 
@@ -28,7 +30,9 @@ const MAX_SELECTOR_BYTES: usize = 1024;
 const MAX_SCRIPT_CHARS: usize = 16_384;
 const MAX_OBSERVE_MS: u64 = 20_000;
 const MAX_CAPTURED_BODIES: usize = 8;
-const MAX_BODY_BYTES: usize = 20 * 1024;
+const MAX_BODY_PREVIEW_BYTES: usize = 20 * 1024;
+// CDP wraps the body as a JSON string, which can use six bytes per escaped byte.
+const MAX_BODY_REPLY_BYTES: usize = 6 * body_store::MAX_SINGLE_BODY_BYTES + 1024;
 const MAX_COORDINATE: f64 = 32_768.0;
 const CREDENTIAL: &str = r#"input[type="password" i], [autocomplete*="password" i], [autocomplete~="one-time-code" i], [autocomplete~="username" i]"#;
 
@@ -89,14 +93,8 @@ pub(crate) fn redact_sensitive_json(value: &mut Value) {
                 redact_sensitive_json(item);
             }
         }
-        Value::String(text) => {
-            let lower = text.to_ascii_lowercase();
-            if lower.contains("bearer ")
-                || lower.contains("sapisid=")
-                || lower.contains("sapisidhash ")
-            {
-                *text = "[redacted]".into();
-            }
+        Value::String(text) if body_store::text_has_credentials(text) => {
+            *text = "[redacted]".into();
         }
         _ => {}
     }
@@ -469,7 +467,12 @@ impl Target {
                     settle(&reply, Some(json!({"oversized":true})));
                     return Ok(());
                 }
-                let value = (status.is_ok() && data.len() <= MAX_REPLY_BYTES)
+                let limit = if method == "Network.getResponseBody" {
+                    MAX_BODY_REPLY_BYTES
+                } else {
+                    MAX_REPLY_BYTES
+                };
+                let value = (status.is_ok() && data.len() <= limit)
                     .then(|| serde_json::from_str::<Value>(&data).ok())
                     .flatten()
                     .filter(|value| value.is_object() && value.get("error").is_none());
@@ -1514,8 +1517,10 @@ struct Observation {
     adblock_scope: super::content_filter::AdblockViewScope,
     loading_failed: Cell<u16>,
     capture_patterns: Vec<String>,
+    body_scope: body_store::Scope,
     tracked_responses: RefCell<std::collections::HashMap<String, TrackedResponse>>,
     captured_bodies: RefCell<Vec<Value>>,
+    pending_bodies: Cell<usize>,
     timer: RefCell<Option<super::ContentPolicyTimeout>>,
 }
 
@@ -1620,7 +1625,15 @@ impl Observation {
         self.domains
             .borrow_mut()
             .push(Domain::acquire(&self.target.core, disable));
-        self.target.command(enable, json!({}), move |reply| {
+        let params = if domain == "Network" && !self.capture_patterns.is_empty() {
+            json!({
+                "maxResourceBufferSize": body_store::MAX_SINGLE_BODY_BYTES,
+                "maxTotalBufferSize": 16 * 1024 * 1024
+            })
+        } else {
+            json!({})
+        };
+        self.target.command(enable, params, move |reply| {
             enabled(&sample).set(reply.is_some());
             if sample.target.active() {
                 next();
@@ -1720,10 +1733,20 @@ impl Observation {
             self.target
                 .active()
                 .then(|| {
+                    if payload.to_string().len() > MAX_OUTPUT_BYTES {
+                        if let Some(bodies) = payload["captured_bodies"].as_array_mut() {
+                            for item in bodies.iter_mut().rev() {
+                                if let Some(item) = item.as_object_mut() {
+                                    item.remove("body");
+                                    item.insert("truncated".into(), Value::Bool(true));
+                                }
+                            }
+                            payload["truncated"] = Value::Bool(true);
+                        }
+                    }
                     bounded(
                         payload,
                         &[
-                            "captured_bodies",
                             "network_events",
                             "network_failures",
                             "adblock_decisions",
@@ -1828,9 +1851,6 @@ fn capture_loading_finished(
     sample: &Rc<Observation>,
     args: Option<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>,
 ) {
-    if sample.captured_bodies.borrow().len() >= MAX_CAPTURED_BODIES {
-        return;
-    }
     let Some(args) = args else {
         return;
     };
@@ -1848,56 +1868,54 @@ fn capture_loading_finished(
     let Some(meta) = sample.tracked_responses.borrow_mut().remove(req_id) else {
         return;
     };
+    let pending = sample.pending_bodies.get();
+    if sample.captured_bodies.borrow().len() + pending >= MAX_CAPTURED_BODIES {
+        return;
+    }
+    sample.pending_bodies.set(pending + 1);
     let obs = sample.clone();
     let req_id_owned = req_id.to_owned();
     sample.target.command(
         "Network.getResponseBody",
         json!({"requestId": req_id_owned}),
         move |reply| {
+            obs.pending_bodies.set(obs.pending_bodies.get() - 1);
             let Some(reply) = reply else {
                 return;
             };
-            if reply.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
+            if !obs.target.active() || obs.done.borrow().is_none() {
                 return;
             }
-            let Some(body_str) = reply.get("body").and_then(Value::as_str) else {
+            let Some(text) = reply.get("body").and_then(Value::as_str) else {
                 return;
+            };
+            let decoded;
+            let text = if reply["base64Encoded"] == true {
+                if text.len() > body_store::MAX_SINGLE_BODY_BYTES.div_ceil(3) * 4 {
+                    return;
+                }
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(text) else {
+                    return;
+                };
+                let Ok(utf8) = String::from_utf8(bytes) else {
+                    return;
+                };
+                decoded = utf8;
+                decoded.as_str()
+            } else {
+                text
             };
             let mut bodies = obs.captured_bodies.borrow_mut();
-            if bodies.len() >= MAX_CAPTURED_BODIES {
-                return;
+            if let Some(preview) = body_store::capture(
+                obs.body_scope,
+                epoch_ms(),
+                meta,
+                req_id_owned,
+                text,
+                MAX_BODY_PREVIEW_BYTES,
+            ) {
+                bodies.push(preview);
             }
-            let mut truncated = false;
-            let body_value = if meta.mime_type.to_ascii_lowercase().contains("json") {
-                if let Ok(mut parsed) = serde_json::from_str::<Value>(body_str) {
-                    redact_sensitive_json(&mut parsed);
-                    let serialized = parsed.to_string();
-                    if serialized.len() > MAX_BODY_BYTES {
-                        truncated = true;
-                        Value::String(serialized.chars().take(MAX_BODY_BYTES).collect())
-                    } else {
-                        parsed
-                    }
-                } else {
-                    truncated = body_str.len() > MAX_BODY_BYTES;
-                    let mut v = Value::String(body_str.chars().take(MAX_BODY_BYTES).collect());
-                    redact_sensitive_json(&mut v);
-                    v
-                }
-            } else {
-                truncated = body_str.len() > MAX_BODY_BYTES;
-                let mut v = Value::String(body_str.chars().take(MAX_BODY_BYTES).collect());
-                redact_sensitive_json(&mut v);
-                v
-            };
-            bodies.push(json!({
-                "epoch_ms": epoch_ms(),
-                "url": meta.url,
-                "status": meta.status,
-                "mime_type": meta.mime_type,
-                "body": body_value,
-                "truncated": truncated
-            }));
         },
     );
 }
@@ -1906,6 +1924,7 @@ pub(crate) fn observe(
     view: &wry::WebView,
     duration_ms: u64,
     capture_body_patterns: Vec<String>,
+    body_scope: body_store::Scope,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
     done: Done,
@@ -1945,8 +1964,10 @@ pub(crate) fn observe(
         adblock_scope: super::content_filter::AdblockViewScope::new(view),
         loading_failed: Cell::new(0),
         capture_patterns: effective_patterns,
+        body_scope,
         tracked_responses: RefCell::new(std::collections::HashMap::new()),
         captured_bodies: RefCell::new(Vec::new()),
+        pending_bodies: Cell::new(0),
         timer: RefCell::new(None),
     });
     sample.watch();

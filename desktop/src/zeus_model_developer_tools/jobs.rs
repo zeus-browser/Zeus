@@ -261,6 +261,25 @@ impl Job {
 }
 
 impl Jobs {
+    pub(super) fn timeline_events(&self, owner: Owner) -> Vec<Value> {
+        let Ok(jobs) = self.0.lock() else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        for job in jobs.iter().filter(|job| job.owner == owner) {
+            let Ok(state) = job.state.lock() else {
+                continue;
+            };
+            events.extend(state.store.rows.iter().filter_map(|row| {
+                let epoch_ms = row.data["epoch_ms"].as_u64()?;
+                Some(json!({
+                    "epoch_ms":epoch_ms,"job_id":job.id,"kind":KINDS[row.kind],"event":row.data
+                }))
+            }));
+        }
+        events
+    }
+
     pub(crate) fn revoke(&self, explicit_only: bool) {
         if let Ok(mut jobs) = self.0.lock() {
             jobs.retain(|job| {
@@ -461,7 +480,7 @@ async fn collect(
         work.developer_engine().zeus_developer_cdp_observe(
             doc,
             slice,
-            patterns.clone(),
+            (patterns.clone(), job.owner.work),
             job.revoked.clone(),
             deadline,
             move |sample| {

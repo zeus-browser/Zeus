@@ -18,9 +18,19 @@ static EVENTS: Mutex<(u64, VecDeque<AdblockDecisionEvent>)> = Mutex::new((0, Vec
 static CLOCK_ORIGIN: LazyLock<u64> = LazyLock::new(epoch_ms);
 static BLOCKER_OVERRIDE: Mutex<Option<BlockerOverride>> = Mutex::new(None);
 
+#[derive(Default)]
+pub struct ZeusBlockerOverride {
+    pub raw_mode: bool,
+    pub disable_network_blocking: bool,
+    pub disable_scriptlets: bool,
+    pub disabled_scriptlets: Vec<String>,
+    pub disable_cosmetics: bool,
+    pub bypass_hosts: Vec<String>,
+}
+
 struct BlockerOverride {
     profile: ProfileId,
-    disable_network_blocking: bool,
+    options: ZeusBlockerOverride,
     bypass_hosts: Vec<url::Host<String>>,
     expires_at: Instant,
 }
@@ -62,7 +72,7 @@ fn normalized_override_host(host: &str) -> Option<url::Host<String>> {
 impl BlockerOverride {
     fn bypasses(&self, profile: ProfileId, request_url: &str) -> bool {
         self.profile == profile
-            && (self.disable_network_blocking
+            && (self.options.disable_network_blocking
                 || http_url(request_url)
                     .and_then(|url| url.host().map(|host| host.to_owned()))
                     .is_some_and(|host| {
@@ -84,7 +94,11 @@ impl BlockerOverride {
     fn status(&self, now: Instant) -> Value {
         let hosts: Vec<_> = self.bypass_hosts.iter().map(ToString::to_string).collect();
         json!({
-            "active": true, "disable_network_blocking":self.disable_network_blocking,
+            "active": true, "disable_network_blocking":self.options.disable_network_blocking,
+            "raw_mode": self.options.raw_mode,
+            "disable_scriptlets": self.options.disable_scriptlets,
+            "disabled_scriptlets": self.options.disabled_scriptlets,
+            "disable_cosmetics": self.options.disable_cosmetics,
             "bypass_hosts":hosts, "expires_in_ms":self.expires_at.saturating_duration_since(now).as_millis()
         })
     }
@@ -92,14 +106,30 @@ impl BlockerOverride {
 
 pub(crate) fn set_blocker_override(
     profile: ProfileId,
-    disable_network_blocking: bool,
-    bypass_hosts: Vec<String>,
+    mut options: ZeusBlockerOverride,
     ttl_ms: u64,
 ) -> Option<Value> {
-    if !(1000..=120_000).contains(&ttl_ms) || bypass_hosts.len() > 16 {
+    if !(1000..=120_000).contains(&ttl_ms)
+        || options.bypass_hosts.len() > 16
+        || options.disabled_scriptlets.len() > 16
+        || options.disabled_scriptlets.iter().any(|name| {
+            name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+    {
         return None;
     }
-    let mut bypass_hosts = bypass_hosts
+    if options.raw_mode {
+        options.disable_network_blocking = true;
+        options.disable_scriptlets = true;
+        options.disable_cosmetics = true;
+    }
+    options.disabled_scriptlets.sort_unstable();
+    options.disabled_scriptlets.dedup();
+    let mut bypass_hosts = std::mem::take(&mut options.bypass_hosts)
         .iter()
         .map(|host| normalized_override_host(host))
         .collect::<Option<Vec<_>>>()?;
@@ -112,7 +142,7 @@ pub(crate) fn set_blocker_override(
     }
     let active = BlockerOverride {
         profile,
-        disable_network_blocking,
+        options,
         bypass_hosts,
         expires_at: now + Duration::from_millis(ttl_ms),
     };
@@ -121,24 +151,48 @@ pub(crate) fn set_blocker_override(
     Some(status)
 }
 
-pub(crate) fn reset_blocker_override(profile: Option<ProfileId>) {
-    if let Ok(mut state) = BLOCKER_OVERRIDE.lock() {
-        if state
-            .as_ref()
-            .is_some_and(|active| profile.is_none_or(|profile| active.profile == profile))
-        {
-            *state = None;
-        }
+pub(crate) fn reset_blocker_override(profile: Option<ProfileId>) -> Option<ProfileId> {
+    let mut state = BLOCKER_OVERRIDE.lock().ok()?;
+    let active = state.as_ref()?;
+    if profile.is_some_and(|profile| profile != active.profile) {
+        return None;
     }
+    state.take().map(|active| active.profile)
+}
+
+fn for_profile<T>(profile: ProfileId, read: impl FnOnce(&BlockerOverride) -> T) -> Option<T> {
+    let mut state = BLOCKER_OVERRIDE.lock().ok()?;
+    active_override(&mut state, Instant::now())
+        .filter(|active| active.profile == profile)
+        .map(read)
+}
+
+pub(crate) fn scriptlet_override_for(profile: ProfileId) -> (bool, Vec<String>) {
+    for_profile(profile, |active| {
+        (
+            active.options.disable_scriptlets,
+            active.options.disabled_scriptlets.clone(),
+        )
+    })
+    .unwrap_or_default()
+}
+
+pub(crate) fn cosmetics_disabled_for(profile: ProfileId) -> bool {
+    for_profile(profile, |active| active.options.disable_cosmetics).unwrap_or_default()
+}
+
+pub(crate) fn blocker_override_expiry(profile: ProfileId) -> Option<Instant> {
+    for_profile(profile, |active| active.expires_at)
 }
 
 pub(crate) fn blocker_override_status(profile: ProfileId) -> Value {
-    let now = Instant::now();
-    BLOCKER_OVERRIDE.lock().ok().and_then(|mut state| {
-        active_override(&mut state, now)
-            .filter(|active| active.profile == profile)
-            .map(|active| active.status(now))
-    }).unwrap_or_else(|| json!({"active":false,"disable_network_blocking":false,"bypass_hosts":[],"expires_in_ms":0}))
+    for_profile(profile, |active| active.status(Instant::now())).unwrap_or_else(|| {
+        json!({
+            "active":false, "raw_mode":false, "disable_network_blocking":false,
+            "disable_scriptlets":false, "disabled_scriptlets":[], "disable_cosmetics":false,
+            "bypass_hosts":[], "expires_in_ms":0
+        })
+    })
 }
 
 pub(super) fn bypasses_block(profile: ProfileId, request_url: &str) -> bool {
@@ -334,16 +388,27 @@ mod tests {
 
     #[test]
     fn blocker_override_is_profile_scoped_and_supports_expiry_and_reset() {
+        let options = |disable_network_blocking, bypass_hosts| ZeusBlockerOverride {
+            disable_network_blocking,
+            bypass_hosts,
+            ..Default::default()
+        };
         let profile = ProfileId::from(1);
         let other_profile = ProfileId::from(2);
         assert_eq!(blocker_override_status(profile)["active"], false);
-        assert!(set_blocker_override(profile, true, vec![], 120_001).is_none());
-        assert!(
-            set_blocker_override(profile, false, vec!["https://example.test".into()], 1000)
-                .is_none()
-        );
-        let status =
-            set_blocker_override(profile, false, vec!["GOOGLEVIDEO.COM.".into()], 30_000).unwrap();
+        assert!(set_blocker_override(profile, options(true, vec![]), 120_001).is_none());
+        assert!(set_blocker_override(
+            profile,
+            options(false, vec!["https://example.test".into()]),
+            1000
+        )
+        .is_none());
+        let status = set_blocker_override(
+            profile,
+            options(false, vec!["GOOGLEVIDEO.COM.".into()]),
+            30_000,
+        )
+        .unwrap();
         assert_eq!(status["bypass_hosts"], json!(["googlevideo.com"]));
         assert_eq!(status["expires_in_ms"], 30_000);
         assert!(bypasses_block(profile, "https://googlevideo.com/"));
@@ -357,19 +422,61 @@ mod tests {
             "https://googlevideo.com.example.test/"
         ));
         assert!(!bypasses_block(other_profile, "https://googlevideo.com/"));
-        assert!(set_blocker_override(other_profile, true, vec![], 1000).is_none());
-        reset_blocker_override(Some(other_profile));
+        assert!(set_blocker_override(other_profile, options(true, vec![]), 1000).is_none());
+        assert_eq!(reset_blocker_override(Some(other_profile)), None);
         assert_eq!(blocker_override_status(profile)["active"], true);
+        reset_blocker_override(Some(profile)).unwrap();
+        assert!(!bypasses_block(profile, "https://googlevideo.com/"));
+        assert_eq!(scriptlet_override_for(profile), (false, vec![]));
+        assert!(!cosmetics_disabled_for(profile));
+        set_blocker_override(
+            profile,
+            ZeusBlockerOverride {
+                disable_scriptlets: true,
+                disabled_scriptlets: vec!["prime".into()],
+                disable_cosmetics: true,
+                ..Default::default()
+            },
+            1000,
+        )
+        .unwrap();
+        assert_eq!(
+            scriptlet_override_for(profile),
+            (true, vec!["prime".into()])
+        );
+        assert!(cosmetics_disabled_for(profile));
+        assert!(!bypasses_block(profile, "https://unrelated.example/"));
+        assert_eq!(scriptlet_override_for(other_profile), (false, vec![]));
+        assert!(!cosmetics_disabled_for(other_profile));
+        set_blocker_override(
+            profile,
+            ZeusBlockerOverride {
+                raw_mode: true,
+                ..Default::default()
+            },
+            1000,
+        )
+        .unwrap();
+        assert_eq!(scriptlet_override_for(profile), (true, vec![]));
+        assert!(cosmetics_disabled_for(profile));
+        assert!(bypasses_block(profile, "https://unrelated.example/"));
         {
             let mut state = BLOCKER_OVERRIDE.lock().unwrap();
             let expiry = state.as_ref().unwrap().expires_at;
-            assert!(active_override(&mut state, expiry - Duration::from_millis(1)).is_some());
+            assert!(
+                active_override(&mut state, expiry - Duration::from_millis(1))
+                    .is_some_and(|active| active.options.disable_scriptlets
+                        && active.options.disable_cosmetics)
+            );
             assert!(active_override(&mut state, expiry).is_none());
         }
-        assert!(!bypasses_block(profile, "https://googlevideo.com/"));
-        set_blocker_override(profile, true, vec![], 1000).unwrap();
-        assert!(bypasses_block(profile, "https://unrelated.example/"));
-        reset_blocker_override(Some(profile));
+        assert_eq!(scriptlet_override_for(profile), (false, vec![]));
+        assert!(!cosmetics_disabled_for(profile));
+        assert!(!bypasses_block(profile, "https://unrelated.example/"));
+        set_blocker_override(profile, options(true, vec![]), 1000).unwrap();
+        assert_eq!(reset_blocker_override(Some(profile)), Some(profile));
+        assert_eq!(scriptlet_override_for(profile), (false, vec![]));
+        assert!(!cosmetics_disabled_for(profile));
         assert!(!bypasses_block(profile, "https://unrelated.example/"));
         assert_eq!(blocker_override_status(profile)["expires_in_ms"], 0);
     }

@@ -29,9 +29,12 @@ mod cdp;
 mod certificates;
 mod content_filter;
 #[cfg(feature = "zeus-qa-trace")]
+pub use content_filter::ZeusBlockerOverride;
+#[cfg(feature = "zeus-qa-trace")]
 pub(crate) use content_filter::{
-    blocker_override_status, clear_adblock_trace_for_view, recent_adblock_decisions,
-    reset_blocker_override, set_blocker_override,
+    blocker_override_expiry, blocker_override_status, clear_adblock_trace_for_view,
+    cosmetics_disabled_for, recent_adblock_decisions, reset_blocker_override,
+    scriptlet_override_for, set_blocker_override,
 };
 
 mod find;

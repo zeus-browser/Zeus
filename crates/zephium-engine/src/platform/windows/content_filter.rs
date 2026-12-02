@@ -36,11 +36,14 @@ use zephium_core::blocker::{
 #[path = "content_filter/adblock_trace.rs"]
 mod adblock_trace;
 #[cfg(feature = "zeus-qa-trace")]
+pub use adblock_trace::ZeusBlockerOverride;
+#[cfg(feature = "zeus-qa-trace")]
 pub(super) use adblock_trace::{adblock_decisions_for_view, AdblockViewScope};
 #[cfg(feature = "zeus-qa-trace")]
 pub(crate) use adblock_trace::{
-    blocker_override_status, clear_adblock_trace_for_view, recent_adblock_decisions,
-    reset_blocker_override, set_blocker_override,
+    blocker_override_expiry, blocker_override_status, clear_adblock_trace_for_view,
+    cosmetics_disabled_for, recent_adblock_decisions, reset_blocker_override,
+    scriptlet_override_for, set_blocker_override,
 };
 
 const FILTER_PATTERNS: [PCWSTR; 2] = [windows_core::w!("https://*"), windows_core::w!("http://*")];

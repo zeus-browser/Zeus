@@ -1,0 +1,1189 @@
+use super::{
+    jobs::Owner, live_tools_allowed, receive_shell, witness, BrowseTarget, WorkProductState,
+    TAB_ID_DESCRIPTION,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager};
+use tokio::sync::{oneshot, Notify};
+use zephium_app::{work_runtime::WorkAttemptProbe, Handle, ZeusSelectedBrowseScope};
+use zephium_core::{ids::ProfileId, work::model::WorkModelTool};
+use zephium_engine::{
+    WebviewEngine, ZeusBlockerOverride, ZeusNativeDocumentWitness, ZeusPageExperiment,
+};
+
+pub(super) const NAME: &str = "zeus_ab_experiment";
+const MAX_EXPERIMENTS: usize = 6;
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
+const SCOPE_CHANGED: &str = "The experiment tab or document changed.";
+const UNAVAILABLE: &str = "The experiment is unavailable or outside the current scope.";
+
+pub(super) fn definition() -> WorkModelTool {
+    WorkModelTool {
+        name: NAME.into(),
+        description: "Run alternating or sequential reload trials on one ordinary Zeus QA tab. Start returns an experiment ID immediately. Poll status for per-arm statistics and baseline deltas, or stop to restore native blocking. Raw trial summaries are optional. Requires Developer full permission and browser control. Keep the Work run open while its experiment is active.".into(),
+        schema: json!({
+            "type":"object","required":["op"],"additionalProperties":false,
+            "properties":{
+                "op":{"type":"string","enum":["start","status","stop"]},
+                "tab_id":{"type":"string","minLength":26,"maxLength":26,"description":TAB_ID_DESCRIPTION},
+                "arms":{"type":"array","minItems":2,"maxItems":6,"description":"Required for start. The first arm is the baseline. Names must be unique.",
+                    "items":{"type":"object","required":["name"],"additionalProperties":false,"properties":{
+                        "name":{"type":"string","minLength":1,"maxLength":48},
+                        "raw_mode":{"type":"boolean","default":false},
+                        "disable_network_blocking":{"type":"boolean","default":false},
+                        "disable_scriptlets":{"type":"boolean","default":false},
+                        "disabled_scriptlets":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"}},
+                        "disable_cosmetics":{"type":"boolean","default":false},
+                        "bypass_hosts":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":253}},
+                        "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256}},
+                        "preload_script":{"type":"string","maxLength":16384},
+                        "ignore_cache":{"type":"boolean","default":false}
+                    }}},
+                "trials_per_arm":{"type":"integer","minimum":1,"maximum":10,"default":3},
+                "observe_ms":{"type":"integer","minimum":1500,"maximum":20000,"default":6000},
+                "interleave":{"type":"boolean","default":true},
+                "experiment_id":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"Required for status and stop."},
+                "include_raw_trials":{"type":"boolean","default":false,"description":"Status only."}
+            }
+        }),
+        strict: false,
+    }
+}
+
+pub(super) enum Request {
+    Start(Plan),
+    Status {
+        id: String,
+        include_raw_trials: bool,
+    },
+    Stop {
+        id: String,
+    },
+}
+
+pub(super) struct Plan {
+    arms: Vec<Arm>,
+    trials_per_arm: usize,
+    observe_ms: u64,
+    interleave: bool,
+}
+
+struct Arm {
+    name: String,
+    blocker: ZeusBlockerOverride,
+    reload: ZeusPageExperiment,
+}
+
+pub(super) fn parse(args: &Value) -> Option<Request> {
+    let fields = args.as_object()?;
+    let keys = |allowed: &[&str]| {
+        fields
+            .keys()
+            .all(|key| key == "op" || allowed.contains(&key.as_str()))
+    };
+    let id = || {
+        let id = args["experiment_id"].as_str()?;
+        (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| id.to_ascii_lowercase())
+    };
+    match args["op"].as_str()? {
+        "start" if keys(&["arms", "trials_per_arm", "observe_ms", "interleave"]) => {
+            let arms = args["arms"].as_array()?;
+            if !(2..=6).contains(&arms.len()) {
+                return None;
+            }
+            let trials_per_arm = bounded_number(args, "trials_per_arm", 3, 1..=10)? as usize;
+            let observe_ms = bounded_number(args, "observe_ms", 6000, 1500..=20_000)?;
+            let arms = arms
+                .iter()
+                .map(|arm| parse_arm(arm, observe_ms))
+                .collect::<Option<Vec<_>>>()?;
+            if arms
+                .iter()
+                .map(|arm| &arm.name)
+                .collect::<HashSet<_>>()
+                .len()
+                != arms.len()
+            {
+                return None;
+            }
+            Some(Request::Start(Plan {
+                arms,
+                trials_per_arm,
+                observe_ms,
+                interleave: optional_bool(args, "interleave", true)?,
+            }))
+        }
+        "status" if keys(&["experiment_id", "include_raw_trials"]) => Some(Request::Status {
+            id: id()?,
+            include_raw_trials: optional_bool(args, "include_raw_trials", false)?,
+        }),
+        "stop" if keys(&["experiment_id"]) => Some(Request::Stop { id: id()? }),
+        _ => None,
+    }
+}
+
+fn optional_bool(value: &Value, key: &str, default: bool) -> Option<bool> {
+    value.get(key).map_or(Some(default), Value::as_bool)
+}
+
+fn bounded_number(
+    value: &Value,
+    key: &str,
+    default: u64,
+    range: std::ops::RangeInclusive<u64>,
+) -> Option<u64> {
+    let number = value.get(key).map_or(Some(default), Value::as_u64)?;
+    range.contains(&number).then_some(number)
+}
+
+fn parse_arm(value: &Value, observe_ms: u64) -> Option<Arm> {
+    let fields = value.as_object()?;
+    let mut reload = json!({"mode":"reload_benchmark","observe_ms":observe_ms});
+    let mut blocker = json!({"op":"blocker_override"});
+    for (key, value) in fields {
+        match key.as_str() {
+            "name" => {}
+            "ignore_cache" | "block_url_patterns" | "preload_script" => reload[key] = value.clone(),
+            "raw_mode"
+            | "disable_network_blocking"
+            | "disable_scriptlets"
+            | "disabled_scriptlets"
+            | "disable_cosmetics"
+            | "bypass_hosts" => blocker[key] = value.clone(),
+            _ => return None,
+        }
+    }
+    let name = value["name"].as_str()?;
+    if name.trim().is_empty() || name.chars().count() > 48 || name.chars().any(char::is_control) {
+        return None;
+    }
+    let super::NativeControl::BlockerOverride {
+        raw_mode,
+        disable_network_blocking,
+        disable_scriptlets,
+        disabled_scriptlets,
+        disable_cosmetics,
+        bypass_hosts,
+        ..
+    } = serde_json::from_value(blocker).ok()?
+    else {
+        return None;
+    };
+    if disabled_scriptlets.len() > 16
+        || bypass_hosts.len() > 16
+        || disabled_scriptlets.iter().any(|name| {
+            name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+        || bypass_hosts.iter().any(|host| {
+            host.is_empty()
+                || host.len() > 253
+                || host
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || "/\\@?#%".contains(c))
+        })
+    {
+        return None;
+    }
+    Some(Arm {
+        name: name.to_owned(),
+        blocker: ZeusBlockerOverride {
+            raw_mode,
+            disable_network_blocking,
+            disable_scriptlets,
+            disabled_scriptlets,
+            disable_cosmetics,
+            bypass_hosts,
+        },
+        // Uses the native developer_script_allowed and URL pattern validation.
+        reload: ZeusPageExperiment::parse(&reload)?,
+    })
+}
+
+fn schedule(arms: usize, trials: usize, interleave: bool) -> impl Iterator<Item = (usize, usize)> {
+    (0..arms * trials).map(move |index| {
+        if interleave {
+            (index % arms, index / arms + 1)
+        } else {
+            (index / trials, index % trials + 1)
+        }
+    })
+}
+
+#[derive(Serialize)]
+struct TrialOutcome {
+    arm: String,
+    trial_index: usize,
+    ok: bool,
+    epoch_ms: u64,
+    nav_to_playing_ms: Option<f64>,
+    ttfb_ms: Option<f64>,
+    dom_content_loaded_ms: Option<f64>,
+    player_api_max_ms: Option<f64>,
+    ad_showing_seen: Option<bool>,
+    network_failure_count: usize,
+    adblock_blocked_count: usize,
+    adblock_bypassed_count: usize,
+    error: Option<&'static str>,
+}
+
+fn epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+impl TrialOutcome {
+    fn new(arm: &str, trial_index: usize, result: Result<Value, &'static str>) -> Self {
+        let (sample, error) = match result {
+            Ok(value) if value["ok"] == true => (value, None),
+            Ok(_) => (
+                Value::Null,
+                Some("The native benchmark did not yield a sample."),
+            ),
+            Err(error) => (Value::Null, Some(error)),
+        };
+        let time_origin = sample["clock_origin_epoch_ms"].as_u64();
+        let time_end = sample["epoch_ms"].as_u64();
+        let adblock_count = |decision: &str, applied: bool| {
+            sample["adblock_decisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| {
+                    row["decision"] == decision
+                        && (!applied || row["applied"] == true)
+                        && matches!((row["epoch_ms"].as_u64(), time_origin, time_end),
+                       (Some(time), Some(start), Some(end)) if (start..=end).contains(&time))
+                })
+                .count()
+        };
+        Self {
+            arm: arm.to_owned(),
+            trial_index,
+            ok: error.is_none(),
+            epoch_ms: time_end.unwrap_or_else(epoch_ms),
+            nav_to_playing_ms: sample["nav_to_playing_ms"].as_f64(),
+            ttfb_ms: sample["ttfb_ms"].as_f64(),
+            dom_content_loaded_ms: sample["dom_content_loaded_ms"].as_f64(),
+            player_api_max_ms: sample["player_api_max_ms"].as_f64(),
+            ad_showing_seen: sample["ad_showing_seen"].as_bool(),
+            network_failure_count: sample["network_failures"].as_array().map_or(0, Vec::len),
+            adblock_blocked_count: adblock_count("blocked", true),
+            adblock_bypassed_count: adblock_count("bypassed_qa_override", false),
+            error,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct MetricStats {
+    n: usize,
+    missing: usize,
+    min: Option<f64>,
+    median: Option<f64>,
+    mean: Option<f64>,
+    p95: Option<f64>,
+    max: Option<f64>,
+    stddev: Option<f64>,
+}
+
+fn summarize(mut values: Vec<f64>, trials: usize) -> MetricStats {
+    values.sort_unstable_by(f64::total_cmp);
+    let n = values.len();
+    let percentile = |p: f64| {
+        let rank = p * n.checked_sub(1)? as f64;
+        let low = rank.floor() as usize;
+        let high = rank.ceil() as usize;
+        Some(values[low] + (values[high] - values[low]) * rank.fract())
+    };
+    let mean = (n > 0).then(|| values.iter().sum::<f64>() / n as f64);
+    MetricStats {
+        n,
+        missing: trials - n,
+        min: values.first().copied(),
+        median: percentile(0.5),
+        mean,
+        p95: percentile(0.95),
+        max: values.last().copied(),
+        // Population standard deviation of the recorded trials.
+        stddev: mean.map(|mean| {
+            (values
+                .iter()
+                .map(|value| (value - mean).powi(2))
+                .sum::<f64>()
+                / n as f64)
+                .sqrt()
+        }),
+    }
+}
+
+#[derive(Serialize)]
+struct ArmStats<'a> {
+    arm: &'a str,
+    trials_completed: usize,
+    success_count: usize,
+    failure_count: usize,
+    success_rate: Option<f64>,
+    nav_to_playing_ms: MetricStats,
+    ttfb_ms: MetricStats,
+    dom_content_loaded_ms: MetricStats,
+    player_api_max_ms: MetricStats,
+    ad_showing_rate: Option<f64>,
+}
+
+fn compute_arm_stats<'a>(arms: &'a [String], outcomes: &[TrialOutcome]) -> Vec<ArmStats<'a>> {
+    arms.iter()
+        .map(|arm| {
+            let trials: Vec<_> = outcomes.iter().filter(|trial| &trial.arm == arm).collect();
+            let n = trials.len();
+            let rate = |count| (n > 0).then(|| count as f64 / n as f64);
+            let metric = |get: fn(&TrialOutcome) -> Option<f64>| {
+                summarize(trials.iter().filter_map(|trial| get(trial)).collect(), n)
+            };
+            let success_count = trials.iter().filter(|trial| trial.ok).count();
+            ArmStats {
+                arm,
+                trials_completed: n,
+                success_count,
+                failure_count: n - success_count,
+                success_rate: rate(success_count),
+                nav_to_playing_ms: metric(|trial| trial.nav_to_playing_ms),
+                ttfb_ms: metric(|trial| trial.ttfb_ms),
+                dom_content_loaded_ms: metric(|trial| trial.dom_content_loaded_ms),
+                player_api_max_ms: metric(|trial| trial.player_api_max_ms),
+                ad_showing_rate: rate(
+                    trials
+                        .iter()
+                        .filter(|trial| trial.ad_showing_seen == Some(true))
+                        .count(),
+                ),
+            }
+        })
+        .collect()
+}
+
+fn compute_deltas(stats: &[ArmStats<'_>]) -> Vec<Value> {
+    let Some((baseline, treatments)) = stats.split_first() else {
+        return Vec::new();
+    };
+    let delta = |treatment: Option<f64>, baseline: Option<f64>| Some(treatment? - baseline?);
+    treatments.iter().map(|treatment| json!({
+        "arm": treatment.arm, "vs": baseline.arm,
+        "delta_nav_to_playing_median_ms": delta(treatment.nav_to_playing_ms.median, baseline.nav_to_playing_ms.median),
+        "delta_ttfb_median_ms": delta(treatment.ttfb_ms.median, baseline.ttfb_ms.median),
+        "delta_success_rate": delta(treatment.success_rate, baseline.success_rate),
+    })).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Status {
+    Running,
+    Completed,
+    Stopped,
+    Failed,
+}
+
+struct Progress {
+    status: Status,
+    restored: bool,
+    trials: Vec<TrialOutcome>,
+    trial_attempt: Option<Arc<AtomicBool>>,
+}
+
+struct Experiment {
+    id: String,
+    owner: Owner,
+    arms: Vec<String>,
+    total_trials: usize,
+    generation: u64,
+    cancelled: AtomicBool,
+    wake: Notify,
+    progress: Mutex<Progress>,
+}
+
+impl Experiment {
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        self.progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn stop(&self) {
+        let progress = self.progress();
+        if progress.status != Status::Running {
+            return;
+        }
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(attempt) = &progress.trial_attempt {
+            attempt.store(true, Ordering::Release);
+        }
+        self.wake.notify_one();
+    }
+
+    fn finish(&self, status: Status, restored: bool) {
+        let mut progress = self.progress();
+        progress.restored = restored;
+        progress.status = if !restored {
+            Status::Failed
+        } else if self.cancelled.load(Ordering::Acquire) && status == Status::Completed {
+            Status::Stopped
+        } else {
+            status
+        };
+    }
+
+    fn summary(&self, include_raw_trials: bool) -> Value {
+        let progress = self.progress();
+        let stats = compute_arm_stats(&self.arms, &progress.trials);
+        let status = if progress.status == Status::Running && self.cancelled.load(Ordering::Acquire)
+        {
+            json!("stopping")
+        } else {
+            json!(progress.status)
+        };
+        let mut value = json!({
+            "ok":true,"experiment_id":self.id,"status":status,
+            "total_trials":self.total_trials,"trials_completed":progress.trials.len(),
+            "arms":stats,"comparisons":compute_deltas(&stats),"restored":progress.restored
+        });
+        if include_raw_trials {
+            value["raw_trials"] = json!(progress.trials);
+        }
+        value
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Experiments(Mutex<VecDeque<Arc<Experiment>>>);
+
+impl Experiments {
+    fn entries(&self) -> MutexGuard<'_, VecDeque<Arc<Experiment>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn running(&self) -> bool {
+        // There is at most one active experiment, always at the back.
+        self.entries()
+            .back()
+            .is_some_and(|experiment| experiment.progress().status == Status::Running)
+    }
+
+    fn insert(&self, experiment: Arc<Experiment>) -> Result<(), &'static str> {
+        let mut entries = self.entries();
+        if entries
+            .back()
+            .is_some_and(|experiment| experiment.progress().status == Status::Running)
+        {
+            return Err("An A/B experiment is already running or restoring.");
+        }
+        if entries.len() == MAX_EXPERIMENTS {
+            entries.pop_front();
+        }
+        entries.push_back(experiment);
+        Ok(())
+    }
+
+    fn get(&self, id: &str, owner: Owner) -> Result<Arc<Experiment>, &'static str> {
+        self.entries()
+            .iter()
+            .find(|experiment| experiment.id == id && experiment.owner == owner)
+            .cloned()
+            .ok_or(UNAVAILABLE)
+    }
+
+    pub(crate) fn revoke(&self) {
+        if let Some(experiment) = self.entries().back() {
+            experiment.stop();
+        }
+    }
+}
+
+pub(super) async fn execute(
+    app: &AppHandle,
+    work: &WorkProductState,
+    shell: &Handle,
+    owner: Owner,
+    target: BrowseTarget,
+    request: Request,
+    probe: Option<WorkAttemptProbe>,
+) -> Result<Value, &'static str> {
+    let allowed = || live_tools_allowed(work, true) && !super::super::shutdown_started(app);
+    if !allowed() {
+        return Err(super::NATIVE_CONTROL_REQUIRED);
+    }
+    match request {
+        Request::Start(plan) => {
+            let generation = work.native_control_generation().ok_or(UNAVAILABLE)?;
+            let scope = target
+                .query(shell)
+                .await
+                .filter(|scope| scope.profile == owner.profile)
+                .ok_or(SCOPE_CHANGED)?;
+            let document = witness(work.developer_engine(), scope)
+                .await
+                .ok_or(SCOPE_CHANGED)?;
+            if target.query(shell).await != Some(scope) {
+                return Err(SCOPE_CHANGED);
+            }
+            let mut random = [0u8; 16];
+            getrandom::fill(&mut random).map_err(|_| UNAVAILABLE)?;
+            let id = random
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let arms = plan
+                .arms
+                .iter()
+                .map(|arm| arm.name.clone())
+                .collect::<Vec<_>>();
+            let total_trials = arms.len() * plan.trials_per_arm;
+            let experiment = Arc::new(Experiment {
+                id: id.clone(),
+                owner,
+                arms: arms.clone(),
+                total_trials,
+                generation,
+                cancelled: AtomicBool::new(false),
+                wake: Notify::new(),
+                progress: Mutex::new(Progress {
+                    status: Status::Running,
+                    restored: false,
+                    trials: Vec::with_capacity(total_trials),
+                    trial_attempt: None,
+                }),
+            });
+            let current = work
+                .native_control_generation
+                .lock()
+                .map_err(|_| UNAVAILABLE)?;
+            if *current != generation
+                || !allowed()
+                || probe
+                    .as_ref()
+                    .is_some_and(|probe| probe.cached_cancellation().is_some())
+            {
+                return Err(super::CANCELLED);
+            }
+            if work
+                .developer_engine()
+                .zeus_blocker_override_status(scope.profile)["active"]
+                == true
+            {
+                return Err("Reset the active blocker override before starting an A/B experiment.");
+            }
+            work.developer_ab_experiments.insert(experiment.clone())?;
+            drop(current);
+            tauri::async_runtime::spawn(run(
+                app.clone(),
+                experiment,
+                target,
+                scope,
+                document,
+                plan,
+                probe,
+            ));
+            Ok(
+                json!({"ok":true,"experiment_id":id,"status":"running","total_trials":total_trials,"arms":arms}),
+            )
+        }
+        Request::Status {
+            id,
+            include_raw_trials,
+        } => {
+            let experiment = work.developer_ab_experiments.get(&id, owner)?;
+            let value = experiment.summary(include_raw_trials);
+            allowed().then_some(value).ok_or(super::CANCELLED)
+        }
+        Request::Stop { id } => {
+            let experiment = work.developer_ab_experiments.get(&id, owner)?;
+            experiment.stop();
+            let progress = experiment.progress();
+            Ok(json!({
+                "ok":true,"experiment_id":id,"restored":progress.restored,
+                "status":if progress.status == Status::Running { json!("stopping") } else { json!(progress.status) }
+            }))
+        }
+    }
+}
+
+// Reset removes the override synchronously and schedules profile scriptlet
+// restoration. A callback acknowledges that the profile refresh has settled.
+struct TrialCleanup<'a> {
+    engine: &'a WebviewEngine,
+    profile: ProfileId,
+    attempt: Arc<AtomicBool>,
+    replies: Option<(oneshot::Sender<bool>, oneshot::Sender<bool>)>,
+}
+
+impl Drop for TrialCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some((cdp, restored)) = self.replies.take() {
+            self.engine
+                .zeus_experiment_cleanup_acknowledged(self.attempt.clone(), move |ok| {
+                    let _ = cdp.send(ok);
+                });
+            self.engine
+                .zeus_reset_blocker_override(Some(self.profile), move |ok| {
+                    let _ = restored.send(ok);
+                });
+        }
+    }
+}
+
+// Keep a final rollback even if the background future unwinds or is dropped.
+struct FinalCleanup<'a> {
+    engine: &'a WebviewEngine,
+    experiment: Arc<Experiment>,
+    armed: bool,
+}
+
+impl Drop for FinalCleanup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let experiment = self.experiment.clone();
+            self.engine.zeus_reset_blocker_override(
+                Some(experiment.owner.profile),
+                move |restored| {
+                    experiment.finish(Status::Failed, restored);
+                },
+            );
+        }
+    }
+}
+
+async fn acknowledged(receiver: oneshot::Receiver<bool>) -> bool {
+    matches!(
+        tokio::time::timeout(RESTORE_TIMEOUT, receiver).await,
+        Ok(Ok(true))
+    )
+}
+
+async fn native_reply<T>(deadline: Instant, receiver: oneshot::Receiver<Option<T>>) -> Option<T> {
+    tokio::time::timeout_at(deadline.into(), receiver)
+        .await
+        .ok()?
+        .ok()?
+}
+
+async fn run(
+    app: AppHandle,
+    experiment: Arc<Experiment>,
+    target: BrowseTarget,
+    scope: ZeusSelectedBrowseScope,
+    mut document: ZeusNativeDocumentWitness,
+    plan: Plan,
+    probe: Option<WorkAttemptProbe>,
+) {
+    let Some(work) = app.try_state::<WorkProductState>() else {
+        experiment.finish(Status::Failed, false);
+        return;
+    };
+    let engine = work.developer_engine();
+    let mut final_cleanup = FinalCleanup {
+        engine,
+        experiment: experiment.clone(),
+        armed: true,
+    };
+    let permitted = || {
+        !experiment.cancelled.load(Ordering::Acquire)
+            && !super::super::shutdown_started(&app)
+            && live_tools_allowed(&work, true)
+            && probe
+                .as_ref()
+                .is_none_or(|probe| probe.cached_cancellation().is_none())
+    };
+    let mut status = Status::Failed;
+    let mut cdp_restored = true;
+    if let Some(shell) = app.try_state::<Handle>() {
+        let interrupted = async {
+            loop {
+                // The committed-tab query briefly returns None during our own reload.
+                if !permitted()
+                    || receive_shell(shell.zeus_browse_profile())
+                        .await
+                        .map(|(profile, _)| profile)
+                        != Some(scope.profile)
+                    || target
+                        .query(&shell)
+                        .await
+                        .is_some_and(|current| current != scope)
+                {
+                    return;
+                }
+                tokio::select! {
+                    _ = experiment.wake.notified() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
+            }
+        };
+        let work_stopped = async {
+            if let Some(probe) = &probe {
+                probe.wait_cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(interrupted, work_stopped);
+        status = Status::Completed;
+        for (index, trial_index) in schedule(plan.arms.len(), plan.trials_per_arm, plan.interleave)
+        {
+            let arm = &plan.arms[index];
+            let (restored, restoration) = oneshot::channel();
+            let (cdp, cdp_cleanup) = oneshot::channel();
+            let attempt = {
+                let mut progress = experiment.progress();
+                let attempt = Arc::new(AtomicBool::new(!permitted()));
+                progress.trial_attempt = Some(attempt.clone());
+                attempt
+            };
+            let cleanup = TrialCleanup {
+                engine,
+                profile: scope.profile,
+                attempt,
+                replies: Some((cdp, restored)),
+            };
+            let mut reload_dispatched = false;
+            let result = tokio::select! {
+                biased;
+                _ = &mut work_stopped => None,
+                _ = &mut interrupted => None,
+                result = async {
+                    apply_override(&work, &experiment, arm, plan.observe_ms, &permitted).await?;
+                    let current = wait_for_document(&shell, engine, target, scope).await.ok_or(SCOPE_CHANGED)?;
+                    if current != document || !permitted() {
+                        return Err(SCOPE_CHANGED);
+                    }
+                    reload_dispatched = true;
+                    sample_trial(&shell, target, scope, current, &cleanup, &arm.reload, &permitted).await
+                } => Some(result),
+            };
+            if result.is_none() {
+                experiment.stop();
+            }
+            drop(cleanup);
+            experiment.progress().trial_attempt = None;
+            let (restored, cdp_clean) =
+                tokio::join!(acknowledged(restoration), acknowledged(cdp_cleanup));
+            cdp_restored = cdp_clean;
+            let Some(result) = result.filter(|_| permitted()) else {
+                status = Status::Stopped;
+                break;
+            };
+            let (payload, abort) = match result {
+                Ok((fresh, payload)) => {
+                    document = fresh;
+                    (Ok(payload), false)
+                }
+                Err(error) => (Err(error), reload_dispatched || error == SCOPE_CHANGED),
+            };
+            let payload = if restored && cdp_restored {
+                payload
+            } else {
+                Err("WebView2 did not confirm trial restoration.")
+            };
+            experiment
+                .progress()
+                .trials
+                .push(TrialOutcome::new(&arm.name, trial_index, payload));
+            if !restored || !cdp_restored || abort {
+                status = Status::Failed;
+                break;
+            }
+        }
+    }
+    let (restored, restoration) = oneshot::channel();
+    engine.zeus_reset_blocker_override(Some(scope.profile), move |ok| {
+        let _ = restored.send(ok);
+    });
+    let restored = acknowledged(restoration).await;
+    if !permitted() {
+        status = Status::Stopped;
+    }
+    experiment.finish(status, restored && cdp_restored);
+    final_cleanup.armed = false;
+}
+
+async fn apply_override(
+    work: &WorkProductState,
+    experiment: &Experiment,
+    arm: &Arm,
+    observe_ms: u64,
+    permitted: impl Fn() -> bool,
+) -> Result<(), &'static str> {
+    let (send, receive) = oneshot::channel();
+    {
+        let generation = work
+            .native_control_generation
+            .lock()
+            .map_err(|_| UNAVAILABLE)?;
+        if *generation != experiment.generation || !permitted() {
+            return Err(super::CANCELLED);
+        }
+        let blocker = &arm.blocker;
+        let profile = experiment.owner.profile;
+        let engine = work.developer_engine();
+        engine
+            .zeus_set_blocker_override(
+                profile,
+                ZeusBlockerOverride {
+                    raw_mode: blocker.raw_mode,
+                    disable_network_blocking: blocker.disable_network_blocking,
+                    disable_scriptlets: blocker.disable_scriptlets,
+                    disabled_scriptlets: blocker.disabled_scriptlets.clone(),
+                    disable_cosmetics: blocker.disable_cosmetics,
+                    bypass_hosts: blocker.bypass_hosts.clone(),
+                },
+                observe_ms + 20_000,
+            )
+            .ok_or("The experiment blocker override was rejected.")?;
+        engine.zeus_refresh_profile_scriptlets(profile, move |ok| {
+            let _ = send.send(ok);
+        });
+    }
+    acknowledged(receive)
+        .await
+        .then_some(())
+        .ok_or("WebView2 did not confirm the trial configuration.")
+}
+
+async fn wait_for_document(
+    shell: &Handle,
+    engine: &WebviewEngine,
+    target: BrowseTarget,
+    scope: ZeusSelectedBrowseScope,
+) -> Option<ZeusNativeDocumentWitness> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(current) = target.query(shell).await {
+                if current != scope {
+                    return None;
+                }
+                if let Some(document) = witness(engine, scope).await {
+                    return Some(document);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn sample_trial(
+    shell: &Handle,
+    target: BrowseTarget,
+    scope: ZeusSelectedBrowseScope,
+    original: ZeusNativeDocumentWitness,
+    cleanup: &TrialCleanup<'_>,
+    options: &ZeusPageExperiment,
+    permitted: impl Fn() -> bool,
+) -> Result<(ZeusNativeDocumentWitness, Value), &'static str> {
+    let engine = cleanup.engine;
+    let attempt = &cleanup.attempt;
+    let (_, window) = options.reload_options().ok_or(UNAVAILABLE)?;
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let (send, receive) = oneshot::channel();
+    engine.zeus_experiment_reload(
+        original,
+        options.clone(),
+        attempt.clone(),
+        deadline,
+        move |reply| {
+            let _ = send.send(reply);
+        },
+    );
+    let reload = native_reply(deadline, receive)
+        .await
+        .ok_or("The trial reload did not start.")?;
+    tokio::time::sleep_until((reload.started_at() + window).into()).await;
+    let fresh = wait_for_document(shell, engine, target, scope)
+        .await
+        .filter(|fresh| *fresh != original)
+        .ok_or(SCOPE_CHANGED)?;
+    if !permitted() {
+        return Err(super::CANCELLED);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (send, receive) = oneshot::channel();
+    engine.zeus_experiment_sample(
+        fresh,
+        options.clone(),
+        Some(reload),
+        attempt.clone(),
+        deadline,
+        move |reply| {
+            let _ = send.send(reply);
+        },
+    );
+    let payload = native_reply(deadline, receive)
+        .await
+        .ok_or("The reloaded trial document could not be sampled.")?;
+    if !permitted()
+        || target.query(shell).await != Some(scope)
+        || witness(engine, scope).await != Some(fresh)
+        || !permitted()
+    {
+        return Err(SCOPE_CHANGED);
+    }
+    if engine.zeus_blocker_override_status(scope.profile)["active"] != true {
+        return Err("The blocker override expired before the trial sample settled.");
+    }
+    Ok((fresh, payload))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zeus_model_ab_experiment_parse_validates_operation_and_bounds() {
+        let make = |count: usize| {
+            json!((0..count)
+                .map(|i| json!({"name":format!("arm {i}")}))
+                .collect::<Vec<_>>())
+        };
+        for (count, expected) in [(0, false), (1, false), (2, true), (6, true), (7, false)] {
+            assert_eq!(
+                parse(&json!({"op":"start","arms":make(count)})).is_some(),
+                expected
+            );
+        }
+        let args = json!({"op":"start","arms":make(2)});
+        let Some(Request::Start(defaults)) = parse(&args) else {
+            panic!("valid start");
+        };
+        assert_eq!(
+            (
+                defaults.trials_per_arm,
+                defaults.observe_ms,
+                defaults.interleave
+            ),
+            (3, 6000, true)
+        );
+        for (field, valid, invalid) in [
+            ("trials_per_arm", [1, 10], [0, 11]),
+            ("observe_ms", [1500, 20_000], [1499, 20_001]),
+        ] {
+            for (value, expected) in valid
+                .into_iter()
+                .map(|v| (v, true))
+                .chain(invalid.into_iter().map(|v| (v, false)))
+            {
+                let mut args = args.clone();
+                args[field] = json!(value);
+                assert_eq!(parse(&args).is_some(), expected, "{field}: {value}");
+            }
+        }
+        let mut duplicate = args.clone();
+        duplicate["arms"][1] = duplicate["arms"][0].clone();
+        assert!(parse(&duplicate).is_none());
+        for field in [
+            json!({"name":"x","preload_script":"document.cookie"}),
+            json!({"name":"x","preload_script":"z".repeat(16385)}),
+            json!({"name":"x","disabled_scriptlets":["bad name"]}),
+            json!({"name":"x","block_url_patterns":vec!["*"; 33]}),
+        ] {
+            let mut invalid = args.clone();
+            invalid["arms"][1] = field;
+            assert!(parse(&invalid).is_none());
+        }
+        assert!(parse(&json!({"op":"status"})).is_none());
+        assert!(parse(&json!({"op":"status","experiment_id":"n".repeat(32)})).is_none());
+        assert!(parse(
+            &json!({"op":"stop","experiment_id":"0".repeat(32),"include_raw_trials":true})
+        )
+        .is_none());
+        assert!(
+            matches!(parse(&json!({"op":"status","experiment_id":"F".repeat(32),"include_raw_trials":true})),
+            Some(Request::Status { id, include_raw_trials: true }) if id == "f".repeat(32))
+        );
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_schedule_preserves_arm_and_trial_order() {
+        assert_eq!(
+            schedule(3, 2, true).collect::<Vec<_>>(),
+            [(0, 1), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2)]
+        );
+        assert_eq!(
+            schedule(3, 2, false).collect::<Vec<_>>(),
+            [(0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2)]
+        );
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_stats_count_missing_and_compare_with_arm_zero() {
+        let arms = ["baseline", "treatment", "unstarted"].map(str::to_owned);
+        let recorded = |arm, index, nav, ttfb, ad| {
+            TrialOutcome::new(
+                arm,
+                index,
+                Ok(json!({
+                    "ok":true, "nav_to_playing_ms":nav, "ttfb_ms":ttfb, "ad_showing_seen":ad
+                })),
+            )
+        };
+        let stats = compute_arm_stats(
+            &arms,
+            &[
+                recorded("baseline", 1, 10.0, Some(6.0), true),
+                recorded("baseline", 2, 30.0, Some(10.0), false),
+                TrialOutcome::new("baseline", 3, Err("failed")),
+                recorded("treatment", 1, 15.0, Some(5.0), false),
+            ],
+        );
+        let metric = &stats[0].nav_to_playing_ms;
+        assert_eq!((metric.n, metric.missing), (2, 1));
+        assert_eq!(
+            (
+                metric.min,
+                metric.median,
+                metric.mean,
+                metric.p95,
+                metric.max,
+                metric.stddev
+            ),
+            (
+                Some(10.0),
+                Some(20.0),
+                Some(20.0),
+                Some(29.0),
+                Some(30.0),
+                Some(10.0)
+            )
+        );
+        assert_eq!(stats[0].ad_showing_rate, Some(1.0 / 3.0));
+        assert_eq!(stats[0].failure_count, 1);
+        assert_eq!(stats[0].player_api_max_ms.missing, 3);
+        assert_eq!(stats[1].nav_to_playing_ms.stddev, Some(0.0));
+        let comparisons = compute_deltas(&stats);
+        assert_eq!(comparisons[0]["vs"], "baseline");
+        assert_eq!(comparisons[0]["delta_nav_to_playing_median_ms"], -5.0);
+        assert_eq!(comparisons[0]["delta_ttfb_median_ms"], -3.0);
+        assert!(
+            (comparisons[0]["delta_success_rate"].as_f64().unwrap() - 1.0 / 3.0).abs()
+                < f64::EPSILON
+        );
+        assert_eq!(comparisons[1]["delta_success_rate"], Value::Null);
+        assert_eq!(comparisons[1]["delta_ttfb_median_ms"], Value::Null);
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_only_counts_trial_local_blocker_decisions() {
+        let trial = TrialOutcome::new(
+            "baseline",
+            1,
+            Ok(json!({
+                "ok":true, "clock_origin_epoch_ms":100, "epoch_ms":150,
+                "network_failures":[{}],
+                "adblock_decisions":[
+                    {"decision":"blocked","applied":true,"epoch_ms":99},
+                    {"decision":"blocked","applied":false,"epoch_ms":100},
+                    {"decision":"blocked","applied":true,"epoch_ms":101},
+                    {"decision":"bypassed_qa_override","applied":false,"epoch_ms":150},
+                    {"decision":"bypassed_qa_override","applied":false,"epoch_ms":151}
+                ]
+            })),
+        );
+        assert_eq!(
+            (
+                trial.network_failure_count,
+                trial.adblock_blocked_count,
+                trial.adblock_bypassed_count
+            ),
+            (1, 1, 1)
+        );
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_stop_revokes_trial_and_keeps_registry_slot_until_restoration() {
+        let registry = Experiments::default();
+        let owner = Owner {
+            profile: ProfileId::from(1),
+            work: None,
+        };
+        let trial_attempt = Arc::new(AtomicBool::new(false));
+        let make = |id: usize| {
+            Arc::new(Experiment {
+                id: id.to_string(),
+                owner,
+                arms: vec!["baseline".into(), "treatment".into()],
+                total_trials: 6,
+                generation: 0,
+                cancelled: AtomicBool::new(false),
+                wake: Notify::new(),
+                progress: Mutex::new(Progress {
+                    status: Status::Running,
+                    restored: false,
+                    trials: Vec::new(),
+                    trial_attempt: Some(trial_attempt.clone()),
+                }),
+            })
+        };
+        let active = make(0);
+        registry.insert(active.clone()).unwrap();
+        registry.revoke();
+        assert!(trial_attempt.load(Ordering::Acquire));
+        assert!(registry.insert(make(1)).is_err());
+        assert_eq!(active.summary(false)["status"], "stopping");
+        assert!(active.summary(false).get("raw_trials").is_none());
+        active.finish(Status::Stopped, true);
+        assert_eq!(active.summary(true)["restored"], true);
+        assert_eq!(active.summary(true)["raw_trials"], json!([]));
+        for id in 1..=MAX_EXPERIMENTS {
+            let experiment = make(id);
+            registry.insert(experiment.clone()).unwrap();
+            experiment.finish(Status::Completed, true);
+        }
+        assert!(registry.get("0", owner).is_err());
+        assert!(registry.get("1", owner).is_ok());
+        assert!(registry
+            .get(
+                "1",
+                Owner {
+                    profile: ProfileId::from(2),
+                    ..owner
+                }
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn zeus_owner_mcp_bridge_zeus_model_ab_experiment_catalog_requires_full_and_confirm() {
+        for (mode, available, control, expected) in [
+            ("ask", true, true, false),
+            ("always", true, true, false),
+            ("full", false, true, false),
+            ("full", true, false, false),
+            ("full", true, true, true),
+        ] {
+            let catalog = super::super::owner_bridge_tool_catalog_for_permissions(
+                Some(mode),
+                available,
+                control,
+            );
+            let definition = catalog.iter().find(|tool| tool["name"] == NAME);
+            assert_eq!(definition.is_some(), expected);
+            if let Some(definition) = definition {
+                assert_eq!(definition["inputSchema"]["required"], json!(["op"]));
+                assert_eq!(definition["annotations"]["readOnlyHint"], false);
+                assert_eq!(definition["inputSchema"], super::definition().schema);
+            }
+        }
+    }
+}

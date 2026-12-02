@@ -62,6 +62,11 @@ pub use platform::windows::zeus_developer_actions::experiment::{
     ZeusPageExperiment, ZeusReloadWitness,
 };
 
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+use platform::windows::zeus_developer_actions::body_store;
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+pub use platform::windows::ZeusBlockerOverride;
+
 /// Exact, content-free native main-frame identity for a QA diagnostic
 /// preflight. This is not a capability, consent, or a selected-tab proof.
 #[cfg(all(target_os = "windows", feature = "zeus"))]
@@ -2036,10 +2041,28 @@ impl WebviewEngine {
     /// End the temporary URL blocking owned by this exact QA reload attempt.
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
     pub fn zeus_experiment_cleanup(&self, attempt: Arc<std::sync::atomic::AtomicBool>) {
+        self.zeus_experiment_cleanup_acknowledged(attempt, |_| {});
+    }
+
+    /// Revoke the attempt immediately and report when its native CDP
+    /// changes have been cleared. The next trial must wait for this receipt.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_experiment_cleanup_acknowledged(
+        &self,
+        attempt: Arc<std::sync::atomic::AtomicBool>,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) {
         attempt.store(true, std::sync::atomic::Ordering::Release);
-        let _ = self.run(move || {
-            platform::windows::zeus_developer_actions::experiment::cleanup(&attempt);
-        });
+        self.answer_on_host(
+            done,
+            |done| done(false),
+            move |_, done| {
+                platform::windows::zeus_developer_actions::experiment::cleanup(
+                    &attempt,
+                    Box::new(done),
+                );
+            },
+        );
     }
 
     /// Sample a fixed startup snapshot on the exact witnessed document. A
@@ -2095,21 +2118,36 @@ impl WebviewEngine {
     pub fn zeus_set_blocker_override(
         &self,
         profile: zephium_core::ids::ProfileId,
-        disable_network_blocking: bool,
-        bypass_hosts: Vec<String>,
+        options: ZeusBlockerOverride,
         ttl_ms: u64,
     ) -> Option<serde_json::Value> {
-        platform::windows::set_blocker_override(
-            profile,
-            disable_network_blocking,
-            bypass_hosts,
-            ttl_ms,
-        )
+        platform::windows::set_blocker_override(profile, options, ttl_ms)
     }
 
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
-    pub fn zeus_reset_blocker_override(&self, profile: Option<zephium_core::ids::ProfileId>) {
-        platform::windows::reset_blocker_override(profile);
+    pub fn zeus_reset_blocker_override(
+        &self,
+        profile: Option<zephium_core::ids::ProfileId>,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) {
+        if let Some(profile) = platform::windows::reset_blocker_override(profile).or(profile) {
+            self.zeus_refresh_profile_scriptlets(profile, done);
+        } else {
+            done(true);
+        }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_refresh_profile_scriptlets(
+        &self,
+        profile: zephium_core::ids::ProfileId,
+        done: impl FnOnce(bool) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(false),
+            move |host, done| host.zeus_refresh_profile_scriptlets(profile, Box::new(done)),
+        );
     }
 
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
@@ -2198,13 +2236,54 @@ impl WebviewEngine {
         );
     }
 
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_body_store_list(
+        &self,
+        scope: (
+            zephium_core::ids::ProfileId,
+            Option<zephium_core::ids::WorkId>,
+        ),
+    ) -> Vec<serde_json::Value> {
+        body_store::list(scope)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_body_store_get(
+        &self,
+        scope: (
+            zephium_core::ids::ProfileId,
+            Option<zephium_core::ids::WorkId>,
+        ),
+        body_id: &str,
+        json_path: Option<&str>,
+        query: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> Option<serde_json::Value> {
+        body_store::get(scope, body_id, json_path, query, offset, limit)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_body_store_diff(
+        &self,
+        scope: (
+            zephium_core::ids::ProfileId,
+            Option<zephium_core::ids::WorkId>,
+        ),
+        left_id: &str,
+        right_id: &str,
+        json_path: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        body_store::diff(scope, left_id, right_id, json_path)
+    }
+
     /// Take a bounded CDP observation on exactly the witnessed document.
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
     pub fn zeus_developer_cdp_observe(
         &self,
         document: ZeusNativeDocumentWitness,
         duration_ms: u64,
-        capture_body_patterns: Vec<String>,
+        capture: (Vec<String>, Option<zephium_core::ids::WorkId>),
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
@@ -2221,7 +2300,8 @@ impl WebviewEngine {
                 platform::windows::zeus_developer_actions::observe(
                     view,
                     duration_ms,
-                    capture_body_patterns,
+                    capture.0,
+                    (document.profile, capture.1),
                     deadline,
                     current,
                     Box::new(done),

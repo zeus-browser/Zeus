@@ -135,11 +135,15 @@ enum BlockPhase {
     Clearing,
 }
 
+type CleanupReply = Box<dyn FnOnce(bool)>;
+
 struct BlockRules {
     core: ICoreWebView2,
     attempt: Arc<AtomicBool>,
     phase: Cell<BlockPhase>,
     pending_clears: Cell<u8>,
+    clear_failed: Cell<bool>,
+    cleanup_replies: RefCell<Vec<CleanupReply>>,
     has_blocks: bool,
     _network: Option<super::Domain>,
     preload_id: RefCell<Option<String>>,
@@ -173,6 +177,8 @@ impl BlockRules {
             attempt,
             phase: Cell::new(BlockPhase::Applying),
             pending_clears: Cell::new(0),
+            clear_failed: Cell::new(false),
+            cleanup_replies: RefCell::default(),
             has_blocks,
             _network: has_blocks.then(|| super::Domain::acquire(&target.core, "Network.disable")),
             preload_id: RefCell::new(None),
@@ -279,15 +285,12 @@ impl BlockRules {
 
     fn clear(self: &Rc<Self>) {
         let preload_id = self.preload_id.borrow_mut().take();
-        if !self.has_blocks && preload_id.is_none() {
-            if self.phase.get() == BlockPhase::Clearing && self.pending_clears.get() == 0 {
-                BLOCK_RULES
-                    .with_borrow_mut(|active| active.retain(|entry| !Rc::ptr_eq(entry, self)));
-            }
-            return;
-        }
+        // CDP can call back synchronously on dispatch failure. Reserve both
+        // slots before either command can retire these rules.
+        self.pending_clears.set(
+            self.pending_clears.get() + u8::from(self.has_blocks) + u8::from(preload_id.is_some()),
+        );
         if self.has_blocks {
-            self.pending_clears.set(self.pending_clears.get() + 1);
             let rules = self.clone();
             Target::command_on(
                 &self.core,
@@ -297,18 +300,11 @@ impl BlockRules {
                     if reply.is_none() {
                         eprintln!("Zeus QA temporary URL block cleanup was not acknowledged");
                     }
-                    rules.pending_clears.set(rules.pending_clears.get() - 1);
-                    if rules.phase.get() == BlockPhase::Clearing && rules.pending_clears.get() == 0
-                    {
-                        BLOCK_RULES.with_borrow_mut(|active| {
-                            active.retain(|entry| !Rc::ptr_eq(entry, &rules))
-                        });
-                    }
+                    rules.clear_done(reply.is_some());
                 },
             );
         }
         if let Some(identifier) = preload_id {
-            self.pending_clears.set(self.pending_clears.get() + 1);
             let rules = self.clone();
             Target::command_on(
                 &self.core,
@@ -318,20 +314,32 @@ impl BlockRules {
                     if reply.is_none() {
                         eprintln!("Zeus QA temporary preload script cleanup was not acknowledged");
                     }
-                    rules.pending_clears.set(rules.pending_clears.get() - 1);
-                    if rules.phase.get() == BlockPhase::Clearing && rules.pending_clears.get() == 0
-                    {
-                        BLOCK_RULES.with_borrow_mut(|active| {
-                            active.retain(|entry| !Rc::ptr_eq(entry, &rules))
-                        });
-                    }
+                    rules.clear_done(reply.is_some());
                 },
             );
+        }
+        self.retire_if_cleared();
+    }
+
+    fn clear_done(self: &Rc<Self>, ok: bool) {
+        self.clear_failed.set(self.clear_failed.get() || !ok);
+        self.pending_clears.set(self.pending_clears.get() - 1);
+        self.retire_if_cleared();
+    }
+
+    fn retire_if_cleared(self: &Rc<Self>) {
+        if self.phase.get() != BlockPhase::Clearing || self.pending_clears.get() != 0 {
+            return;
+        }
+        BLOCK_RULES.with_borrow_mut(|active| active.retain(|entry| !Rc::ptr_eq(entry, self)));
+        let replies = self.cleanup_replies.take();
+        for reply in replies {
+            reply(!self.clear_failed.get());
         }
     }
 }
 
-pub(crate) fn cleanup(attempt: &Arc<AtomicBool>) {
+pub(crate) fn cleanup(attempt: &Arc<AtomicBool>, done: CleanupReply) {
     let rules = BLOCK_RULES.with_borrow(|active| {
         active
             .iter()
@@ -339,7 +347,10 @@ pub(crate) fn cleanup(attempt: &Arc<AtomicBool>) {
             .cloned()
     });
     if let Some(rules) = rules {
+        rules.cleanup_replies.borrow_mut().push(done);
         rules.cleanup();
+    } else {
+        done(true);
     }
 }
 
