@@ -234,7 +234,7 @@ impl NativeDiagnosticTool {
         let Some(consent) = work.developer_observe.begin_native_consent() else {
             return denied(DeniedPhase::ConsentGateBusy);
         };
-        let Some(before) = work.developer_observe_preflight(&shell).await else {
+        let Some(before) = work.developer_observe_preflight(&shell, true).await else {
             return denied(DeniedPhase::DocumentPreflight);
         };
         // Work identity comes from the admitted native run, not from a

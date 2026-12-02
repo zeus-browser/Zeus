@@ -24,8 +24,7 @@ use zephium_engine::{
 
 use super::zeus_work_observe::{query_engine, query_shell};
 mod focus;
-pub(crate) use focus::main_foreground;
-use focus::FocusWatch;
+use focus::{main_foreground, FocusWatch};
 
 const TOOL_NAME: &str = "zeus_scroll_selected_page";
 const DIALOG_TITLE: &str = "Zeus QA — スクロールの確認";
@@ -287,7 +286,10 @@ impl WorkControlOwner {
     pub(crate) fn focus_lost(&self) {
         // An already-attached WinEvent watcher judges each foreground event
         // while consent transitions between the main window and its modal.
-        self.revoke(|action| !action.modal_pending, false);
+        self.revoke(
+            |action| !action.modal_pending && !action.live_page_action,
+            false,
+        );
     }
 
     fn revoke(&self, predicate: impl FnOnce(&Pending) -> bool, disable: bool) {
@@ -528,15 +530,16 @@ pub(crate) async fn witness(
         .then_some(identity)
 }
 
-pub(crate) async fn matches_scope(
+async fn matches_scope(
     shell: &Handle,
     engine: &WebviewEngine,
     scope: ZeusSelectedBrowseScope,
     identity: ZeusNativeDocumentWitness,
+    require_foreground: bool,
 ) -> bool {
-    query_shell(shell).await == Some(scope)
+    query_shell(shell, require_foreground).await == Some(scope)
         && witness(engine, scope).await == Some(identity)
-        && query_shell(shell).await == Some(scope)
+        && query_shell(shell, require_foreground).await == Some(scope)
 }
 
 async fn wait_approval(
@@ -561,7 +564,6 @@ pub(crate) enum LivePageOperation {
 }
 
 pub(crate) async fn live_page_action(
-    main: &tauri::WebviewWindow,
     work: &super::work_product::WorkProductState,
     shell: &Handle,
     context: LeadToolContext<'_>,
@@ -576,7 +578,7 @@ pub(crate) async fn live_page_action(
     let Some(call) = owner.begin_live_action(run) else {
         return denied("unavailable");
     };
-    let Some(scope) = query_shell(shell)
+    let Some(scope) = query_shell(shell, false)
         .await
         .filter(|scope| scope.profile == run.profile)
     else {
@@ -588,10 +590,9 @@ pub(crate) async fn live_page_action(
     let Some(identity) = witness(engine, scope).await else {
         return denied("scope_changed");
     };
-    if !matches_scope(shell, engine, scope, identity).await
+    if !matches_scope(shell, engine, scope, identity, false).await
         || context.cancelled().await
         || !live_control_allowed(work)
-        || !main_foreground(main)
         || !call.current()
     {
         return denied("scope_changed");
@@ -599,7 +600,7 @@ pub(crate) async fn live_page_action(
     let arguments = match operation {
         LivePageOperation::Action(arguments) => arguments,
         LivePageOperation::Benchmark(experiment) => {
-            return reload_benchmark(&call, main, shell, context, (scope, identity), experiment, work)
+            return reload_benchmark(&call, shell, context, (scope, identity), experiment, work)
                 .await.map_or_else(
                     || LeadToolOutcome::error("Reload benchmark was interrupted or could not be verified. Check the page before trying again."),
                     |value| LeadToolOutcome::ok(value.to_string()),
@@ -624,10 +625,9 @@ pub(crate) async fn live_page_action(
     };
     // Navigation and reload can replace their own document. Only a command
     // acknowledgement crosses this boundary, with no post-navigation data.
-    if query_shell(shell).await != Some(scope)
+    if query_shell(shell, false).await != Some(scope)
         || context.cancelled().await
         || !live_control_allowed(work)
-        || !main_foreground(main)
     {
         return denied("scope_changed");
     }
@@ -645,7 +645,6 @@ fn live_control_allowed(work: &super::work_product::WorkProductState) -> bool {
 
 async fn reload_benchmark(
     call: &ControlCall<'_>,
-    main: &tauri::WebviewWindow,
     shell: &Handle,
     context: LeadToolContext<'_>,
     target: (ZeusSelectedBrowseScope, ZeusNativeDocumentWitness),
@@ -668,7 +667,7 @@ async fn reload_benchmark(
         },
     );
     let interrupted = async {
-        while call.current() && live_control_allowed(work) && main_foreground(main) {
+        while call.current() && live_control_allowed(work) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     };
@@ -681,12 +680,12 @@ async fn reload_benchmark(
             tokio::time::sleep_until((reload.started_at() + window).into()).await;
             let deadline = Instant::now() + APPLY_TIMEOUT;
             tokio::time::timeout_at(deadline.into(), async {
-                if query_shell(shell).await != Some(scope) {
+                if query_shell(shell, false).await != Some(scope) {
                     return None;
                 }
                 let fresh = witness(engine, scope).await.filter(|fresh| *fresh != identity)?;
-                if !matches_scope(shell, engine, scope, fresh).await || !call.current()
-                    || !live_control_allowed(work) || !main_foreground(main) || context.cancelled().await
+                if !matches_scope(shell, engine, scope, fresh, false).await || !call.current()
+                    || !live_control_allowed(work) || context.cancelled().await
                 {
                     return None;
                 }
@@ -695,8 +694,8 @@ async fn reload_benchmark(
                     let _ = send.send(result);
                 });
                 let value = receive.await.ok()??;
-                (matches_scope(shell, engine, scope, fresh).await && !context.cancelled().await
-                    && call.current() && live_control_allowed(work) && main_foreground(main)).then_some(value)
+                (matches_scope(shell, engine, scope, fresh, false).await && !context.cancelled().await
+                    && call.current() && live_control_allowed(work)).then_some(value)
             }).await.ok().flatten()
         } => value,
     }
@@ -729,7 +728,7 @@ impl NativeControlTool {
         let Some(mut call) = owner.begin(run) else {
             return denied("unavailable");
         };
-        let Some(scope) = query_shell(&shell)
+        let Some(scope) = query_shell(&shell, true)
             .await
             .filter(|scope| scope.profile == run.profile)
         else {
@@ -754,7 +753,7 @@ impl NativeControlTool {
             return denied("scope_changed");
         };
         if context.cancelled().await
-            || !matches_scope(&shell, engine, scope, identity).await
+            || !matches_scope(&shell, engine, scope, identity, true).await
             || !main_foreground(&main)
             || !work.operations.native_developer_operations_available()
         {
@@ -808,7 +807,7 @@ impl NativeControlTool {
         }
         if call.finish_prompt().is_none()
             || !main_foreground(&main)
-            || !matches_scope(&shell, engine, scope, identity).await
+            || !matches_scope(&shell, engine, scope, identity, true).await
             || context.cancelled().await
             || Instant::now() >= deadline
             || !main_foreground(&main)
@@ -838,7 +837,7 @@ impl NativeControlTool {
         let Some(result) = result else {
             return denied("unavailable");
         };
-        if !matches_scope(&shell, engine, scope, identity).await
+        if !matches_scope(&shell, engine, scope, identity, true).await
             || context.cancelled().await
             || !work.operations.native_developer_operations_available()
             || !main_foreground(&main)
@@ -878,6 +877,24 @@ mod tests {
             rollback: Box::new(|_, _| panic!("no scroll rollback should be needed")),
             state: Arc::new(Mutex::new(ControlState::new(enabled))),
         }
+    }
+
+    #[test]
+    fn focus_loss_preserves_live_actions_and_benchmarks_but_revokes_scroll() {
+        let owner = control_owner(true);
+        let run = scope();
+        let scroll = owner.begin(run).unwrap();
+        owner.focus_lost();
+        assert!(!scroll.current());
+
+        let live = owner.begin_live_action(run).unwrap();
+        owner.focus_lost();
+        assert!(live.current());
+        live.arm_benchmark_reload().unwrap();
+        owner.focus_lost();
+        assert!(live.current());
+        owner.stop_live_action();
+        assert!(!live.current());
     }
 
     #[test]

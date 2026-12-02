@@ -1436,8 +1436,11 @@ impl Shell {
                 let _ = reply.send(self.work_profile_binding());
             }
             #[cfg(feature = "zeus")]
-            Command::ZeusSelectedBrowseScope { reply } => {
-                let _ = reply.send(self.zeus_selected_browse_scope());
+            Command::ZeusSelectedBrowseScope {
+                require_foreground,
+                reply,
+            } => {
+                let _ = reply.send(self.zeus_selected_browse_scope(require_foreground));
             }
             Command::TabMetadata {
                 profile,

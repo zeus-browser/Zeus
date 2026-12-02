@@ -90,24 +90,27 @@ fn zeus_shell_witness_requires_focused_regular_committed_browser_tab() {
     let (mut shell, _engine, screen) = setup();
     shell.handle(Command::Bootstrap);
     let tab = active_id(&screen);
-    assert_eq!(shell.zeus_selected_browse_scope(), None);
+    assert_eq!(shell.zeus_selected_browse_scope(true), None);
     shell.handle(Command::SetWindowFocused(true));
     // New Tab has no ordinary HTTP document; a window/tab ID is not enough.
-    assert_eq!(shell.zeus_selected_browse_scope(), None);
+    assert_eq!(shell.zeus_selected_browse_scope(true), None);
     navigate_and_commit(&mut shell, tab, "https://example.test/ordinary");
     shell.handle(Command::Engine(EngineEvent::LoadingChanged {
         id: tab,
         loading: false,
     }));
     let witness = shell
-        .zeus_selected_browse_scope()
+        .zeus_selected_browse_scope(true)
         .expect("real browser tab");
     assert_eq!(witness.tab, tab);
     assert_eq!(shell.profile_of_item(tab), Some(witness.profile));
     assert_eq!(shell.windows.focused().unwrap().space, witness.space);
     assert_eq!(shell.windows.focused().unwrap().id, witness.window);
     shell.handle(Command::SetWindowFocused(false));
-    assert_eq!(shell.zeus_selected_browse_scope(), None);
+    assert_eq!(shell.zeus_selected_browse_scope(true), None);
+    assert_eq!(shell.zeus_selected_browse_scope(false), Some(witness));
+    shell.handle(Command::SetWindowVisible(false));
+    assert_eq!(shell.zeus_selected_browse_scope(false), None);
 }
 
 #[cfg(feature = "zeus")]
@@ -122,18 +125,18 @@ fn zeus_shell_witness_denies_navigation_pending_and_non_main_windows() {
         id: tab,
         loading: false,
     }));
-    assert!(shell.zeus_selected_browse_scope().is_some());
+    assert!(shell.zeus_selected_browse_scope(true).is_some());
     shell.handle(Command::Engine(EngineEvent::LoadingChanged {
         id: tab,
         loading: true,
     }));
-    assert_eq!(shell.zeus_selected_browse_scope(), None);
+    assert_eq!(shell.zeus_selected_browse_scope(true), None);
     shell.handle(Command::Engine(EngineEvent::LoadingChanged {
         id: tab,
         loading: false,
     }));
     shell.windows.focused_mut().unwrap().kind = zephium_core::windows::WindowKind::Little;
-    assert_eq!(shell.zeus_selected_browse_scope(), None);
+    assert_eq!(shell.zeus_selected_browse_scope(true), None);
 }
 
 #[cfg(feature = "zeus")]
@@ -151,13 +154,13 @@ fn zeus_work_canvas_may_witness_underlying_selected_regular_tab_but_settings_can
     let window = shell.windows.focused().unwrap().id;
     shell.browser_page = Some((window, crate::BrowserPage::Work));
     assert_eq!(
-        shell.zeus_selected_browse_scope().map(|view| view.tab),
+        shell.zeus_selected_browse_scope(true).map(|view| view.tab),
         Some(tab)
     );
     shell.browser_page = Some((window, crate::BrowserPage::Settings));
-    assert!(shell.zeus_selected_browse_scope().is_none());
+    assert!(shell.zeus_selected_browse_scope(true).is_none());
     shell.browser_page = Some((window, crate::BrowserPage::Extensions));
-    assert!(shell.zeus_selected_browse_scope().is_none());
+    assert!(shell.zeus_selected_browse_scope(true).is_none());
 }
 
 #[test]

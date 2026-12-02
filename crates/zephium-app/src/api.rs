@@ -801,6 +801,7 @@ pub enum Command {
     /// implied permission to read the returned tab or send it to a model.
     #[cfg(feature = "zeus")]
     ZeusSelectedBrowseScope {
+        require_foreground: bool,
         reply: SyncSender<Option<ZeusSelectedBrowseScope>>,
     },
     /// Title and URL of Space tabs owned by `profile`, for context admission.

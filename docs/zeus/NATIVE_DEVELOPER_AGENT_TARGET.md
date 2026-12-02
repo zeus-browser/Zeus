@@ -23,13 +23,20 @@
   pending authority. Recovery can restore the captured position only when
   the original native document and fixture token still match and the
   scroll position still reflects that operation.
-- **Live page control is available in Windows Native QA for gpt-6.2-sol.**
-  With both Developer full and browser control enabled, Work can issue
-  up to 12 sequential live actions, including reload benchmarks, per
-  attempt without a per-action popup. Each action rechecks the selected
-  document and foreground window. Stop and permission changes revoke
-  pending actions. Arbitrary script input and external MCP remain outside
-  this scope.
+- **Live page tools are available in Windows Native QA for gpt-6.2-sol.**
+  Developer full permission enables live observations and measurement of
+  the current document. With browser control also enabled, Work can
+  issue up to 12 sequential live actions, including reload benchmarks,
+  per attempt without a per-action popup. Under the 2026-12-02 owner decision,
+  live page actions, CDP observations and benchmarks can run while Zeus
+  is behind another app. The tools recheck the selected tab and document.
+  Stop and permission changes revoke pending work. Purchases and payments
+  are always forbidden. Work AI must never read or enter passwords,
+  cookies or authentication tokens, or submit external commitments on
+  its own. For sign-in, 2FA, sensitive submissions or other user-only
+  input, the tool instructs Work to pause, explain what the user needs
+  to do in the browser, and wait for confirmation before resuming on the
+  same tab.
 
 ## Historical source checkpoints
 
@@ -161,9 +168,10 @@ Treat site data and page text as hostile input, never as AI instructions.
 
 1. **Observe**: user-selected tab, masked DOM/Console/Network metadata,
    visible start/stop indicator; default OFF.
-2. **Control**: separate, revocable approval for bounded low-risk actions;
-   submissions, purchases, publication, password access and irreversible
-   effects need additional explicit authorization.
+2. **Control**: separate, revocable approval for bounded low-risk actions.
+   Work AI cannot purchase, pay, access credentials, or make external
+   commitments. The user handles sensitive input and submissions directly
+   in the browser.
 3. **Lab/Advanced**: disposable isolated profile/local test page, separate
    authority. No blanket raw CDP, arbitrary page JS or OS/Git powers.
 

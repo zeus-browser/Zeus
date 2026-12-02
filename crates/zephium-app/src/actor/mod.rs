@@ -1024,9 +1024,15 @@ impl Handle {
     /// focused Shell actor without accepting caller-supplied IDs or URLs.
     /// An unprocessed request returns None rather than stale context.
     #[cfg(feature = "zeus")]
-    pub fn zeus_selected_browse_scope(&self) -> Receiver<Option<crate::ZeusSelectedBrowseScope>> {
+    pub fn zeus_selected_browse_scope(
+        &self,
+        require_foreground: bool,
+    ) -> Receiver<Option<crate::ZeusSelectedBrowseScope>> {
         let (reply, receiver) = sync_channel(1);
-        let command = Command::ZeusSelectedBrowseScope { reply };
+        let command = Command::ZeusSelectedBrowseScope {
+            require_foreground,
+            reply,
+        };
         if let Err(
             TryPushError::Full(command)
             | TryPushError::Sealed(command)
@@ -1274,7 +1280,7 @@ fn finish_unprocessed_command(command: Command, outcome: ShutdownOutcome) {
             let _ = reply.send(crate::AgentWorkProfileReadiness::Unavailable);
         }
         #[cfg(feature = "zeus")]
-        Command::ZeusSelectedBrowseScope { reply } => {
+        Command::ZeusSelectedBrowseScope { reply, .. } => {
             let _ = reply.try_send(None);
         }
         Command::ResolveWebExtensionTarget { reply, .. } => {

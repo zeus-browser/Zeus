@@ -3,14 +3,17 @@
 use super::*;
 
 impl Shell {
-    /// QA-only authoritative focused ordinary Browse scope, with no page
+    /// QA-only authoritative selected ordinary Browse scope, with no page
     /// bytes, URL, navigation identity, consent or model-visible output.
     /// An engine native witness must independently prove the exact committed
     /// document, and a privileged UI action must independently prove consent.
     #[cfg(feature = "zeus")]
-    pub(super) fn zeus_selected_browse_scope(&self) -> Option<crate::ZeusSelectedBrowseScope> {
+    pub(super) fn zeus_selected_browse_scope(
+        &self,
+        require_foreground: bool,
+    ) -> Option<crate::ZeusSelectedBrowseScope> {
         if !self.window_visible
-            || !self.window_focused
+            || (require_foreground && !self.window_focused)
             // Work's *chrome-owned* canvas may sit above or beside the selected
             // ordinary tab. All other browser-owned pages reject Observe preflight.
             || self

@@ -173,6 +173,7 @@ struct ProbeGuard<'a> {
 pub(crate) struct NativeConsentGuard<'a> {
     owner: &'a WorkObserveOwner,
     revision: u64,
+    require_foreground: bool,
 }
 
 impl NativeConsentGuard<'_> {
@@ -185,7 +186,7 @@ impl Drop for NativeConsentGuard<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.owner.0.lock() {
             if state.revocations == self.revision {
-                state.consent_pending = false;
+                state.consent_pending = None;
             }
         }
     }
@@ -228,7 +229,8 @@ struct Session {
     evidence: Option<EvidenceBuffer>,
     preflight: Option<ProbeScope>,
     lease: Option<LocalLease>,
-    consent_pending: bool,
+    // A pending request carries its foreground requirement until it finishes.
+    consent_pending: Option<bool>,
     live_permit: Option<Arc<AtomicBool>>,
     /// Invalidates an in-flight read-only preflight immediately on Stop.
     revocations: u64,
@@ -241,6 +243,7 @@ struct LocalLease {
     scope: ZeusSelectedBrowseScope,
     receipt: ObserveReceipt,
     expires_at: Instant,
+    require_foreground: bool,
 }
 
 /// Native-only timer identity. Never serialize or forward this to a WebView,
@@ -267,30 +270,43 @@ pub(crate) struct WorkObserveOwner(Mutex<Session>);
 impl WorkObserveOwner {
     /// Serialize explicit arm requests across native document attestation.
     pub(crate) fn begin_native_consent(&self) -> Option<NativeConsentGuard<'_>> {
+        self.begin_consent(true)
+    }
+
+    pub(crate) fn begin_live_tool_consent(&self) -> Option<NativeConsentGuard<'_>> {
+        self.begin_consent(false)
+    }
+
+    fn begin_consent(&self, require_foreground: bool) -> Option<NativeConsentGuard<'_>> {
         let mut state = self.0.lock().ok()?;
         if state.retired
-            || state.consent_pending
+            || state.consent_pending.is_some()
             || state.preflight.is_some()
             || state.lease.is_some()
         {
             return None;
         }
-        state.consent_pending = true;
+        state.consent_pending = Some(require_foreground);
         Some(NativeConsentGuard {
             owner: self,
             revision: state.revocations,
+            require_foreground,
         })
     }
 
-    /// Revoke pending requests and active grants on focus loss. Only a live
-    /// lease needs an additional cancellation on the WebView2 STA.
+    /// Revoke foreground-only requests and leases on focus loss.
     pub(crate) fn stop_on_window_focus_loss(&self) -> bool {
         let Ok(mut state) = self.0.lock() else {
             // A poisoned authority is never usable; cancel defensively.
             return true;
         };
         let had_lease = state.lease.is_some();
-        if had_lease || state.preflight.is_some() || state.consent_pending {
+        if state.consent_pending == Some(false)
+            || state.lease.is_some_and(|lease| !lease.require_foreground)
+        {
+            return false;
+        }
+        if had_lease || state.preflight.is_some() || state.consent_pending.is_some() {
             Self::revoke(&mut state);
         }
         had_lease
@@ -354,7 +370,7 @@ impl WorkObserveOwner {
         state.evidence = None;
         state.preflight = None;
         state.lease = None;
-        state.consent_pending = false;
+        state.consent_pending = None;
         match state.revocations.checked_add(1) {
             Some(next) => state.revocations = next,
             None => state.retired = true,
@@ -403,9 +419,10 @@ impl WorkObserveOwner {
         &self,
         shell: &zephium_app::Handle,
         engine: &zephium_engine::WebviewEngine,
+        require_foreground: bool,
     ) -> Option<BrowseDocument> {
         let guard = self.begin_preflight()?;
-        Self::attest_selected(&guard, shell, engine).await
+        Self::attest_selected(&guard, shell, engine, require_foreground).await
     }
 
     /// Re-attest the preflighted document before arming. Hold the revision
@@ -426,7 +443,9 @@ impl WorkObserveOwner {
         if guard.revision != consent.revision {
             return None;
         }
-        let Some(candidate) = Self::attest_selected(&guard, shell, engine).await else {
+        let Some(candidate) =
+            Self::attest_selected(&guard, shell, engine, consent.require_foreground).await
+        else {
             return None;
         };
         self.arm_after_consent(
@@ -491,6 +510,7 @@ impl WorkObserveOwner {
             scope,
             receipt,
             expires_at: deadline,
+            require_foreground: state.consent_pending.unwrap_or(true),
         });
         Some(LocalLeaseExpiry { receipt, deadline })
     }
@@ -536,6 +556,7 @@ impl WorkObserveOwner {
         if lease.receipt != ticket.receipt
             || lease.expires_at != ticket.deadline
             || Instant::now() >= ticket.deadline
+            || lease.require_foreground
             || state.live_permit.is_some()
             || state.preflight.is_some()
         {
@@ -567,7 +588,8 @@ impl WorkObserveOwner {
             // A concurrent status/preflight is not evidence of invalidity.
             return false;
         };
-        let candidate = Self::attest_selected(&guard, shell, engine).await;
+        let candidate =
+            Self::attest_selected(&guard, shell, engine, expected.require_foreground).await;
         self.validate_expected_lease(expected, candidate, Instant::now())
     }
 
@@ -585,13 +607,10 @@ impl WorkObserveOwner {
     ) -> Option<DiagnosticSnapshot> {
         let expected = {
             let state = self.0.lock().ok()?;
-            if state.live_permit.is_some() {
-                return None;
-            }
-            state.lease?
+            state.lease.filter(|lease| lease.require_foreground)?
         };
         let guard = self.begin_preflight()?;
-        let before = Self::attest_selected(&guard, shell, engine).await?;
+        let before = Self::attest_selected(&guard, shell, engine, true).await?;
         if before != expected.document || !guard.current() {
             return None;
         }
@@ -632,7 +651,7 @@ impl WorkObserveOwner {
             telemetry
         );
         let counts = counts.ok()?.ok()??;
-        let after = Self::attest_selected(&guard, shell, engine).await?;
+        let after = Self::attest_selected(&guard, shell, engine, true).await?;
         if after != expected.document || !guard.current() {
             return None;
         }
@@ -826,25 +845,29 @@ impl WorkObserveOwner {
         guard: &ProbeGuard<'_>,
         shell: &zephium_app::Handle,
         engine: &zephium_engine::WebviewEngine,
+        require_foreground: bool,
     ) -> Option<BrowseDocument> {
-        let first = query_shell(shell).await?;
+        let first = query_shell(shell, require_foreground).await?;
         if !guard.scope(first) {
             return None;
         }
         let first_native = query_engine(engine, first).await?;
-        let second = query_shell(shell).await?;
+        let second = query_shell(shell, require_foreground).await?;
         if second != first {
             return None;
         }
         let second_native = query_engine(engine, second).await?;
-        let third = query_shell(shell).await?;
+        let third = query_shell(shell, require_foreground).await?;
         let candidate = join_read_only(first, first_native, second, second_native, third)?;
         guard.current().then_some(candidate)
     }
 }
 
-pub(crate) async fn query_shell(shell: &zephium_app::Handle) -> Option<ZeusSelectedBrowseScope> {
-    let receive = shell.zeus_selected_browse_scope();
+pub(crate) async fn query_shell(
+    shell: &zephium_app::Handle,
+    require_foreground: bool,
+) -> Option<ZeusSelectedBrowseScope> {
+    let receive = shell.zeus_selected_browse_scope(require_foreground);
     tauri::async_runtime::spawn_blocking(move || receive.recv_timeout(PROBE_WAIT).ok().flatten())
         .await
         .ok()
@@ -968,6 +991,29 @@ mod tests {
             "an authorized live sample needs its native STA cancellation"
         );
         assert!(owner.0.lock().unwrap().lease.is_none());
+    }
+
+    #[test]
+    fn live_tool_consent_and_lease_survive_focus_loss_but_stop_revokes_them() {
+        let owner = WorkObserveOwner::default();
+        let consent = owner.begin_live_tool_consent().unwrap();
+        let guard = owner.begin_preflight().unwrap();
+        assert!(guard.scope(shell_scope()));
+        assert!(!owner.stop_on_window_focus_loss());
+        assert!(consent.current());
+        assert!(guard.current());
+
+        let document = document();
+        let expiry = owner
+            .arm_after_consent(&consent, &guard, document, document, Instant::now())
+            .unwrap();
+        drop(guard);
+        let permit = owner.live_permit(expiry).unwrap();
+        assert!(!owner.stop_on_window_focus_loss());
+        assert!(!permit.load(Ordering::Acquire));
+        owner.stop();
+        assert!(!consent.current());
+        assert!(permit.load(Ordering::Acquire));
     }
 
     #[test]

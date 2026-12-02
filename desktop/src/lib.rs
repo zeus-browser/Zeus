@@ -3441,7 +3441,11 @@ async fn zeus_observe_qa_prepare(
         let Some(shell) = app.try_state::<Handle>() else {
             return Ok("unavailable".into());
         };
-        if work.developer_observe_preflight(&shell).await.is_some() {
+        if work
+            .developer_observe_preflight(&shell, true)
+            .await
+            .is_some()
+        {
             Ok("ready_no_observation".into())
         } else {
             Ok("no_eligible_tab".into())
@@ -3481,7 +3485,7 @@ async fn zeus_observe_qa_arm(
         };
         // Trusted Work chrome already asked for permission or has a saved
         // choice. Native issuance still re-attests this exact document.
-        let Some(before) = work.developer_observe_preflight(&shell).await else {
+        let Some(before) = work.developer_observe_preflight(&shell, true).await else {
             return Ok("no_eligible_tab".into());
         };
         if !consent.current() || !work.operations.developer_observe_preflight_allowed() {

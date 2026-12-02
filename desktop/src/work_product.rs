@@ -176,13 +176,14 @@ impl WorkProductState {
     pub(crate) async fn developer_observe_preflight(
         &self,
         shell: &zephium_app::Handle,
+        require_foreground: bool,
     ) -> Option<zephium_core::zeus_observe::BrowseDocument> {
         if !self.operations.developer_observe_preflight_allowed() {
             return None;
         }
         let result = self
             .developer_observe
-            .preflight_selected(shell, &self.native_observe_engine)
+            .preflight_selected(shell, &self.native_observe_engine, require_foreground)
             .await;
         self.operations
             .developer_observe_preflight_allowed()
