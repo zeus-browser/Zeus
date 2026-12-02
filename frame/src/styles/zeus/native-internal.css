@@ -78,9 +78,9 @@
 }
 
 .shell[data-zeus-native="v1.5"] .settings-page-heading h1 {
-  font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
-  font-weight: 400;
-  letter-spacing: 0.01em;
+  font-family: "Segoe UI Variable Display", "Segoe UI", "Yu Gothic UI", "Noto Sans JP", sans-serif;
+  font-weight: 500;
+  letter-spacing: -0.015em;
 }
 
 .shell[data-zeus-native="v1.5"] .settings-page-heading::after {

@@ -239,7 +239,8 @@
 }
 
 .zeus-agent-layout[data-has-page="true"] .zeus-agent-panel {
-  flex: 0 0 clamp(380px, 32vw, 468px);
+  flex: 0 0 420px;
+  width: 420px;
   border-inline-start: 1px solid var(--zeus-hairline);
   background: var(--zeus-glass);
   backdrop-filter: blur(24px);
@@ -376,11 +377,11 @@
 
 .agent-welcome h3 {
   margin: 0;
-  font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
-  font-size: 26px;
-  font-weight: 400;
+  font-family: "Segoe UI Variable Display", "Segoe UI", "Yu Gothic UI", "Noto Sans JP", sans-serif;
+  font-size: 24px;
+  font-weight: 500;
   line-height: 1.35;
-  letter-spacing: 0.02em;
+  letter-spacing: -0.01em;
   word-break: keep-all;
   overflow-wrap: anywhere;
   text-wrap: balance;

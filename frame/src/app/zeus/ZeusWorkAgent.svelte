@@ -77,7 +77,18 @@
     if (paneHole?.tab === targetTabId) {
       shownTabId = targetTabId;
       paneError = false;
-      workPane.setRect(rect, paneHole.generation);
+      const unchanged =
+        rect.x != null &&
+        rect.y != null &&
+        rect.width != null &&
+        rect.height != null &&
+        Math.abs(rect.x - paneHole.x) <= 2 &&
+        Math.abs(rect.y - paneHole.y) <= 2 &&
+        Math.abs(rect.width - paneHole.width) <= 2 &&
+        Math.abs(rect.height - paneHole.height) <= 2;
+      if (!unchanged) {
+        workPane.setRect(rect, paneHole.generation);
+      }
       return;
     }
     shownTabId = targetTabId;
@@ -386,12 +397,10 @@
   }
 
   function closeAgent() {
-    void workPane.hide();
     void surface.open(null);
   }
 
   function openModelSettings() {
-    void workPane.hide();
     if (onopenmodelsettings) onopenmodelsettings();
     else void surface.open("settings");
   }

@@ -118,10 +118,7 @@
   });
 </script>
 
-<SettingsGroup
-  title="アカウントでサインイン"
-  description="API キーを用意せずに ChatGPT アカウント経由で Work モデルを接続します。"
->
+<SettingsGroup title="アカウントでサインイン">
   <div class="codex-row">
     <ProviderMark provider="codex" size={32} />
     <div class="copy">

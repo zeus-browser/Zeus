@@ -102,6 +102,23 @@
 
   background: #f7f5f0;
   font-family: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Noto Sans JP", sans-serif;
+  user-select: none;
+}
+
+.shell[data-zeus-native="v1.5"]
+  :is(
+    input,
+    textarea,
+    [contenteditable],
+    .prose,
+    .msg-user,
+    .msg-assistant,
+    .step-list,
+    .agent-error,
+    code,
+    pre
+  ) {
+  user-select: text;
 }
 
 .shell[data-zeus-native="v1.5"] .browser-sidebar {

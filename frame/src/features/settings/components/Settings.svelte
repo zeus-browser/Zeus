@@ -1,6 +1,7 @@
 <script lang="ts">
   import LazyView from "$shared/ui/LazyView";
-  import { tick, onMount } from "svelte";
+  import { getContext, tick, onMount } from "svelte";
+  import { ZEUS_UI_CONTEXT } from "$shared/lib/zeus-ui-context";
   import * as m from "$shared/i18n/messages";
   import { preferences } from "$domain/preferences";
   import {
@@ -36,6 +37,8 @@
     account: () => import("./sections/AccountPage.svelte"),
     about: () => import("./sections/AboutPage.svelte"),
   };
+  const zeusUI = getContext<boolean>(ZEUS_UI_CONTEXT) === true;
+
   // A section this build does not offer opens the first one instead; one
   // that left with Work and AI opens the Work page, where they come back.
   let offered = $derived(shownSections());
@@ -101,7 +104,9 @@
             <h1 tabindex="-1">
               {state.query() ? m.settings_search_results() : current.title()}
             </h1>
-            {#if !state.query() && current.description()}<p>{current.description()}</p>{/if}
+            {#if !zeusUI && !state.query() && current.description()}<p>
+                {current.description()}
+              </p>{/if}
           </header>
           {#if preferences.saveFailed()}<div class="settings-feedback" role="alert">
               {m.settings_save_error()}
