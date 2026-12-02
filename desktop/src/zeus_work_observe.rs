@@ -1,5 +1,5 @@
 //! Zeus Native QA's Work-owned observation lifetime. A fixed, consented
-//! WebView2 **numeric** sampler serves local Work QA and, after separate
+//! WebView2 sampler serves local Work QA and, after separate
 //! disclosure authorization, the existing Work diagnosis tool. It exposes
 //! no arbitrary page reader or external port.
 //!
@@ -23,11 +23,16 @@ use zephium_core::zeus_observe::{
 use zephium_engine::ZeusNativeDocumentWitness;
 use zephium_ipc::Projection;
 
+pub(crate) struct DiagnosticSnapshot {
+    pub(crate) report: SafeReport,
+    pub(crate) developer_telemetry: Option<serde_json::Value>,
+}
+
 // These are *individual* bounded actor/host requests, not a transaction.
 // Repeating both witnesses does not make a future grant race-free: a
 // privileged native document-change event gate is still mandatory.
 const PROBE_WAIT: Duration = Duration::from_millis(350);
-// A short local-only lease. Only the fixed QA numeric diagnostic sample may
+// A short local-only lease. Only the fixed QA diagnostic sample may
 // consume its receipt; no provider or arbitrary page reader can consume it.
 const LOCAL_LEASE_LIFETIME: Duration = Duration::from_secs(30);
 
@@ -553,7 +558,8 @@ impl WorkObserveOwner {
         &self,
         shell: &zephium_app::Handle,
         engine: &zephium_engine::WebviewEngine,
-    ) -> Option<SafeReport> {
+        full: bool,
+    ) -> Option<DiagnosticSnapshot> {
         let expected = self.0.lock().ok()?.lease?;
         let guard = self.begin_preflight()?;
         let before = Self::attest_selected(&guard, shell, engine).await?;
@@ -572,15 +578,39 @@ impl WorkObserveOwner {
         );
         // A dead WebView2 STA or absent CDP response can never hold Work's
         // lease open or cause a report to be issued after its expiry.
-        let counts = tokio::time::timeout(Duration::from_secs(4), receive)
-            .await
-            .ok()?
-            .ok()??;
+        let telemetry = async {
+            if !full || !guard.current() {
+                return None;
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let (send, receive) = tokio::sync::oneshot::channel();
+            engine.zeus_native_developer_telemetry(
+                expected.scope.tab,
+                expected.scope.profile,
+                expected.document.navigation_epoch,
+                deadline,
+                move |data| {
+                    let _ = send.send(data);
+                },
+            );
+            tokio::time::timeout_at(deadline.into(), receive)
+                .await
+                .ok()?
+                .ok()?
+        };
+        let (counts, developer_telemetry) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(4), receive),
+            telemetry
+        );
+        let counts = counts.ok()?.ok()??;
         let after = Self::attest_selected(&guard, shell, engine).await?;
         if after != expected.document || !guard.current() {
             return None;
         }
-        self.finish_snapshot(expected, counts, Instant::now())
+        Some(DiagnosticSnapshot {
+            report: self.finish_snapshot(expected, counts, Instant::now())?,
+            developer_telemetry,
+        })
     }
 
     fn finish_snapshot(

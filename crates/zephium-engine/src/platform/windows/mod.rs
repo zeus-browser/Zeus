@@ -30,6 +30,8 @@ mod certificates;
 mod content_filter;
 mod find;
 mod leftover_processes;
+#[cfg(feature = "zeus-qa-trace")]
+pub(crate) mod zeus_developer_telemetry;
 #[cfg(feature = "zeus")]
 pub(crate) mod zeus_diagnostics;
 pub use leftover_processes::{

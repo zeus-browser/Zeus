@@ -3577,6 +3577,10 @@ struct ZeusQaSnapshotResponse {
     sample_window_ms: u16,
     provenance: String,
     disclosed_to_model: bool,
+    // The QA observe bridge declares its optional telemetry field separately.
+    #[specta(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    developer_telemetry: Option<serde_json::Value>,
 }
 
 #[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
@@ -3599,16 +3603,17 @@ impl ZeusQaSnapshotResponse {
             sample_window_ms: 1800,
             provenance: "selected_regular_tab_current_document_native_consent".into(),
             disclosed_to_model: false,
+            developer_telemetry: None,
         }
     }
 }
 
 /// Explicit **read-only** native diagnostic snapshot in Zeus QA. It does
-/// not start or extend a lease and never discloses site text, URLs, origin,
-/// cookies, network bodies, credentials, tab/profile IDs or a receipt.
+/// not start or extend a lease. Full mode adds bounded page timing, title,
+/// query-free paths and player state to the local QA response.
 /// An unavailable CDP event subscription is reported as "not_instrumented",
 /// never an invented zero. Counts cover only a 1.8s post-click sample, not a
-/// page's entire history. No AI provider sees this report.
+/// page's entire history. This command returns the snapshot to trusted chrome.
 #[cfg(any(test, all(target_os = "windows", feature = "zeus-native-qa")))]
 #[tauri::command]
 #[specta::specta]
@@ -3627,11 +3632,15 @@ async fn zeus_observe_qa_snapshot(
         let Some(shell) = app.try_state::<Handle>() else {
             return Ok(ZeusQaSnapshotResponse::unavailable("unavailable"));
         };
-        let Some(report) = work.developer_observe_snapshot(&shell).await else {
+        let full = zephium_core::preferences::native_diagnostics_full_mode(Some(
+            work.native_diagnostic_preference(),
+        ));
+        let Some(snapshot) = work.developer_observe_snapshot(&shell, full).await else {
             return Ok(ZeusQaSnapshotResponse::unavailable(
                 "expired_or_unavailable",
             ));
         };
+        let report = snapshot.report;
         let nodes = report.events.iter().find_map(|event| match event.fact {
             zephium_core::zeus_evidence::SanitizedFact::Dom {
                 category: zephium_core::zeus_evidence::DomCategory::NodeCount,
@@ -3671,9 +3680,11 @@ async fn zeus_observe_qa_snapshot(
             || warnings.is_some()
             || errors.is_some()
             || requests.is_some()
-            || failed_or_cancelled.is_some();
+            || failed_or_cancelled.is_some()
+            || snapshot.developer_telemetry.is_some();
         let mut response =
             ZeusQaSnapshotResponse::unavailable(if sampled { "partial" } else { "unavailable" });
+        response.developer_telemetry = snapshot.developer_telemetry;
         response.dom = Some(ZeusQaDomCount {
             nodes,
             max_reported: 1024,
@@ -5809,6 +5820,9 @@ fn setting_set(
             feature = "work-product"
         ))]
         if key == "work.native-diagnostics" {
+            if !zephium_core::preferences::value_allowed(&key, &value) {
+                return rejected_operation();
+            }
             let result = dispatch_operation(
                 &app,
                 &shell,
@@ -5819,7 +5833,7 @@ fn setting_set(
             );
             if result.accepted {
                 if let Some(owner) = app.try_state::<work_product::WorkProductState>() {
-                    owner.native_diagnostic_policy_admitted(value == "always");
+                    owner.native_diagnostic_policy_admitted(&value);
                 }
             }
             return result;

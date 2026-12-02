@@ -18,22 +18,32 @@ pub(crate) struct WorkProductState {
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     native_observe_engine: std::sync::Arc<zephium_engine::WebviewEngine>,
     /// Immediately reflects an admitted Work settings choice while its
-    /// persisted store operation settles. 0=read store, 1=ask, 2=always.
-    /// Setting ask revokes in-flight model samples synchronously.
+    /// persisted store operation settles. 0=ask, 1=always, 2=full.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
-    diagnostic_auto_override: std::sync::atomic::AtomicU8,
+    diagnostic_mode: std::sync::atomic::AtomicU8,
+}
+
+#[cfg(all(
+    target_os = "windows",
+    feature = "zeus-native-qa",
+    feature = "work-product"
+))]
+fn diagnostic_mode(value: &str) -> u8 {
+    match value {
+        "full" => 2,
+        "always" => 1,
+        _ => 0,
+    }
 }
 #[cfg(feature = "work-product")]
 impl WorkProductState {
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
-    pub(crate) fn native_diagnostic_auto_share(&self) -> bool {
+    pub(crate) fn native_diagnostic_preference(&self) -> &'static str {
         use std::sync::atomic::Ordering;
-        match self.diagnostic_auto_override.load(Ordering::Acquire) {
-            1 => false,
-            2 => true,
-            _ => zephium_core::preferences::native_diagnostics_auto_share(
-                super::app_setting("work.native-diagnostics").as_deref(),
-            ),
+        match self.diagnostic_mode.load(Ordering::Acquire) {
+            2 => "full",
+            1 => "always",
+            _ => "ask",
         }
     }
 
@@ -41,11 +51,11 @@ impl WorkProductState {
     /// settings write. A downgrade revokes even an active diagnostic before
     /// asynchronous settings persistence completes.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
-    pub(crate) fn native_diagnostic_policy_admitted(&self, auto: bool) {
+    pub(crate) fn native_diagnostic_policy_admitted(&self, value: &str) {
         use std::sync::atomic::Ordering;
-        self.diagnostic_auto_override
-            .store(if auto { 2 } else { 1 }, Ordering::Release);
-        if !auto {
+        let next = diagnostic_mode(value);
+        let previous = self.diagnostic_mode.swap(next, Ordering::AcqRel);
+        if next == 0 || next < previous {
             self.developer_observe_stop();
         }
     }
@@ -123,27 +133,32 @@ impl WorkProductState {
     }
 
     /// Read-only diagnostic sample joined to Work's current native 30-second
-    /// consent lease. The local UI path keeps the sample local. The separate
-    /// native AI tool requires its own sharing authorization and releases only
-    /// allowlisted numeric measurements. External MCP has no access.
+    /// consent lease. This sampler serves trusted chrome and the native AI
+    /// tool, which enforces model-sharing authorization.
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) async fn developer_observe_snapshot(
         &self,
         shell: &zephium_app::Handle,
-    ) -> Option<zephium_core::zeus_evidence::SafeReport> {
+        full: bool,
+    ) -> Option<super::zeus_work_observe::DiagnosticSnapshot> {
         if !self.operations.developer_observe_preflight_allowed() {
             self.developer_observe_stop();
             return None;
         }
+        let full = full && self.native_diagnostic_preference() == "full";
         let sampled = self
             .developer_observe
-            .selected_diagnostic_snapshot(shell, &self.native_observe_engine)
+            .selected_diagnostic_snapshot(shell, &self.native_observe_engine, full)
             .await;
         if !self.operations.developer_observe_preflight_allowed() {
             self.developer_observe_stop();
             return None;
         }
-        sampled
+        let mut sampled = sampled?;
+        if self.native_diagnostic_preference() != "full" {
+            sampled.developer_telemetry = None;
+        }
+        Some(sampled)
     }
 
     /// Work-side read-only native identity preflight, deliberately NOT
@@ -222,6 +237,13 @@ pub(crate) fn install(
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     let native_observe_engine = engine.clone();
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    let diagnostics = diagnostic_mode(
+        store
+            .app_setting("work.native-diagnostics")
+            .as_deref()
+            .unwrap_or("ask"),
+    );
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     let native_control_enabled = zephium_core::preferences::native_control_enabled(
         store.app_setting("work.native-control").as_deref(),
     );
@@ -283,7 +305,7 @@ pub(crate) fn install(
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         native_observe_engine,
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
-        diagnostic_auto_override: std::sync::atomic::AtomicU8::new(0),
+        diagnostic_mode: std::sync::atomic::AtomicU8::new(diagnostics),
     })
 }
 

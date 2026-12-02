@@ -1940,6 +1940,25 @@ impl WebviewEngine {
         );
     }
 
+    /// Optional full-mode sample under the same committed-document witness.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_native_developer_telemetry(
+        &self,
+        id: zephium_core::ids::ItemId,
+        profile: zephium_core::ids::ProfileId,
+        epoch: u64,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                host.zeus_native_developer_telemetry(id, profile, epoch, deadline, done)
+            },
+        );
+    }
+
     /// Revokes an in-flight Zeus QA CDP collection on its host STA. No
     /// credentials, IDs, sample contents, or result cross this command.
     #[cfg(all(target_os = "windows", feature = "zeus"))]

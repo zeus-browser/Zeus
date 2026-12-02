@@ -1,6 +1,6 @@
 //! Zeus main-thread witness of an already existing browser view.
 //! The witness does not invoke CDP. The gated diagnostics path delegates to
-//! the fixed native sampler without navigation, scripts, URLs or credentials.
+//! fixed native probes on the already committed document.
 use std::sync::atomic::Ordering;
 
 use zephium_core::ids::{ItemId, ProfileId};
@@ -24,6 +24,40 @@ fn admits_document(
 }
 
 impl EngineHost {
+    #[cfg(feature = "zeus-qa-trace")]
+    pub(crate) fn zeus_native_developer_telemetry(
+        &mut self,
+        id: ItemId,
+        profile: ProfileId,
+        epoch: u64,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
+    ) {
+        if self
+            .zeus_native_document_witness(id, profile)
+            .is_none_or(|document| document.committed_epoch != epoch)
+        {
+            done(None);
+            return;
+        }
+        let Some(view) = self.views.get(&id) else {
+            done(None);
+            return;
+        };
+        crate::platform::windows::zeus_developer_telemetry::sample(
+            &view.view,
+            deadline,
+            move |data| {
+                let _ = super::try_with(move |host| {
+                    let still_same = host
+                        .zeus_native_document_witness(id, profile)
+                        .is_some_and(|document| document.committed_epoch == epoch);
+                    done(if still_same { data } else { None });
+                });
+            },
+        );
+    }
+
     /// A fixed one-shot CDP metric sample from an existing, presentable
     /// regular tab. Both before dispatch and after the native callback the
     /// engine independently rechecks the same committed document epoch.

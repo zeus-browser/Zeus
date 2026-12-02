@@ -238,12 +238,31 @@
   backdrop-filter: blur(16px);
 }
 
+@keyframes zeus-agent-slide-in {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
 .zeus-agent-layout[data-has-page="true"] .zeus-agent-panel {
   flex: 0 0 420px;
   width: 420px;
   border-inline-start: 1px solid var(--zeus-hairline);
   background: var(--zeus-glass);
   backdrop-filter: blur(24px);
+  animation: zeus-agent-slide-in 170ms cubic-bezier(0.2, 0, 0, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .zeus-agent-layout[data-has-page="true"] .zeus-agent-panel {
+    animation: none;
+  }
 }
 
 .agent-header {

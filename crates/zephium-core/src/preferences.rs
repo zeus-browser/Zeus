@@ -197,12 +197,16 @@ pub fn feature_enabled(stored: impl Fn(&str) -> Option<String>, feature: &str) -
     }
 }
 
-/// A positive, persisted owner choice allows bounded numeric page
+/// A positive, persisted owner choice allows bounded page
 /// diagnostics to be disclosed to the selected Work model without another
 /// native modal. Missing/invalid values always require per-call consent.
 /// This does NOT authorize navigation, arbitrary DOM, Control or files.
 pub fn native_diagnostics_auto_share(value: Option<&str>) -> bool {
-    value == Some("always")
+    matches!(value, Some("always" | "full"))
+}
+
+pub fn native_diagnostics_full_mode(value: Option<&str>) -> bool {
+    value == Some("full")
 }
 
 /// Enables offering QA Control. Each operation still requires native consent.
@@ -284,7 +288,7 @@ pub fn value_allowed(key: &str, value: &str) -> bool {
         // Native writes `pending` on a fresh install; chrome only ever
         // finishes it, or asks for it again to replay.
         "onboarding" => matches!(value, "pending" | "done"),
-        "work.native-diagnostics" => matches!(value, "ask" | "always"),
+        "work.native-diagnostics" => matches!(value, "ask" | "always" | "full"),
         "work.native-control" => matches!(value, "off" | "confirm"),
         "time.retention" => matches!(value, "30" | "90" | "365"),
         "focus.minutes" => value.parse::<u16>().is_ok_and(|minutes| {
@@ -364,14 +368,27 @@ pub fn value_allowed(key: &str, value: &str) -> bool {
 mod tests {
     use super::*;
     #[test]
-    fn native_diagnostic_default_is_ask_and_only_explicit_always_enables_auto_share() {
+    fn native_diagnostic_default_is_ask_and_auto_share_requires_always_or_full() {
         assert!(!native_diagnostics_auto_share(None));
         assert!(!native_diagnostics_auto_share(Some("ask")));
         assert!(!native_diagnostics_auto_share(Some("ALWAYS")));
         assert!(!native_diagnostics_auto_share(Some("true")));
+        assert!(!native_diagnostics_auto_share(Some("FULL")));
         assert!(native_diagnostics_auto_share(Some("always")));
+        assert!(native_diagnostics_auto_share(Some("full")));
+        assert!(native_diagnostics_full_mode(Some("full")));
+        for value in [
+            None,
+            Some("ask"),
+            Some("always"),
+            Some("FULL"),
+            Some("true"),
+        ] {
+            assert!(!native_diagnostics_full_mode(value));
+        }
         assert!(value_allowed("work.native-diagnostics", "ask"));
         assert!(value_allowed("work.native-diagnostics", "always"));
+        assert!(value_allowed("work.native-diagnostics", "full"));
         assert!(!value_allowed("work.native-diagnostics", "true"));
     }
 
