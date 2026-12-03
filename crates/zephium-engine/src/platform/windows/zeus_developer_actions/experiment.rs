@@ -1,6 +1,7 @@
 //! Fixed startup sampling and a one-shot native reload witness.
 use super::super::zeus_developer_telemetry::{
     clock_skew_ms, media_pipeline, navigation_transitions, next_nav_id, page_session_id,
+    runtime_diagnostics,
 };
 use super::{
     add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
@@ -853,12 +854,16 @@ const STARTUP_TIMELINE: &str = r#"(() => {
     const st = window.__zeusQaScriptletTrace;
     const pipeline = window.__zeusQaMediaPipeline;
     const nav = window.__zeusQaNavTransitions;
+    const runtime = window.__zeusQaRuntimeDiag;
     return {
         events: qa?.events,
         startup: qa?.startup,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events?.slice(-60)},
-        media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped},
+        runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
+                              data_consumptions:runtime?.data_consumptions},
+        media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped,
+                         buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary},
         scriptlet: Array.isArray(st?.events) ? st.events.slice(-120) : [],
         scriptlet_dropped: typeof st?.dropped === 'number' ? st.dropped : 0
     };
@@ -1001,6 +1006,7 @@ fn payload(
         "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),"epoch_ms":raw["epoch_ms"].as_u64(),
         "navigation":navigation,"media":media,"youtube_timeline":timeline,
         "media_pipeline":pipeline,
+        "runtime_diagnostics":runtime_diagnostics(&qa["runtime_diagnostics"], Some((since, cutoff))),
         "youtube_timeline_available":events.is_some(),
         "youtube_timeline_may_be_truncated":events.is_some_and(|events| events.len() >= TIMELINE_LIMIT),
         "scriptlet_trace":scriptlet_trace,
@@ -1599,6 +1605,7 @@ fn sample_now(
     let network = trace.and_then(|trace| {
         let mut trace = trace.lock().ok()?;
         let completeness = trace.completeness();
+        let retries = trace.retry_summary();
         let (events, failures) = trace.take();
         Some((
             trace.nav_id().to_owned(),
@@ -1606,6 +1613,7 @@ fn sample_now(
             completeness,
             events,
             failures,
+            retries,
         ))
     });
     let nav_id = network
@@ -1659,12 +1667,13 @@ fn sample_now(
         payload["adblock_decisions"] = json!(adblock.recent());
         let mut network_completeness = Value::Null;
         let mut overhead = poll_overhead;
-        if let Some((_, network_overhead, completeness, events, failures)) = network {
+        if let Some((_, network_overhead, completeness, events, failures, retries)) = network {
             overhead += network_overhead;
             if completeness["truncated"] == true {
                 payload["completeness"]["truncated"] = json!(true);
             }
             network_completeness = completeness;
+            payload["runtime_diagnostics"]["retry_summary"] = retries;
             payload["early_network_events"] = json!(events);
             payload["network_failures"] = json!(failures);
         }

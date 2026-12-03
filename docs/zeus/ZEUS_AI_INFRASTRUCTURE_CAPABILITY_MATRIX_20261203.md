@@ -22,7 +22,8 @@ Both experiment MCP schemas expose flat `transition_mode` and
 `transition_script` properties. Rust enforces their permitted combinations.
 Work and the owner MCP bridge store completed observations and page
 experiments in `runs_store` first, with up to 256 KiB per run. The reply
-includes `run_id` and is capped at 96 KiB. A shortened reply marks
+includes `run_id` and is capped at 96 KiB. To meet that cap, the reply can
+drop data consumption, long timer and buffer append rows. A shortened reply marks
 `reply_truncated` and `full_detail_in_runs_store`. Use `zeus_data` with
 `op: "get_run"` and that ID to page the retained detail. Captured body text
 is available separately through its scoped body ID.
@@ -41,7 +42,9 @@ Blocker and CDP network events use a shared `event_id` sequence. Network
 observation and reload collections retain up to 512 responses and 256 failures
 before output and history limits apply. A network response row preserves
 `started_epoch_ms`, `response_epoch_ms`, `finished_epoch_ms`, and
-`encoded_data_length` when available, alongside its correlation IDs.
+`encoded_data_length` when available, alongside its correlation IDs. Available
+phases are monotonic per request, and `completeness.network.timestamp_clamped_count`
+counts timestamp clamps.
 `observer_diagnostics` reports
 `nav_id`, signed `clock_skew_ms` when the page clock sample is valid,
 `observer_overhead_ms` and drop counts. The page clock sample can be integer
@@ -52,19 +55,30 @@ failures via `failure_stage` and `failure_reason` within the caller's live scope
 `zeus_capabilities` advertises these fields and the SPA and media lifecycle
 capabilities. Captured body metadata carries
 `nav_id` and `request_id`. Job rows expose IDs on their event payloads.
-Both timeline operations expand saved run details into network response,
-network failure, scriptlet trace, SPA transition, and media pipeline rows. Each child links to
-its run and inherits the available navigation and parent-run IDs. A navigation
-query can return the run header, its saved events, and its captured body metadata.
+Both timeline operations expand saved run details into `network_response`,
+`network_failure`, `scriptlet_trace`, `spa_transition`, `data_consumption`,
+`buffer_append`, `media_pipeline`, and `long_timer` rows. Each child links to
+its run and inherits available navigation and parent-run IDs. A `trace_chain`
+query by `nav_id` can show the run header, captured body metadata, and the
+network response, data consumption, buffer append, and playback sequence in
+timestamp order, alongside long timers.
 Scriptlet mutation rows can include bounded redacted `target`, `op`,
 `before_preview`, and `after_preview`. The generic `media_pipeline` probe
 captures HTML audio/video and MSE transitions on instrumented documents.
 Run headers project `navigation_kind` and `page_session_id`. Observed
 same-document transitions or a positive `spa_nav_seq` on an existing
 document yield `spa_transition`. A fresh reload reports `full_load`
-unless a transition is observed in the new capture. MSE events expose
-`appendBuffer` with `byte_length`, `buffer_abort`, and available
-`close_reason` values. Media lifecycle rows can expose `media_instance_id`,
+unless a transition is observed in the new capture. SPA detection includes
+Navigation API `currententrychange` (`trigger: "navigation_api"`), History
+and URL changes. Same-path query changes set `query_changed: true` with query
+values omitted. `media_pipeline.events` retains `playing`, `buffer_abort`,
+and source closure events with `close_reason` when available.
+`buffer_appends` separately samples `appendBuffer` with `byte_length`, and
+`append_summary` reports append counts, bytes, first and last times, and MIME
+totals. `runtime_diagnostics` exposes `data_consumptions` (`fetch_arraybuffer`
+and `xhr_binary` with `byte_length`), `long_timers` (scheduled timeouts with
+`delay_ms` of at least 500), and `retry_summary` (repeated network attempts
+grouped by method and redacted URL path). Media lifecycle rows can expose `media_instance_id`,
 `playback_session_id`, `lifecycle_phase`, `state_diff`, and
 `recreation_reason` to correlate element reuse with the SPA transition.
 See the

@@ -1257,16 +1257,29 @@ fn capabilities_report(
         "telemetry":{
             "network_capture_limits":{"responses":max_responses,"failures":max_failures},
             "network_response_fields":["started_epoch_ms","response_epoch_ms","finished_epoch_ms","encoded_data_length"],
+            "network_timestamps":"For each request, started_epoch_ms <= response_epoch_ms <= finished_epoch_ms when those phases are available. completeness.network.timestamp_clamped_count counts timestamp clamps.",
             "clock_skew_ms":"Accepts integer or floating-point page clock samples. A missing or invalid sample yields null and collection continues.",
             "zero_event_degraded_reason":"zero_events_captured",
             "scriptlet_mutation_fields":["target","op","before_preview","after_preview"],
             "media_pipeline":["media_element","mse"],
+            "media_pipeline_fields":{
+                "events":"HTML media and MSE lifecycle events including playing, buffer_abort and sourceclose.",
+                "buffer_appends":"Separate appendBuffer samples with byte_length.",
+                "append_summary":"Append counts and bytes, first and last append times, and totals by MIME type."
+            },
             "media_buffer_operations":["appendBuffer","buffer_abort"],
             "media_buffer_fields":["byte_length","close_reason"],
             "media_element_loadstart_fields":["recreation_reason"],
             "media_lifecycle_fields":["media_instance_id","playback_session_id","lifecycle_phase","state_diff"],
             "navigation_kind":"spa_transition when transition events are observed or an existing document has a positive spa_nav_seq. For a fresh reload, only transitions observed in the new capture count. Otherwise full_load.",
-            "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition"]
+            "spa_transitions":"Navigation API currententrychange, history and URL changes. Transitions can report trigger=navigation_api and query_changed=true for a same-path query change.",
+            "runtime_diagnostics":{
+                "data_consumptions":"fetch_arraybuffer and xhr_binary samples with byte_length.",
+                "long_timers":"Scheduled timeouts with delay_ms of at least 500.",
+                "retry_summary":"Repeated network attempts grouped by method and redacted URL path."
+            },
+            "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition","data_consumption","buffer_append","long_timer"],
+            "trace_chain":"Use zeus_data trace_chain with nav_id to view retained network responses, data consumption, buffer appends, media lifecycle and long timers chronologically. query_timeline expands the same run rows."
         },
         "cdp":{
             "generic_call_available":browser_control,
@@ -2108,6 +2121,9 @@ fn store_capture_reply(
         "/console",
         "/long_tasks",
         "/youtube_timeline",
+        "/runtime_diagnostics/data_consumptions",
+        "/runtime_diagnostics/long_timers",
+        "/media_pipeline/buffer_appends",
         "/media_pipeline/events",
         "/spa_transitions",
     ] {
@@ -2229,6 +2245,31 @@ mod tests {
             } else if expected_id == "r2" {
                 assert!(reply.get("script_result").is_none());
             }
+        }
+    }
+
+    #[test]
+    fn zeus_model_capture_trims_new_diagnostic_arrays_only_in_reply() {
+        let runs = runs_store::RunsStore::default();
+        let scope = (ProfileId::from(73), None);
+        for (section, field) in [
+            ("media_pipeline", "buffer_appends"),
+            ("runtime_diagnostics", "data_consumptions"),
+            ("runtime_diagnostics", "long_timers"),
+        ] {
+            let mut payload = json!({"ok":true});
+            payload[section] = json!({});
+            payload[section][field] = json!(vec![json!({"preview":"x".repeat(1024)}); 100]);
+            let reply =
+                store_capture_reply(&runs, scope, runs_store::Kind::Observe, payload.clone());
+            assert!(reply.to_string().len() <= MAX_CAPTURE_REPLY_BYTES);
+            assert_eq!(reply["reply_truncated"], true);
+            assert_eq!(reply["full_detail_in_runs_store"], true);
+            let rows = reply[section][field].as_array().unwrap();
+            assert!(!rows.is_empty() && rows.len() < 100);
+            let run_id = reply["run_id"].as_str().unwrap();
+            let stored = serde_json::to_value(runs.get(scope, run_id).unwrap()).unwrap();
+            assert_eq!(stored["summary"], payload);
         }
     }
 

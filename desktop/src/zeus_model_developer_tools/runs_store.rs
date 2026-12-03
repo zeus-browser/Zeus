@@ -284,6 +284,15 @@ impl Run {
             (&summary["scriptlet_trace"]["events"], "scriptlet_trace"),
             (&summary["spa_transitions"], "spa_transition"),
             (&summary["media_pipeline"]["events"], "media_pipeline"),
+            (
+                &summary["media_pipeline"]["buffer_appends"],
+                "buffer_append",
+            ),
+            (
+                &summary["runtime_diagnostics"]["data_consumptions"],
+                "data_consumption",
+            ),
+            (&summary["runtime_diagnostics"]["long_timers"], "long_timer"),
         ] {
             for event in events.as_array().into_iter().flatten() {
                 let Some(mut fields) = event.as_object().cloned() else {

@@ -16,8 +16,9 @@ use windows::core::HSTRING;
 use wry::WebViewExtWindows;
 
 use super::zeus_developer_telemetry::{
-    clock_skew_ms, drop_media_pipeline_event, epoch_ms, media_pipeline, navigation_transitions,
-    origin_path, page_session_id, scriptlet_trace_event, youtube_timeline_event,
+    clock_skew_ms, drop_media_pipeline_event, epoch_ms, media_pipeline, media_pipeline_drop_field,
+    navigation_transitions, origin_path, page_session_id, runtime_diagnostics,
+    scriptlet_trace_event, youtube_timeline_event,
 };
 
 pub(crate) mod body_store;
@@ -826,7 +827,7 @@ fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value>
     for &key in arrays {
         while bytes > max_bytes {
             let items = if key == "media_pipeline" {
-                &value[key]["events"]
+                &value[key][media_pipeline_drop_field(&value[key])]
             } else {
                 &value[key]
             };
@@ -1480,10 +1481,14 @@ const TIMELINE: &str = r#"(() => {
     const scriptlet_dropped = typeof st?.dropped === 'number' ? st.dropped : 0;
     const pipeline = window.__zeusQaMediaPipeline;
     const nav = window.__zeusQaNavTransitions;
+    const runtime = window.__zeusQaRuntimeDiag;
     return { yt, scriptlet, scriptlet_dropped,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events?.slice(-60)},
-        media_pipeline: { events:pipeline?.events, dropped:pipeline?.dropped } };
+        runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
+                              data_consumptions:runtime?.data_consumptions},
+        media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped,
+                         buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary} };
 })()"#;
 
 fn metrics(raw: Value) -> Option<Value> {
@@ -1846,6 +1851,12 @@ impl Observation {
             .then(|| self.loading_failed.get()));
         let mut trace = self.network_trace.borrow_mut();
         let network_completeness = self.network_enabled.get().then(|| trace.completeness());
+        let mut runtime = runtime_diagnostics(
+            val.map_or(&Value::Null, |v| &v["runtime_diagnostics"]),
+            None,
+        );
+        runtime["retry_summary"] = trace.retry_summary();
+        payload["runtime_diagnostics"] = runtime;
         let nav_id = trace.nav_id().to_owned();
         let (events, failures) = trace.take();
         drop(trace);

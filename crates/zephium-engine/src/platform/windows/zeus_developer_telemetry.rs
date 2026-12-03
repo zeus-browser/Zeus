@@ -46,7 +46,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 const match = /^\s*at\s+(?:(.*?)\s+\()?(.+):(\d{1,9}):(\d{1,9})\)?$/.exec(frame);
                 if (!match) continue;
                 const name = match[1] || "<anonymous>";
-                if (/^(?:(?:Object\.)?record|__traceCaller|__zt|__ztMutation|traceMutation|__run|Object\.(?:apply|pruneJson|pruneXmlDocument)|pruneJson|pruneXmlDocument|sanitizeText)$/.test(name)) continue;
+                if (/^(?:(?:Object\.)?record|__traceCaller|recordLongTimer|__zt|__ztMutation|traceMutation|__run|Object\.(?:apply|pruneJson|pruneXmlDocument)|pruneJson|pruneXmlDocument|sanitizeText)$/.test(name)) continue;
                 if (!/^(?:<anonymous>|[a-zA-Z_$][\w.$<>]{0,79})$/.test(name)) continue;
                 // Keep the function label and coordinates only. Stack locations can carry secrets.
                 return __traceText(name + ":" + match[3] + ":" + match[4]);
@@ -85,33 +85,64 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         });
     }
 
+    const apply = Reflect.apply;
+    const wrap = (target, op, observe, failed) => {
+        try {
+            const original = target?.[op];
+            if (typeof original !== "function") return;
+            target[op] = new Proxy(original, {
+                apply(native, receiver, args) {
+                    let result;
+                    try {
+                        result = apply(native, receiver, args);
+                    } catch (error) {
+                        try { failed?.(receiver, error); } catch {}
+                        throw error;
+                    }
+                    try { observe(receiver, args, result); } catch {}
+                    return result;
+                }
+            });
+        } catch {}
+    };
+
     const pageSessionId = "pg_" + Math.round(__origin) + "_" + Math.random().toString(36).slice(2);
     const navTransitions = [];
     let navSeq = 0;
     let lastTransition = null;
+    let checkUrl = () => {};
     if (!window.__zeusQaNavTransitions) {
-        const apply = Reflect.apply;
         const pageHistory = history;
-        const path = () => (location.origin + location.pathname).slice(0, 512);
+        const path = () => location.origin + location.pathname;
+        let previousHref = location.href;
         let previousPath = path();
+        let previousQuery = location.search;
         const recordTransition = trigger => {
-            const toPath = path();
+            const href = location.href;
             const t = __elapsed();
+            const sameHref = href === previousHref;
+            if (sameHref && (trigger === "url_change" || (lastTransition && t - lastTransition.t_ms < 50))) return;
+            const toPath = path();
+            const query = location.search;
             lastTransition = {
                 seq: ++navSeq, navigation_kind: "spa_transition", trigger,
-                from_path: previousPath, to_path: toPath,
+                from_path: previousPath.slice(0, 512), to_path: toPath.slice(0, 512),
+                query_changed: previousPath === toPath && previousQuery !== query,
                 epoch_ms: Math.round(__origin + t), t_ms: t,
                 first_playing_since_transition_ms: null
             };
+            previousHref = href;
             previousPath = toPath;
+            previousQuery = query;
             if (navTransitions.length === 60) navTransitions.shift();
             navTransitions.push(lastTransition);
         };
+        checkUrl = () => { try { recordTransition("url_change"); } catch {} };
         Object.defineProperty(window, "__zeusQaNavTransitions", {
             value: Object.freeze({
                 page_session_id: pageSessionId,
-                get spa_nav_seq() { return navSeq; },
-                get events() { return navTransitions.map(event => ({ ...event })); }
+                get spa_nav_seq() { checkUrl(); return navSeq; },
+                get events() { checkUrl(); return navTransitions.map(event => ({ ...event })); }
             })
         });
         for (const method of ["pushState", "replaceState"]) {
@@ -130,6 +161,80 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 try { if (event.isTrusted) recordTransition(type); } catch {}
             }, { passive:true });
         }
+        try {
+            window.navigation?.addEventListener("currententrychange", event => {
+                try { if (event.isTrusted) recordTransition("navigation_api"); } catch {}
+            });
+        } catch {}
+        // Catch changes made without a History wrapper or navigation event.
+        try { window.setInterval(checkUrl, 250); } catch {}
+    }
+
+    if (!window.__zeusQaRuntimeDiag) {
+        const longTimers = [];
+        const dataConsumptions = [];
+        const listen = EventTarget.prototype.addEventListener;
+        let totalLongTimers = 0;
+        const record = (rows, fields) => {
+            const t = __elapsed();
+            if (rows.length === 40) rows.shift();
+            rows.push(Object.freeze({ ...fields, t_ms:t, epoch_ms:Math.round(__origin + t) }));
+        };
+        const consume = (kind, rawUrl, byteLength) => {
+            if (!Number.isSafeInteger(byteLength) || byteLength < 0) return;
+            const url = new URL(rawUrl);
+            if (url.protocol !== "http:" && url.protocol !== "https:") return;
+            record(dataConsumptions, { kind, url:(url.origin + url.pathname).slice(0, 512), byte_length:byteLength });
+        };
+        Object.defineProperty(window, "__zeusQaRuntimeDiag", {
+            value: Object.freeze({
+                get long_timers() { return longTimers.slice(); },
+                get total_long_timers() { return totalLongTimers; },
+                get data_consumptions() { return dataConsumptions.slice(); }
+            })
+        });
+        wrap(window, "setTimeout", function recordLongTimer(_, [, delay]) {
+            // Avoid coercing objects or inspecting timer callbacks.
+            if (typeof delay !== "number" && typeof delay !== "string") return;
+            const delayMs = Number(delay) | 0;
+            if (delayMs < 500) return;
+            totalLongTimers++;
+            record(longTimers, { delay_ms:delayMs, caller:__traceCaller() });
+        });
+
+        const then = Promise.prototype.then;
+        const responsePrototype = window.Response?.prototype;
+        const responseUrl = responsePrototype && Object.getOwnPropertyDescriptor(responsePrototype, "url")?.get;
+        wrap(responsePrototype, "arrayBuffer", (response, _, promise) => {
+            const url = apply(responseUrl, response, []);
+            apply(then, promise, [buffer => {
+                try { consume("fetch_arraybuffer", url, buffer.byteLength); } catch {}
+            }, () => {}]);
+        });
+        const xhrs = new WeakSet();
+        const xhrPrototype = window.XMLHttpRequest?.prototype;
+        const watchXhr = xhr => {
+            if (xhrs.has(xhr)) return;
+            apply(listen, xhr, ["load", event => {
+                try {
+                    if (!event.isTrusted) return;
+                    const type = xhr.responseType;
+                    if (type !== "arraybuffer" && type !== "blob") return;
+                    const binary = xhr.response;
+                    if (binary) consume("xhr_binary", xhr.responseURL, type === "blob" ? binary.size : binary.byteLength);
+                } catch {}
+            }, { capture:true, passive:true }]);
+            xhrs.add(xhr);
+        };
+        try {
+            xhrPrototype.send = new Proxy(xhrPrototype.send, {
+                apply(native, xhr, args) {
+                    // Register before send for synchronous XHR as well.
+                    try { watchXhr(xhr); } catch {}
+                    return apply(native, xhr, args);
+                }
+            });
+        } catch {}
     }
 
     if (!window.__zeusQaMediaPipeline) {
@@ -137,9 +242,31 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         let mediaNext = 0;
         let mediaSize = 0;
         let mediaDropped = 0;
+        const bufferAppends = [];
+        const byMime = new Map();
+        let totalAppends = 0;
+        let totalBytes = 0;
+        let firstAppend = null;
+        let lastAppend = null;
         const recordMedia = event => {
             event.t_ms = Math.round(__elapsed());
             event.epoch_ms = Math.round(__origin + event.t_ms);
+            if (event.op === "appendBuffer") {
+                const bytes = event.byte_length ?? 0;
+                totalAppends++;
+                totalBytes += bytes;
+                firstAppend ??= event.epoch_ms;
+                lastAppend = event.epoch_ms;
+                let mime = event.mime ?? "unknown";
+                if (!byMime.has(mime) && byMime.size >= 15) mime = "other";
+                const counts = byMime.get(mime) ?? { count:0, bytes:0 };
+                counts.count++;
+                counts.bytes += bytes;
+                byMime.set(mime, counts);
+                if (bufferAppends.length === 40) bufferAppends.splice(20, 1);
+                bufferAppends.push(Object.freeze(event));
+                return;
+            }
             if (mediaSize === mediaRing.length) mediaDropped++;
             mediaRing[mediaNext] = Object.freeze(event);
             mediaNext = (mediaNext + 1) % mediaRing.length;
@@ -148,6 +275,12 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         Object.defineProperty(window, "__zeusQaMediaPipeline", {
             value: Object.freeze({
                 get dropped() { return mediaDropped; },
+                get buffer_appends() { return bufferAppends.slice(); },
+                get append_summary() {
+                    return { total_count:totalAppends, total_bytes:totalBytes,
+                        first_append_epoch_ms:firstAppend, last_append_epoch_ms:lastAppend,
+                        by_mime:Object.fromEntries(Array.from(byMime, ([mime, counts]) => [mime, { ...counts }])) };
+                },
                 get events() {
                     const oldest = (mediaNext + mediaRing.length - mediaSize) % mediaRing.length;
                     return __snap({ length: mediaSize }, (_, i) => mediaRing[(oldest + i) % mediaRing.length]);
@@ -173,6 +306,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 try {
                     const v = event.target;
                     if (!event.isTrusted || !(v instanceof mediaElement)) return;
+                    checkUrl();
                     const t = __elapsed();
                     let instance = instances.get(v);
                     if (!instance) {
@@ -236,7 +370,6 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         const prototype = window.MediaSource?.prototype;
         if (prototype) {
-            const apply = Reflect.apply;
             const listen = EventTarget.prototype.addEventListener;
             const readyState = Object.getOwnPropertyDescriptor(prototype, "readyState")?.get;
             const bufferPrototype = window.SourceBuffer?.prototype;
@@ -277,25 +410,6 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     }, { passive:true }]);
                 }
                 return state;
-            };
-            const wrap = (target, op, observe, failed) => {
-                try {
-                    const original = target?.[op];
-                    if (typeof original !== "function") return;
-                    target[op] = new Proxy(original, {
-                        apply(native, receiver, args) {
-                            let result;
-                            try {
-                                result = apply(native, receiver, args);
-                            } catch (error) {
-                                try { failed?.(receiver, error); } catch {}
-                                throw error;
-                            }
-                            try { observe(receiver, args, result); } catch {}
-                            return result;
-                        }
-                    });
-                } catch {}
             };
             const recordFailure = op => (source, error) => {
                 const name = error?.name;
@@ -526,7 +640,8 @@ const EXPRESSION: &str = r#"(() => {
     const failed = entry => entry.status >= 400;
     return {
         page_epoch_ms: Date.now(),
-        media_pipeline: {events: window.__zeusQaMediaPipeline?.events, dropped: window.__zeusQaMediaPipeline?.dropped},
+        media_pipeline: {events: window.__zeusQaMediaPipeline?.events, dropped: window.__zeusQaMediaPipeline?.dropped,
+            buffer_appends: window.__zeusQaMediaPipeline?.buffer_appends, append_summary: window.__zeusQaMediaPipeline?.append_summary},
         clock_origin_epoch_ms: Math.round(timeOrigin),
         epoch_ms: Math.round(timeOrigin + sampled),
         origin_path: (location.origin + location.pathname).slice(0, 512),
@@ -957,34 +1072,40 @@ pub(super) fn navigation_transitions(raw: &Value) -> Vec<Value> {
     let Some(events) = raw["events"].as_array() else {
         return Vec::new();
     };
-    let path = |value: &Value| {
-        let url = url::Url::parse(value.as_str()?).ok()?;
-        matches!(url.scheme(), "http" | "https").then(|| {
-            format!(
-                "{}{}",
-                url.origin().ascii_serialization(),
-                diagnostic_path(&url)
-            )
-            .chars()
-            .take(MAX_PATH_LENGTH)
-            .collect::<String>()
-        })
-    };
     events[events.len().saturating_sub(60)..].iter().filter_map(|item| {
         let trigger = item["trigger"].as_str()?;
-        if !matches!(trigger, "pushState" | "replaceState" | "popstate" | "hashchange") {
+        if !matches!(trigger,
+            "pushState" | "replaceState" | "popstate" | "hashchange" | "navigation_api" | "url_change"
+        ) {
             return None;
         }
+        let from_path = diagnostic_origin_path(item["from_path"].as_str()?)?;
+        let to_path = diagnostic_origin_path(item["to_path"].as_str()?)?;
         Some(json!({
             "seq": item["seq"].as_u64().filter(|seq| *seq > 0)?,
             "navigation_kind":"spa_transition","trigger":trigger,
-            "from_path":path(&item["from_path"])?, "to_path":path(&item["to_path"])?,
+            "query_changed": from_path == to_path && item["query_changed"] == true,
+            "from_path":from_path, "to_path":to_path,
             "epoch_ms":opt_f64(item,"epoch_ms").filter(|t| *t >= 0.0)?,
             "t_ms":opt_f64(item,"t_ms").filter(|t| *t >= 0.0)?,
             "first_playing_since_transition_ms":opt_f64(item,"first_playing_since_transition_ms")
                 .filter(|t| *t >= 0.0)
         }))
     }).collect()
+}
+
+pub(super) fn diagnostic_origin_path(value: &str) -> Option<String> {
+    let url = url::Url::parse(value).ok()?;
+    matches!(url.scheme(), "http" | "https").then(|| {
+        format!(
+            "{}{}",
+            url.origin().ascii_serialization(),
+            diagnostic_path(&url)
+        )
+        .chars()
+        .take(MAX_PATH_LENGTH)
+        .collect::<String>()
+    })
 }
 
 fn media_pipeline_event(item: &Value) -> Option<Value> {
@@ -1098,41 +1219,147 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
     }
 }
 
-pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
-    let items = raw["events"].as_array().map_or(&[][..], Vec::as_slice);
-    let overflow = items.len().saturating_sub(MAX_MEDIA_PIPELINE_EVENTS);
-    let events: Vec<_> = items[overflow..]
+fn recent_rows(
+    raw: &Value,
+    cap: usize,
+    window_ms: Option<(f64, f64)>,
+) -> impl Iterator<Item = &Value> {
+    let rows = raw.as_array().map_or(&[][..], Vec::as_slice);
+    rows[rows.len().saturating_sub(cap)..]
         .iter()
-        .filter(|item| {
+        .filter(move |item| {
             window_ms.is_none_or(|(since, cutoff)| {
                 item["t_ms"]
                     .as_f64()
                     .is_some_and(|t| t >= since && t <= cutoff)
             })
         })
+}
+
+fn append_summary(raw: &Value) -> Value {
+    let by_mime: serde_json::Map<_, _> = raw["by_mime"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .take(16)
+        .filter_map(|(key, counts)| {
+            let mime = if matches!(key.as_str(), "unknown" | "other") {
+                key.clone()
+            } else {
+                media_mime(&json!(key))?
+            };
+            Some((
+                mime,
+                json!({"count":opt_u64(counts, "count")?, "bytes":opt_u64(counts, "bytes")?}),
+            ))
+        })
+        .collect();
+    json!({
+        "total_count":opt_u64(raw, "total_count").unwrap_or(0),
+        "total_bytes":opt_u64(raw, "total_bytes").unwrap_or(0),
+        "first_append_epoch_ms":opt_u64(raw, "first_append_epoch_ms"),
+        "last_append_epoch_ms":opt_u64(raw, "last_append_epoch_ms"),
+        "by_mime":by_mime
+    })
+}
+
+pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
+    let lifecycle = &raw["events"];
+    let events: Vec<_> = recent_rows(lifecycle, MAX_MEDIA_PIPELINE_EVENTS, window_ms)
+        .filter(|item| item["op"] != "appendBuffer")
         .filter_map(media_pipeline_event)
         .collect();
+    let appends = raw.get("buffer_appends").unwrap_or(lifecycle);
+    let buffer_appends: Vec<_> = recent_rows(appends, 40, window_ms)
+        .filter(|item| item["op"] == "appendBuffer")
+        .filter_map(media_pipeline_event)
+        .collect();
+    let summary = append_summary(&raw["append_summary"]);
+    let overflow = lifecycle
+        .as_array()
+        .map_or(0, Vec::len)
+        .saturating_sub(MAX_MEDIA_PIPELINE_EVENTS);
     let dropped = raw["dropped"]
         .as_u64()
         .unwrap_or_default()
         .saturating_add(overflow as u64);
-    json!({"events":events,"dropped":dropped})
+    json!({
+        "events":events, "buffer_appends":buffer_appends, "append_summary":summary,
+        "dropped":dropped,
+        "buffer_appends_dropped":summary["total_count"].as_u64().unwrap_or_default()
+            .saturating_sub(appends.as_array().map_or(0, |rows| rows.len().min(40)) as u64)
+    })
+}
+
+pub(super) fn media_pipeline_drop_field(pipeline: &Value) -> &'static str {
+    if pipeline["buffer_appends"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        "buffer_appends"
+    } else {
+        "events"
+    }
 }
 
 pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
-    if pipeline["events"]
-        .as_array_mut()
-        .and_then(Vec::pop)
-        .is_none()
-    {
+    let field = media_pipeline_drop_field(pipeline);
+    if pipeline[field].as_array_mut().and_then(Vec::pop).is_none() {
         return false;
     }
-    let dropped = pipeline["dropped"]
+    let counter = if field == "events" {
+        "dropped"
+    } else {
+        "buffer_appends_dropped"
+    };
+    let dropped = pipeline[counter]
         .as_u64()
         .unwrap_or_default()
         .saturating_add(1);
-    pipeline["dropped"] = json!(dropped);
+    pipeline[counter] = json!(dropped);
     true
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
+    let long_timers: Vec<_> = recent_rows(&raw["long_timers"], 40, window_ms)
+        .filter_map(|item| {
+            let caller = item["caller"].as_str().and_then(|value| {
+                let (function, coords) = value.split_once(':')?;
+                let (line, column) = coords.split_once(':')?;
+                (function.len() <= 80
+                    && function.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_.$<>".contains(&byte))
+                    && line.parse::<u32>().is_ok() && column.parse::<u32>().is_ok()
+                    )
+                    .then(|| scriptlet_preview(&item["caller"]))
+                    .flatten()
+            }).unwrap_or_else(|| "unknown".to_owned());
+            Some(json!({
+                "epoch_ms":opt_u64(item, "epoch_ms")?,
+                "t_ms":opt_f64(item, "t_ms").filter(|n| *n >= 0.0)?,
+                "delay_ms":opt_u64(item, "delay_ms").filter(|delay| (500..=i32::MAX as u64).contains(delay))?,
+                "caller":caller
+            }))
+        }).collect();
+    let data_consumptions: Vec<_> = recent_rows(&raw["data_consumptions"], 40, window_ms)
+        .filter_map(|item| {
+            let kind = item["kind"].as_str()?;
+            if !matches!(kind, "fetch_arraybuffer" | "xhr_binary") {
+                return None;
+            }
+            Some(json!({
+                "epoch_ms":opt_u64(item, "epoch_ms")?,
+                "t_ms":opt_f64(item, "t_ms").filter(|n| *n >= 0.0)?,
+                "kind":kind,
+                "url":diagnostic_origin_path(item["url"].as_str()?)?,
+                "byte_length":opt_u64(item, "byte_length").filter(|n| *n < (1 << 53))?
+            }))
+        })
+        .collect();
+    json!({
+        "long_timers":long_timers, "total_long_timers":opt_u64(raw, "total_long_timers").unwrap_or(0),
+        "data_consumptions":data_consumptions, "retry_summary":[]
+    })
 }
 
 pub(super) fn youtube_timeline_event(item: &Value) -> Option<Value> {
@@ -1426,14 +1653,66 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn runtime_rows_are_windowed_and_redacted_with_document_timer_total() {
+        let rows = runtime_diagnostics(
+            &json!({
+                "total_long_timers":75,
+                "long_timers":[
+                    {"t_ms":10,"epoch_ms":110,"delay_ms":500,"caller":"tick:12:9"},
+                    {"t_ms":20,"epoch_ms":120,"delay_ms":600,"caller":"https://example.test/?token=secret"},
+                    {"t_ms":21,"epoch_ms":121,"delay_ms":200,"caller":"short:12:9"}
+                ],
+                "data_consumptions":[
+                    {"t_ms":21,"epoch_ms":121,"kind":"xhr_binary","url":"https://u:p@example.test/api?token=secret#frag","byte_length":2048},
+                    {"t_ms":22,"epoch_ms":122,"kind":"fetch_text","url":"https://example.test/api","byte_length":10}
+                ]
+            }),
+            Some((20.0, 22.0)),
+        );
+        assert_eq!(rows["total_long_timers"], 75);
+        assert_eq!(
+            rows["long_timers"],
+            json!([{"t_ms":20.0,"epoch_ms":120,"delay_ms":600,"caller":"unknown"}])
+        );
+        assert_eq!(
+            rows["data_consumptions"],
+            json!([{
+                "t_ms":21.0,"epoch_ms":121,"kind":"xhr_binary","url":"https://example.test/api","byte_length":2048
+            }])
+        );
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn spa_sanitizer_accepts_navigation_and_url_change_without_queries() {
+        let mut transition = json!({
+            "seq":1, "trigger":"navigation_api", "query_changed":true, "epoch_ms":20, "t_ms":10,
+            "from_path":"https://example.test/watch?v=secret_a", "to_path":"https://example.test/watch?v=secret_b"
+        });
+        let nav = navigation_transitions(&json!({"events":[transition.clone()]}));
+        assert_eq!(nav[0]["query_changed"], true);
+        assert!(!nav[0].to_string().contains("secret"));
+        transition["trigger"] = json!("url_change");
+        transition["to_path"] = json!("https://example.test/elsewhere?v=secret_b");
+        let nav = navigation_transitions(&json!({"events":[transition]}));
+        assert_eq!(nav[0]["trigger"], "url_change");
+        assert_eq!(nav[0]["query_changed"], false);
+    }
+
     #[test]
     fn media_pipeline_sanitizes_buffer_metrics_and_close_reasons() {
         let result = media_pipeline(
-            &json!({"events":[
+            &json!({"buffer_appends":[
                 {"kind":"mse","op":"appendBuffer","t_ms":5,"epoch_ms":10,
                     "byte_length":4096,"buffered_end":6.25,"mime":"audio/mp4"},
                 {"kind":"mse","op":"appendBuffer","t_ms":6,"epoch_ms":11,
-                    "byte_length":-1,"buffered_end":-2},
+                    "byte_length":-1,"buffered_end":-2}
+            ],"append_summary":{
+                "total_count":100,"total_bytes":4096,"first_append_epoch_ms":10,"last_append_epoch_ms":11,
+                "by_mime":{"audio/mp4":{"count":100,"bytes":4096},"https://example.test/?token=secret":{"count":1,"bytes":4}}
+            },"events":[
                 {"kind":"mse","op":"sourceended","t_ms":7,"epoch_ms":12,
                     "end_reason":"decode","close_reason":"end_of_stream_decode"},
                 {"kind":"mse","op":"sourceclose","t_ms":8,"epoch_ms":13,
@@ -1445,17 +1724,29 @@ mod tests {
             None,
         );
         let events = result["events"].as_array().unwrap();
-        assert_eq!(events.len(), 6);
-        assert_eq!(events[0]["byte_length"], 4096);
-        assert_eq!(events[0]["buffered_end"], 6.25);
-        assert!(events[1]["byte_length"].is_null());
-        assert!(events[1]["buffered_end"].is_null());
-        assert_eq!(events[2]["close_reason"], "end_of_stream_decode");
-        assert_eq!(events[2]["end_reason"], "decode");
-        assert!(events[3]["close_reason"].is_null());
-        assert!(events[3]["end_reason"].is_null());
-        assert_eq!(events[4]["mime"], "audio/mp4");
-        assert!(events[5]["recreation_reason"].is_null());
+        let appends = result["buffer_appends"].as_array().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(appends.len(), 2);
+        assert_eq!(appends[0]["byte_length"], 4096);
+        assert_eq!(appends[0]["buffered_end"], 6.25);
+        assert!(appends[1]["byte_length"].is_null());
+        assert!(appends[1]["buffered_end"].is_null());
+        assert_eq!(events[0]["close_reason"], "end_of_stream_decode");
+        assert_eq!(events[0]["end_reason"], "decode");
+        assert!(events[1]["close_reason"].is_null());
+        assert!(events[1]["end_reason"].is_null());
+        assert_eq!(events[2]["mime"], "audio/mp4");
+        assert!(events[3]["recreation_reason"].is_null());
+        assert_eq!(
+            result["append_summary"]["by_mime"]["audio/mp4"]["count"],
+            100
+        );
+        assert_eq!(result["buffer_appends_dropped"], 98);
+        assert!(!result.to_string().contains("secret"));
+        let mut trimmed = result;
+        assert!(drop_media_pipeline_event(&mut trimmed));
+        assert_eq!(trimmed["events"].as_array().unwrap().len(), 4);
+        assert_eq!(trimmed["buffer_appends_dropped"], 99);
     }
 
     #[test]

@@ -28,6 +28,8 @@ use windows::core::HSTRING;
 
 pub(crate) const MAX_RESPONSES: usize = 512;
 pub(crate) const MAX_FAILURES: usize = 256;
+const MAX_RETRY_ATTEMPTS: usize = 512;
+const MAX_RETRY_ENDPOINTS: usize = 16;
 
 pub(super) const REQUEST: &str = "Network.requestWillBeSent";
 pub(super) const RESPONSE: &str = "Network.responseReceived";
@@ -74,6 +76,16 @@ pub(super) struct Trace {
     dropped_failures: usize,
     responses_without_request: usize,
     failures_without_request: usize,
+    timestamp_clamped_count: usize,
+    retry_attempts: Vec<RetryAttempt>,
+    dropped_retry_attempts: usize,
+}
+
+struct RetryAttempt {
+    method: &'static str,
+    url: String,
+    started_epoch_ms: u64,
+    failed: bool,
 }
 
 struct Request {
@@ -86,7 +98,8 @@ struct Request {
     initiator_type: &'static str,
     initiator_url: Option<String>,
     initiator_stack: Vec<Value>,
-    start_ms: Option<f64>,
+    request_timestamp_ms: Option<f64>,
+    retry_attempt: Option<usize>,
 }
 
 fn phase(timing: &Value, start: &str, end: &str) -> Option<f64> {
@@ -164,12 +177,28 @@ fn wall_time(item: &Value) -> Option<u64> {
         .then(|| epoch.round() as u64)
 }
 
-fn request_epoch(request: Option<&Request>, timestamp_ms: Option<f64>) -> Option<u64> {
-    let entry = request?;
-    let delta = timestamp_ms? - entry.start_ms?;
-    (0.0..=300_000.0)
-        .contains(&delta)
-        .then(|| entry.started_epoch_ms + delta.round() as u64)
+fn monotonic_timestamp_ms(item: &Value) -> Option<f64> {
+    let ms = item["timestamp"].as_f64()? * 1000.0;
+    (ms.is_finite() && ms >= 0.0).then_some(ms)
+}
+
+fn event_epoch(
+    request: Option<&Request>,
+    timestamp_ms: Option<f64>,
+    fallback: u64,
+    floor: u64,
+) -> (u64, bool) {
+    let anchored = request.and_then(|entry| {
+        let delta = timestamp_ms? - entry.request_timestamp_ms?;
+        Some((
+            entry
+                .started_epoch_ms
+                .saturating_add(delta.max(0.0).round() as u64),
+            delta < 0.0,
+        ))
+    });
+    let (epoch, delta_clamped) = anchored.unwrap_or((fallback, false));
+    (epoch.max(floor), delta_clamped || epoch < floor)
 }
 
 pub(super) fn request_id(item: &Value) -> Option<&str> {
@@ -237,8 +266,23 @@ impl Trace {
         let clock_origin = *self
             .clock_origin_epoch_ms
             .get_or_insert_with(|| wall_time(item).unwrap_or(received_epoch_ms));
-        let timestamp_ms = item["timestamp"].as_f64().map(|seconds| seconds * 1000.0);
-        let row_epoch = |request| request_epoch(request, timestamp_ms).unwrap_or(received_epoch_ms);
+        let timestamp_ms = monotonic_timestamp_ms(item);
+        let row_epoch =
+            |request, floor| event_epoch(request, timestamp_ms, received_epoch_ms, floor);
+        if method == FAILED
+            || (method == RESPONSE
+                && item["response"]["status"]
+                    .as_u64()
+                    .is_some_and(|status| status >= 400))
+        {
+            if let Some(index) = self
+                .requests
+                .get(id)
+                .and_then(|request| request.retry_attempt)
+            {
+                self.retry_attempts[index].failed = true;
+            }
+        }
         let matching_block = |request: Option<&Request>| {
             let entry = request?;
             self.scope
@@ -268,6 +312,27 @@ impl Trace {
                     .pointer("/redirectResponse/url")
                     .and_then(Value::as_str)
                     .and_then(origin_path);
+                let started_epoch_ms = wall_time(item).unwrap_or(received_epoch_ms);
+                let method = raw_method.and_then(diagnostic_method);
+                let retry_attempt =
+                    method
+                        .zip(request_url.and_then(
+                            super::super::zeus_developer_telemetry::diagnostic_origin_path,
+                        ))
+                        .and_then(|(method, url)| {
+                            if self.retry_attempts.len() == MAX_RETRY_ATTEMPTS {
+                                self.dropped_retry_attempts += 1;
+                                return None;
+                            }
+                            let index = self.retry_attempts.len();
+                            self.retry_attempts.push(RetryAttempt {
+                                method,
+                                url,
+                                started_epoch_ms,
+                                failed: false,
+                            });
+                            Some(index)
+                        });
                 self.requests.insert(
                     id.to_owned(),
                     Request {
@@ -276,10 +341,10 @@ impl Trace {
                             .as_ref()
                             .zip(raw_method)
                             .map(|(url, method)| diagnostic_request_key(url, method)),
-                        method: raw_method.and_then(diagnostic_method),
+                        method,
                         redirect_from,
                         query_class: parsed.as_ref().map(classify_diagnostic_query),
-                        started_epoch_ms: wall_time(item).unwrap_or(received_epoch_ms),
+                        started_epoch_ms,
                         initiator_type: match item
                             .pointer("/initiator/type")
                             .and_then(Value::as_str)
@@ -290,7 +355,8 @@ impl Trace {
                         },
                         initiator_url: source.and_then(Value::as_str).and_then(origin_path),
                         initiator_stack: initiator_stack(item),
-                        start_ms: timestamp_ms,
+                        request_timestamp_ms: timestamp_ms,
+                        retry_attempt,
                     },
                 );
             }
@@ -307,9 +373,9 @@ impl Trace {
                 self.responses_without_request += usize::from(request.is_none());
                 let status = response["status"].as_u64();
                 let elapsed = request
-                    .and_then(|entry| entry.start_ms)
-                    .zip(item["timestamp"].as_f64())
-                    .map_or(0.0, |(start, end)| (end * 1000.0 - start).max(0.0));
+                    .and_then(|entry| entry.request_timestamp_ms)
+                    .zip(timestamp_ms)
+                    .map_or(0.0, |(start, end)| (end - start).max(0.0));
                 let priority = if status.is_some_and(|status| status >= 400)
                     || url.ends_with("/youtubei/v1/player")
                     || url.ends_with("/youtubei/v1/next")
@@ -323,7 +389,10 @@ impl Trace {
                 } else {
                     0
                 };
-                let epoch = row_epoch(request);
+                let started_epoch_ms =
+                    request.map_or(received_epoch_ms, |entry| entry.started_epoch_ms);
+                let (epoch, clamped) = row_epoch(request, started_epoch_ms);
+                self.timestamp_clamped_count += usize::from(clamped);
                 let response_url = url::Url::parse(raw_url).ok();
                 let matched = if status == Some(403) {
                     request
@@ -347,7 +416,7 @@ impl Trace {
                     "method":request.and_then(|entry| entry.method),
                     "redirect_from":request.and_then(|entry| entry.redirect_from.as_deref()),
                     "epoch_ms":epoch,"t_ms":epoch.saturating_sub(clock_origin),
-                    "started_epoch_ms":request.map(|entry| entry.started_epoch_ms),
+                    "started_epoch_ms":started_epoch_ms,
                     "response_epoch_ms":epoch,
                     "clock_origin_epoch_ms":clock_origin,
                     "query_class":query,"media_role":classification_field(query, "media_role", "unknown"),
@@ -400,7 +469,9 @@ impl Trace {
             FAILED if self.failures.len() < MAX_FAILURES => {
                 let request = self.requests.get(id);
                 self.failures_without_request += usize::from(request.is_none());
-                let epoch = row_epoch(request);
+                let (epoch, clamped) =
+                    row_epoch(request, request.map_or(0, |entry| entry.started_epoch_ms));
+                self.timestamp_clamped_count += usize::from(clamped);
                 let matched = matching_block(request);
                 let query = request.and_then(|entry| entry.query_class.as_ref());
                 let mut row = json!({
@@ -441,9 +512,11 @@ impl Trace {
         }) else {
             return;
         };
-        let timestamp_ms = item["timestamp"].as_f64().map(|seconds| seconds * 1000.0);
-        row["finished_epoch_ms"] =
-            json!(request_epoch(request, timestamp_ms).unwrap_or_else(epoch_ms));
+        let floor = row["response_epoch_ms"].as_u64().unwrap_or_default();
+        let (epoch, clamped) =
+            event_epoch(request, monotonic_timestamp_ms(item), epoch_ms(), floor);
+        self.timestamp_clamped_count += usize::from(clamped);
+        row["finished_epoch_ms"] = json!(epoch);
         row["encoded_data_length"] = json!(item["encodedDataLength"]
             .as_f64()
             .filter(|n| (0.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0)
@@ -461,8 +534,50 @@ impl Trace {
             "dropped_failures": self.dropped_failures,
             "responses_without_request": self.responses_without_request,
             "failures_without_request": self.failures_without_request,
-            "truncated": self.dropped_requests + self.dropped_responses + self.dropped_failures > 0,
+            "timestamp_clamped_count": self.timestamp_clamped_count,
+            "dropped_retry_attempts": self.dropped_retry_attempts,
+            "truncated": self.dropped_requests + self.dropped_responses + self.dropped_failures
+                + self.dropped_retry_attempts > 0,
         })
+    }
+
+    pub(super) fn retry_summary(&self) -> Value {
+        let mut endpoints: HashMap<_, Vec<&RetryAttempt>> = HashMap::new();
+        for attempt in &self.retry_attempts {
+            endpoints
+                .entry((attempt.method, attempt.url.as_str()))
+                .or_default()
+                .push(attempt);
+        }
+        let mut repeated: Vec<_> = endpoints
+            .into_iter()
+            .filter(|(_, attempts)| attempts.len() >= 2)
+            .collect();
+        repeated.sort_unstable_by(|(endpoint_a, a), (endpoint_b, b)| {
+            b.len()
+                .cmp(&a.len())
+                .then_with(|| endpoint_a.cmp(endpoint_b))
+        });
+        Value::Array(
+            repeated
+                .into_iter()
+                .take(MAX_RETRY_ENDPOINTS)
+                .map(|((method, url), mut attempts)| {
+                    attempts.sort_unstable_by_key(|attempt| attempt.started_epoch_ms);
+                    let min_interval_ms = attempts
+                        .windows(2)
+                        .map(|pair| pair[1].started_epoch_ms - pair[0].started_epoch_ms)
+                        .min();
+                    json!({
+                        "method":method, "url":url, "count":attempts.len(),
+                        "failed_count":attempts.iter().filter(|attempt| attempt.failed).count(),
+                        "first_epoch_ms":attempts[0].started_epoch_ms,
+                        "last_epoch_ms":attempts[attempts.len() - 1].started_epoch_ms,
+                        "min_interval_ms":min_interval_ms
+                    })
+                })
+                .collect(),
+        )
     }
 
     pub(super) fn take(&mut self) -> (Vec<Value>, Vec<Value>) {
@@ -493,6 +608,7 @@ pub(super) fn observer_diagnostics(
         "dropped_requests": network["dropped_requests"].as_u64().unwrap_or(0),
         "dropped_responses": network["dropped_responses"].as_u64().unwrap_or(0),
         "dropped_failures": network["dropped_failures"].as_u64().unwrap_or(0),
+        "timestamp_clamped_count": network["timestamp_clamped_count"].as_u64().unwrap_or(0),
         "truncated_bodies": truncated_bodies,
     })
 }
@@ -500,6 +616,64 @@ pub(super) fn observer_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn response_and_finish_stay_monotonic_under_clock_skew() {
+        let mut trace = Trace::default();
+        // CDP wall time is ahead of the Rust clock; the response has no monotonic timestamp.
+        let start = epoch_ms() + 60_000;
+        trace.record(
+            REQUEST,
+            &json!({
+                "requestId":"skew", "wallTime":start as f64 / 1000.0, "timestamp":10.0,
+                "request":{"url":"https://example.test/media","method":"GET"}
+            }),
+            false,
+        );
+        trace.record(
+            RESPONSE,
+            &json!({
+                "requestId":"skew", "response":{"url":"https://example.test/media","status":200}
+            }),
+            false,
+        );
+        trace.finish_request(&json!({"requestId":"skew","timestamp":10.25}));
+        assert_eq!(trace.responses[0].2["finished_epoch_ms"], start + 250);
+        trace.finish_request(&json!({"requestId":"skew"}));
+        assert_eq!(trace.completeness()["timestamp_clamped_count"], 2);
+        let (rows, _) = trace.take();
+        let row = &rows[0];
+        assert_eq!(row["started_epoch_ms"], start);
+        assert_eq!(row["response_epoch_ms"], start);
+        assert_eq!(row["finished_epoch_ms"], start);
+    }
+
+    #[test]
+    fn retry_summary_groups_redacted_request_attempts_and_counts_each_failure_once() {
+        let mut trace = Trace::default();
+        for (id, method, query, wall_time) in [
+            ("a", "GET", "one", 1_700_000_000.0),
+            ("b", "GET", "two", 1_700_000_000.125),
+            ("c", "POST", "three", 1_700_000_001.0),
+        ] {
+            trace.record(REQUEST, &json!({
+                "requestId":id, "wallTime":wall_time,
+                "request":{"method":method,"url":format!("https://example.test/api?token={query}")}
+            }), false);
+        }
+        trace.record(RESPONSE, &json!({
+            "requestId":"a", "response":{"url":"https://example.test/api?token=one","status":503}
+        }), false);
+        trace.record(FAILED, &json!({"requestId":"a"}), false);
+        assert_eq!(
+            trace.retry_summary(),
+            json!([{
+                "method":"GET", "url":"https://example.test/api",
+                "count":2, "failed_count":1, "first_epoch_ms":1_700_000_000_000u64,
+                "last_epoch_ms":1_700_000_000_125u64, "min_interval_ms":125
+            }])
+        );
+    }
 
     #[test]
     fn loading_finished_updates_only_the_matching_response() {

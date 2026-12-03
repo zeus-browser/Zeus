@@ -1133,6 +1133,110 @@ mod tests {
     }
 
     #[test]
+    fn zeus_model_data_trace_chain_expands_spa_network_and_runtime_pipeline() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(9815), None);
+        let playing = json!({
+            "epoch_ms":60,"kind":"media_element","tag":"video","ev":"playing",
+            "media_instance_id":"m2","playback_session_id":"s2","lifecycle_phase":"reused"
+        });
+        let run_id = runs.record_child(
+            scope,
+            super::super::runs_store::TrialMetadata {
+                parent_run_id: Some("r99".into()),
+                nav_id: Some("nav15".into()),
+                ..Default::default()
+            },
+            &json!({
+                "epoch_ms":80,"navigation_kind":"spa_transition",
+                "spa_transitions":[{
+                    "epoch_ms":10,"trigger":"navigation_api","query_changed":true,
+                    "from_path":"/watch","to_path":"/watch"
+                }],
+                "early_network_events":[{
+                    "epoch_ms":30,"request_id":"99.1","started_epoch_ms":15,
+                    "response_epoch_ms":20,"finished_epoch_ms":30,"encoded_data_length":16384
+                }],
+                "media_pipeline":{
+                    "events":[playing],
+                    "buffer_appends":[{"epoch_ms":50,"kind":"mse","op":"appendBuffer","byte_length":8192}]
+                },
+                "runtime_diagnostics":{
+                    "data_consumptions":[
+                        {"epoch_ms":41,"kind":"xhr_binary","byte_length":4096},
+                        {"epoch_ms":40,"kind":"fetch_arraybuffer","byte_length":8192}
+                    ],
+                    "long_timers":[{"epoch_ms":70,"delay_ms":500,"caller":"retry:12:9"}]
+                }
+            }),
+        );
+        let args = json!({"op":"trace_chain","nav_id":"nav15"});
+        let Request::TraceChain(query) = parse(&args).unwrap() else {
+            panic!("expected a trace query");
+        };
+        let rows_for = |layer| match layer {
+            Layer::Runs => runs.timeline_items(scope),
+            _ => Vec::new(),
+        };
+        let trace = query.page("trace_chain", rows_for);
+        let rows = trace["items"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (
+                    row["epoch_ms"].as_u64().unwrap(),
+                    row["data"]["sub_kind"].as_str()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (10, Some("spa_transition")),
+                (30, Some("network_response")),
+                (40, Some("data_consumption")),
+                (41, Some("data_consumption")),
+                (50, Some("buffer_append")),
+                (60, Some("media_pipeline")),
+                (70, Some("long_timer")),
+                (80, None),
+            ]
+        );
+        assert!(rows.iter().all(|row| row["nav_id"] == "nav15"
+            && row["data"]["parent_run_id"] == "r99"
+            && row["data"]["run_id"] == run_id));
+        assert_eq!(rows[0]["data"]["trigger"], "navigation_api");
+        assert_eq!(rows[0]["data"]["query_changed"], true);
+        let network = &rows[1]["data"];
+        let start = network["started_epoch_ms"].as_u64().unwrap();
+        let response = network["response_epoch_ms"].as_u64().unwrap();
+        let finish = network["finished_epoch_ms"].as_u64().unwrap();
+        assert!(start <= response && response <= finish);
+        assert_eq!(network["encoded_data_length"], 16384);
+        assert_eq!(rows[2]["data"]["kind"], "fetch_arraybuffer");
+        assert_eq!(rows[2]["data"]["byte_length"], 8192);
+        assert_eq!(rows[3]["data"]["kind"], "xhr_binary");
+        assert_eq!(rows[3]["data"]["byte_length"], 4096);
+        assert_eq!(rows[4]["data"]["op"], "appendBuffer");
+        assert_eq!(rows[4]["data"]["byte_length"], 8192);
+        let mut expected_playing = playing;
+        expected_playing["sub_kind"] = json!("media_pipeline");
+        expected_playing["run_id"] = json!(run_id);
+        expected_playing["nav_id"] = json!("nav15");
+        expected_playing["parent_run_id"] = json!("r99");
+        assert_eq!(rows[5]["data"], expected_playing);
+        assert!(rows[6]["data"]["delay_ms"].as_u64().unwrap() >= 500);
+
+        let Request::QueryTimeline(query) =
+            parse(&json!({"op":"query_timeline","nav_id":"nav15","layers":["runs"]})).unwrap()
+        else {
+            panic!("expected a timeline query");
+        };
+        let timeline = query.page("query_timeline", rows_for);
+        let timeline_rows = timeline["items"].as_array().unwrap();
+        assert!(timeline_rows
+            .iter()
+            .map(|row| &row["data"])
+            .eq(rows.iter().map(|row| &row["data"])));
+    }
+
+    #[test]
     fn zeus_model_data_timeline_reports_runs_and_completeness() {
         let runs = RunsStore::default();
         let scope = (ProfileId::from(1), None);
