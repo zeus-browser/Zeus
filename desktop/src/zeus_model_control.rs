@@ -676,10 +676,10 @@ pub(crate) async fn live_page_action(
                 .await.map_or_else(
                     || LeadToolOutcome::error("Reload benchmark was interrupted or could not be verified. Check the page before trying again."),
                     |value| {
-                        super::zeus_model_developer_tools::record_page_experiment(
-                            work, (context.profile(), Some(context.work())), &value,
+                        let reply = super::zeus_model_developer_tools::record_page_experiment(
+                            work, (context.profile(), Some(context.work())), value,
                         );
-                        super::zeus_model_developer_tools::diagnostic_outcome(value)
+                        super::zeus_model_developer_tools::diagnostic_outcome(reply)
                     },
                 );
         }

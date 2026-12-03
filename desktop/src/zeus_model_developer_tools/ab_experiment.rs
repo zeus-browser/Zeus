@@ -63,7 +63,7 @@ pub(super) fn definition() -> WorkModelTool {
                 "disable_cache":{"type":"boolean","default":false,"description":"Default for all arms."},
                 "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Default for all arms. An empty array on an arm disables capture for that arm."},
                 "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"default":"reload","description":"Default transition mode for all arms."},
-                "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Required for a spa_navigate plan. Inherited by its SPA arms."},
+                "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Required for a spa_navigate plan and inherited by its SPA arms. Omit for a reload plan. Guarded script up to 8192 bytes."},
                 "metric_script":{"type":"string","maxLength":16384,"description":"Shared diagnostic metrics script evaluated at sample time."},
                 "stop_condition_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. A truthy result ends the trial early."},
                 "target_ok_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. Return a boolean for target success at sample time."},
@@ -72,10 +72,7 @@ pub(super) fn definition() -> WorkModelTool {
                 "interleave":{"type":"boolean","default":true},
                 "experiment_id":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"Required for status and stop."},
                 "include_raw_trials":{"type":"boolean","default":false,"description":"Status only."}
-            },
-            "if":{"properties":{"transition_mode":{"const":"spa_navigate"}},"required":["transition_mode"]},
-            "then":{"required":["transition_script"]},
-            "else":{"not":{"required":["transition_script"]}}
+            }
         }),
         strict: false,
     }

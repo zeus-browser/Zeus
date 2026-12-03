@@ -70,7 +70,9 @@
   overlapping identical requests the attribution is a time-based estimate.
   Network rows carry the CDP request ID, bounded `initiator_stack` when
   available, and a structural `media_role` with `query_class.media_role_reason`
-  and `query_class.ad_signals`. The role `ump_stream` identifies multiplexed
+  and `query_class.ad_signals`. A response row can retain `started_epoch_ms`,
+  `response_epoch_ms`, `finished_epoch_ms`, and `encoded_data_length` for the
+  same request. The role `ump_stream` identifies multiplexed
   traffic without explicit ad signals. Observation and reload benchmark
   `completeness` reports dropped network records. Each collection retains up
   to 512 responses and 256 failures before output and run-history limits apply.
@@ -92,10 +94,14 @@
   The generic `media_pipeline` probe captures HTML audio/video and MSE
   transitions on instrumented documents, including sites outside YouTube.
   Media rows can identify `media_instance_id`, `playback_session_id`,
-  `lifecycle_phase` and `state_diff` when an element is reused.
+  `lifecycle_phase` and `state_diff` when an element is reused. MSE reports
+  `appendBuffer` with `byte_length`, `buffer_abort`, and `close_reason` when
+  available. Media element lifecycle rows can report `recreation_reason`.
 - **The owner-only localhost bridge exposes API version 2.** Its
   Bearer-authenticated `GET /tools` returns the currently permitted QA
-  tool schemas. `GET /health` and `GET /tools` expose the same catalog hash
+  tool schemas. Both experiment schemas expose `transition_mode` and
+  `transition_script` as flat properties. Rust validates their permitted
+  combinations. `GET /health` and `GET /tools` expose the same catalog hash
   for the same permissions. The bridge is compiled only for Windows Native
   QA with Work. Observation jobs keep up to eight recent jobs in memory
   and fence result delivery to the original regular profile and document.
@@ -311,6 +317,15 @@ to 48 scopes. Each `observe`, `experiment`, `ab_experiment`, or `trial`
 summary has a 256 KiB limit and can mark `history_truncated`. Evicting a
 scope also discards its drop counter.
 
+Work and the owner MCP bridge store each completed `zeus_page_cdp_observe`
+or `zeus_page_experiment` capture before applying the 96 KiB tool reply
+limit. The reply includes the assigned `run_id`. If needed, the reply drops
+array entries or returns a compact receipt when other fields exhaust the
+budget. Both forms of truncation set `reply_truncated` and
+`full_detail_in_runs_store` to true. Use `zeus_data` with `op: "get_run"`
+and the returned `run_id` to page the retained detail. Captured body text
+remains available through its scoped body ID.
+
 With both developer permissions, the Work lead and owner bridge can use
 read-only `zeus_data` within their respective scopes. `list` filters body
 metadata by URL, MIME type or body ID. `get` and `diff` read or compare
@@ -356,8 +371,12 @@ network response and its stored body. Both operations return run metadata and
 expand retained network responses, network failures, scriptlet traces, SPA
 transitions (`spa_transition`), and media pipeline events into separate
 `runs` rows identified by `data.sub_kind`. Run headers expose
-`navigation_kind` and `page_session_id` when observed. Compare these with
-media lifecycle rows to follow a full load and subsequent same-page reuse.
+`navigation_kind` and `page_session_id` when observed. An observed
+same-document transition or a positive `spa_nav_seq` on an existing
+document yields `spa_transition`. For a fresh reload, only transitions
+observed during the new capture yield `spa_transition`. Other captures
+report `full_load`. Compare these fields with media lifecycle rows to
+follow a full load and subsequent same-page reuse.
 Child rows carry `run_id` and inherit the run's `nav_id` and `parent_run_id`
 when absent. Fractional event timestamps are projected as whole milliseconds.
 Rows without a valid timestamp use the run's `epoch_ms`. Use

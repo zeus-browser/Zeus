@@ -18,6 +18,15 @@
 | `zeus_data` | `full` + `confirm` | `list` / `get` / `diff` read captured bodies. `list_runs` filters metadata by kind (including `trial`), `parent_run_id`, `nav_id` and substring. `get_run` projects retained detail by dot path and pages UTF-8 JSON text in up to 64 KiB, reporting `total_bytes`, `returned_bytes`, `has_more` and `next_offset`. `query_timeline` and `trace_chain` expose causal rows. `aggregate` counts one layer with optional substring and time filters and returns up to 50 dot-path groups. |
 | `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds 256 runs per scope across at most 48 scopes, with a 256 KiB detail cap per run. `data_ops` includes `trace_chain`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
 
+Both experiment MCP schemas expose flat `transition_mode` and
+`transition_script` properties. Rust enforces their permitted combinations.
+Work and the owner MCP bridge store completed observations and page
+experiments in `runs_store` first, with up to 256 KiB per run. The reply
+includes `run_id` and is capped at 96 KiB. A shortened reply marks
+`reply_truncated` and `full_detail_in_runs_store`. Use `zeus_data` with
+`op: "get_run"` and that ID to page the retained detail. Captured body text
+is available separately through its scoped body ID.
+
 Timeline and trace read retained `adblock`, `bodies`, `jobs` and `runs`
 rows. Adblock is scoped to the regular profile. Other layers are scoped to
 the caller. `query_timeline` supports layer selection, time and substring
@@ -30,7 +39,10 @@ counts, byte-budget truncation and queried layers in `completeness`.
 
 Blocker and CDP network events use a shared `event_id` sequence. Network
 observation and reload collections retain up to 512 responses and 256 failures
-before output and history limits apply. `observer_diagnostics` reports
+before output and history limits apply. A network response row preserves
+`started_epoch_ms`, `response_epoch_ms`, `finished_epoch_ms`, and
+`encoded_data_length` when available, alongside its correlation IDs.
+`observer_diagnostics` reports
 `nav_id`, signed `clock_skew_ms` when the page clock sample is valid,
 `observer_overhead_ms` and drop counts. The page clock sample can be integer
 or floating-point. A missing or invalid sample yields null and collection
@@ -47,9 +59,14 @@ query can return the run header, its saved events, and its captured body metadat
 Scriptlet mutation rows can include bounded redacted `target`, `op`,
 `before_preview`, and `after_preview`. The generic `media_pipeline` probe
 captures HTML audio/video and MSE transitions on instrumented documents.
-Run headers project `navigation_kind` and `page_session_id`. Media events
-can expose `media_instance_id`, `playback_session_id`, `lifecycle_phase`
-and `state_diff` to correlate element reuse with the SPA transition.
+Run headers project `navigation_kind` and `page_session_id`. Observed
+same-document transitions or a positive `spa_nav_seq` on an existing
+document yield `spa_transition`. A fresh reload reports `full_load`
+unless a transition is observed in the new capture. MSE events expose
+`appendBuffer` with `byte_length`, `buffer_abort`, and available
+`close_reason` values. Media lifecycle rows can expose `media_instance_id`,
+`playback_session_id`, `lifecycle_phase`, `state_diff`, and
+`recreation_reason` to correlate element reuse with the SPA transition.
 See the
 [Native Developer Agent contract](NATIVE_DEVELOPER_AGENT_TARGET.md) for paging
 and validation details.

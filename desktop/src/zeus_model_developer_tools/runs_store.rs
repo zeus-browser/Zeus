@@ -11,7 +11,7 @@ use zephium_core::{ids::ProfileId, work::WorkId};
 pub(super) type Scope = (ProfileId, Option<WorkId>);
 const MAX_RUNS: usize = 256;
 const MAX_SCOPES: usize = 48;
-const MAX_SUMMARY_BYTES: usize = 256 * 1024;
+pub(super) const MAX_SUMMARY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,8 +82,10 @@ impl RunsStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(super) fn record(&self, scope: Scope, kind: Kind, result: &Value) {
-        self.record_reserved(scope, self.reserve_id(), kind, result);
+    pub(super) fn record(&self, scope: Scope, kind: Kind, result: &Value) -> String {
+        let run_id = self.reserve_id();
+        self.record_reserved(scope, run_id.clone(), kind, result);
+        run_id
     }
 
     pub(super) fn reserve_id(&self) -> String {

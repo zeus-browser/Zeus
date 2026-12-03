@@ -32,6 +32,7 @@ const SPA_SAMPLE_BUDGET: Duration = Duration::from_secs(25);
 const NATIVE_CONTROL: &str = "zeus_native_control";
 const CDP: &str = "zeus_cdp";
 const CAPABILITIES: &str = "zeus_capabilities";
+const MAX_CAPTURE_REPLY_BYTES: usize = 96 * 1024;
 const BLOCKED_CDP_METHODS: &[&str] = &[
     "Network.getCookies",
     "Network.getAllCookies",
@@ -537,8 +538,8 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
                 schema: json!({
                     "type":"object","properties":{
                         "mode":{"enum":["measure_now","reload_benchmark"]},
-                        "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"default":"reload","description":"Benchmark only. Reload the document or trigger a same-document SPA transition."},
-                        "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Required for spa_navigate only. Guarded script that triggers a same-document transition."},
+                        "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"default":"reload","description":"For reload_benchmark only. Choose a document reload or a same-document SPA transition."},
+                        "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Required for spa_navigate. Omit for reload and measure_now. Guarded script up to 8192 bytes that triggers a same-document transition."},
                         "tab_id":{"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION},
                         "ignore_cache":{"type":"boolean","description":"Benchmark only. Bypass cache for reload or temporarily disable it for an SPA trial."},
                         "clear_cache":{"type":"boolean","default":false,"description":"Benchmark only. Clear the browser cache before the transition."},
@@ -552,11 +553,7 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
                         "preload_script":{"type":"string","maxLength":16384,"description":"Benchmark only. Register temporary document-start JS for a reload, or evaluate the setup script in the current document before an SPA transition."},
                         "script":{"type":"string","maxLength":16384,"description":"Optional diagnostic JS expression/block evaluated at sample time (cookies/storage/passwords forbidden)."}
                     },
-                    "required":["mode"],"additionalProperties":false,
-                    "if":{"properties":{"transition_mode":{"const":"spa_navigate"}},"required":["transition_mode"]},
-                    "then":{"required":["transition_script"]},
-                    "else":{"not":{"required":["transition_script"]}},
-                    "dependentSchemas":{"transition_mode":{"properties":{"mode":{"const":"reload_benchmark"}}}}
+                    "required":["mode"],"additionalProperties":false
                 }),
                 strict: false,
             },
@@ -639,14 +636,6 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
             properties.retain(|key, _| fields.contains(&key.as_str()));
             if let Some(choice) = properties.get_mut(choices) {
                 choice["enum"] = allowed;
-            }
-            if tool.name == EXPERIMENT {
-                for key in ["if", "then", "else", "dependentSchemas"] {
-                    tool.schema
-                        .as_object_mut()
-                        .expect("tool schema is an object")
-                        .remove(key);
-                }
             }
         }
     }
@@ -1228,6 +1217,14 @@ fn capabilities_report(
         "tools":tools,
         "data_ops":data::OPS,
         "data_layers":data::layers(),
+        "mcp_input_schemas":"Flat top-level properties. Rust validates transition mode and script combinations.",
+        "capture_replies":{
+            "tools":[OBSERVE,EXPERIMENT],
+            "stored_max_bytes":runs_store::MAX_SUMMARY_BYTES,
+            "reply_max_bytes":MAX_CAPTURE_REPLY_BYTES,
+            "run_id":"Assigned before trimming. Use zeus_data get_run to page retained detail in the same scope.",
+            "truncation_fields":["reply_truncated","full_detail_in_runs_store"]
+        },
         "self_discovery_hints":{
             "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*"],
             "zeus_ab_experiment":[
@@ -1259,11 +1256,16 @@ fn capabilities_report(
         "observer_diagnostics":["clock_skew_ms","observer_overhead_ms","degraded","degraded_reasons"],
         "telemetry":{
             "network_capture_limits":{"responses":max_responses,"failures":max_failures},
+            "network_response_fields":["started_epoch_ms","response_epoch_ms","finished_epoch_ms","encoded_data_length"],
             "clock_skew_ms":"Accepts integer or floating-point page clock samples. A missing or invalid sample yields null and collection continues.",
             "zero_event_degraded_reason":"zero_events_captured",
             "scriptlet_mutation_fields":["target","op","before_preview","after_preview"],
             "media_pipeline":["media_element","mse"],
+            "media_buffer_operations":["appendBuffer","buffer_abort"],
+            "media_buffer_fields":["byte_length","close_reason"],
+            "media_element_loadstart_fields":["recreation_reason"],
             "media_lifecycle_fields":["media_instance_id","playback_session_id","lifecycle_phase","state_diff"],
+            "navigation_kind":"spa_transition when transition events are observed or an existing document has a positive spa_nav_seq. For a fresh reload, only transitions observed in the new capture count. Otherwise full_load.",
             "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition"]
         },
         "cdp":{
@@ -1508,11 +1510,15 @@ async fn observe(
     {
         return None;
     }
-    if let Some(kind) = run_kind {
-        work.developer_runs
-            .record((context.profile(), Some(context.work())), kind, &payload);
-    }
-    Some(payload)
+    Some(match run_kind {
+        Some(kind) => store_capture_reply(
+            &work.developer_runs,
+            (context.profile(), Some(context.work())),
+            kind,
+            payload,
+        ),
+        None => payload,
+    })
 }
 
 #[cfg(all(
@@ -1928,9 +1934,12 @@ pub(crate) async fn execute_owner_bridge_tool(
             if !current(identity).await {
                 return Err("Observation scope or permission changed.".to_owned());
             }
-            work.developer_runs
-                .record((scope.profile, None), runs_store::Kind::Observe, &out);
-            diagnostic_reply(&out)
+            diagnostic_reply(&store_capture_reply(
+                &work.developer_runs,
+                (scope.profile, None),
+                runs_store::Kind::Observe,
+                out,
+            ))
         }
         Request::Experiment(experiment) => {
             if let Some((_, window)) = experiment.reload_options() {
@@ -1972,8 +1981,11 @@ pub(crate) async fn execute_owner_bridge_tool(
                         {
                             return Err("Experiment scope or permission changed.".to_owned());
                         }
-                        record_page_experiment(&work, (scope.profile, None), &failure);
-                        return diagnostic_reply(&failure);
+                        return diagnostic_reply(&record_page_experiment(
+                            &work,
+                            (scope.profile, None),
+                            failure,
+                        ));
                     }
                 };
                 let observe_until = reload.started_at() + window;
@@ -2013,8 +2025,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                 if !current(fresh).await {
                     return Err("Experiment scope or permission changed.".to_owned());
                 }
-                record_page_experiment(&work, (scope.profile, None), &out);
-                diagnostic_reply(&out)
+                diagnostic_reply(&record_page_experiment(&work, (scope.profile, None), out))
             } else {
                 let deadline = Instant::now() + experiment_sample_budget(&experiment);
                 let (send, receive) = tokio::sync::oneshot::channel();
@@ -2037,8 +2048,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                 if !current(identity).await {
                     return Err("Experiment scope or permission changed.".to_owned());
                 }
-                record_page_experiment(&work, (scope.profile, None), &out);
-                diagnostic_reply(&out)
+                diagnostic_reply(&record_page_experiment(&work, (scope.profile, None), out))
             }
         }
         Request::ListTabs
@@ -2065,16 +2075,162 @@ fn experiment_sample_budget(experiment: &ZeusPageExperiment) -> Duration {
 
 pub(super) fn record_page_experiment(
     work: &WorkProductState,
-    scope: (ProfileId, Option<zephium_core::work::WorkId>),
-    payload: &Value,
-) {
-    work.developer_runs
-        .record(scope, runs_store::Kind::Experiment, payload);
+    scope: runs_store::Scope,
+    payload: Value,
+) -> Value {
+    store_capture_reply(
+        &work.developer_runs,
+        scope,
+        runs_store::Kind::Experiment,
+        payload,
+    )
+}
+
+fn store_capture_reply(
+    runs: &runs_store::RunsStore,
+    scope: runs_store::Scope,
+    kind: runs_store::Kind,
+    mut reply: Value,
+) -> Value {
+    let run_id = runs.record(scope, kind, &reply);
+    reply["run_id"] = json!(run_id);
+    if reply.to_string().len() <= MAX_CAPTURE_REPLY_BYTES {
+        return reply;
+    }
+
+    reply["reply_truncated"] = json!(true);
+    reply["full_detail_in_runs_store"] = json!(true);
+    let mut bytes = reply.to_string().len();
+    for path in [
+        "/network_events",
+        "/early_network_events",
+        "/network_failures",
+        "/console",
+        "/long_tasks",
+        "/youtube_timeline",
+        "/media_pipeline/events",
+        "/spa_transitions",
+    ] {
+        if let Some(items) = reply.pointer_mut(path).and_then(Value::as_array_mut) {
+            while bytes > MAX_CAPTURE_REPLY_BYTES {
+                let Some(item) = items.pop() else { break };
+                bytes -= item.to_string().len() + usize::from(!items.is_empty());
+            }
+        }
+        if bytes <= MAX_CAPTURE_REPLY_BYTES {
+            return reply;
+        }
+    }
+
+    // Inline bodies or script results can exhaust the budget on their own.
+    json!({
+        "ok":reply["ok"],"run_id":run_id,
+        "failure_stage":reply["failure_stage"],"failure_reason":reply["failure_reason"],
+        "reply_truncated":true,"full_detail_in_runs_store":true
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeus_model_owner_mcp_catalog_has_flat_top_level_schemas() {
+        for control in [false, true] {
+            let catalog = owner_bridge_tool_catalog_for_permissions(Some("full"), true, control);
+            assert!(catalog.iter().any(|tool| tool["name"] == EXPERIMENT));
+            assert_eq!(
+                catalog
+                    .iter()
+                    .any(|tool| tool["name"] == ab_experiment::NAME),
+                control
+            );
+            for tool in catalog {
+                let schema = tool["inputSchema"].as_object().unwrap();
+                for key in ["if", "then", "else", "dependentSchemas", "oneOf", "anyOf"] {
+                    assert!(!schema.contains_key(key), "{} exposes {key}", tool["name"]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn zeus_model_observation_stores_detail_before_trimming_reply() {
+        let runs = runs_store::RunsStore::default();
+        let profile = ProfileId::from(73);
+        let item = json!({"request_id":"7.1","preview":"観\"".repeat(512)});
+        let payload = json!({
+            "ok":true,"nav_id":"nav7",
+            "network_events":vec![item; 100],
+            "media_pipeline":{"events":[{"op":"appendBuffer"}],"dropped":0}
+        });
+        let size = payload.to_string().len();
+        assert!(size > MAX_CAPTURE_REPLY_BYTES && size <= runs_store::MAX_SUMMARY_BYTES);
+
+        for (index, work) in [None, Some(zephium_core::work::WorkId::from(1))]
+            .into_iter()
+            .enumerate()
+        {
+            let scope = (profile, work);
+            let reply =
+                store_capture_reply(&runs, scope, runs_store::Kind::Observe, payload.clone());
+            let run_id = format!("r{}", index + 1);
+            assert!(reply.to_string().len() <= MAX_CAPTURE_REPLY_BYTES);
+            assert_eq!(reply["run_id"], run_id);
+            assert_eq!(reply["reply_truncated"], true);
+            assert_eq!(reply["full_detail_in_runs_store"], true);
+            assert_eq!(reply["nav_id"], "nav7");
+            let rows = reply["network_events"].as_array().unwrap();
+            assert!(!rows.is_empty() && rows.len() < 100);
+            assert_eq!(
+                &payload["network_events"].as_array().unwrap()[..rows.len()],
+                rows
+            );
+            assert_eq!(reply["media_pipeline"], payload["media_pipeline"]);
+            let stored = serde_json::to_value(runs.get(scope, &run_id).unwrap()).unwrap();
+            assert_eq!(stored["summary"], payload);
+        }
+    }
+
+    #[test]
+    fn zeus_model_experiment_bounds_nested_media_and_oversized_inline_replies() {
+        let runs = runs_store::RunsStore::default();
+        let scope = (ProfileId::from(73), None);
+        for (payload, expected_id) in [
+            (
+                json!({"ok":true,"media_pipeline":{
+                    "events":vec![json!({"preview":"x".repeat(1024)}); 100],"dropped":2
+                }}),
+                "r1",
+            ),
+            (
+                json!({"ok":true,"script_result":"x".repeat(MAX_CAPTURE_REPLY_BYTES)}),
+                "r2",
+            ),
+            (json!({"ok":true}), "r3"),
+        ] {
+            let reply =
+                store_capture_reply(&runs, scope, runs_store::Kind::Experiment, payload.clone());
+            assert_eq!(reply["run_id"], expected_id);
+            assert_eq!(reply["ok"], true);
+            assert!(reply.to_string().len() <= MAX_CAPTURE_REPLY_BYTES);
+            let stored = serde_json::to_value(runs.get(scope, expected_id).unwrap()).unwrap();
+            assert_eq!(stored["summary"], payload);
+            if expected_id == "r3" {
+                assert!(reply.get("reply_truncated").is_none());
+                assert!(reply.get("full_detail_in_runs_store").is_none());
+            } else {
+                assert_eq!(reply["reply_truncated"], true);
+                assert_eq!(reply["full_detail_in_runs_store"], true);
+            }
+            if expected_id == "r1" {
+                assert!(reply["media_pipeline"]["events"].as_array().unwrap().len() < 100);
+                assert_eq!(reply["media_pipeline"]["dropped"], 2);
+            } else if expected_id == "r2" {
+                assert!(reply.get("script_result").is_none());
+            }
+        }
+    }
 
     #[test]
     fn zeus_model_owner_bridge_capabilities_require_full_and_available_operations() {

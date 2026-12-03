@@ -164,6 +164,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         const mediaElement = HTMLMediaElement;
         const instances = new WeakMap();
+        let sourceCloseSeq = 0;
         let nextInstance = 0;
         let nextSession = 0;
         for (const ev of ["loadstart", "loadedmetadata", "canplay", "playing", "waiting",
@@ -180,8 +181,20 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     }
                     const previous = ev === "loadstart" ? instance.session : null;
                     const last = instance.last;
+                    let recreationReason = null;
                     if (ev === "loadstart") {
-                        instance.session = { id: "s" + ++nextSession, phase: previous ? "reused" : "initial" };
+                        const currentSrc = v.currentSrc;
+                        const src = v.src;
+                        if (!previous) recreationReason = "initial_load";
+                        else if (navSeq > previous.navSeq) recreationReason = "spa_transition";
+                        else if (previous.errorCode !== null) recreationReason = "error_recovery";
+                        else if (sourceCloseSeq > previous.sourceCloseSeq) recreationReason = "source_closed";
+                        else if (currentSrc !== previous.currentSrc || src !== previous.src) recreationReason = "src_changed";
+                        else recreationReason = "media_reinitialized";
+                        instance.session = {
+                            id: "s" + ++nextSession, phase: previous ? "reused" : "initial",
+                            navSeq, sourceCloseSeq, currentSrc, src, errorCode: null
+                        };
                     }
                     if (ev === "playing" && lastTransition &&
                         lastTransition.first_playing_since_transition_ms === null) {
@@ -192,17 +205,19 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     const ready = v.readyState;
                     const network = v.networkState;
                     const errorCode = error?.code ?? null;
-                    instance.last = { t, ready, network, errorCode };
+                    if (errorCode !== null && instance.session) instance.session.errorCode = errorCode;
+                    instance.last = { t, ready, network };
                     recordMedia({
                         kind: "media_element", tag: v.localName, ev,
                         media_instance_id: instance.id, playback_session_id: instance.session?.id ?? null,
                         lifecycle_phase: instance.session?.phase ?? null,
+                        recreation_reason: recreationReason,
                         spa_nav_seq: navSeq,
                         first_playing_since_transition_ms: ev === "playing"
                             ? lastTransition?.first_playing_since_transition_ms ?? null : null,
                         state_diff: previous && last ? {
                             prev_session_id: previous.id, prev_ready_state: last.ready,
-                            prev_network_state: last.network, prev_error_code: last.errorCode,
+                            prev_network_state: last.network, prev_error_code: previous.errorCode,
                             elapsed_since_prev_ms: t - last.t, spa_nav_seq: navSeq
                         } : null,
                         ready_state: ready, network_state: network,
@@ -224,51 +239,103 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const apply = Reflect.apply;
             const listen = EventTarget.prototype.addEventListener;
             const readyState = Object.getOwnPropertyDescriptor(prototype, "readyState")?.get;
-            const watched = new WeakSet();
-            const mse = (source, op, mime, reason) => {
-                recordMedia({kind:"mse", op, mime, reason, ready_state:readyState ? apply(readyState, source, []) : null});
+            const bufferPrototype = window.SourceBuffer?.prototype;
+            const buffered = bufferPrototype && Object.getOwnPropertyDescriptor(bufferPrototype, "buffered")?.get;
+            const sources = new WeakMap();
+            const bufferMimes = new WeakMap();
+            const mse = (source, op, fields = {}) => {
+                recordMedia({ kind:"mse", op, ...fields,
+                    ready_state:readyState ? apply(readyState, source, []) : null });
             };
-            for (const op of ["addSourceBuffer", "endOfStream"]) {
+            const closeReason = (state, ended) => {
+                if (state.endReason === "network") return "end_of_stream_network";
+                if (state.endReason === "decode") return "end_of_stream_decode";
+                if (state.endReason === null) return "end_of_stream_normal";
+                if (state.bufferError) return "buffer_error";
+                return ended ? "end_of_stream_normal" : "source_closed_without_end";
+            };
+            const watchSource = source => {
+                let state = sources.get(source);
+                if (state) return state;
+                state = { endReason: undefined, ended: false, bufferError: false };
+                sources.set(source, state);
+                apply(listen, source, ["sourceopen", event => {
+                    if (!event.isTrusted) return;
+                    state.endReason = undefined;
+                    state.ended = false;
+                    state.bufferError = false;
+                }, { passive:true }]);
+                for (const op of ["sourceended", "sourceclose"]) {
+                    apply(listen, source, [op, event => {
+                        if (!event.isTrusted) return;
+                        if (op === "sourceended") state.ended = true;
+                        else sourceCloseSeq++;
+                        try {
+                            mse(source, op, { end_reason:state.endReason ?? null,
+                                close_reason:closeReason(state, state.ended) });
+                        } catch {}
+                    }, { passive:true }]);
+                }
+                return state;
+            };
+            const wrap = (target, op, observe, failed) => {
                 try {
-                    const original = prototype[op];
-                    if (typeof original !== "function") continue;
-                    prototype[op] = new Proxy(original, {
-                        apply(native, source, args) {
+                    const original = target?.[op];
+                    if (typeof original !== "function") return;
+                    target[op] = new Proxy(original, {
+                        apply(native, receiver, args) {
                             let result;
                             try {
-                                result = apply(native, source, args);
+                                result = apply(native, receiver, args);
                             } catch (error) {
-                                try {
-                                    const name = error?.name;
-                                    const reason = typeof name === "string" &&
-                                        /^(InvalidAccessError|InvalidStateError|NotSupportedError|QuotaExceededError|TypeError)$/.test(name)
-                                        ? name : null;
-                                    mse(source, op, null, reason);
-                                } catch {}
+                                try { failed?.(receiver, error); } catch {}
                                 throw error;
                             }
-                            try {
-                                const mime = op === "addSourceBuffer" ? safeMime(args[0]) : null;
-                                const reason = op === "endOfStream" && (args[0] === "network" || args[0] === "decode")
-                                    ? args[0] : null;
-                                mse(source, op, mime, reason);
-                                if (!watched.has(source)) {
-                                    apply(listen, source, ["sourceclose", event => {
-                                        if (event.isTrusted) try { mse(source, "sourceclose", null, null); } catch {}
-                                    }, { passive:true }]);
-                                    watched.add(source);
-                                }
-                                if (op === "addSourceBuffer") {
-                                    apply(listen, result, ["error", event => {
-                                        if (event.isTrusted) try { mse(source, "buffer_error", mime, null); } catch {}
-                                    }, { passive:true }]);
-                                }
-                            } catch {}
+                            try { observe(receiver, args, result); } catch {}
                             return result;
                         }
                     });
                 } catch {}
-            }
+            };
+            const recordFailure = op => (source, error) => {
+                const name = error?.name;
+                const reason = typeof name === "string" &&
+                    /^(InvalidAccessError|InvalidStateError|NotSupportedError|QuotaExceededError|TypeError)$/.test(name)
+                    ? name : null;
+                mse(source, op, { reason });
+            };
+            wrap(prototype, "addSourceBuffer", (source, [type], buffer) => {
+                const state = watchSource(source);
+                const mime = safeMime(type);
+                bufferMimes.set(buffer, mime);
+                apply(listen, buffer, ["error", event => {
+                    if (!event.isTrusted) return;
+                    state.bufferError = true;
+                    try { mse(source, "buffer_error", { mime, close_reason:"buffer_error" }); } catch {}
+                }, { passive:true }]);
+                mse(source, "addSourceBuffer", { mime });
+            }, recordFailure("addSourceBuffer"));
+            wrap(prototype, "endOfStream", (source, [reason]) => {
+                sourceCloseSeq++;
+                const state = watchSource(source);
+                state.endReason = reason === "network" || reason === "decode" ? reason : null;
+                mse(source, "endOfStream", { reason:state.endReason, end_reason:state.endReason,
+                    close_reason:closeReason(state, true) });
+            }, recordFailure("endOfStream"));
+            wrap(bufferPrototype, "appendBuffer", (buffer, [data]) => {
+                let bufferedEnd = null;
+                let byteLength = null;
+                try {
+                    const ranges = buffered ? apply(buffered, buffer, []) : null;
+                    if (ranges?.length) bufferedEnd = finite(ranges.end(ranges.length - 1));
+                } catch {}
+                try { byteLength = finite(data?.byteLength); } catch {}
+                recordMedia({ kind:"mse", op:"appendBuffer", mime:bufferMimes.get(buffer) ?? null,
+                    byte_length:byteLength, buffered_end:bufferedEnd });
+            });
+            wrap(bufferPrototype, "abort", buffer => {
+                recordMedia({ kind:"mse", op:"buffer_abort", mime:bufferMimes.get(buffer) ?? null });
+            });
         }
     }
 
@@ -953,7 +1020,7 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
                 "elapsed_since_prev_ms":opt_f64(diff,"elapsed_since_prev_ms").filter(|t| *t >= 0.0),
                 "spa_nav_seq":opt_u64(diff,"spa_nav_seq")
             }));
-            Some(json!({
+            let mut event = json!({
                 "kind":kind,"t_ms":t_ms,"epoch_ms":epoch_ms,"tag":tag,"ev":ev,
                 "media_instance_id":telemetry_id(&item["media_instance_id"], "m"),
                 "playback_session_id":telemetry_id(&item["playback_session_id"], "s"),
@@ -966,24 +1033,66 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
                 "buffered_end":opt_f64(item,"buffered_end"),
                 "error_code":opt_u64(item,"error_code").filter(|code| (1..=4).contains(code)),
                 "error_message":media_error_message(&item["error_message"])
-            }))
+            });
+            if ev == "loadstart" {
+                event["recreation_reason"] =
+                    json!(item["recreation_reason"].as_str().filter(|reason| matches!(
+                        *reason,
+                        "initial_load"
+                            | "spa_transition"
+                            | "error_recovery"
+                            | "source_closed"
+                            | "src_changed"
+                            | "media_reinitialized"
+                    )));
+            }
+            Some(event)
         }
         "mse" => {
             let op = item["op"].as_str()?;
             if !matches!(
                 op,
-                "addSourceBuffer" | "endOfStream" | "sourceclose" | "buffer_error"
+                "addSourceBuffer"
+                    | "endOfStream"
+                    | "sourceended"
+                    | "sourceclose"
+                    | "buffer_error"
+                    | "appendBuffer"
+                    | "buffer_abort"
             ) {
                 return None;
             }
-            Some(json!({
+            let mut event = json!({
                 "kind":kind,"t_ms":t_ms,"epoch_ms":epoch_ms,"op":op,
                 "mime":media_mime(&item["mime"]),
                 "reason":item["reason"].as_str().filter(|reason| matches!(*reason,
                     "network" | "decode" | "InvalidAccessError" | "InvalidStateError" |
                     "NotSupportedError" | "QuotaExceededError" | "TypeError")),
                 "ready_state":item["ready_state"].as_str().filter(|state| matches!(*state, "closed" | "open" | "ended"))
-            }))
+            });
+            if op == "appendBuffer" {
+                event["byte_length"] =
+                    json!(opt_u64(item, "byte_length").filter(|n| *n < (1 << 53)));
+                event["buffered_end"] = json!(opt_f64(item, "buffered_end").filter(|t| *t >= 0.0));
+            }
+            if matches!(
+                op,
+                "endOfStream" | "sourceended" | "sourceclose" | "buffer_error"
+            ) {
+                event["end_reason"] = json!(item["end_reason"]
+                    .as_str()
+                    .filter(|reason| matches!(*reason, "network" | "decode")));
+                event["close_reason"] =
+                    json!(item["close_reason"].as_str().filter(|reason| matches!(
+                        *reason,
+                        "end_of_stream_network"
+                            | "end_of_stream_decode"
+                            | "end_of_stream_normal"
+                            | "source_closed_without_end"
+                            | "buffer_error"
+                    )));
+            }
+            Some(event)
         }
         _ => None,
     }
@@ -1301,11 +1410,13 @@ mod tests {
         let media = media_pipeline_event(&json!({
             "kind":"media_element","tag":"video","ev":"loadstart","t_ms":7.0,"epoch_ms":102.0,
             "media_instance_id":"m1","playback_session_id":"s2","lifecycle_phase":"reused",
+            "recreation_reason":"spa_transition",
             "state_diff":{"prev_session_id":"s1","prev_ready_state":4,"prev_network_state":2,
                 "prev_error_code":404,"elapsed_since_prev_ms":0.5,"spa_nav_seq":1,"url":"secret"}
         }))
         .unwrap();
         assert_eq!(media["media_instance_id"], "m1");
+        assert_eq!(media["recreation_reason"], "spa_transition");
         assert_eq!(
             media["state_diff"],
             json!({
@@ -1313,6 +1424,38 @@ mod tests {
                 "prev_error_code":null,"elapsed_since_prev_ms":0.5,"spa_nav_seq":1
             })
         );
+    }
+
+    #[test]
+    fn media_pipeline_sanitizes_buffer_metrics_and_close_reasons() {
+        let result = media_pipeline(
+            &json!({"events":[
+                {"kind":"mse","op":"appendBuffer","t_ms":5,"epoch_ms":10,
+                    "byte_length":4096,"buffered_end":6.25,"mime":"audio/mp4"},
+                {"kind":"mse","op":"appendBuffer","t_ms":6,"epoch_ms":11,
+                    "byte_length":-1,"buffered_end":-2},
+                {"kind":"mse","op":"sourceended","t_ms":7,"epoch_ms":12,
+                    "end_reason":"decode","close_reason":"end_of_stream_decode"},
+                {"kind":"mse","op":"sourceclose","t_ms":8,"epoch_ms":13,
+                    "end_reason":"secret","close_reason":"secret"},
+                {"kind":"mse","op":"buffer_abort","t_ms":9,"epoch_ms":14,"mime":"audio/mp4"},
+                {"kind":"media_element","tag":"video","ev":"loadstart","t_ms":10,"epoch_ms":15,
+                    "recreation_reason":"secret"}
+            ]}),
+            None,
+        );
+        let events = result["events"].as_array().unwrap();
+        assert_eq!(events.len(), 6);
+        assert_eq!(events[0]["byte_length"], 4096);
+        assert_eq!(events[0]["buffered_end"], 6.25);
+        assert!(events[1]["byte_length"].is_null());
+        assert!(events[1]["buffered_end"].is_null());
+        assert_eq!(events[2]["close_reason"], "end_of_stream_decode");
+        assert_eq!(events[2]["end_reason"], "decode");
+        assert!(events[3]["close_reason"].is_null());
+        assert!(events[3]["end_reason"].is_null());
+        assert_eq!(events[4]["mime"], "audio/mp4");
+        assert!(events[5]["recreation_reason"].is_null());
     }
 
     #[test]

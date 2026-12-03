@@ -32,6 +32,7 @@ pub(crate) const MAX_FAILURES: usize = 256;
 pub(super) const REQUEST: &str = "Network.requestWillBeSent";
 pub(super) const RESPONSE: &str = "Network.responseReceived";
 pub(super) const FAILED: &str = "Network.loadingFailed";
+pub(super) const FINISHED: &str = "Network.loadingFinished";
 
 pub(super) fn event(
     args: Option<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>,
@@ -163,6 +164,14 @@ fn wall_time(item: &Value) -> Option<u64> {
         .then(|| epoch.round() as u64)
 }
 
+fn request_epoch(request: Option<&Request>, timestamp_ms: Option<f64>) -> Option<u64> {
+    let entry = request?;
+    let delta = timestamp_ms? - entry.start_ms?;
+    (0.0..=300_000.0)
+        .contains(&delta)
+        .then(|| entry.started_epoch_ms + delta.round() as u64)
+}
+
 pub(super) fn request_id(item: &Value) -> Option<&str> {
     item["requestId"].as_str().filter(|id| {
         !id.is_empty()
@@ -229,16 +238,7 @@ impl Trace {
             .clock_origin_epoch_ms
             .get_or_insert_with(|| wall_time(item).unwrap_or(received_epoch_ms));
         let timestamp_ms = item["timestamp"].as_f64().map(|seconds| seconds * 1000.0);
-        let row_epoch = |request: Option<&Request>| {
-            request
-                .and_then(|entry| {
-                    let delta = timestamp_ms? - entry.start_ms?;
-                    (0.0..=300_000.0)
-                        .contains(&delta)
-                        .then(|| entry.started_epoch_ms + delta.round() as u64)
-                })
-                .unwrap_or(received_epoch_ms)
-        };
+        let row_epoch = |request| request_epoch(request, timestamp_ms).unwrap_or(received_epoch_ms);
         let matching_block = |request: Option<&Request>| {
             let entry = request?;
             self.scope
@@ -347,6 +347,8 @@ impl Trace {
                     "method":request.and_then(|entry| entry.method),
                     "redirect_from":request.and_then(|entry| entry.redirect_from.as_deref()),
                     "epoch_ms":epoch,"t_ms":epoch.saturating_sub(clock_origin),
+                    "started_epoch_ms":request.map(|entry| entry.started_epoch_ms),
+                    "response_epoch_ms":epoch,
                     "clock_origin_epoch_ms":clock_origin,
                     "query_class":query,"media_role":classification_field(query, "media_role", "unknown"),
                     "classification_status":classification_field(query, "classification_status", "undetermined"),
@@ -428,6 +430,26 @@ impl Trace {
         }
     }
 
+    pub(super) fn finish_request(&mut self, item: &Value) {
+        let Some(id) = request_id(item) else {
+            return;
+        };
+        let request = self.requests.get(id);
+        let Some((_, _, row)) = self.responses.iter_mut().rev().find(|(_, _, row)| {
+            row["request_id"] == id
+                && request.is_none_or(|request| row["started_epoch_ms"] == request.started_epoch_ms)
+        }) else {
+            return;
+        };
+        let timestamp_ms = item["timestamp"].as_f64().map(|seconds| seconds * 1000.0);
+        row["finished_epoch_ms"] =
+            json!(request_epoch(request, timestamp_ms).unwrap_or_else(epoch_ms));
+        row["encoded_data_length"] = json!(item["encodedDataLength"]
+            .as_f64()
+            .filter(|n| (0.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0)
+            .map(|n| n as u64));
+    }
+
     pub(super) fn completeness(&self) -> Value {
         json!({
             "recorded_counts": {
@@ -478,6 +500,40 @@ pub(super) fn observer_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loading_finished_updates_only_the_matching_response() {
+        let mut trace = Trace::default();
+        for id in ["42.1", "42.2"] {
+            trace.record(
+                REQUEST,
+                &json!({
+                    "requestId":id,"wallTime":1700000000.0,"timestamp":10.0,
+                    "request":{"url":"https://example.test/media","method":"GET"}
+                }),
+                false,
+            );
+            trace.record(
+                RESPONSE,
+                &json!({
+                    "requestId":id,"timestamp":10.1,"type":"Media",
+                    "response":{"url":"https://example.test/media","status":200}
+                }),
+                false,
+            );
+        }
+        trace.finish_request(&json!({"requestId":"42.3","timestamp":10.2,"encodedDataLength":123}));
+        trace.finish_request(
+            &json!({"requestId":"42.1","timestamp":10.25,"encodedDataLength":16384.0}),
+        );
+        let (rows, _) = trace.take();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["started_epoch_ms"], 1_700_000_000_000u64);
+        assert_eq!(rows[0]["response_epoch_ms"], 1_700_000_000_100u64);
+        assert_eq!(rows[0]["finished_epoch_ms"], 1_700_000_000_250u64);
+        assert_eq!(rows[0]["encoded_data_length"], 16384);
+        assert!(rows[1].get("finished_epoch_ms").is_none());
+    }
 
     #[test]
     fn classifies_failure_sources_and_response_origins() {

@@ -584,63 +584,63 @@ impl ReloadNetwork {
                 }
             })?);
         }
-        if !capture.0.is_empty() {
+        {
             let core_for_body = core.clone();
             let all_bodies = bodies.clone();
+            let finish_trace = trace.clone();
             let revoked = revoked.clone();
             let finished = finished.clone();
-            receivers.push(network::listen(
-                core,
-                "Network.loadingFinished",
-                move |args| {
-                    if !active() {
-                        return;
-                    }
-                    let Some(id) = network::event(args)
-                        .as_ref()
-                        .and_then(network::request_id)
-                        .map(str::to_owned)
-                    else {
-                        return;
-                    };
-                    let Some(response) = all_bodies
-                        .lock()
-                        .ok()
-                        .and_then(|mut bodies| bodies.begin(&id))
-                    else {
-                        return;
-                    };
-                    let bodies = all_bodies.clone();
-                    let revoked = revoked.clone();
-                    let finished = finished.clone();
-                    let epoch = super::epoch_ms();
-                    Target::command_on(
-                        &core_for_body,
-                        "Network.getResponseBody",
-                        json!({"requestId":id}),
-                        move |reply| {
-                            let Ok(mut bodies) = bodies.lock() else {
-                                return;
-                            };
-                            bodies.pending -= 1;
-                            if !revoked.load(Ordering::Acquire) && !finished.load(Ordering::Acquire)
-                            {
-                                match reply.map(response_body_text) {
-                                    Some(ResponseBody::Text(text))
-                                        if text.len() <= body_store::MAX_SINGLE_BODY_BYTES =>
-                                    {
-                                        bodies.captured.push((epoch, id, response, text));
-                                    }
-                                    Some(ResponseBody::Text(_) | ResponseBody::Oversized) => {
-                                        bodies.oversized += 1;
-                                    }
-                                    Some(ResponseBody::Unavailable) | None => {}
+            receivers.push(network::listen(core, network::FINISHED, move |args| {
+                if !active() {
+                    return;
+                }
+                let started = Instant::now();
+                let Some(item) = network::event(args) else {
+                    return;
+                };
+                if let Ok(mut trace) = finish_trace.lock() {
+                    trace.finish_request(&item);
+                    trace.overhead += started.elapsed();
+                }
+                let Some(id) = network::request_id(&item).map(str::to_owned) else {
+                    return;
+                };
+                let Some(response) = all_bodies
+                    .lock()
+                    .ok()
+                    .and_then(|mut bodies| bodies.begin(&id))
+                else {
+                    return;
+                };
+                let bodies = all_bodies.clone();
+                let revoked = revoked.clone();
+                let finished = finished.clone();
+                let epoch = super::epoch_ms();
+                Target::command_on(
+                    &core_for_body,
+                    "Network.getResponseBody",
+                    json!({"requestId":id}),
+                    move |reply| {
+                        let Ok(mut bodies) = bodies.lock() else {
+                            return;
+                        };
+                        bodies.pending -= 1;
+                        if !revoked.load(Ordering::Acquire) && !finished.load(Ordering::Acquire) {
+                            match reply.map(response_body_text) {
+                                Some(ResponseBody::Text(text))
+                                    if text.len() <= body_store::MAX_SINGLE_BODY_BYTES =>
+                                {
+                                    bodies.captured.push((epoch, id, response, text));
                                 }
+                                Some(ResponseBody::Text(_) | ResponseBody::Oversized) => {
+                                    bodies.oversized += 1;
+                                }
+                                Some(ResponseBody::Unavailable) | None => {}
                             }
-                        },
-                    );
-                },
-            )?);
+                        }
+                    },
+                );
+            })?);
         }
         Some(Rc::new(Self {
             trace,
@@ -1759,6 +1759,7 @@ fn sample_now(
                 "spa_transitions",
                 "media_pipeline",
             ],
+            super::MAX_CAPTURE_BYTES,
         ));
     });
     let (since, cutoff) = window;
@@ -1837,12 +1838,17 @@ fn sample_now(
                         let duration = transition["first_playing_since_transition_ms"].as_f64()?;
                         (t + duration <= cutoff).then_some(duration)
                     });
-                    let full_load = experiment.reload_options().is_some();
+                    let fresh_reload = experiment.reload_options().is_some();
                     let is_spa = experiment.is_spa();
                     let done: super::Done = Box::new(move |result| {
                         done(result.map(|mut payload| {
                             if payload["ok"] == true {
-                                add_navigation(&mut payload, &navigation, transitions, full_load);
+                                add_navigation(
+                                    &mut payload,
+                                    &navigation,
+                                    transitions,
+                                    fresh_reload,
+                                );
                                 if is_spa {
                                     payload["spa_transition_to_playing_ms"] = json!(spa_to_playing);
                                 }

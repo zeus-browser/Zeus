@@ -26,6 +26,7 @@ pub(crate) mod network;
 
 const MAX_REPLY_BYTES: usize = 512 * 1024;
 const MAX_OUTPUT_BYTES: usize = 96 * 1024;
+const MAX_CAPTURE_BYTES: usize = 256 * 1024;
 const MAX_BATCH_STEPS: usize = 12;
 const MAX_SELECTOR_BYTES: usize = 1024;
 const MAX_SCRIPT_CHARS: usize = 16_384;
@@ -768,6 +769,7 @@ fn query_payload(raw: Value, limit: usize) -> Option<Value> {
     bounded(
         json!({"ok":true,"action":"query_dom","elements":elements}),
         &["elements"],
+        MAX_OUTPUT_BYTES,
     )
 }
 
@@ -801,11 +803,13 @@ fn mark_zero_events(diagnostics: &mut Value) {
     diagnostics["degraded_reasons"] = json!(["zero_events_captured"]);
 }
 
-fn add_navigation(payload: &mut Value, raw: &Value, transitions: Vec<Value>, full_load: bool) {
+fn add_navigation(payload: &mut Value, raw: &Value, transitions: Vec<Value>, fresh_reload: bool) {
     let seq = raw["spa_nav_seq"].as_u64();
     payload["page_session_id"] = json!(page_session_id(&raw["page_session_id"]));
     payload["spa_nav_seq"] = json!(seq);
-    payload["navigation_kind"] = json!(if !full_load && seq.is_some_and(|n| n > 0) {
+    payload["navigation_kind"] = json!(if !transitions.is_empty()
+        || (!fresh_reload && seq.is_some_and(|n| n > 0))
+    {
         "spa_transition"
     } else {
         "full_load"
@@ -813,14 +817,14 @@ fn add_navigation(payload: &mut Value, raw: &Value, transitions: Vec<Value>, ful
     payload["spa_transitions"] = json!(transitions);
 }
 
-fn bounded(mut value: Value, arrays: &[&str]) -> Option<Value> {
+fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value> {
     let mut bytes = value.to_string().len();
-    if bytes <= MAX_OUTPUT_BYTES {
+    if bytes <= max_bytes {
         return Some(value);
     }
     value["truncated"] = json!(true);
     for &key in arrays {
-        while bytes > MAX_OUTPUT_BYTES {
+        while bytes > max_bytes {
             let items = if key == "media_pipeline" {
                 &value[key]["events"]
             } else {
@@ -857,11 +861,11 @@ fn bounded(mut value: Value, arrays: &[&str]) -> Option<Value> {
             // A removed item accounts for its JSON and the separator. The
             // counters can add bytes, so verify the size before returning.
             bytes = bytes.saturating_sub(item_bytes);
-            if bytes <= MAX_OUTPUT_BYTES {
+            if bytes <= max_bytes {
                 bytes = value.to_string().len();
             }
         }
-        if bytes <= MAX_OUTPUT_BYTES {
+        if bytes <= max_bytes {
             return Some(value);
         }
     }
@@ -872,7 +876,7 @@ fn bounded(mut value: Value, arrays: &[&str]) -> Option<Value> {
 fn snapshot_payload(mut value: Value) -> Option<Value> {
     value["url"] = json!(origin_path(value.get("url")?.as_str()?));
     redact_sensitive_json(&mut value);
-    bounded(value, &["elements"])
+    bounded(value, &["elements"], MAX_OUTPUT_BYTES)
 }
 
 fn action_after(target: Target, context: i64, done: Done) -> Done {
@@ -1882,7 +1886,7 @@ impl Observation {
             self.target
                 .active()
                 .then(|| {
-                    if payload.to_string().len() > MAX_OUTPUT_BYTES {
+                    if payload.to_string().len() > MAX_CAPTURE_BYTES {
                         if let Some(bodies) = payload["captured_bodies"].as_array_mut() {
                             for item in bodies.iter_mut().rev() {
                                 if let Some(item) = item.as_object_mut() {
@@ -1945,6 +1949,7 @@ impl Observation {
                             "spa_transitions",
                             "media_pipeline",
                         ],
+                        MAX_CAPTURE_BYTES,
                     )
                 })
                 .flatten()
@@ -2058,22 +2063,9 @@ fn response_body_text(mut reply: Value) -> ResponseBody {
         .map_or(ResponseBody::Unavailable, ResponseBody::Text)
 }
 
-fn capture_loading_finished(
-    sample: &Rc<Observation>,
-    args: Option<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>,
-) {
-    let Some(args) = args else {
-        return;
-    };
-    let mut params = windows_core::PWSTR::null();
-    if unsafe { args.ParameterObjectAsJson(&mut params) }.is_err() {
-        return;
-    }
-    let raw = webview2_com::take_pwstr(params);
-    let Ok(item) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
-    let Some(req_id) = item.get("requestId").and_then(Value::as_str) else {
+fn capture_loading_finished(sample: &Rc<Observation>, item: &Value) {
+    sample.network_trace.borrow_mut().finish_request(item);
+    let Some(req_id) = network::request_id(item) else {
         return;
     };
     let Some(meta) = sample.tracked_responses.borrow_mut().remove(req_id) else {
@@ -2211,9 +2203,9 @@ pub(crate) fn observe(
             });
         }
         let pending_for_finish = Rc::downgrade(&pending);
-        let network_done = pending.listen("Network.loadingFinished", move |_, _, args| {
-            if let Some(obs) = pending_for_finish.upgrade() {
-                capture_loading_finished(&obs, args);
+        let network_done = pending.listen(network::FINISHED, move |_, _, args| {
+            if let (Some(obs), Some(item)) = (pending_for_finish.upgrade(), network::event(args)) {
+                capture_loading_finished(&obs, &item);
             }
         });
         let network = network || network_done;
@@ -2456,16 +2448,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn navigation_reports_spa_after_the_initial_full_load() {
+        let mut payload = json!({});
+        add_navigation(&mut payload, &json!({"spa_nav_seq":0}), vec![], true);
+        assert_eq!(payload["navigation_kind"], "full_load");
+
+        let raw = json!({"spa_nav_seq":1,"events":[{
+            "seq":1,"trigger":"pushState","t_ms":25,"epoch_ms":1025,
+            "from_path":"https://example.test/start","to_path":"https://example.test/next"
+        }]});
+        let transitions = navigation_transitions(&raw);
+        assert_eq!(transitions.len(), 1);
+        add_navigation(&mut payload, &raw, transitions.clone(), true);
+        assert_eq!(payload["navigation_kind"], "spa_transition");
+        add_navigation(&mut payload, &Value::Null, transitions, false);
+        assert_eq!(payload["navigation_kind"], "spa_transition");
+
+        add_navigation(&mut payload, &raw, vec![], false);
+        assert_eq!(payload["navigation_kind"], "spa_transition");
+        add_navigation(&mut payload, &raw, vec![], true);
+        assert_eq!(payload["navigation_kind"], "full_load");
+    }
+
+    #[test]
+    fn capture_keeps_diagnostics_above_the_action_output_budget() {
+        let events = vec![json!({"path":"x".repeat(512)}); 300];
+        let payload = json!({"network_events":events});
+        let bytes = payload.to_string().len();
+        assert!(bytes > MAX_OUTPUT_BYTES && bytes <= MAX_CAPTURE_BYTES);
+        assert_eq!(
+            bounded(payload.clone(), &["network_events"], MAX_CAPTURE_BYTES),
+            Some(payload)
+        );
+    }
+
+    #[test]
     fn oversized_observation_keeps_diagnostics_after_trimming_512_responses() {
         let payload = json!({
             "network_events": vec![json!({"path":"x".repeat(512)}); 512],
-            "fixed": "x".repeat(MAX_OUTPUT_BYTES),
+            "fixed": "x".repeat(MAX_CAPTURE_BYTES),
             "observer_diagnostics":network::observer_diagnostics(
                 "nav1", None, Duration::ZERO, &Value::Null, 0
             ),
             "completeness": {}
         });
-        let result = bounded(payload, &["network_events"]).unwrap();
+        let result = bounded(payload, &["network_events"], MAX_CAPTURE_BYTES).unwrap();
         assert_eq!(result["network_events"], json!([]));
         assert_eq!(result["observer_diagnostics"]["dropped_responses"], 512);
         assert!(result["observer_diagnostics"]["clock_skew_ms"].is_null());
@@ -2777,7 +2804,9 @@ mod tests {
         let raw = json!({"resources":vec![entry;50],"long_tasks":null,"sampled_ms":3010});
         let payload = observation_payload(raw, 3000).unwrap();
         assert_eq!(payload["resources"].as_array().unwrap().len(), 25);
-        let result = bounded(payload, &["resources"]).unwrap().to_string();
+        let result = bounded(payload, &["resources"], MAX_CAPTURE_BYTES)
+            .unwrap()
+            .to_string();
         assert!(result.len() <= MAX_OUTPUT_BYTES);
         assert!(!result.contains("secret"));
         assert!(result.contains("\"http_error\":true"));
