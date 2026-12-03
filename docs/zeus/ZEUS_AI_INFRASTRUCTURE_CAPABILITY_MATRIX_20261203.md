@@ -98,7 +98,10 @@ query by `nav_id` can show the run header, captured body metadata, and the
 network response, data consumption, buffer append, and playback sequence in
 timestamp order, alongside long timers.
 Scriptlet mutation rows can include bounded redacted `target`, `op`,
-`before_preview`, and `after_preview`. The generic `media_pipeline` probe
+`before_preview`, and `after_preview`, plus a structured `diff` and outcome
+`status`. A request chain includes scriptlet rows with an explicit
+`request_id` or a unique match from the same capture. Ambiguous rows carry
+`candidate_request_ids`. The generic `media_pipeline` probe
 captures HTML audio/video and MSE transitions on instrumented documents.
 Run headers project `navigation_kind` and `page_session_id`. Observed
 same-document transitions or a positive `spa_nav_seq` on an existing

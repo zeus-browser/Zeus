@@ -1,7 +1,7 @@
 //! Fixed startup sampling and a one-shot native reload witness.
 use super::super::zeus_developer_telemetry::{
-    clock_skew_ms, media_pipeline, navigation_transitions, next_nav_id, page_session_id,
-    runtime_diagnostics,
+    clock_skew_ms, correlate_scriptlet_trace_with_network, media_pipeline, navigation_transitions,
+    next_nav_id, page_session_id, runtime_diagnostics,
 };
 use super::{
     add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
@@ -1931,6 +1931,9 @@ fn collect_sample(
                     let epoch = row["request_started_epoch_ms"].as_f64();
                     spa.tag(row, epoch);
                 }
+            }
+            if let Some(scriptlet_trace) = payload["scriptlet_trace"].as_array_mut() {
+                correlate_scriptlet_trace_with_network(scriptlet_trace, &events);
             }
             payload["early_network_events"] = json!(events);
             payload["network_failures"] = json!(failures);

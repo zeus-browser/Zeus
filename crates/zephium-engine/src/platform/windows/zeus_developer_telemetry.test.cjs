@@ -43,6 +43,135 @@ function installProbe(overrides = {}) {
     };
 }
 
+test("scriptlet diffs summarize adds, removals and nested replacements", () => {
+    const { page } = installProbe();
+    const trace = page.__zeusQaScriptletTrace;
+    const before = { gone: true, list: [1], unchanged: { value: "same" } };
+    const after = { added: null, list: [2], unchanged: { value: "same" } };
+    const result = JSON.parse(JSON.stringify(trace.diffValues(before, after)));
+    assert.deepEqual(result, {
+        status: "applied", changed_count: 3, diff_truncated: false,
+        diff: [
+            { path: "$.gone", op: "remove", before: { type: "boolean", preview: "true" }, after: null },
+            { path: "$.list[0]", op: "replace", before: { type: "number", preview: "1" }, after: { type: "number", preview: "2" } },
+            { path: "$.added", op: "add", before: null, after: { type: "null" } },
+        ],
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(trace.diffValues(before, structuredClone(before)))), {
+        status: "no_change", diff: [], diff_truncated: false, changed_count: 0,
+    });
+});
+
+test("scriptlet diffs handle cycles, preserve shared paths, and report the depth limit", () => {
+    const { page } = installProbe();
+    const trace = page.__zeusQaScriptletTrace;
+    const a = { child: { value: 1 } };
+    const b = { child: { value: 1 } };
+    a.self = a;
+    b.self = b;
+    a.second = a.child;
+    b.second = b.child;
+    assert.equal(trace.diffValues(a, b).status, "no_change");
+    b.child.value = 2;
+    assert.deepEqual(Array.from(trace.diffValues(a, b).diff, row => row.path), ["$.child.value", "$.second.value"]);
+    b.self = b.child;
+    assert.equal(trace.diffValues(a, b).changed_count, 3);
+    const deep = value => ({ a: { b: { c: { d: { value } } } } });
+    const limited = trace.diffValues(deep(1), deep(2));
+    assert.equal(limited.status, "skipped");
+    assert.equal(limited.diff_truncated, true);
+    assert.equal(limited.diff.length, 0);
+});
+
+test("scriptlet recordDiff redacts before storage and retains the bounded outcome and request hint", () => {
+    const { page } = installProbe();
+    const trace = page.__zeusQaScriptletTrace;
+    const after = { nested: { authToken: "private", session: "opaque" }, url: "https://user:pass@example.test" };
+    // Put sensitive values on both sides of an inspected path.
+    const before = { nested: { authToken: "original" } };
+    for (let i = 0; i < 26; i++) after["k" + i] = "a".repeat(100);
+    trace.recordDiff("sample", "player", "patch", before, after, {
+        request_url_hint: "https://user:pass@example.test/api?token=private#frag",
+        request_method: "m-search",
+        request_id: "42.1",
+        reason: "payload changed",
+    });
+    const [row] = trace.events;
+    assert.equal(row.phase, "mutation");
+    assert.equal(row.status, "applied");
+    assert.equal(row.changed_count, 29);
+    assert.equal(row.diff.length, 24);
+    assert.equal(row.diff_truncated, true);
+    assert.equal(row.diff[0].path, "$.nested.authToken");
+    assert.equal(row.diff[0].before.preview, "[redacted]");
+    assert.equal(row.diff[0].after.preview, "[redacted]");
+    assert.equal(row.diff[1].after.preview, "[redacted]");
+    assert.equal(row.diff[2].after.preview, "[redacted]");
+    assert.equal(row.diff[3].after.preview.length, 80);
+    assert.equal(row.request_url_hint, "https://example.test/api");
+    assert.equal(row.request_method, "M-SEARCH");
+    assert.equal(row.request_id, "42.1");
+    assert.equal(row.reason, "payload changed");
+    const limited = trace.diffValues(before, after, 1);
+    assert.equal(limited.diff.length, 1);
+    assert.equal(limited.changed_count, 29);
+    assert.equal(limited.diff_truncated, true);
+
+    trace.recordDiff("sample", "player", "patch", before, before);
+    assert.equal(trace.events.at(-1).status, "no_change");
+    let accessed = false;
+    const accessor = { get dangerous() { accessed = true; } };
+    trace.recordDiff("sample", "player", "patch", {}, accessor);
+    assert.equal(trace.events.at(-1).status, "failed");
+    assert.equal(trace.events.at(-1).changed_count, null);
+    assert.equal(accessed, false);
+
+    for (let i = 0; i < 120; i++) {
+        trace.recordDiff("sample", "player", "patch", before, after);
+    }
+    assert.ok(trace.dropped > 2);
+    assert.equal(trace.events.length + trace.dropped, 123);
+    assert.ok(JSON.stringify(trace.events).length < 66 * 1024);
+
+    trace.recordDiff("sample", "authToken", "set", "opaque", "replacement");
+    const [root] = trace.events.at(-1).diff;
+    assert.equal(root.path, "$");
+    assert.equal(root.before.preview, "[redacted]");
+    assert.equal(root.after.preview, "[redacted]");
+});
+
+test("legacy scriptlet wrappers emit structured preview diffs and forward explicit metadata", () => {
+    const { page } = installProbe();
+    const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
+    const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
+    runInNewContext(wrappers + String.raw`
+        __zt("sample", "error", "execution_failed");
+        __ztMutation("sample", "player", "set", "waiting", "ready");
+        __ztMutation("sample", "player", "set", "ready", "ready");
+        __ztMutation("sample", "player", "set", "ready", "ready", {
+            status: "skipped", diff: [], diff_truncated: false, changed_count: 0,
+            request_url_hint: "https://example.test/api", request_method: "get", request_id: "1.2", reason: "sample"
+        });
+    `, page);
+    const [failed, applied, noChange, skipped] = page.__zeusQaScriptletTrace.events;
+    assert.equal(failed.status, "failed");
+    assert.equal(applied.status, "applied");
+    assert.deepEqual(JSON.parse(JSON.stringify(applied.diff)), [{
+        path: "player", op: "replace",
+        before: { type: "preview", preview: "waiting" },
+        after: { type: "preview", preview: "ready" },
+    }]);
+    assert.equal(applied.changed_count, 1);
+    assert.equal(noChange.status, "no_change");
+    assert.equal(noChange.changed_count, 0);
+    assert.equal(noChange.diff.length, 0);
+    assert.equal(skipped.status, "skipped");
+    assert.equal(skipped.request_url_hint, "https://example.test/api");
+    assert.equal(skipped.request_method, "GET");
+    assert.equal(skipped.request_id, "1.2");
+    assert.equal(skipped.reason, "sample");
+});
+
 test("SPA playing requires a session loaded after the transition", () => {
     const { page, at, media } = installProbe();
     const video = new page.HTMLMediaElement();

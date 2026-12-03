@@ -1558,6 +1558,9 @@ mod tests {
         assert!(bodies[0].get("body").is_none());
 
         let runs = RunsStore::default();
+        let diff = json!([{"path":"player","op":"replace",
+            "before":{"type":"preview","preview":"waiting"},
+            "after":{"type":"preview","preview":"ready"}}]);
         runs.record(scope, Kind::Observe, &json!({
             "epoch_ms":10,"nav_id":"nav12","parent_run_id":"r9",
             "observer_diagnostics":{"nav_id":"nav12","clock_skew_ms":-4,"observer_overhead_ms":2},
@@ -1565,7 +1568,9 @@ mod tests {
             "network_responses":[{"epoch_ms":20,"request_id":"99.1","event_id":"ev2","status":200}],
             "network_failures":[{"epoch_ms":20,"request_id":"99.2","event_id":"ev1","failure_source":"network"}],
             "scriptlet_trace":[{"epoch_ms":40,"phase":"mutation","target":"player","op":"set",
-                               "before_preview":"waiting","after_preview":"ready"}],
+                               "before_preview":"waiting","after_preview":"ready",
+                               "request_id":"99.1","status":"applied","diff":diff,
+                               "correlation_status":"matched_unique"}],
             "media_pipeline":{"events":[{"epoch_ms":50,"kind":"media_element","tag":"video","ev":"playing"}]}
         }));
         let search = |args: Value| {
@@ -1588,7 +1593,7 @@ mod tests {
         assert_eq!(failure["items"][0]["nav_id"], "nav12");
 
         let response = search(json!({"op":"trace_chain","request_id":"99.1"}));
-        assert_eq!(response["total_matched"], 2);
+        assert_eq!(response["total_matched"], 3);
         assert_eq!(response["items"][0]["data"]["sub_kind"], "network_response");
         assert_eq!(response["items"][0]["event_id"], "ev2");
         assert_eq!(response["items"][1]["layer"], "bodies");
@@ -1596,6 +1601,12 @@ mod tests {
             response["items"][1]["data"]["body_id"],
             bodies[0]["body_id"]
         );
+        let scriptlet = &response["items"][2];
+        assert_eq!(scriptlet["request_id"], "99.1");
+        assert_eq!(scriptlet["data"]["sub_kind"], "scriptlet_trace");
+        assert_eq!(scriptlet["data"]["status"], "applied");
+        assert_eq!(scriptlet["data"]["diff"], diff);
+        assert_eq!(scriptlet["data"]["correlation_status"], "matched_unique");
 
         let navigation = search(json!({"op":"trace_chain","nav_id":"nav12"}));
         assert_eq!(navigation["total_matched"], 6);
@@ -1621,9 +1632,10 @@ mod tests {
         assert_eq!(rows[5]["data"]["ev"], "playing");
 
         let timeline = search(json!({"op":"query_timeline","nav_id":"nav12","request_id":"99.1"}));
-        assert_eq!(timeline["total_matched"], 2);
-        assert_eq!(timeline["items"][0]["data"], response["items"][0]["data"]);
-        assert_eq!(timeline["items"][1]["data"], response["items"][1]["data"]);
+        assert_eq!(timeline["total_matched"], 3);
+        for i in 0..3 {
+            assert_eq!(timeline["items"][i]["data"], response["items"][i]["data"]);
+        }
         let missing = search(json!({"op":"query_timeline","nav_id":"nav13","request_id":"99.1"}));
         assert_eq!(missing["total_matched"], 0);
     }

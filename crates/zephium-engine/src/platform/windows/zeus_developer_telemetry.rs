@@ -24,10 +24,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     if (window !== window.top || (location.protocol !== "http:" && location.protocol !== "https:")) return;
 
     const __sRing = new Array(120);
+    const __sRowSizes = new Array(__sRing.length);
+    const __sMaxChars = 64 * 1024;
     let __sNext = 0;
     let __sSize = 0;
     let __sDropped = 0;
+    let __sChars = 0;
     const __snap = Array.from.bind(Array);
+    const __stringify = JSON.stringify.bind(JSON);
     const __elapsed = performance.now.bind(performance);
     const __origin = performance.timeOrigin;
     const includeDroppedEpoch = (range, epoch) => {
@@ -37,12 +41,122 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         return range;
     };
     const __stackError = Error;
-    const __traceText = value => {
+    const __traceSecretKey = /cookie|token|auth|secret|password|passwd|session|bearer|api[_ -]?key|credential/i;
+    const __traceCredentials = /[:][/][/]|[?#]|eyJ[\w-]+\.[\w-]+\.|sapisid|(?:^|\W)(?:h|s)sid\s*=|bearer\s+\S|(?:auth\w*|session)\s*[:=]/i;
+    const __traceClean = (value, limit) => value.slice(0, limit).replace(/[\x00-\x1f\x7f]/g, " ")
+        .replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+    const __traceText = (value, limit = 120) => {
         if (typeof value !== "string") return null;
         if (/cookie|token|passw(?:ord|d)|secret|credential|authorization|bearer|session[_-]?id|api[_ -]?key|eyJ[\w-]+\.[\w-]+\./i.test(value)
-            || /[:][/][/]|[?#]/.test(value)) return "[redacted]";
-        return value.slice(0, 120).replace(/[\x00-\x1f\x7f]/g, " ")
-            .replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+            || __traceCredentials.test(value)) return "[redacted]";
+        return __traceClean(value, limit);
+    };
+    const __tracePath = path => __traceCredentials.test(path) || (__traceSecretKey.test(path) && /[=:]/.test(path))
+        ? "[redacted]" : __traceClean(path, 128);
+    const __traceId = value => typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value)
+        && __traceText(value) !== "[redacted]" ? value : null;
+    const __traceMethod = value => typeof value === "string" && /^[A-Za-z0-9!#$%&'*+.^_\x60|~-]{1,16}$/.test(value)
+        ? value.toUpperCase() : null;
+    const __traceUrlPath = url => {
+        let privateTail = false;
+        return url.pathname.split("/").map(segment => {
+            const part = segment.split(";", 1)[0];
+            if (privateTail) return "[redacted]";
+            privateTail = /^(tokens?|access_token|refresh_token|id_token|api-key|apikey|password|reset-password|authorization)$/i.test(part);
+            return /^eyJ[^.]*\.[^.]*\./.test(part) ? "[redacted]" : part;
+        }).join("/");
+    };
+    const __traceUrl = value => {
+        if (typeof value !== "string") return null;
+        try {
+            const url = new URL(value);
+            if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+            const hint = url.origin + __traceUrlPath(url);
+            return hint.length <= 160 ? hint : null;
+        } catch { return null; }
+    };
+    const __traceType = value => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+    const __traceSummary = (value, secret) => {
+        if (typeof value?.type !== "string"
+            || !/^(?:null|array|object|string|number|boolean|undefined|bigint|symbol|function|preview)$/.test(value.type)) return null;
+        const summary = { type: value.type };
+        if (Number.isSafeInteger(value.len) && value.len >= 0) summary.len = value.len;
+        if (secret) summary.preview = "[redacted]";
+        else if (typeof value.preview === "string") summary.preview = __traceText(value.preview, 80);
+        return Object.freeze(summary);
+    };
+    const diffValues = (before, after, maxEntries = 24) => {
+        const diff = [];
+        const limit = Number.isSafeInteger(maxEntries) ? Math.max(0, Math.min(24, maxEntries)) : 24;
+        const activeBefore = new WeakMap();
+        const activeAfter = new WeakSet();
+        let changedCount = 0;
+        let incomplete = false;
+        const absent = Symbol("absent");
+        const summarize = (value, secret) => {
+            if (value === absent) return null;
+            const type = __traceType(value);
+            const summary = { type };
+            if (type === "array" || type === "string") summary.len = value.length;
+            if (["string", "number", "boolean", "bigint"].includes(type)) summary.preview = String(value);
+            return __traceSummary(summary, secret);
+        };
+        const replace = (left, right, path) => {
+            changedCount++;
+            if (diff.length >= limit) return;
+            const safePath = __tracePath(path);
+            const secret = __traceSecretKey.test(path) || safePath === "[redacted]";
+            diff.push({
+                path: safePath,
+                op: left === absent ? "add" : right === absent ? "remove" : "replace",
+                before: summarize(left, secret),
+                after: summarize(right, secret)
+            });
+        };
+        const visit = (left, right, path, depth) => {
+            if (Object.is(left, right)) return;
+            const type = __traceType(left);
+            if ((type !== "object" && type !== "array") || __traceType(right) !== type) {
+                replace(left, right, path);
+                return;
+            }
+            if (activeBefore.has(left) || activeAfter.has(right)) {
+                if (activeBefore.get(left) !== right) replace(left, right, path);
+                return;
+            }
+            if (depth === 4) {
+                if (type === "array" && left.length !== right.length) replace(left, right, path);
+                if (Object.keys(left).length || Object.keys(right).length) incomplete = true;
+                return;
+            }
+            if (type === "array" && left.length !== right.length) {
+                // Indexed adds/removes already describe ordinary length changes.
+                // Sparse tail changes require their own evidence.
+                const longer = left.length > right.length ? left : right;
+                if (!Object.prototype.propertyIsEnumerable.call(longer, longer.length - 1)) {
+                    replace(left.length, right.length, path + ".length");
+                }
+            }
+            activeBefore.set(left, right);
+            activeAfter.add(right);
+            for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+                const a = Object.getOwnPropertyDescriptor(left, key);
+                const b = Object.getOwnPropertyDescriptor(right, key);
+                if ((a?.enumerable && !("value" in a)) || (b?.enumerable && !("value" in b))) {
+                    throw new TypeError("Uninspectable property");
+                }
+                const segment = type === "array" && /^(?:0|[1-9]\d*)$/.test(key) ? "[" + key + "]"
+                    : /^[A-Za-z_$][\w$]*$/.test(key) ? "." + key : "[" + __stringify(key) + "]";
+                visit(a?.enumerable ? a.value : absent, b?.enumerable ? b.value : absent, path + segment, depth + 1);
+            }
+            activeBefore.delete(left);
+            activeAfter.delete(right);
+        };
+        visit(before, after, "$", 0);
+        return {
+            status: changedCount ? "applied" : incomplete ? "skipped" : "no_change",
+            diff, diff_truncated: incomplete || changedCount > diff.length, changed_count: changedCount
+        };
     };
     const __traceCaller = () => {
         try {
@@ -52,7 +166,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 const match = /^\s*at\s+(?:(.*?)\s+\()?(.+):(\d{1,9}):(\d{1,9})\)?$/.exec(frame);
                 if (!match) continue;
                 const name = match[1] || "<anonymous>";
-                if (/^(?:(?:Object\.)?record|__traceCaller|recordLongTimer|__zt|__ztMutation|traceMutation|__run|Object\.(?:apply|pruneJson|pruneXmlDocument)|pruneJson|pruneXmlDocument|sanitizeText)$/.test(name)) continue;
+                if (/^(?:(?:Object\.)?(?:record|recordDiff)|__traceCaller|recordLongTimer|__zt|__ztMutation|traceMutation|__run|Object\.(?:apply|pruneJson|pruneXmlDocument)|pruneJson|pruneXmlDocument|sanitizeText)$/.test(name)) continue;
                 if (!/^(?:<anonymous>|[a-zA-Z_$][\w.$<>]{0,79})$/.test(name)) continue;
                 // Keep the function label and coordinates only. Stack locations can carry secrets.
                 return __traceText(name + ":" + match[3] + ":" + match[4]);
@@ -63,24 +177,67 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     if (!window.__zeusQaScriptletTrace) {
         Object.defineProperty(window, "__zeusQaScriptletTrace", {
             value: Object.freeze({
+                diffValues,
+                recordDiff(scriptlet, target, op, beforeVal, afterVal, meta) {
+                    let outcome;
+                    try { outcome = diffValues(beforeVal, afterVal); }
+                    catch { outcome = { status: "failed" }; }
+                    this.record({
+                        scriptlet, target, op, phase: "mutation", ...outcome,
+                        request_url_hint: meta?.request_url_hint, request_method: meta?.request_method,
+                        request_id: meta?.request_id, reason: meta?.reason
+                    });
+                },
                 record(entry) {
                     if (!entry || typeof entry !== "object") return;
-                    if (__sSize === __sRing.length) __sDropped++;
-                    __sRing[__sNext] = Object.freeze({
+                    const status = ["applied", "no_change", "failed", "skipped"].includes(entry.status) ? entry.status
+                        : entry.phase === "error" ? "failed" : entry.phase === "skipped" ? "skipped"
+                        : null;
+                    const target = __traceText(entry.target, 96);
+                    const secretTarget = target === "[redacted]" ||
+                        (typeof entry.target === "string" && __traceSecretKey.test(entry.target));
+                    const diff = Array.isArray(entry.diff) ? Object.freeze(entry.diff.slice(0, 24).flatMap(item => {
+                        if (typeof item?.path !== "string" || !item.path || !["add", "remove", "replace"].includes(item.op)) return [];
+                        const path = __tracePath(item.path);
+                        const secret = secretTarget || __traceSecretKey.test(item.path) || path === "[redacted]";
+                        const before = item.op === "add" ? null : __traceSummary(item.before, secret);
+                        const after = item.op === "remove" ? null : __traceSummary(item.after, secret);
+                        if ((item.op !== "add" && !before) || (item.op !== "remove" && !after)) return [];
+                        return [Object.freeze({ path, op: item.op, before, after })];
+                    })) : null;
+                    const row = Object.freeze({
                         epoch_ms: Math.round(__origin + __elapsed()),
                         t_ms: Math.round(__elapsed()),
-                        scriptlet: typeof entry.scriptlet === "string" ? entry.scriptlet.slice(0, 64) : "unknown",
-                        phase: typeof entry.phase === "string" ? entry.phase.slice(0, 24) : "unknown",
-                        target: __traceText(entry.target)?.slice(0, 96) ?? null,
-                        op: __traceText(entry.op)?.slice(0, 32) ?? null,
-                        fields: Array.isArray(entry.fields) ? entry.fields.slice(0, 12).filter(f => typeof f === "string").map(f => f.slice(0, 48)) : null,
+                        scriptlet: __traceText(entry.scriptlet, 64) ?? "unknown",
+                        phase: __traceText(entry.phase, 24) ?? "unknown",
+                        target,
+                        op: __traceText(entry.op, 32),
+                        fields: Array.isArray(entry.fields) ? Object.freeze(entry.fields.slice(0, 12).filter(f => typeof f === "string").map(f => __traceText(f, 48))) : null,
                         reason: __traceText(entry.reason),
-                        before_preview: __traceText(entry.before_preview),
-                        after_preview: __traceText(entry.after_preview),
+                        before_preview: secretTarget && typeof entry.before_preview === "string" ? "[redacted]" : __traceText(entry.before_preview),
+                        after_preview: secretTarget && typeof entry.after_preview === "string" ? "[redacted]" : __traceText(entry.after_preview),
+                        status, diff,
+                        diff_truncated: entry.diff_truncated === true || (diff !== null && entry.diff.length > diff.length),
+                        changed_count: Number.isSafeInteger(entry.changed_count) && entry.changed_count >= 0 ? entry.changed_count : null,
+                        request_url_hint: __traceUrl(entry.request_url_hint),
+                        request_method: __traceMethod(entry.request_method),
+                        request_id: __traceId(entry.request_id),
                         caller: __traceText(entry.caller) || __traceCaller()
                     });
+                    // Keep expanded rows within the CDP reply budget.
+                    const chars = __stringify(row).length;
+                    while (__sSize && (__sSize === __sRing.length || __sChars + chars > __sMaxChars)) {
+                        const oldest = (__sNext + __sRing.length - __sSize) % __sRing.length;
+                        __sChars -= __sRowSizes[oldest];
+                        __sRing[oldest] = undefined;
+                        __sSize--;
+                        __sDropped++;
+                    }
+                    __sRing[__sNext] = row;
+                    __sRowSizes[__sNext] = chars;
+                    __sChars += chars;
                     __sNext = (__sNext + 1) % __sRing.length;
-                    __sSize = Math.min(__sSize + 1, __sRing.length);
+                    __sSize++;
                 },
                 get dropped() { return __sDropped; },
                 get events() {
@@ -338,14 +495,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const href = typeof input === "string" ? input : apply(urlHref, input, []);
             const url = new URL(href, document.baseURI || location.href);
             if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-            let privateTail = false;
-            const path = url.pathname.split("/").map(segment => {
-                const part = segment.split(";", 1)[0];
-                if (privateTail) return "[redacted]";
-                privateTail = /^(tokens?|access_token|refresh_token|id_token|api-key|apikey|password|reset-password|authorization)$/i.test(part);
-                return /^eyJ[^.]*\.[^.]*\./.test(part) ? "[redacted]" : part;
-            }).join("/");
-            return { method, url: (url.origin + path).slice(0, 512) };
+            return { method, url: (url.origin + __traceUrlPath(url)).slice(0, 512) };
         };
         const activeTimer = () => {
             const timer = activeTimerId === null ? null : timersById.get(activeTimerId);
@@ -1228,10 +1378,14 @@ pub(super) fn classification_field<'a>(
         .unwrap_or(fallback)
 }
 
-fn scriptlet_preview(value: &Value) -> Option<String> {
-    let text = value.as_str()?;
+fn scriptlet_secret_key(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
-    if [
+    lower.contains("auth") || lower.contains("session") || scriptlet_sensitive_preview(text)
+}
+
+fn scriptlet_sensitive_preview(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
         "cookie",
         "token",
         "password",
@@ -1247,14 +1401,22 @@ fn scriptlet_preview(value: &Value) -> Option<String> {
         "api-key",
         "api key",
         "apikey",
+        "sapisid",
+        "hsid=",
+        "ssid=",
         "://",
         "?",
         "#",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
-        || (text.contains("eyJ") && text.matches('.').count() >= 2)
-    {
+        || ((lower.contains("auth") || lower.contains("session")) && text.contains(['=', ':']))
+        || (lower.contains("eyj") && text.matches('.').count() >= 2)
+}
+
+fn scriptlet_preview(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    if scriptlet_sensitive_preview(text) {
         return Some("[redacted]".into());
     }
     Some(
@@ -1265,8 +1427,110 @@ fn scriptlet_preview(value: &Value) -> Option<String> {
     )
 }
 
+fn scriptlet_diff_summary(value: &Value, secret: bool) -> Option<Value> {
+    let kind = value["type"].as_str()?;
+    if !matches!(
+        kind,
+        "null"
+            | "array"
+            | "object"
+            | "string"
+            | "number"
+            | "boolean"
+            | "undefined"
+            | "bigint"
+            | "symbol"
+            | "function"
+            | "preview"
+    ) {
+        return None;
+    }
+    let mut summary = json!({"type":kind});
+    if let Some(len) = value["len"].as_u64() {
+        summary["len"] = json!(len);
+    }
+    let preview = if secret {
+        Some("[redacted]".to_owned())
+    } else {
+        scriptlet_preview(&value["preview"]).map(|text| text.chars().take(80).collect())
+    };
+    if let Some(preview) = preview {
+        summary["preview"] = json!(preview);
+    }
+    Some(summary)
+}
+
+fn scriptlet_diff_entry(item: &Value, secret_target: bool) -> Option<Value> {
+    let raw_path = item["path"].as_str().filter(|path| !path.is_empty())?;
+    let secret_path = scriptlet_secret_key(raw_path) || raw_path == "[redacted]";
+    let path = if raw_path.contains(['?', '#'])
+        || raw_path.contains("://")
+        || (raw_path.to_ascii_lowercase().contains("eyj") && raw_path.matches('.').count() >= 2)
+        || (secret_path && raw_path.contains(['=', ':']))
+    {
+        "[redacted]".to_owned()
+    } else {
+        raw_path
+            .chars()
+            .take(128)
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect()
+    };
+    let secret = secret_target || secret_path;
+    let op = item["op"].as_str()?;
+    let (before, after) = match op {
+        "add" => (Value::Null, scriptlet_diff_summary(&item["after"], secret)?),
+        "remove" => (
+            scriptlet_diff_summary(&item["before"], secret)?,
+            Value::Null,
+        ),
+        "replace" => (
+            scriptlet_diff_summary(&item["before"], secret)?,
+            scriptlet_diff_summary(&item["after"], secret)?,
+        ),
+        _ => return None,
+    };
+    Some(json!({"path":path,"op":op,"before":before,"after":after}))
+}
+
+fn scriptlet_url_hint(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let hint = format!(
+        "{}{}",
+        url.origin().ascii_serialization(),
+        diagnostic_path(&url)
+    );
+    // Avoid matching different long paths with a shared prefix.
+    (hint.len() <= 160).then_some(hint)
+}
+
+fn scriptlet_request_method(value: &Value) -> Option<String> {
+    let method = value.as_str()?;
+    ((1..=16).contains(&method.len())
+        && method
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+.^_\x60|~-".contains(&byte)))
+    .then(|| method.to_ascii_uppercase())
+}
+
+fn scriptlet_request_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| {
+        (1..=128).contains(&id.len())
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-_:".contains(&byte))
+            && !scriptlet_sensitive_preview(id)
+    })
+}
+
 pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
-    let scriptlet: String = item.get("scriptlet")?.as_str()?.chars().take(64).collect();
+    let scriptlet: String = scriptlet_preview(&item["scriptlet"])?
+        .chars()
+        .take(64)
+        .collect();
     let phase = match item.get("phase")?.as_str()? {
         p @ ("injected" | "started" | "applied" | "skipped" | "error" | "mutation"
         | "state_change") => p,
@@ -1283,6 +1547,54 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
             .filter_map(|v| scriptlet_preview(v).map(|s| s.chars().take(48).collect()))
             .collect()
     });
+    let previews = item["before_preview"]
+        .as_str()
+        .zip(item["after_preview"].as_str());
+    let status = match item["status"].as_str() {
+        Some(status @ ("applied" | "no_change" | "failed" | "skipped" | "unknown")) => status,
+        _ => match phase {
+            "error" => "failed",
+            "skipped" => "skipped",
+            "applied" if previews.is_some() => "applied",
+            "mutation" | "state_change" => match previews {
+                Some(("[redacted]", _)) | Some((_, "[redacted]")) | None => "unknown",
+                Some((before, after)) if before == after => "no_change",
+                Some(_) => "applied",
+            },
+            _ => "unknown",
+        },
+    };
+    let secret_target = target.as_deref() == Some("[redacted]")
+        || item["target"].as_str().is_some_and(scriptlet_secret_key);
+    let raw_diff = item["diff"].as_array();
+    let diff: Option<Vec<Value>> = raw_diff.map(|rows| {
+        rows.iter()
+            .take(24)
+            .filter_map(|row| scriptlet_diff_entry(row, secret_target))
+            .collect()
+    });
+    let diff_truncated = item["diff_truncated"] == true
+        || raw_diff
+            .zip(diff.as_ref())
+            .is_some_and(|(raw, diff)| raw.len() > diff.len());
+    let request_url_hint = item["request_url_hint"]
+        .as_str()
+        .and_then(scriptlet_url_hint);
+    let request_id = scriptlet_request_id(&item["request_id"]);
+    let correlation_status = if request_id.is_some() {
+        "explicit"
+    } else if request_url_hint.is_some() {
+        "unmatched"
+    } else {
+        "not_applicable"
+    };
+    let preview = |key: &str| {
+        if secret_target && item[key].is_string() {
+            Some("[redacted]".to_owned())
+        } else {
+            scriptlet_preview(&item[key])
+        }
+    };
     Some(json!({
         "epoch_ms": epoch_ms,
         "t_ms": t_ms,
@@ -1292,10 +1604,102 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         "op": op,
         "fields": fields,
         "reason": reason,
-        "before_preview": scriptlet_preview(&item["before_preview"]),
-        "after_preview": scriptlet_preview(&item["after_preview"]),
-        "caller": scriptlet_preview(&item["caller"])
+        "before_preview": preview("before_preview"),
+        "after_preview": preview("after_preview"),
+        "caller": scriptlet_preview(&item["caller"]),
+        "status": status,
+        "diff": diff,
+        "diff_truncated": diff_truncated,
+        "changed_count": item["changed_count"].as_u64(),
+        "request_url_hint": request_url_hint,
+        "request_method": scriptlet_request_method(&item["request_method"]),
+        "request_id": request_id,
+        "correlation_status": correlation_status,
+        "candidate_request_ids": Value::Null,
     }))
+}
+
+pub(super) fn correlate_scriptlet_trace_with_network(
+    events: &mut [Value],
+    network_responses: &[Value],
+) {
+    let responses: Vec<_> = network_responses
+        .iter()
+        .filter_map(|row| {
+            let id = scriptlet_request_id(&row["request_id"])?;
+            let url = row["origin"]
+                .as_str()
+                .zip(row["path"].as_str())
+                .filter(|(_, path)| path.starts_with('/'))
+                .and_then(|(origin, path)| scriptlet_url_hint(&format!("{origin}{path}")))
+                .or_else(|| row["url"].as_str().and_then(scriptlet_url_hint))?;
+            let method = scriptlet_request_method(&row["method"]);
+            let epoch = opt_f64(row, "epoch_ms");
+            let start = opt_f64(row, "started_epoch_ms");
+            let end =
+                opt_f64(row, "finished_epoch_ms").or_else(|| opt_f64(row, "response_epoch_ms"));
+            Some((id, url, method, epoch, start.zip(end)))
+        })
+        .collect();
+    for event in events.iter_mut().filter(|event| event.is_object()) {
+        event["candidate_request_ids"] = Value::Null;
+        if scriptlet_request_id(&event["request_id"]).is_some() {
+            event["correlation_status"] = json!("explicit");
+            continue;
+        }
+        event["request_id"] = Value::Null;
+        let Some(hint) = event["request_url_hint"]
+            .as_str()
+            .and_then(scriptlet_url_hint)
+        else {
+            event["correlation_status"] = json!("not_applicable");
+            continue;
+        };
+        event["correlation_status"] = json!("unmatched");
+        let Some(time) = opt_f64(event, "epoch_ms") else {
+            continue;
+        };
+        let method = scriptlet_request_method(&event["request_method"]);
+        let mut matches: Vec<_> = responses
+            .iter()
+            .filter_map(|(id, url, row_method, epoch, phase)| {
+                if *url != hint || (method.is_some() && *row_method != method) {
+                    return None;
+                }
+                let closest = match *phase {
+                    Some((start, end))
+                        if start <= end && (start - 500.0..=end + 2000.0).contains(&time) =>
+                    {
+                        end
+                    }
+                    Some(_) => return None,
+                    None => epoch.filter(|epoch| (time - epoch).abs() <= 2000.0)?,
+                };
+                Some((*id, (time - closest).abs()))
+            })
+            .collect();
+        match matches.as_mut_slice() {
+            [] => {}
+            [(id, _)] => {
+                event["request_id"] = json!(id);
+                event["correlation_status"] = json!("matched_unique");
+            }
+            matches => {
+                matches.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+                let mut candidates = Vec::new();
+                for (id, _) in matches {
+                    if !candidates.contains(id) {
+                        candidates.push(*id);
+                    }
+                    if candidates.len() == 6 {
+                        break;
+                    }
+                }
+                event["correlation_status"] = json!("ambiguous");
+                event["candidate_request_ids"] = json!(candidates);
+            }
+        }
+    }
 }
 
 fn media_error_message(value: &Value) -> Option<String> {
@@ -2329,6 +2733,170 @@ mod tests {
         let omitted =
             scriptlet_trace_event(&json!({"scriptlet":"generic","phase":"mutation"})).unwrap();
         assert!(omitted["before_preview"].is_null());
+    }
+
+    #[test]
+    fn scriptlet_structured_diff_is_validated_redacted_and_bounded() {
+        let mut diff = vec![
+            json!({"path":"$.profile.authToken","op":"remove",
+                "before":{"type":"string","len":7,"preview":"private","extra":"discarded"}}),
+            json!({"path":"$.url","op":"add","before":{"type":"string","preview":"discarded"},
+                "after":{"type":"string","preview":"https://user:pass@example.test/a"}}),
+            json!({"path":"$.notes","op":"replace",
+                "before":{"type":"null"},"after":{"type":"string","preview":"x".repeat(120)}}),
+            json!({"path":"$.invalid","op":"copy","after":{"type":"string"}}),
+        ];
+        diff.extend((0..24).map(|_| {
+            json!({"path":"x".repeat(140),"op":"add",
+            "after":{"type":"number","preview":"1"}})
+        }));
+        let row = scriptlet_trace_event(&json!({
+            "scriptlet":"example","phase":"mutation","status":"applied","diff":diff,
+            "changed_count":28,"request_url_hint":"https://user:pass@example.test/token/private?q=1#x",
+            "request_method":"m-search","request_id":"1.23","candidate_request_ids":["forged"],
+        })).unwrap();
+        let rows = row["diff"].as_array().unwrap();
+        assert_eq!(rows.len(), 23);
+        assert_eq!(
+            rows[0],
+            json!({"path":"$.profile.authToken","op":"remove",
+            "before":{"type":"string","len":7,"preview":"[redacted]"},"after":null})
+        );
+        assert_eq!(
+            rows[1],
+            json!({"path":"$.url","op":"add","before":null,
+            "after":{"type":"string","preview":"[redacted]"}})
+        );
+        assert_eq!(rows[2]["after"]["preview"], "x".repeat(80));
+        assert_eq!(rows[3]["path"], "x".repeat(128));
+        assert_eq!(row["diff_truncated"], true);
+        assert_eq!(row["changed_count"], 28);
+        assert_eq!(
+            row["request_url_hint"],
+            "https://example.test/token/[redacted]"
+        );
+        assert_eq!(row["request_method"], "M-SEARCH");
+        assert_eq!(row["correlation_status"], "explicit");
+        assert!(row["candidate_request_ids"].is_null());
+
+        let secret_target = scriptlet_trace_event(&json!({
+            "scriptlet":"example","phase":"mutation","target":"session",
+            "diff":[{"path":"$","op":"add","after":{"type":"string","preview":"opaque"}}],
+        }))
+        .unwrap();
+        assert_eq!(secret_target["diff"][0]["after"]["preview"], "[redacted]");
+
+        let invalid = scriptlet_trace_event(&json!({
+            "scriptlet":"example","phase":"mutation","changed_count":-1,
+            "request_url_hint":"file:///private","request_method":"GÉT","request_id":"url?secret",
+        }))
+        .unwrap();
+        for field in [
+            "diff",
+            "changed_count",
+            "request_url_hint",
+            "request_method",
+            "request_id",
+        ] {
+            assert!(invalid[field].is_null(), "{field}");
+        }
+    }
+
+    #[test]
+    fn scriptlet_outcome_retains_explicit_status_and_derives_only_from_evidence() {
+        for status in ["applied", "no_change", "failed", "skipped", "unknown"] {
+            let row = scriptlet_trace_event(&json!({
+                "scriptlet":"example","phase":"mutation","status":status,
+            }))
+            .unwrap();
+            assert_eq!(row["status"], status);
+        }
+        for (phase, before, after, expected) in [
+            ("applied", None, None, "unknown"),
+            ("applied", Some("running"), Some("returned"), "applied"),
+            ("error", None, None, "failed"),
+            ("skipped", None, None, "skipped"),
+            ("started", Some("not_run"), Some("started"), "unknown"),
+            ("mutation", Some("a"), Some("b"), "applied"),
+            ("mutation", Some("a"), Some("a"), "no_change"),
+            (
+                "mutation",
+                Some("[redacted]"),
+                Some("[redacted]"),
+                "unknown",
+            ),
+            ("mutation", Some("a"), None, "unknown"),
+            ("mutation", None, None, "unknown"),
+        ] {
+            let row = scriptlet_trace_event(&json!({
+                "scriptlet":"example","phase":phase,"status":"success",
+                "before_preview":before,"after_preview":after,
+            }))
+            .unwrap();
+            assert_eq!(row["status"], expected);
+        }
+    }
+
+    #[test]
+    fn scriptlet_correlation_requires_matching_url_method_and_timing() {
+        let mut responses = vec![
+            json!({"request_id":"get","origin":"https://example.test","path":"/api","method":"GET",
+                "started_epoch_ms":4000,"response_epoch_ms":4150,"finished_epoch_ms":4500}),
+            json!({"request_id":"post","url":"https://example.test/api?private=1","method":"POST",
+                "epoch_ms":4500}),
+            json!({"request_id":"old","url":"https://example.test/api","method":"GET","epoch_ms":1499}),
+            json!({"request_id":"other","url":"https://example.test/other","method":"GET","epoch_ms":3500}),
+        ];
+        responses.extend((0..7).map(|i| {
+            json!({
+                "request_id":format!("p{i}"),"url":"https://example.test/api",
+                "method":"PATCH","epoch_ms":3500 + i,
+            })
+        }));
+        let hint = "https://example.test/api";
+        let mut events = [
+            json!({"request_id":"direct","request_url_hint":hint,"epoch_ms":3500}),
+            json!({"request_url_hint":hint,"request_method":"GET","epoch_ms":3500}),
+            json!({"request_url_hint":hint,"request_method":"PATCH","epoch_ms":3501}),
+            json!({"request_url_hint":hint,"request_method":"GET","epoch_ms":6501}),
+            json!({"request_url_hint":hint,"request_method":"POST","epoch_ms":6500}),
+            json!({"request_url_hint":hint,"request_method":"GET","epoch_ms":6500}),
+            json!({"request_url_hint":hint,"request_method":"GET","epoch_ms":3499.5}),
+            json!({"request_url_hint":hint}),
+            json!({"epoch_ms":3500}),
+        ];
+        // Keep the old fallback response outside every GET test's timer window.
+        responses[2]["epoch_ms"] = json!(1490);
+        correlate_scriptlet_trace_with_network(&mut events, &responses);
+        assert_eq!(events[0]["request_id"], "direct");
+        assert_eq!(events[1]["request_id"], "get");
+        assert_eq!(events[4]["request_id"], "post");
+        assert_eq!(events[5]["request_id"], "get");
+        assert!(events[2]["request_id"].is_null());
+        assert_eq!(
+            events[2]["candidate_request_ids"],
+            json!(["p1", "p0", "p2", "p3", "p4", "p5"])
+        );
+        for (i, (event, status)) in events
+            .iter()
+            .zip([
+                "explicit",
+                "matched_unique",
+                "ambiguous",
+                "unmatched",
+                "matched_unique",
+                "matched_unique",
+                "unmatched",
+                "unmatched",
+                "not_applicable",
+            ])
+            .enumerate()
+        {
+            assert_eq!(event["correlation_status"], status);
+            if i != 2 {
+                assert!(event["candidate_request_ids"].is_null());
+            }
+        }
     }
 
     #[test]

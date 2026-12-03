@@ -98,15 +98,32 @@ fn bundled_scriptlet_source<'a>(
     try {
         window.__zeusQaScriptletTrace?.record({
             scriptlet, phase, reason, target: scriptlet, op: 'register',
+            status: phase === 'error' ? 'failed' : phase === 'skipped' ? 'skipped' : phase === 'applied' ? 'applied' : null,
             before_preview: phase === 'applied' || phase === 'error' ? 'running' : 'not_run',
             after_preview: phase === 'applied' ? 'returned' : phase === 'error' ? 'threw' : phase
         });
     } catch {}
 };
-const __ztMutation = (scriptlet, target, op, before_preview, after_preview) => {
+const __ztMutation = (scriptlet, target, op, before_preview, after_preview, meta = undefined) => {
     try {
+        let details;
+        if (meta && typeof meta === 'object') {
+            const { status, diff, diff_truncated, changed_count, request_url_hint, request_method, request_id, reason } = meta;
+            details = { status, diff, diff_truncated, changed_count, request_url_hint, request_method, request_id, reason };
+        } else if (meta === undefined && before_preview !== undefined && after_preview !== undefined) {
+            const changed = before_preview !== after_preview;
+            details = {
+                status: changed ? 'applied' : 'no_change',
+                diff: changed ? [{
+                    path: target, op: 'replace',
+                    before: { type: 'preview', preview: before_preview },
+                    after: { type: 'preview', preview: after_preview }
+                }] : [],
+                diff_truncated: false, changed_count: Number(changed)
+            };
+        }
         window.__zeusQaScriptletTrace?.record({
-            scriptlet, phase: 'mutation', target, op, before_preview, after_preview
+            scriptlet, phase: 'mutation', target, op, before_preview, after_preview, ...details
         });
     } catch {}
 };

@@ -106,6 +106,11 @@
   `failure_reason` while the caller's scope and permissions remain valid.
   Scriptlet mutation traces include bounded, redacted `target`,
   `op`, `before_preview`, and `after_preview` when supplied by the scriptlet.
+  Rows expose `status` as `applied`, `no_change`, `failed`, `skipped`, or
+  `unknown`. When a comparison is available, `diff` contains up to 24
+  redacted add, remove, or replace entries, with `changed_count` and
+  `diff_truncated` describing the comparison. A depth-limited comparison
+  with no confirmed changes reports `skipped`.
   The generic `media_pipeline` probe captures HTML audio/video and MSE
   transitions on instrumented documents, including sites outside YouTube.
   Media rows can identify `media_instance_id`, `playback_session_id`,
@@ -481,7 +486,11 @@ and a request ID is a non-empty string of at most 128 characters.
 Trace rows use null for unavailable IDs. Matching uses IDs on stored rows or
 their job event payload. Blocker rows currently carry `event_id`. Captured body
 metadata carries `nav_id` and `request_id`, so a request can match both a saved
-network response and its stored body. Both operations return run metadata and
+network response and its stored body. Scriptlet traces can also appear in
+the same request chain when they carry an explicit ID or one response matches
+their sanitized URL, optional method, and capture time. Ambiguous matches
+expose up to six `candidate_request_ids` and leave `request_id` unset.
+Both operations return run metadata and
 expand retained network responses, network failures, scriptlet traces, SPA
 transitions (`spa_transition`), and media lifecycle events (`media_pipeline`)
 into separate `runs` rows identified by `data.sub_kind`. They also expand

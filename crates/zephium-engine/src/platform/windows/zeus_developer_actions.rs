@@ -16,9 +16,10 @@ use windows::core::HSTRING;
 use wry::WebViewExtWindows;
 
 use super::zeus_developer_telemetry::{
-    clock_skew_ms, diagnostic_path, drop_media_pipeline_event, epoch_ms, include_dropped_epoch,
-    media_pipeline, media_pipeline_drop_field, navigation_transitions, origin_path,
-    page_session_id, runtime_diagnostics, scriptlet_trace_event, youtube_timeline_event,
+    clock_skew_ms, correlate_scriptlet_trace_with_network, diagnostic_path,
+    drop_media_pipeline_event, epoch_ms, include_dropped_epoch, media_pipeline,
+    media_pipeline_drop_field, navigation_transitions, origin_path, page_session_id,
+    runtime_diagnostics, scriptlet_trace_event, youtube_timeline_event,
 };
 
 pub(crate) mod body_store;
@@ -2030,7 +2031,7 @@ impl Observation {
                 })
             })
             .flatten();
-        let scriptlet_events: Vec<Value> = val
+        let mut scriptlet_events: Vec<Value> = val
             .and_then(|v| v.get("scriptlet")?.as_array())
             .map(|events| {
                 events
@@ -2051,7 +2052,6 @@ impl Observation {
         payload["page_state"] = json!({"source":"page_observed", "latest_player_event":yt_events.as_ref().and_then(|events| events.last())});
         payload["media_pipeline"] = pipeline;
         payload["youtube_timeline"] = json!(yt_events);
-        payload["scriptlet_trace"] = json!(scriptlet_events);
         payload["scriptlet_trace_dropped"] = json!(scriptlet_dropped);
         // Fixed classifications avoid sharing console arguments, text, stack,
         // URLs or object previews, all of which can contain credentials.
@@ -2073,6 +2073,8 @@ impl Observation {
         let nav_id = trace.nav_id().to_owned();
         let (events, failures) = trace.take();
         drop(trace);
+        correlate_scriptlet_trace_with_network(&mut scriptlet_events, &events);
+        payload["scriptlet_trace"] = json!(scriptlet_events);
         let net_ev_len = events.len();
         let net_fail_len = failures.len();
         let adblock = self.adblock_scope.recent();
