@@ -169,6 +169,15 @@
   `webview2_internal_error`, `cdp_error`, `capture_deadline_exceeded`,
   `evicted_from_buffer`, `parse_failed`, `size_or_count_limit_exceeded`,
   `target_lost_on_navigation`, `credential_redacted`, and `unknown`.
+  CDP or WebView2 errors include `cdp_error_code` and `cdp_error_message`
+  when available. The number is the CDP protocol code or the WebView2
+  HRESULT. Messages pass the credential guard and are capped at 256 characters.
+  Both successful and failed captures carry `encoded_data_length` from
+  `Network.loadingFinished`, `decoded_body_bytes` after CDP decode and before
+  redaction, and `resource_lifecycle`. Its epoch millisecond fields are
+  `request_sent_epoch_ms`, `response_received_epoch_ms`,
+  `loading_finished_epoch_ms`, `body_fetch_started_epoch_ms` and
+  `body_fetch_finished_epoch_ms`. Unobserved values are null.
   A `playing` event from the pre-transition playback session is marked
   `stale_pre_transition_session: true` and is excluded from
   `first_playing_since_transition_ms` and `spa_transition_to_playing_ms`.
@@ -367,9 +376,25 @@ filter-set versions for the current profile. The process-wide blocker trace
 holds up to 1024 decisions and exposes only recent decisions (up to 120
 seconds old) for the requested profile.
 
-CDP observation and reload benchmarks capture matching redacted responses
-in the same scoped `body_store` and return body IDs. The process-local ring
-holds up to 32 bodies, with a 2 MiB per-body limit and a 16 MiB store budget.
+CDP observation and reload or SPA benchmarks capture matching redacted
+responses in the scoped `body_store` and return body IDs. The process-local
+ring holds up to 32 bodies with a total 16 MiB budget. The following optional
+top-level byte limits apply to `zeus_page_cdp_observe`, `zeus_page_experiment`
+and the `zeus_ab_experiment` plan. A/B trials inherit the plan's limits.
+
+| Parameter | Default | Allowed |
+| --- | ---: | ---: |
+| `cdp_max_total_buffer_bytes` | 32 MiB | 1?64 MiB |
+| `cdp_max_resource_buffer_bytes` | 8 MiB | 256 KiB?16 MiB |
+| `max_body_bytes` | 2 MiB | 4 KiB?4 MiB |
+
+Network leases share one domain per WebView. With body capture enabled, the
+lease requests the CDP buffer sizes above. Buffer settings only increase
+while leases overlap, and the final release disables the domain.
+`zeus_cdp.subscribe` acquires a lease when subscribing to Network events or
+explicitly enabling the Network domain. Direct `Network.enable`,
+`Network.disable` and `Network.configureDurableMessages` calls are reserved
+for engine ownership.
 Network collection retains up to 512 responses per capture.
 `observer_diagnostics.dropped_responses` counts omitted responses, and
 `dropped_responses_range` reports their earliest and latest response epochs.
@@ -493,7 +518,8 @@ queries (including `batch` for up to 12 read-only `zeus_data` queries in one
 for up to 32 scoped reusable probe presets referenced via `probe_name`), and
 experiment `steps` (1 to 8 sequential setup/scenario actions per trial in
 `zeus_page_experiment` and `zeus_ab_experiment`). The capability response
-also describes A/B outcomes, correlation IDs and observer metrics.
+also describes A/B outcomes, correlation IDs and observer metrics. Its
+`body_capture` entry documents the limits, lifecycle fields and error fields.
 
 ## Sequenced roadmap and stop conditions
 

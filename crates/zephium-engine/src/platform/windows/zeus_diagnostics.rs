@@ -256,6 +256,8 @@ fn increment(counter: &Cell<u16>) {
 
 type Done = Box<dyn FnOnce(Option<ZeusDiagnosticCounts>)>;
 
+use super::zeus_network_domain::{Buffers, NetworkLease};
+
 struct Sample {
     core: ICoreWebView2,
     done: RefCell<Option<Done>>,
@@ -271,6 +273,7 @@ struct Sample {
     log: DomainLifecycle,
     runtime: DomainLifecycle,
     network: DomainLifecycle,
+    network_lease: RefCell<Option<Rc<NetworkLease>>>,
     request_listener: Cell<bool>,
     failed_listener: Cell<bool>,
     console_listener: Cell<bool>,
@@ -305,7 +308,6 @@ fn command(core: &ICoreWebView2, method: &'static str, state: Weak<Sample>) -> b
                     }
                     "Log.enable" => sample.log.acknowledged(succeeded),
                     "Runtime.enable" => sample.runtime.acknowledged(succeeded),
-                    "Network.enable" => sample.network.acknowledged(succeeded),
                     _ => {}
                 }
             }
@@ -594,9 +596,7 @@ impl Sample {
         if self.runtime.should_disable() {
             disable(&self.core, "Runtime.disable");
         }
-        if self.network.should_disable() {
-            disable(&self.core, "Network.disable");
-        }
+        self.network_lease.take();
         let initial = self.initial_metrics.take();
         let last = self.final_metrics.take();
         let paired_metrics = initial.zip(last);
@@ -685,6 +685,7 @@ pub(crate) fn snapshot(
         log: DomainLifecycle::default(),
         runtime: DomainLifecycle::default(),
         network: DomainLifecycle::default(),
+        network_lease: RefCell::default(),
         request_listener: Cell::new(false),
         failed_listener: Cell::new(false),
         console_listener: Cell::new(false),
@@ -739,11 +740,14 @@ pub(crate) fn snapshot(
         network_receivers = true;
     }
     if network_receivers {
-        sample.network.dispatched(command(
-            &sample.core,
-            "Network.enable",
-            Rc::downgrade(&sample),
-        ));
+        let lease = Rc::new(NetworkLease::acquire(&sample.core, Buffers::default()));
+        *sample.network_lease.borrow_mut() = Some(lease.clone());
+        let weak = Rc::downgrade(&sample);
+        lease.enable(move |ok| {
+            if let Some(sample) = weak.upgrade().filter(|sample| sample.within_window()) {
+                sample.network.acknowledged(ok);
+            }
+        });
     }
     sample.performance.dispatched(command(
         &sample.core,

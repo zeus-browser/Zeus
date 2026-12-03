@@ -105,6 +105,13 @@ struct Request {
     retry_attempt: Option<usize>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BodyTiming {
+    pub request_started_epoch_ms: Option<f64>,
+    pub response_epoch_ms: u64,
+    request_clock: Option<(f64, u64)>,
+}
+
 struct Response {
     priority: u8,
     elapsed: f64,
@@ -272,6 +279,16 @@ fn set_timestamp_adjustment(
     }
 }
 
+pub(super) fn encoded_data_length(item: &Value) -> Option<u64> {
+    let length = &item["encodedDataLength"];
+    length.as_u64().or_else(|| {
+        length
+            .as_f64()
+            .filter(|n| (0.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0)
+            .map(|n| n as u64)
+    })
+}
+
 pub(super) fn request_id(item: &Value) -> Option<&str> {
     item["requestId"].as_str().filter(|id| {
         !id.is_empty()
@@ -329,16 +346,31 @@ impl Trace {
         &self.nav_id
     }
 
+    pub(super) fn body_finish_epoch(&self, item: &Value, timing: BodyTiming) -> u64 {
+        event_epoch(
+            timing.request_clock,
+            self.cdp_anchor,
+            monotonic_timestamp_ms(item),
+            epoch_ms(),
+            timing.response_epoch_ms,
+            "clamped_to_response",
+        )
+        .0
+    }
+
     pub(super) fn request_start(&self, item: &Value) -> Option<f64> {
         self.requests
             .get(request_id(item)?)?
             .request_started_epoch_ms
     }
 
-    pub(super) fn record(&mut self, method: &str, item: &Value, reload: bool) {
-        let Some(id) = request_id(item) else {
-            return;
-        };
+    pub(super) fn record(
+        &mut self,
+        method: &str,
+        item: &Value,
+        reload: bool,
+    ) -> Option<BodyTiming> {
+        let id = request_id(item)?;
         let received_epoch_ms = epoch_ms();
         let clock_origin = *self
             .clock_origin_epoch_ms
@@ -465,12 +497,8 @@ impl Trace {
             }
             RESPONSE => {
                 let response = &item["response"];
-                let Some(raw_url) = response["url"].as_str() else {
-                    return;
-                };
-                let Some(url) = origin_path(raw_url) else {
-                    return;
-                };
+                let raw_url = response["url"].as_str()?;
+                let url = origin_path(raw_url)?;
                 let timing = &response["timing"];
                 let request = self.requests.get(id);
                 self.responses_without_request += usize::from(request.is_none());
@@ -605,6 +633,11 @@ impl Trace {
                         include_dropped_epoch(&mut self.dropped_responses_range, epoch);
                     }
                 }
+                return Some(BodyTiming {
+                    request_started_epoch_ms: self.request_start(item),
+                    response_epoch_ms: epoch,
+                    request_clock,
+                });
             }
             FAILED if self.failures.len() < MAX_FAILURES => {
                 let request = self.requests.get(id);
@@ -642,6 +675,7 @@ impl Trace {
             FAILED => self.dropped_failures += 1,
             _ => {}
         }
+        None
     }
 
     pub(super) fn finish_request(&mut self, item: &Value) {
@@ -670,10 +704,7 @@ impl Trace {
         self.timestamp_clamped_count += usize::from(adjustment.is_some());
         set_timestamp_adjustment(row, "finished_epoch_ms", epoch, adjustment);
         row["finished_epoch_ms"] = json!(epoch);
-        row["encoded_data_length"] = json!(item["encodedDataLength"]
-            .as_f64()
-            .filter(|n| (0.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0)
-            .map(|n| n as u64));
+        row["encoded_data_length"] = json!(encoded_data_length(item));
     }
 
     pub(super) fn completeness(&self) -> Value {

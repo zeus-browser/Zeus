@@ -45,6 +45,8 @@ pub(crate) mod zeus_developer_actions;
 pub(crate) mod zeus_developer_telemetry;
 #[cfg(feature = "zeus")]
 pub(crate) mod zeus_diagnostics;
+#[cfg(any(feature = "zeus", feature = "zeus-qa-trace"))]
+mod zeus_network_domain;
 pub use leftover_processes::{
     browser_process_record, generation_report_lines, WindowsLeftoverProcesses,
 };

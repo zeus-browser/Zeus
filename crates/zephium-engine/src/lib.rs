@@ -61,6 +61,63 @@ pub use host::zeus_scroll::{ZeusScrollResult, ZeusScrollTarget};
 pub use platform::windows::zeus_developer_actions::experiment::ZeusReloadWitness;
 
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeusBodyCaptureLimits {
+    network_total: usize,
+    network_resource: usize,
+    max_body_bytes: usize,
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+impl ZeusBodyCaptureLimits {
+    /// Flat tool property name, minimum, default and maximum, in bytes.
+    pub const PROPERTIES: [(&str, usize, usize, usize); 3] = [
+        (
+            "cdp_max_total_buffer_bytes",
+            1024 * 1024,
+            32 * 1024 * 1024,
+            64 * 1024 * 1024,
+        ),
+        (
+            "cdp_max_resource_buffer_bytes",
+            256 * 1024,
+            8 * 1024 * 1024,
+            16 * 1024 * 1024,
+        ),
+        ("max_body_bytes", 4 * 1024, 2 * 1024 * 1024, 4 * 1024 * 1024),
+    ];
+    pub const TOTAL_STORE_BYTES: usize = 16 * 1024 * 1024;
+    pub(crate) const MAX_BODY_BYTES: usize = Self::PROPERTIES[2].3;
+
+    pub fn parse(args: &serde_json::Value) -> Option<Self> {
+        let read = |(key, min, default, max): (&str, usize, usize, usize)| {
+            let size = match args.get(key) {
+                Some(value) => usize::try_from(value.as_u64()?).ok()?,
+                None => default,
+            };
+            (min..=max).contains(&size).then_some(size)
+        };
+        let [total, resource, body] = Self::PROPERTIES;
+        Some(Self {
+            network_total: read(total)?,
+            network_resource: read(resource)?,
+            max_body_bytes: read(body)?,
+        })
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+impl Default for ZeusBodyCaptureLimits {
+    fn default() -> Self {
+        Self {
+            network_total: Self::PROPERTIES[0].2,
+            network_resource: Self::PROPERTIES[1].2,
+            max_body_bytes: Self::PROPERTIES[2].2,
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZeusPageExperiment {
     reload: Option<(bool, std::time::Duration)>,
@@ -70,6 +127,7 @@ pub struct ZeusPageExperiment {
     pub clear_cache: bool,
     pub disable_cache: bool,
     pub capture_body_url_patterns: Vec<String>,
+    pub body_capture_limits: ZeusBodyCaptureLimits,
     pub metric_script: Option<String>,
     /// Optional reload-trial predicate (up to 8 KiB of JavaScript).
     pub target_ok_script: Option<String>,
@@ -2395,7 +2453,11 @@ impl WebviewEngine {
         &self,
         document: ZeusNativeDocumentWitness,
         duration_ms: u64,
-        capture: (Vec<String>, Option<zephium_core::ids::WorkId>),
+        capture: (
+            Vec<String>,
+            Option<zephium_core::ids::WorkId>,
+            ZeusBodyCaptureLimits,
+        ),
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
@@ -2413,7 +2475,7 @@ impl WebviewEngine {
                 platform::windows::zeus_developer_actions::observe(
                     view,
                     duration_ms,
-                    capture.0,
+                    (capture.0, capture.2),
                     (document.profile, capture.1),
                     deadline,
                     current,

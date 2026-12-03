@@ -36,7 +36,7 @@ pub(super) fn definition() -> WorkModelTool {
     WorkModelTool {
         name: NAME.into(),
         description: "Run alternating or sequential reload or same-document SPA trials on one ordinary Zeus QA tab. Start returns an experiment ID immediately. Poll status for per-arm statistics and baseline deltas, or stop to restore native blocking. Status returns lightweight trial IDs. Use zeus_data get_run with a trial ID for full observation details. runner_ok measures execution and restoration. target_ok measures the configured boolean script. Requires Developer full permission and browser control. Keep the Work run open while its experiment is active.".into(),
-        schema: json!({
+        schema: super::capture_limit_schema(json!({
             "type":"object","required":["op"],"additionalProperties":false,
             "properties":{
                 "op":{"type":"string","enum":["start","status","stop"]},
@@ -77,7 +77,7 @@ pub(super) fn definition() -> WorkModelTool {
                 "experiment_id":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"Required for status and stop."},
                 "include_raw_trials":{"type":"boolean","default":false,"description":"Status only."}
             }
-        }),
+        })),
         strict: false,
     }
 }
@@ -130,6 +130,7 @@ pub(super) fn parse(args: &Value) -> Option<Request> {
             ];
             allowed.extend_from_slice(ARM_OVERRIDES);
             allowed.extend_from_slice(PLAN_SCRIPTS);
+            allowed.extend(zephium_engine::ZeusBodyCaptureLimits::PROPERTIES.map(|(key, ..)| key));
             if !keys(&allowed) {
                 return None;
             }
@@ -144,7 +145,12 @@ pub(super) fn parse(args: &Value) -> Option<Request> {
             let trials_per_arm = bounded_number(args, "trials_per_arm", 3, 1..=10)? as usize;
             let observe_ms = bounded_number(args, "observe_ms", 6000, 1500..=20_000)?;
             let mut defaults = json!({"mode":"reload_benchmark","observe_ms":observe_ms});
-            for &key in ARM_OVERRIDES.iter().chain(PLAN_SCRIPTS) {
+            for key in ARM_OVERRIDES
+                .iter()
+                .chain(PLAN_SCRIPTS)
+                .copied()
+                .chain(zephium_engine::ZeusBodyCaptureLimits::PROPERTIES.map(|(key, ..)| key))
+            {
                 if let Some(value) = args.get(key) {
                     defaults[key] = value.clone();
                 }

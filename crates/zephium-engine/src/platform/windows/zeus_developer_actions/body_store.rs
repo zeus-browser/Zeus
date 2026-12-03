@@ -7,8 +7,9 @@ use std::sync::{LazyLock, Mutex};
 use zephium_core::ids::{ProfileId, WorkId};
 
 const MAX_STORED_BODIES: usize = 32;
-pub(super) const MAX_SINGLE_BODY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_TOTAL_STORE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(debug_assertions)]
+pub(super) const MAX_SINGLE_BODY_BYTES: usize = crate::ZeusBodyCaptureLimits::PROPERTIES[2].2;
+const MAX_TOTAL_STORE_BYTES: usize = crate::ZeusBodyCaptureLimits::TOTAL_STORE_BYTES;
 const MAX_PAGE_BYTES: usize = 64 * 1024;
 const MAX_DIFF_FIELDS: usize = 64;
 
@@ -21,6 +22,31 @@ struct Store {
     next_id: u64,
     bytes: usize,
     bodies: VecDeque<StoredBody>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct BodyEvidence {
+    pub encoded_data_length: Option<u64>,
+    pub decoded_body_bytes: Option<usize>,
+    pub request_sent_epoch_ms: Option<u64>,
+    pub response_received_epoch_ms: Option<u64>,
+    pub loading_finished_epoch_ms: Option<u64>,
+    pub body_fetch_started_epoch_ms: Option<u64>,
+    pub body_fetch_finished_epoch_ms: Option<u64>,
+}
+
+impl BodyEvidence {
+    pub fn write(self, metadata: &mut Value) {
+        metadata["encoded_data_length"] = json!(self.encoded_data_length);
+        metadata["decoded_body_bytes"] = json!(self.decoded_body_bytes);
+        metadata["resource_lifecycle"] = json!({
+            "request_sent_epoch_ms":self.request_sent_epoch_ms,
+            "response_received_epoch_ms":self.response_received_epoch_ms,
+            "loading_finished_epoch_ms":self.loading_finished_epoch_ms,
+            "body_fetch_started_epoch_ms":self.body_fetch_started_epoch_ms,
+            "body_fetch_finished_epoch_ms":self.body_fetch_finished_epoch_ms,
+        });
+    }
 }
 
 struct StoredBody {
@@ -41,6 +67,7 @@ struct StoredBody {
     transition_phase: Option<&'static str>,
     spa_nav_seq: Option<u64>,
     charge: usize,
+    evidence: BodyEvidence,
 }
 
 pub(super) fn text_has_credentials(text: &str) -> bool {
@@ -114,6 +141,7 @@ impl StoredBody {
             "source":"server_raw", "transition_phase":self.transition_phase,
             "spa_nav_seq":self.spa_nav_seq
         });
+        self.evidence.write(&mut metadata);
         if let Some(summary) = &self.response_summary {
             metadata["response_summary"] = summary.clone();
         }
@@ -173,7 +201,16 @@ fn capture(
     text: &str,
     preview_limit: usize,
 ) -> Option<Value> {
-    let body = prepare(scope, epoch_ms, nav_id, response, request_id, text)?;
+    let mut body = prepare(
+        scope,
+        epoch_ms,
+        nav_id,
+        response,
+        request_id,
+        text,
+        MAX_SINGLE_BODY_BYTES,
+    )?;
+    body.evidence.decoded_body_bytes = Some(text.len());
     save(body, (None, None), preview_limit)
 }
 
@@ -215,6 +252,7 @@ fn prepare(
     response: TrackedResponse,
     request_id: String,
     text: &str,
+    max_body_bytes: usize,
 ) -> Option<StoredBody> {
     let mut parsed_json = serde_json::from_str::<Value>(text).ok();
     let mut raw_text = if let Some(value) = &mut parsed_json {
@@ -223,15 +261,15 @@ fn prepare(
     } else if text_has_credentials(text) {
         "[redacted]".into()
     } else {
-        prefix(text, MAX_SINGLE_BODY_BYTES).into()
+        prefix(text, max_body_bytes).into()
     };
     let stored_full = if parsed_json.is_some() {
-        raw_text.len() <= MAX_SINGLE_BODY_BYTES
+        raw_text.len() <= max_body_bytes
     } else {
         raw_text.len() == text.len() || raw_text == "[redacted]"
     };
     if !stored_full {
-        raw_text = prefix(&raw_text, MAX_SINGLE_BODY_BYTES).into();
+        raw_text = prefix(&raw_text, max_body_bytes).into();
         parsed_json = None;
     }
     let is_json = parsed_json.is_some();
@@ -275,6 +313,7 @@ fn prepare(
         transition_phase: None,
         spa_nav_seq: None,
         charge,
+        evidence: BodyEvidence::default(),
     })
 }
 
@@ -350,20 +389,34 @@ pub(super) fn capture_response(
     request_id: String,
     data: ResponseBody,
     transition: (Option<&'static str>, Option<u64>),
-    limit: usize,
+    (limit, max_body_bytes, evidence): (usize, usize, BodyEvidence),
 ) -> Result<Value, BodyFailure> {
-    let body = match data {
+    let mut body = match data {
         ResponseBody::Text(text) => {
             if response.mime_type.to_ascii_lowercase().contains("json")
                 && serde_json::from_str::<Value>(&text).is_err()
             {
                 return Err(BodyFailure::ParseFailed);
             }
-            prepare(scope, epoch_ms, Some(nav_id), response, request_id, &text)
+            prepare(
+                scope,
+                epoch_ms,
+                Some(nav_id),
+                response,
+                request_id,
+                &text,
+                max_body_bytes,
+            )
         }
-        ResponseBody::Binary(bytes) => {
-            capture_binary(scope, epoch_ms, nav_id, response, request_id, bytes)
-        }
+        ResponseBody::Binary(bytes) => capture_binary(
+            scope,
+            epoch_ms,
+            nav_id,
+            response,
+            request_id,
+            bytes,
+            max_body_bytes,
+        ),
     }
     .ok_or(BodyFailure::Unknown)?;
     if body.detected_format == "ump"
@@ -376,6 +429,7 @@ pub(super) fn capture_response(
     {
         return Err(BodyFailure::ParseFailed);
     }
+    body.evidence = evidence;
     save(body, transition, limit).ok_or(BodyFailure::Unknown)
 }
 
@@ -386,8 +440,9 @@ fn capture_binary(
     response: TrackedResponse,
     request_id: String,
     bytes: Vec<u8>,
+    max_body_bytes: usize,
 ) -> Option<StoredBody> {
-    if bytes.len() > MAX_SINGLE_BODY_BYTES {
+    if bytes.len() > max_body_bytes {
         return None;
     }
     let declared_ump = response.mime_type.to_ascii_lowercase().contains("ump");
@@ -405,7 +460,15 @@ fn capture_binary(
             "byte_length":bytes.len(), "parse_ok":false, "reason":"unknown_binary_format"
         })
     });
-    let mut body = prepare(scope, epoch_ms, Some(nav_id), response, request_id, "")?;
+    let mut body = prepare(
+        scope,
+        epoch_ms,
+        Some(nav_id),
+        response,
+        request_id,
+        "",
+        max_body_bytes,
+    )?;
     body.charge += bytes.len() + json_heap_bytes(&summary);
     body.raw_binary = Some(bytes.into_boxed_slice());
     body.detected_format = detected_format;
@@ -693,6 +756,7 @@ mod tests {
             },
             "1".into(),
             text,
+            MAX_SINGLE_BODY_BYTES,
         )
         .unwrap();
         store.insert(body, 20 * 1024).unwrap()
@@ -711,6 +775,7 @@ mod tests {
             },
             "1".into(),
             bytes.to_vec(),
+            MAX_SINGLE_BODY_BYTES,
         )
         .unwrap()
     }
@@ -736,7 +801,7 @@ mod tests {
                 "1".into(),
                 data,
                 (None, None),
-                0,
+                (0, MAX_SINGLE_BODY_BYTES, BodyEvidence::default()),
             );
             assert_eq!(result.unwrap_err(), BodyFailure::ParseFailed);
         }

@@ -9,14 +9,14 @@
 | Tool | Required Permissions | Core Capabilities |
 |---|---|---|
 | `zeus_page_action` | `full` (mutations/tabs/eval/screenshot/batch require `confirm`) | `ax_snapshot` (up to 150 visible interactive refs `e1`..`e150`), `query_dom` (up to 100), `click`/`type` (selector, coordinates, or `ref`), `navigate`, `reload`, `wait`, `wait_for_selector` (0ms MutationObserver), `batch` (up to 12 steps sharing one isolated world + `after` state), `eval_js` (redacted), `screenshot` (JPEG 65 default / PNG, viewport or selector clip), `adblock_log`, `runtime_config`, `open_tab`, `list_tabs` (includes lazy tabs and reports `webview_ready` / `committed`), `focus_tab` (selects a same-profile tab and requests a WebView for a lazy tab with a saved URL). |
-| `zeus_page_cdp_observe` | `full` (`tab_id` requires `confirm`) | 500–20,000 ms live sampling of network phases, initiators and bounded `initiator_stack`, `failure_source`, `response_origin`, long tasks, classified console, `youtube_timeline`, `scriptlet_trace` and blocker rule provenance. Structural media diagnostics include `media_role` (including `ump_stream`), `query_class.media_role_reason` and `query_class.ad_signals`. Includes scoped body capture, collection `completeness` and `epoch_ms`. |
+| `zeus_page_cdp_observe` | `full` (`tab_id` requires `confirm`) | 500–20,000 ms live sampling of network phases, initiators and bounded `initiator_stack`, `failure_source`, `response_origin`, long tasks, classified console, `youtube_timeline`, `scriptlet_trace` and blocker rule provenance. Structural media diagnostics include `media_role` (including `ump_stream`), `query_class.media_role_reason` and `query_class.ad_signals`. Includes scoped body capture with configurable limits, collection `completeness` and `epoch_ms`. |
 | `zeus_page_experiment` | `full` (`reload_benchmark` & `script` require `confirm`) | `measure_now` and `reload_benchmark` (1.5–20s). A benchmark accepts `transition_mode` with `reload` (default) or `spa_navigate`. SPA requires a nonempty guarded `transition_script` of up to 8192 bytes. Both modes support scoped `capture_body_url_patterns`. Full reload supports document-start preload. SPA applies preload to the current document and reports `spa_transition_to_playing_ms` when observed. Both support temporary blocking, diagnostic scripts and cache controls. |
 | `zeus_observe_job` | `full` (`tab_id` requires `confirm`) | Async long-running observation (5–120s) resilient across reloads & navigations, local in-memory ring store (8 jobs), filtering by `kind`/`query` and pagination (`offset`/`limit`) |
-| `zeus_cdp` | `full` + `confirm` | Generic low-level CDP primitive: `op: "call"` (any diagnostic/DOM/CSS/JS/Media/Debugger/Profiler/HeapProfiler/Emulation/Performance/Target method) and `op: "subscribe"` (up to 16 arbitrary CDP events for 500–20,000 ms with auto domain enable & receiver cleanup). Blocks only 9 direct cookie/browser-kill methods and redacts sensitive keys. |
+| `zeus_cdp` | `full` + `confirm` | Generic low-level CDP primitive: `op: "call"` (any diagnostic/DOM/CSS/JS/Media/Debugger/Profiler/HeapProfiler/Emulation/Performance/Target method) and `op: "subscribe"` (up to 16 arbitrary CDP events for 500–20,000 ms with optional domain enable and receiver cleanup). Network subscriptions share a per-WebView lease. Direct Network buffer and domain controls are reserved for the engine. Sensitive keys are redacted. |
 | `zeus_native_control` | `full` + `confirm` | Profile-scoped temporary QA overrides with TTL auto-expiry & WebView2 scriptlet refresh ACK: `raw_mode` (disables network blocking + scriptlets + cosmetics for pure WebView2 comparison), `disable_network_blocking`, `disable_scriptlets`, `disabled_scriptlets` (named scriptlets), `disable_cosmetics`, `bypass_hosts`, immediate `reset`, and internal `diagnostics` |
 | `zeus_ab_experiment` | `full` + `confirm` | Async 2–6 arm runner with 1–10 interleaved or sequential trials per arm. Transition mode and script can be set on the plan and overridden per arm. An explicit `reload` arm discards an inherited SPA script. Supports native and CDP overrides, diagnostic metrics and stop predicates. Reports linked `trial_run_ids`, restoration, missing samples and baseline deltas, including `spa_transition_to_playing_ms`. Optional raw trial summaries retain navigation, failure and observer diagnostics. `runner_ok_rate` uses all recorded trials. `target_ok_rate` uses boolean script results and is null when none are available. |
 | `zeus_data` | `full` + `confirm` | `list` / `get` / `diff` read captured bodies. `list_runs` filters metadata by kind (including `trial`), `parent_run_id`, `nav_id` and substring. `get_run` projects retained detail by dot path and pages UTF-8 JSON text in up to 64 KiB, reporting `total_bytes`, `returned_bytes`, `has_more` and `next_offset`. `diff_runs` compares two scoped run IDs and reports changed and missing observations with per-run completeness. `query_timeline` and `trace_chain` expose causal rows. `aggregate` counts one layer with optional substring and time filters and returns up to 50 dot-path groups. |
-| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds up to 256 runs and 16 MiB of summaries per scope across at most 48 scopes, with a 1 MiB detail cap per run. `data_ops` includes `trace_chain` and `diff_runs`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
+| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds up to 256 runs and 16 MiB of summaries per scope across at most 48 scopes, with a 1 MiB detail cap per run. `data_ops` includes `trace_chain` and `diff_runs`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps and body lifecycle, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
 
 Both experiment MCP schemas expose flat `transition_mode` and
 `transition_script` properties. Rust enforces their permitted combinations.
@@ -44,6 +44,19 @@ and CDP body reads for up to 1500 ms within the operation deadline.
 `capture_deadline_exceeded` with the actual `drain_waited_ms` and a
 `loading_finished` flag. Other body-capture failures use the evidence-based
 [reason codes](NATIVE_DEVELOPER_AGENT_TARGET.md#current-source-status).
+
+The three capture tools accept flat `cdp_max_total_buffer_bytes` (32 MiB default,
+1?64 MiB), `cdp_max_resource_buffer_bytes` (8 MiB default, 256 KiB?16 MiB),
+and `max_body_bytes` (2 MiB default, 4 KiB?4 MiB). A/B passes the plan limits
+to every trial. The body store has a separate 16 MiB total budget. Network
+buffer sizes only increase across overlapping leases. The last lease
+release disables the domain.
+Stored body metadata, inline captures and body failures report
+`encoded_data_length`, `decoded_body_bytes` and `resource_lifecycle` from
+request through body fetch. Missing measurements are null. Available protocol
+or WebView2 errors include a numeric code and a credential-guarded message
+of up to 256 characters. A/B trial failure details are available through
+the linked trial run.
 
 Timeline and trace read retained `adblock`, `bodies`, `jobs` and `runs`
 rows. Adblock is scoped to the regular profile. Other layers are scoped to
@@ -138,7 +151,7 @@ and validation details.
 
 | Domain | Capability | Status | Notes / Boundaries |
 |---|---|---|---|
-| **Network (§3)** | HTTP/HTTPS lifecycle, headers/bodies, timing phases, initiator, redirects, failure source, WS/SSE/SW/CORS/CSP | **Implemented & Exposed** | High-level via `zeus_page_cdp_observe` + `zeus_data` (2 MiB per body, 16 MiB store budget); low-level full CDP (`Network.*`, `Fetch.*`) via `zeus_cdp` |
+| **Network (§3)** | HTTP/HTTPS lifecycle, headers/bodies, timing phases, initiator, redirects, failure source, WS/SSE/SW/CORS/CSP | **Implemented & Exposed** | High-level via `zeus_page_cdp_observe` + `zeus_data` (2 MiB per body by default, configurable, with a 16 MiB store budget); low-level full CDP (`Network.*`, `Fetch.*`) via `zeus_cdp` |
 | **Network (§3)** | Raw unredacted cookies / `Authorization` / `Set-Cookie` headers | **Intentionally Blocked / Redacted** | Preserves credential boundary on logged-in regular profiles |
 | **Response Diff (§4)** | Raw vs modified JSON body comparison, JSON path projection, pagination | **Implemented & Exposed** | `zeus_data` (`get`, `diff`) + `eval_js` / `preload_script` |
 | **JS Execution (§5)** | Execution contexts, globals, objects, breakpoints, Debugger, CPU Profiler, HeapProfiler, Wasm, SourceMaps, Workers | **Implemented & Exposed (via `zeus_cdp` + `eval_js`)** | `Debugger.*`, `Profiler.*`, `HeapProfiler.*`, `Runtime.*`, `Target.*` accessible without rebuild |
