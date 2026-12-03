@@ -2,6 +2,9 @@
 
 ## Current source status
 
+The [research capability matrix](ZEUS_AI_INFRASTRUCTURE_CAPABILITY_MATRIX_20261203.md#3-research-infrastructure-waves)
+maps all seven Windows Native QA waves to their current tool surfaces.
+
 - **Phases 1–2 implemented for Windows Native QA.** The one-tab native
   sampler produces bounded numeric DOM, Performance, Console and Network
   evidence. Work page diagnosis prompts in trusted app chrome in `ask` mode
@@ -533,6 +536,9 @@ distinction between missing, null, and zero. `export_bundle` and
 `import_bundle` transfer a versioned JSON bundle. Import is atomic
 and assigns the caller's scope.
 
+Use `list_blobs` to discover retained blobs and `get_blob` to page their
+contents. Captured body IDs and archived blob IDs have separate lifecycles.
+
 ### Native QA CDP sessions and discovery
 
 `zeus_cdp` retains the Windows Native QA, developer full permission,
@@ -712,6 +718,52 @@ CDP method allowed by `call`, plus `inspect_targets`, `runtime_metrics`,
 `discover_domains`, and `list_contexts`), tab
 management, and experiment `steps` (1 to 16 sequential setup/scenario actions
 per trial in `zeus_page_experiment` and `zeus_ab_experiment`).
+
+### Native self-profiling
+
+`zeus_native_control` with `op: "telemetry"` requires Developer `full` and
+browser control `confirm` in Windows Native QA. The optional flat `limit`
+accepts integers from 1 through 200 and defaults to 50. The read remains
+available during A/B runs. `zeus_capabilities` includes `provenance`,
+`native_telemetry` health, and the currently permitted `native_control_ops`.
+
+`provenance` includes `pkg_version`, `target_os`, `target_arch`, `build_profile`,
+`pid`, and `uptime_ms`. Uptime is elapsed wall time since the Win32 process
+creation timestamp and is null if unavailable. `process_metrics` samples
+the current Zeus process: working set, private usage, pagefile usage,
+cumulative user and kernel CPU time in milliseconds, and handle count.
+Each unavailable counter is null. `available` is true if at least one counter
+was read, and `status` is `unsupported` when none was read. The ETW field is
+`out_of_process_future_owner_os_layer`. WebView2 child processes require
+separate instrumentation.
+
+The process-wide ring retains 512 settled dispatches from Work and the owner
+MCP bridge for `zeus_page_action`, `zeus_page_cdp_observe`,
+`zeus_page_experiment`, `zeus_cdp`, `zeus_data`, `zeus_probes`,
+`zeus_ab_experiment`, and `zeus_native_control`. Durations measure Rust tool
+dispatch wall time through the result, including native callbacks and sampling
+waits where applicable. A background start measures the start call.
+`span_summary_by_kind` uses all retained spans in the caller's scope, including
+failures, and reports counts, nearest-rank p50 and p95, maximum and mean.
+`recent_spans` returns the newest scoped rows up to `limit`. Process-wide
+counters report `total_recorded`, `dropped_spans` (ring evictions), and
+`sqlite_write_failures`. A telemetry call is recorded after its snapshot.
+
+Each scoped span is appended as a standalone `native_telemetry` event in the
+QA research database. Use `zeus_data` with `op: "sql"` to read those rows
+alongside archived Web/CDP, scriptlet, and media events. The SQL columns include
+`tab_id`, `nav_id`, and `request_id` when known. Missing or ambiguous IDs remain
+null. The ring retains a span even if its SQLite write fails.
+
+```sql
+SELECT epoch_ms, sub_kind, tab_id, nav_id,
+       json_extract(payload_json, '$.op') AS op,
+       json_extract(payload_json, '$.duration_ms') AS duration_ms,
+       json_extract(payload_json, '$.status') AS status
+FROM v_events
+WHERE layer = 'native_telemetry'
+ORDER BY epoch_ms DESC, id DESC;
+```
 
 ### Probe registry
 

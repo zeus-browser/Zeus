@@ -952,7 +952,7 @@ impl ProbeStore {
         if let Ok(db) = super::research_db() {
             let _ = db.append_event(
                 &super::runs_store::research_scope_key(scope),
-                run_id,
+                Some(run_id),
                 &entry,
             );
         }

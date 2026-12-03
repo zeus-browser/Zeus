@@ -24,6 +24,8 @@ mod data;
 pub(crate) use ab_experiment::Experiments;
 mod jobs;
 pub(crate) use jobs::Jobs;
+mod native_telemetry;
+use native_telemetry::{BuildProvenance, DispatchSpan, TELEMETRY};
 mod probes;
 pub(crate) use probes::{Execution as ProbeExecution, ProbeStore, ProbeVersion};
 mod runs_store;
@@ -136,6 +138,7 @@ const EXPERIMENT: &str = "zeus_page_experiment";
 const SPA_MODE: &str = "spa_navigate";
 const SPA_SAMPLE_BUDGET: Duration = Duration::from_secs(25);
 const NATIVE_CONTROL: &str = "zeus_native_control";
+const NATIVE_CONTROL_OPS: &[&str] = &["blocker_override", "reset", "diagnostics", "telemetry"];
 const CDP: &str = "zeus_cdp";
 const CDP_OPS: &[&str] = &[
     "call",
@@ -432,6 +435,33 @@ enum NativeControl {
     },
     Reset {},
     Diagnostics {},
+    Telemetry {
+        #[serde(default = "default_telemetry_limit")]
+        limit: usize,
+    },
+}
+
+const fn default_telemetry_limit() -> usize {
+    native_telemetry::DEFAULT_LIMIT
+}
+
+fn parse_native_control(args: &Value) -> Option<NativeControl> {
+    let request = serde_json::from_value(args.clone()).ok()?;
+    match request {
+        NativeControl::Telemetry { limit }
+            if !(1..=native_telemetry::MAX_LIMIT).contains(&limit) =>
+        {
+            None
+        }
+        _ => Some(request),
+    }
+}
+
+fn native_telemetry_reply(scope: runs_store::Scope, limit: usize) -> Value {
+    let mut snapshot = TELEMETRY.snapshot(&runs_store::research_scope_key(scope), limit);
+    snapshot["ok"] = json!(true);
+    snapshot["op"] = json!("telemetry");
+    snapshot
 }
 
 const fn default_blocker_override_ttl_ms() -> u64 {
@@ -637,9 +667,7 @@ fn page_request(call: &WorkModelToolCall) -> Option<Request> {
         EXPERIMENT => ZeusPageExperiment::parse(args).map(Request::Experiment),
         ab_experiment::NAME => ab_experiment::parse(args).map(Request::AbExperiment),
         jobs::NAME => jobs::parse(args).map(Request::Job),
-        NATIVE_CONTROL => serde_json::from_value(args.clone())
-            .ok()
-            .map(Request::NativeControl),
+        NATIVE_CONTROL => parse_native_control(args).map(Request::NativeControl),
         CDP => parse_cdp(args).map(Request::Cdp),
         CAPABILITIES if args.as_object().is_some_and(|fields| fields.is_empty()) => {
             Some(Request::Capabilities)
@@ -884,11 +912,12 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
         tools.push(ab_experiment::definition());
         tools.push(WorkModelTool {
             name: NATIVE_CONTROL.into(),
-            description: "Inspect Native QA diagnostics or temporarily override native network blocking, document-start scriptlets and cosmetic CSS in the regular Browse profile. Set raw_mode to disable all three. Use blocker_override only when the person asks to change native blocking for QA. Host entries match the named host and its subdomains. Use reset to end the override immediately. Requires Developer full permission and browser control.".into(),
+            description: "Inspect Native QA diagnostics or use telemetry for build provenance, process counters and scoped tool latency. Temporarily override native network blocking, document-start scriptlets and cosmetic CSS in the regular Browse profile. Set raw_mode to disable all three. Use blocker_override only when the person asks to change native blocking for QA. Host entries match the named host and its subdomains. Use reset to end the override immediately. Requires Developer full permission and browser control.".into(),
             schema: json!({
                 "type":"object",
                 "properties":{
-                    "op":{"type":"string","enum":["blocker_override","reset","diagnostics"]},
+                    "op":{"type":"string","enum":NATIVE_CONTROL_OPS},
+                    "limit":{"type":"integer","minimum":1,"maximum":native_telemetry::MAX_LIMIT,"default":default_telemetry_limit(),"description":"Recent spans for telemetry."},
                     "raw_mode":{"type":"boolean","default":false},
                     "disable_network_blocking":{"type":"boolean","default":false},
                     "disable_scriptlets":{"type":"boolean","default":false},
@@ -1043,7 +1072,7 @@ impl LeadToolSet for NativeDeveloperTools {
         context: LeadToolContext<'a>,
         mut call: WorkModelToolCall,
     ) -> LeadToolFuture<'a> {
-        Box::pin(async move {
+        let dispatch = async move |telemetry: &mut DispatchSpan| {
             let Some(work) = self.work() else {
                 return LeadToolOutcome::error(OPERATIONS_UNAVAILABLE);
             };
@@ -1128,6 +1157,11 @@ impl LeadToolSet for NativeDeveloperTools {
                 return LeadToolOutcome::error(TAB_CONTROL_REQUIRED);
             }
             if let (false, Request::Wait(duration)) = (target.explicit_tab(), &request) {
+                telemetry.admit(
+                    (context.profile(), Some(context.work())),
+                    &call.name,
+                    &call.arguments,
+                );
                 let duration = *duration;
                 tokio::select! {
                     biased;
@@ -1182,6 +1216,8 @@ impl LeadToolSet for NativeDeveloperTools {
             if !scenario_steps.is_empty() && !live_tools_allowed(&work, true) {
                 return LeadToolOutcome::error(NATIVE_CONTROL_REQUIRED);
             }
+            let work_scope = (context.profile(), Some(context.work()));
+            telemetry.admit(work_scope, &call.name, &call.arguments);
             let mut probe_history = work.probe_execution(
                 (context.profile(), Some(context.work())),
                 &prepared.page_chain,
@@ -1220,6 +1256,7 @@ impl LeadToolSet for NativeDeveloperTools {
                     );
                     return LeadToolOutcome::error(OPERATIONS_UNAVAILABLE);
                 };
+                telemetry.tab = Some(identity.tab);
                 let result = tokio::select! {
                     biased;
                     _ = context.probe().wait_cancelled() => return LeadToolOutcome::error(CANCELLED),
@@ -1398,7 +1435,12 @@ impl LeadToolSet for NativeDeveloperTools {
                         return LeadToolOutcome::error(CANCELLED);
                     }
                     return execute_native_control(
-                        &self.0, &work, profile, open_tabs, request, generation,
+                        &self.0,
+                        &work,
+                        (profile, Some(context.work())),
+                        open_tabs,
+                        request,
+                        generation,
                     )
                     .await
                     .map_or_else(LeadToolOutcome::error, |value| {
@@ -1414,8 +1456,16 @@ impl LeadToolSet for NativeDeveloperTools {
                     LivePageOperation::Benchmark(experiment)
                 }
                 request => {
-                    return match observe(&work, &shell, context, target, request, call.arguments)
-                        .await
+                    return match observe(
+                        &work,
+                        &shell,
+                        context,
+                        target,
+                        request,
+                        call.arguments,
+                        telemetry,
+                    )
+                    .await
                     {
                         Some(payload) => {
                             probe_history.finish_payload(&payload);
@@ -1436,8 +1486,22 @@ impl LeadToolSet for NativeDeveloperTools {
                     };
                 }
             };
-            let result = live_page_action(&work, &shell, context, target, operation).await;
+            let result = live_page_action(
+                &work,
+                &shell,
+                context,
+                target,
+                operation,
+                &mut telemetry.tab,
+            )
+            .await;
             probe_history.finish_reply(&result.content);
+            result
+        };
+        Box::pin(async move {
+            let mut telemetry = DispatchSpan::start();
+            let result = dispatch(&mut telemetry).await;
+            telemetry.finish(&result.content, !result.is_error);
             result
         })
     }
@@ -1463,7 +1527,7 @@ fn recent_blocker_summary(
 async fn execute_native_control(
     app: &AppHandle,
     work: &WorkProductState,
-    profile: ProfileId,
+    scope: runs_store::Scope,
     open_tabs: usize,
     request: NativeControl,
     generation: u64,
@@ -1471,7 +1535,7 @@ async fn execute_native_control(
     let (send, receive) = tokio::sync::oneshot::channel();
     let setting_override = matches!(&request, NativeControl::BlockerOverride { .. });
     let (mut value, admitted_generation) =
-        prepare_native_control(app, work, profile, open_tabs, request, generation, send)?;
+        prepare_native_control(app, work, scope, open_tabs, request, generation, send)?;
     let ready = matches!(
         tokio::time::timeout(Duration::from_secs(4), receive).await,
         Ok(Ok(true))
@@ -1490,14 +1554,14 @@ async fn execute_native_control(
         if setting_override {
             *current = current.wrapping_add(1);
             work.developer_engine()
-                .zeus_reset_blocker_override(Some(profile), |_| {});
+                .zeus_reset_blocker_override(Some(scope.0), |_| {});
         }
         return Err("WebView2 did not confirm the profile scriptlet refresh.");
     }
     if setting_override {
         let status = work
             .developer_engine()
-            .zeus_blocker_override_status(profile);
+            .zeus_blocker_override_status(scope.0);
         if status["active"] != true {
             return Err("The blocker override expired during the profile refresh.");
         }
@@ -1509,7 +1573,7 @@ async fn execute_native_control(
 fn prepare_native_control(
     app: &AppHandle,
     work: &WorkProductState,
-    profile: ProfileId,
+    scope: runs_store::Scope,
     open_tabs: usize,
     request: NativeControl,
     generation: u64,
@@ -1525,10 +1589,14 @@ fn prepare_native_control(
     if !live_tools_allowed(work, true) {
         return Err(NATIVE_CONTROL_REQUIRED);
     }
-    if !matches!(request, NativeControl::Diagnostics {}) && work.developer_ab_experiments.running()
+    if matches!(
+        request,
+        NativeControl::BlockerOverride { .. } | NativeControl::Reset {}
+    ) && work.developer_ab_experiments.running()
     {
         return Err("An A/B experiment owns the blocker override until restoration finishes.");
     }
+    let profile = scope.0;
     let engine = work.developer_engine();
     let done = move |ok| {
         let _ = ready.send(ok);
@@ -1579,6 +1647,10 @@ fn prepare_native_control(
                 "recent_adblock_decisions_count":count,"filter_set_versions":versions,
                 "open_tab_count":open_tabs
             })
+        }
+        NativeControl::Telemetry { limit } => {
+            done(true);
+            native_telemetry_reply(scope, limit)
         }
     };
     Ok((value, *current_generation))
@@ -1803,6 +1875,14 @@ fn capabilities_report(
     report["probe_versioning"] = json!(true);
     report["probe_parameterization"] =
         json!({"defaults":"default_params","overrides":"probe_params"});
+    report["provenance"] = json!(BuildProvenance::current());
+    report["native_control_ops"] = if tools.iter().any(|name| name == NATIVE_CONTROL) {
+        json!(NATIVE_CONTROL_OPS)
+    } else {
+        json!([])
+    };
+    report["native_telemetry"] = TELEMETRY.health();
+    report["native_telemetry"]["native_control_ops"] = report["native_control_ops"].clone();
     report
 }
 
@@ -2077,6 +2157,7 @@ async fn observe(
     target: BrowseTarget,
     request: Request,
     args: Value,
+    telemetry: &mut DispatchSpan,
 ) -> Option<Value> {
     let run_kind = match &request {
         Request::Observe { .. } => Some(runs_store::Kind::Observe),
@@ -2131,6 +2212,7 @@ async fn observe(
         return None;
     }
     let deadline = expiry.deadline().min(Instant::now() + budget);
+    telemetry.tab = Some(identity.tab);
     if let Request::Cdp(
         request @ (CdpRequest::Batch { .. }
         | CdpRequest::InspectTargets
@@ -2294,7 +2376,22 @@ async fn observe(
 pub(crate) async fn execute_owner_bridge_tool(
     app: &AppHandle,
     name: &str,
+    arguments: Value,
+) -> Result<String, String> {
+    let mut telemetry = DispatchSpan::start();
+    let result = dispatch_owner_bridge_tool(app, name, arguments, &mut telemetry).await;
+    let reply = match &result {
+        Ok(reply) | Err(reply) => reply,
+    };
+    telemetry.finish(reply, result.is_ok());
+    result
+}
+
+async fn dispatch_owner_bridge_tool(
+    app: &AppHandle,
+    name: &str,
     mut arguments: Value,
+    telemetry: &mut DispatchSpan,
 ) -> Result<String, String> {
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
@@ -2398,7 +2495,8 @@ pub(crate) async fn execute_owner_bridge_tool(
         let (profile, open_tabs) = receive_shell(shell.zeus_browse_profile())
             .await
             .ok_or_else(|| "No regular Browse profile is available.".to_owned())?;
-        return execute_native_control(app, &work, profile, open_tabs, request, generation)
+        telemetry.admit((profile, None), name, &call.arguments);
+        return execute_native_control(app, &work, (profile, None), open_tabs, request, generation)
             .await
             .map(|value| value.to_string())
             .map_err(str::to_owned);
@@ -2425,6 +2523,7 @@ pub(crate) async fn execute_owner_bridge_tool(
     if uses_probes && browse_profile_early.is_none_or(|(early, _)| early != profile) {
         return Err("The Browse profile changed after probe resolution.".into());
     }
+    telemetry.admit((profile, None), name, &call.arguments);
     if let Request::Data(request) = req {
         if !live_tools_allowed(&work, true)
             || super::shutdown_started(app)
@@ -2535,6 +2634,9 @@ pub(crate) async fn execute_owner_bridge_tool(
         {
             return Err(CANCELLED.to_owned());
         }
+        if result.is_some() {
+            telemetry.tab = Some(tab);
+        }
         return result
             .map(|value| value.to_string())
             .ok_or_else(|| "The same-profile tab could not be selected.".to_owned());
@@ -2555,6 +2657,7 @@ pub(crate) async fn execute_owner_bridge_tool(
         .await
         .filter(|scope| scope.profile == profile)
         .ok_or_else(|| "Target browser tab could not be resolved.".to_owned())?;
+    telemetry.tab = Some(scope.tab);
     let engine = work.developer_engine();
     let revoked = Arc::new(AtomicBool::new(false));
     if let Request::OpenTab { url, background } = req {
@@ -3076,7 +3179,7 @@ fn store_capture_reply(
         "ok":reply["ok"],"run_id":run_id,"tab_id":reply["tab_id"],
         "script_errors":reply["script_errors"],
         "failure_stage":reply["failure_stage"],"failure_reason":reply["failure_reason"],
-        "reply_truncated":true,"full_detail_in_runs_store":true
+        "nav_id":reply["nav_id"],"reply_truncated":true,"full_detail_in_runs_store":true
     })
 }
 
@@ -3156,7 +3259,7 @@ mod tests {
         for control in [false, true] {
             let catalog = owner_bridge_tool_catalog_for_permissions(Some("full"), true, control);
             assert!(catalog.iter().any(|tool| tool["name"] == EXPERIMENT));
-            for name in [data::NAME, CDP] {
+            for name in [data::NAME, CDP, NATIVE_CONTROL] {
                 assert_eq!(catalog.iter().any(|tool| tool["name"] == name), control);
             }
             assert_eq!(
@@ -3169,6 +3272,15 @@ mod tests {
                 let schema = tool["inputSchema"].as_object().unwrap();
                 for key in ["if", "then", "else", "dependentSchemas", "oneOf", "anyOf"] {
                     assert!(!schema.contains_key(key), "{} exposes {key}", tool["name"]);
+                }
+                if tool["name"] == NATIVE_CONTROL {
+                    assert_eq!(schema["required"], json!(["op"]));
+                    let op = &schema["properties"]["op"]["enum"];
+                    assert!(op.as_array().unwrap().contains(&json!("telemetry")));
+                    let limit = &schema["properties"]["limit"];
+                    assert_eq!(limit["minimum"], 1);
+                    assert_eq!(limit["maximum"], 200);
+                    assert_eq!(limit["default"], 50);
                 }
                 if tool["name"] == data::NAME {
                     assert_eq!(schema["required"], json!(["op"]));
@@ -3661,6 +3773,47 @@ mod tests {
             json!({"op":"blocker_override","ttl_ms":null})
         )
         .is_none());
+    }
+
+    #[test]
+    fn zeus_model_native_control_telemetry_parses_and_executes() {
+        let scope = (ProfileId::generate(), None);
+        for (args, expected) in [
+            (json!({"op":"telemetry"}), 50),
+            (json!({"op":"telemetry","limit":1}), 1),
+            (json!({"op":"telemetry","limit":200}), 200),
+        ] {
+            let Some(Request::NativeControl(NativeControl::Telemetry { limit })) =
+                parse(NATIVE_CONTROL, args)
+            else {
+                panic!("telemetry must parse");
+            };
+            assert_eq!(limit, expected);
+            let reply = native_telemetry_reply(scope, limit);
+            assert_eq!(reply["ok"], true);
+            assert_eq!(reply["op"], "telemetry");
+            assert_eq!(reply["provenance"]["pid"], reply["process_metrics"]["pid"]);
+            assert_eq!(
+                reply["etw_kernel_tracing"],
+                "out_of_process_future_owner_os_layer"
+            );
+        }
+        for args in [
+            json!({"op":"telemetry","limit":0}),
+            json!({"op":"telemetry","limit":201}),
+            json!({"op":"telemetry","limit":null}),
+            json!({"op":"telemetry","raw_mode":true}),
+            json!({"op":"reset","limit":1}),
+        ] {
+            assert!(parse(NATIVE_CONTROL, args).is_none());
+        }
+        let capabilities = capabilities_report("full", true, true, None);
+        assert_eq!(
+            capabilities["native_control_ops"],
+            json!(NATIVE_CONTROL_OPS)
+        );
+        assert!(capabilities["native_telemetry"]["total_recorded"].is_u64());
+        assert_eq!(capabilities["provenance"]["pid"], std::process::id());
     }
 
     #[test]

@@ -141,6 +141,11 @@ pub struct ZeusPageExperiment {
 
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 use platform::windows::zeus_developer_actions::body_store;
+
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+pub use platform::windows::zeus_process_metrics::{
+    zeus_native_process_metrics, zeus_native_process_uptime_ms,
+};
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 pub use platform::windows::ZeusBlockerOverride;
 

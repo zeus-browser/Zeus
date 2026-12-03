@@ -47,6 +47,8 @@ pub(crate) mod zeus_developer_telemetry;
 pub(crate) mod zeus_diagnostics;
 #[cfg(any(feature = "zeus", feature = "zeus-qa-trace"))]
 mod zeus_network_domain;
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+pub(crate) mod zeus_process_metrics;
 pub use leftover_processes::{
     browser_process_record, generation_report_lines, WindowsLeftoverProcesses,
 };

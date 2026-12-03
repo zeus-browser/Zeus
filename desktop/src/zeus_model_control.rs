@@ -619,6 +619,7 @@ pub(crate) async fn live_page_action(
     context: LeadToolContext<'_>,
     target: BrowseTarget,
     operation: LivePageOperation,
+    observed_tab: &mut Option<ItemId>,
 ) -> LeadToolOutcome {
     let owner = &work.developer_control;
     let engine = work.developer_engine();
@@ -681,6 +682,7 @@ pub(crate) async fn live_page_action(
     {
         return denied("scope_changed");
     }
+    *observed_tab = Some(identity.tab);
     let arguments = match operation {
         LivePageOperation::FocusTab(_) => unreachable!(),
         LivePageOperation::Action(arguments) => arguments,
