@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use zephium_core::ids::ProfileId;
@@ -34,10 +35,108 @@ pub(super) struct StoredProbe {
 struct State {
     scopes: HashMap<Scope, Vec<StoredProbe>>,
     order: Vec<Scope>,
+    persist_path: Option<PathBuf>,
 }
 
-#[derive(Default)]
 pub(crate) struct ProbeStore(Mutex<State>);
+
+impl Default for ProbeStore {
+    fn default() -> Self {
+        #[cfg(test)]
+        let path = None;
+        #[cfg(not(test))]
+        let path = default_persist_path();
+        Self::with_persistence_path(path)
+    }
+}
+
+#[cfg(not(test))]
+fn default_persist_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(|dir| PathBuf::from(dir).join("Zeus").join("qa-probes.json"))
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedScope {
+    profile: ProfileId,
+    probes: Vec<StoredProbe>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedProbes {
+    version: u32,
+    scopes: Vec<PersistedScope>,
+}
+
+fn load_persisted(path: &PathBuf) -> State {
+    let mut state = State {
+        persist_path: Some(path.clone()),
+        ..State::default()
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return state;
+    };
+    let Ok(parsed) = serde_json::from_str::<PersistedProbes>(&raw) else {
+        return state;
+    };
+    for entry in parsed.scopes.into_iter().take(MAX_SCOPES) {
+        let scope = (entry.profile, None);
+        let valid: Vec<StoredProbe> = entry
+            .probes
+            .into_iter()
+            .filter(|p| valid_probe_name(&p.name) && validate_probe_scripts(p).is_ok())
+            .take(MAX_PROBES_PER_SCOPE)
+            .collect();
+        if !valid.is_empty() {
+            state.order.push(scope);
+            state.scopes.insert(scope, valid);
+        }
+    }
+    state
+}
+
+fn save_persisted(state: &State) {
+    let Some(path) = &state.persist_path else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut merged: HashMap<ProfileId, Vec<StoredProbe>> = HashMap::new();
+    for ((profile, _), probes) in &state.scopes {
+        let entry = merged.entry(*profile).or_default();
+        for probe in probes {
+            if let Some(existing) = entry.iter_mut().find(|p| p.name == probe.name) {
+                *existing = probe.clone();
+            } else if entry.len() < MAX_PROBES_PER_SCOPE {
+                entry.push(probe.clone());
+            }
+        }
+    }
+    let payload = PersistedProbes {
+        version: 1,
+        scopes: merged
+            .into_iter()
+            .map(|(profile, probes)| PersistedScope { profile, probes })
+            .collect(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+}
+
+impl ProbeStore {
+    pub(super) fn with_persistence_path(path: Option<PathBuf>) -> Self {
+        let state = match path {
+            Some(p) => load_persisted(&p),
+            None => State::default(),
+        };
+        Self(Mutex::new(state))
+    }
+}
 
 #[derive(Debug)]
 pub(super) enum Request {
@@ -325,12 +424,14 @@ impl ProbeStore {
                     }
                     list.push(probe);
                 }
+                let stored = list.len();
+                save_persisted(&state);
                 Ok(json!({
                     "ok": true,
                     "op": "save",
                     "name": name,
                     "updated_epoch_ms": updated,
-                    "stored_probes": list.len()
+                    "stored_probes": stored
                 }))
             }
             Request::List => {
@@ -393,6 +494,7 @@ impl ProbeStore {
                 if !removed {
                     return Err(format!("Probe '{name}' was not found in this scope."));
                 }
+                save_persisted(&state);
                 Ok(json!({
                     "ok": true,
                     "op": "delete",
@@ -404,13 +506,17 @@ impl ProbeStore {
     }
 
     pub(super) fn get(&self, scope: Scope, name: &str) -> Option<StoredProbe> {
-        self.0
-            .lock()
-            .ok()?
+        let state = self.0.lock().ok()?;
+        state
             .scopes
-            .get(&scope)?
-            .iter()
-            .find(|p| p.name == name)
+            .get(&scope)
+            .and_then(|list| list.iter().find(|p| p.name == name))
+            .or_else(|| {
+                state
+                    .scopes
+                    .get(&(scope.0, None))
+                    .and_then(|list| list.iter().find(|p| p.name == name))
+            })
             .cloned()
     }
 
@@ -766,5 +872,25 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(ok.len(), 4);
+    }
+
+    #[test]
+    fn zeus_model_probes_persist_and_reload_across_instances() {
+        let path = std::env::temp_dir().join(format!("zeus-probes-test-{}.json", now_epoch_ms()));
+        let _ = std::fs::remove_file(&path);
+        let scope = (ProfileId::from(77), None);
+        {
+            let store = ProbeStore::with_persistence_path(Some(path.clone()));
+            let req = parse(&json!({
+                "op": "save",
+                "name": "persisted_probe",
+                "metric_script": "({ ok: true })"
+            }))
+            .unwrap();
+            store.execute(scope, req).unwrap();
+        }
+        let reloaded = ProbeStore::with_persistence_path(Some(path.clone()));
+        assert!(reloaded.get(scope, "persisted_probe").is_some());
+        let _ = std::fs::remove_file(&path);
     }
 }

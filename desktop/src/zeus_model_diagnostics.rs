@@ -299,7 +299,10 @@ impl NativeDiagnosticTool {
         if !consent.current() || !main.is_focused().unwrap_or(false) {
             return denied(DeniedPhase::PostDialogScope);
         }
-        let Some(expiry) = work.developer_observe_arm(&shell, &consent, before).await else {
+        let Some(expiry) = work
+            .developer_observe_arm(&shell, &consent, before, None)
+            .await
+        else {
             return denied(DeniedPhase::DocumentReattest);
         };
         let _revoke = NativeStop(&work, expiry);

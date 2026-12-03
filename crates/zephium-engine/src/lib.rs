@@ -118,6 +118,9 @@ impl Default for ZeusBodyCaptureLimits {
 }
 
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+pub const ZEUS_MAX_OBSERVE_MS: u64 = 60_000;
+
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZeusPageExperiment {
     reload: Option<(bool, std::time::Duration)>,

@@ -35,7 +35,6 @@ const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_STEPS: usize = 12;
 const MAX_SELECTOR_BYTES: usize = 1024;
 const MAX_SCRIPT_CHARS: usize = 16_384;
-const MAX_OBSERVE_MS: u64 = 20_000;
 const MAX_CAPTURED_BODIES: usize = 8;
 const MAX_BODY_PREVIEW_BYTES: usize = 20 * 1024;
 // CDP wraps the body as a JSON string, which can use six bytes per escaped byte.
@@ -43,8 +42,8 @@ const MAX_BODY_REPLY_BYTES: usize = 6 * ZeusBodyCaptureLimits::MAX_BODY_BYTES + 
 const MAX_COORDINATE: f64 = 32_768.0;
 const CREDENTIAL: &str = r#"input[type="password" i], [autocomplete*="password" i], [autocomplete~="one-time-code" i], [autocomplete~="username" i]"#;
 
-type Done = Box<dyn FnOnce(Option<Value>)>;
-type Completion = Rc<RefCell<Option<Done>>>;
+type Done<T = Value> = Box<dyn FnOnce(Option<T>)>;
+type Completion<T = Value> = Rc<RefCell<Option<Done<T>>>>;
 
 pub(crate) fn developer_script_allowed(script: &str) -> bool {
     if script.chars().count() > MAX_SCRIPT_CHARS || script.contains('\0') {
@@ -122,10 +121,65 @@ pub(crate) fn eval_js_expression(source: &str) -> String {
     const __res = await __fn();
     return {{ ok: true, value: __res === undefined ? null : __res }};
   }} catch (err) {{
-    return {{ ok: false, error: String(err && err.message ? err.message : err) }};
+    return {{ ok: false, error: {{
+        name: typeof err?.name === 'string' ? err.name : 'Error',
+        message: typeof err?.message === 'string' ? err.message : String(err)
+    }} }};
   }}
 }})()"#
     )
+}
+
+fn script_error(name: Option<&str>, message: Option<&str>) -> Value {
+    let sanitize = |text: &str, limit| {
+        if body_store::text_has_credentials(text) {
+            "[redacted]".to_owned()
+        } else {
+            text.chars().take(limit).collect::<String>()
+        }
+    };
+    let name = sanitize(name.unwrap_or("Error"), 64);
+    let message = sanitize(
+        message.unwrap_or("JavaScript evaluation failed"),
+        512 - name.chars().count(),
+    );
+    json!({"error":{"name":name,"message":message}})
+}
+
+fn runtime_evaluation(mut reply: Value) -> Option<Result<Value, Value>> {
+    if let Some(details) = reply.get("exceptionDetails") {
+        let description = details["exception"]["description"].as_str();
+        // CDP descriptions can include a stack. Keep only the first line of the
+        // message, but check the entire description for credential markers.
+        let message = description.map(|text| {
+            if body_store::text_has_credentials(text) {
+                "[redacted]"
+            } else {
+                text.lines().next().unwrap_or(text)
+            }
+        });
+        return Some(Err(script_error(
+            details["exception"]["className"].as_str(),
+            message
+                .or_else(|| details["exception"]["value"].as_str())
+                .or_else(|| details["text"].as_str()),
+        )));
+    }
+    reply
+        .pointer_mut("/result/value")
+        .map(|value| Ok(value.take()))
+}
+
+fn script_evaluation(value: Result<Value, Value>) -> Result<Value, Value> {
+    let mut value = value?;
+    if value["ok"] == true {
+        Ok(value["value"].take())
+    } else {
+        Err(script_error(
+            value["error"]["name"].as_str(),
+            value["error"]["message"].as_str(),
+        ))
+    }
 }
 
 #[derive(Debug)]
@@ -343,21 +397,63 @@ fn query_selector_allowed(selector: &str) -> bool {
         } else if ch == '[' {
             let attribute = selector[index + 1..].trim_start_matches(' ');
             let end = attribute
-                .find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '-')
+                .find(|ch: char| {
+                    ch.is_ascii() && !ch.is_ascii_alphanumeric() && !matches!(ch, '-' | '_')
+                })
                 .unwrap_or(attribute.len());
             let suffix = attribute[end..].trim_start_matches(' ');
-            if !matches!(
-                attribute[..end].to_ascii_lowercase().as_str(),
-                "id" | "class" | "role" | "aria-label" | "data-video-id"
-            ) || !["]", "=", "~=", "|=", "^=", "$=", "*="]
-                .iter()
-                .any(|operator| suffix.starts_with(operator))
+            if !structural_attribute_allowed(&attribute[..end].to_ascii_lowercase())
+                || !["]", "=", "~=", "|=", "^=", "$=", "*="]
+                    .iter()
+                    .any(|operator| suffix.starts_with(operator))
             {
                 return false;
             }
         }
     }
     quote.is_none()
+}
+
+fn structural_attribute_allowed(name: &str) -> bool {
+    if let Some(suffix) = name.strip_prefix("data-") {
+        return !suffix.is_empty()
+            && ![
+                "token", "secret", "auth", "password", "cookie", "session", "key", "email",
+                "phone", "card", "ssn",
+            ]
+            .iter()
+            .any(|word| name.contains(word));
+    }
+    name.strip_prefix("aria-")
+        .is_some_and(|suffix| !suffix.is_empty())
+        || matches!(
+            name,
+            "id" | "class"
+                | "role"
+                | "name"
+                | "type"
+                | "title"
+                | "placeholder"
+                | "href"
+                | "src"
+                | "alt"
+                | "target"
+                | "rel"
+                | "disabled"
+                | "checked"
+                | "selected"
+                | "readonly"
+                | "hidden"
+                | "tabindex"
+                | "lang"
+                | "dir"
+                | "for"
+                | "action"
+                | "method"
+                | "slot"
+                | "part"
+                | "is"
+        )
 }
 
 fn http_url(raw: &str) -> Option<url::Url> {
@@ -394,7 +490,7 @@ fn point(args: &Value) -> Option<(f64, f64)> {
     Some((coordinate("x")?, coordinate("y")?))
 }
 
-fn settle(done: &Completion, value: Option<Value>) {
+fn settle<T>(done: &Completion<T>, value: Option<T>) {
     let reply = done.borrow_mut().take();
     if let Some(reply) = reply {
         reply(value);
@@ -1259,21 +1355,19 @@ fn execute_action(target: Target, context: Option<i64>, action: Action<'_>, done
                     "silent": true,
                     "timeout": timeout
                 }),
-                move |mut reply| {
-                    let Some(mut val) = reply
-                        .as_mut()
-                        .filter(|r| current.active() && r.get("exceptionDetails").is_none())
-                        .and_then(|r| r.pointer_mut("/result/value"))
-                        .map(Value::take)
-                    else {
+                move |reply| {
+                    let Some(evaluation) = reply.filter(|_| current.active()).and_then(runtime_evaluation) else {
                         done(None);
                         return;
                     };
-                    redact_sensitive_json(&mut val);
-                    let mut out = if val.get("ok").and_then(Value::as_bool) == Some(true) {
-                        json!({"ok": true, "action": "eval_js", "result": val.get("value").cloned().unwrap_or(Value::Null)})
-                    } else {
-                        json!({"ok": false, "action": "eval_js", "error": val.get("error").cloned().unwrap_or(Value::String("evaluation failed".into()))})
+                    let mut out = match script_evaluation(evaluation) {
+                        Ok(mut value) => {
+                            redact_sensitive_json(&mut value);
+                            json!({"ok":true,"action":"eval_js","result":value})
+                        }
+                        Err(error) => json!({
+                            "ok":false,"action":"eval_js","error":error["error"]["message"]
+                        }),
                     };
                     let serialized = out.to_string();
                     if serialized.len() > MAX_OUTPUT_BYTES {
@@ -2109,7 +2203,7 @@ fn console_event(raw: &str, start: f64) -> Option<Value> {
     let item: Value = serde_json::from_str(raw).ok()?;
     let timestamp = item.get("timestamp")?.as_f64()?;
     let elapsed_ms = timestamp - start;
-    if !(0.0..=MAX_OBSERVE_MS as f64).contains(&elapsed_ms) {
+    if !(0.0..=crate::ZEUS_MAX_OBSERVE_MS as f64).contains(&elapsed_ms) {
         return None;
     }
     let level = match item.get("type")?.as_str()? {
@@ -2751,7 +2845,7 @@ pub(crate) fn observe(
     done: Done,
 ) {
     let setup_started = Instant::now();
-    let duration_ms = duration_ms.clamp(500, MAX_OBSERVE_MS);
+    let duration_ms = duration_ms.clamp(500, crate::ZEUS_MAX_OBSERVE_MS);
     let target = Target {
         core: view.webview(),
         deadline,
@@ -2978,7 +3072,7 @@ pub(crate) fn cdp_subscribe(
         done(None);
         return;
     }
-    let duration_ms = duration_ms.clamp(500, MAX_OBSERVE_MS);
+    let duration_ms = duration_ms.clamp(500, crate::ZEUS_MAX_OBSERVE_MS);
     let target = Target {
         core: view.webview(),
         deadline,
@@ -3099,6 +3193,51 @@ pub(crate) fn cdp_subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structural_selectors_exclude_credential_attributes() {
+        for selector in [
+            r#"[data-testid="play-btn"]"#,
+            r#"[aria-pressed="true"]"#,
+            r#"[name="search_query"]"#,
+            r#"[type="submit"]"#,
+            "main:has([data-row_id])",
+        ] {
+            assert!(query_selector_allowed(selector), "{selector}");
+        }
+        for selector in [
+            r#"[value="secret"]"#,
+            r#"[data-auth-token="x"]"#,
+            r#"[data-cookie="y"]"#,
+            "[DATA-user-email]",
+            "main:has([data-session-id])",
+            r"[d\61ta-auth-token]",
+            "[data-id/* comment */]",
+            "[data-testid='open]",
+        ] {
+            assert!(!query_selector_allowed(selector), "{selector}");
+        }
+    }
+
+    #[test]
+    fn runtime_exceptions_are_structured_redacted_and_bounded() {
+        let wrapped = json!({"result":{"value":{"ok":false,"error":{
+            "name":"TypeError","message":"password=synthetic"
+        }}}});
+        assert_eq!(
+            script_evaluation(runtime_evaluation(wrapped).unwrap()).unwrap_err(),
+            json!({"error":{"name":"TypeError","message":"[redacted]"}})
+        );
+        let reply = json!({"exceptionDetails":{"exception":{
+            "className":"RangeError","description":format!("{}\n    at private", "\u{3042}".repeat(600))
+        }}});
+        let error = runtime_evaluation(reply).unwrap().unwrap_err();
+        assert_eq!(error["error"]["name"], "RangeError");
+        assert_eq!(
+            error["error"]["message"].as_str().unwrap().chars().count(),
+            502
+        );
+    }
 
     #[test]
     fn zeus_developer_body_reply_preserves_protocol_and_webview_errors() {
@@ -3484,7 +3623,7 @@ mod tests {
             json!({"action":"list_tabs"}),
             json!({"action":"open_tab","url":"https://example.test"}),
             json!({"action":"click","x":0}),
-            json!({"action":"wait_for_selector","selector":"input[type=password]"}),
+            json!({"action":"wait_for_selector","selector":"input[value=secret]"}),
             json!({"action":"eval_js","script":"document.cookie"}),
             json!({"action":"query_dom","selector":"a","tab_id":"another"}),
             json!("wait"),
@@ -3595,12 +3734,12 @@ mod tests {
         for selector in [
             "",
             "a\nb",
-            r#"form:has(input[type="password"])"#,
-            r#"input[type='password']"#,
+            r#"form:has(input[data-password="secret"])"#,
+            r#"input[password='secret']"#,
             "input[autocomplete]",
             "input[value = secret]",
             r#"form:has(input[\76 alue^=secret])"#,
-            "a[href*=token]",
+            "a[data-auth-token*=token]",
             "div[data-token]",
             "form:is(/*'*/ input[value], p)",
             &"x".repeat(MAX_SELECTOR_BYTES + 1),

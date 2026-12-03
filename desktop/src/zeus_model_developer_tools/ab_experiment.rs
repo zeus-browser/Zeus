@@ -72,7 +72,7 @@ pub(super) fn definition() -> WorkModelTool {
                 "stop_condition_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. A truthy result ends the trial early."},
                 "target_ok_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. Return a boolean for target success at sample time."},
                 "trials_per_arm":{"type":"integer","minimum":1,"maximum":10,"default":3},
-                "observe_ms":{"type":"integer","minimum":1500,"maximum":20000,"default":6000},
+                "observe_ms":{"type":"integer","minimum":1500,"maximum":super::ZEUS_MAX_OBSERVE_MS,"default":6000},
                 "interleave":{"type":"boolean","default":true},
                 "experiment_id":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"Required for status and stop."},
                 "include_raw_trials":{"type":"boolean","default":false,"description":"Status only."}
@@ -143,7 +143,8 @@ pub(super) fn parse(args: &Value) -> Option<Request> {
                 return None;
             }
             let trials_per_arm = bounded_number(args, "trials_per_arm", 3, 1..=10)? as usize;
-            let observe_ms = bounded_number(args, "observe_ms", 6000, 1500..=20_000)?;
+            let observe_ms =
+                bounded_number(args, "observe_ms", 6000, 1500..=super::ZEUS_MAX_OBSERVE_MS)?;
             let mut defaults = json!({"mode":"reload_benchmark","observe_ms":observe_ms});
             for key in ARM_OVERRIDES
                 .iter()
@@ -335,6 +336,8 @@ struct TrialOutcome {
     captured_bodies: Vec<Value>,
     #[serde(skip_serializing_if = "Value::is_null")]
     custom_metrics: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    script_errors: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_condition_matched_ms: Option<u64>,
     adblock_blocked_count: usize,
@@ -399,6 +402,7 @@ impl TrialOutcome {
                 .cloned()
                 .unwrap_or_default(),
             custom_metrics: sample["custom_metrics"].clone(),
+            script_errors: sample["script_errors"].clone(),
             stop_condition_matched_ms: sample["stop_condition_matched_ms"].as_u64(),
             adblock_blocked_count: adblock_count("blocked", true),
             adblock_bypassed_count: adblock_count("bypassed_qa_override", false),
@@ -724,6 +728,7 @@ struct Progress {
 struct Experiment {
     id: String,
     run_id: String,
+    tab: zephium_core::ids::ItemId,
     owner: Owner,
     runs: RunsStore,
     arms: Vec<String>,
@@ -770,6 +775,7 @@ impl Experiment {
         if !detail.is_object() {
             detail = json!({"sample":detail});
         }
+        detail["tab_id"] = json!(self.tab.to_string());
         detail["epoch_ms"] = json!(trial.epoch_ms);
         detail["runner_ok"] = json!(trial.runner_ok);
         detail["target_ok"] = json!(trial.target_ok);
@@ -829,7 +835,7 @@ impl Experiment {
             json!(progress.status)
         };
         let mut value = json!({
-            "ok":true,"experiment_id":self.id,"run_id":self.run_id,"status":status,
+            "ok":true,"experiment_id":self.id,"run_id":self.run_id,"status":status,"tab_id":self.tab.to_string(),
             "total_trials":self.total_trials,"trials_completed":progress.trials.len(),
             "arms":stats,"comparisons":compute_deltas(&stats),"restored":progress.restored,
             "runner_ok":progress.status == Status::Completed && progress.restored && progress.trials.iter().all(|trial| trial.runner_ok),
@@ -955,6 +961,7 @@ pub(super) async fn execute(
             let experiment = Arc::new(Experiment {
                 id: id.clone(),
                 run_id: work.developer_runs.reserve_id(),
+                tab: document.tab,
                 owner,
                 runs: work.developer_runs.clone(),
                 arms: arms.clone(),
@@ -1368,7 +1375,7 @@ async fn sample_trial(
         (
             fresh,
             Some(reload),
-            Instant::now().max(observe_until) + Duration::from_secs(5),
+            Instant::now().max(observe_until) + Duration::from_secs(10),
         )
     } else {
         (
@@ -1438,7 +1445,7 @@ mod tests {
         );
         for (field, valid, invalid) in [
             ("trials_per_arm", [1, 10], [0, 11]),
-            ("observe_ms", [1500, 20_000], [1499, 20_001]),
+            ("observe_ms", [1500, 60_000], [1499, 60_001]),
         ] {
             for (value, expected) in valid
                 .into_iter()
@@ -1795,6 +1802,7 @@ mod tests {
 
     fn test_experiment(id: usize, owner: Owner, runs: &RunsStore) -> Arc<Experiment> {
         Arc::new(Experiment {
+            tab: zephium_core::ids::ItemId::from(2),
             id: id.to_string(),
             run_id: runs.reserve_id(),
             owner,

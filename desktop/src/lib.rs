@@ -3497,7 +3497,10 @@ async fn zeus_observe_qa_arm(
         if !consent.current() || !work.operations.developer_observe_preflight_allowed() {
             return Ok("unavailable".into());
         }
-        if let Some(expiry) = work.developer_observe_arm(&shell, &consent, before).await {
+        if let Some(expiry) = work
+            .developer_observe_arm(&shell, &consent, before, None)
+            .await
+        {
             // Independent *native* deadline: JS status polling is only a
             // visual indicator, never a prerequisite for revocation. An
             // old timer cannot stop a newer grant because its receipt is

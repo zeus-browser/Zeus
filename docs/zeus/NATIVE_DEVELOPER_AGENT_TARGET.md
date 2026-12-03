@@ -9,6 +9,9 @@
   selected document before issuing the revocable 30-second QA lease.
   Work can use the numeric summary in all three modes. `full` also authorizes
   read-only navigation, media and resource timing telemetry for that tab.
+  Live CDP observations and subscriptions can sample for up to 60 seconds
+  with a 5-second completion allowance. A live observation lease can cover
+  that full budget.
 - **Phase 3 initial Control slice implemented for Windows Native QA.**
   `zeus_scroll_selected_page` performs one bounded vertical scroll on the
   selected ordinary tab's dedicated loopback fixture. The independent
@@ -61,7 +64,12 @@
   limited to 384 KiB of base64 for a single action. The default format is
   JPEG at quality 65. Eligible screenshot regions exclude known credential
   controls and visible embedded documents. Reload benchmarks
-  register Network CDP listeners before dispatching the reload. The native
+  register Network CDP listeners before dispatching the reload. Reload and
+  same-document benchmarks, including A/B trials, support up to 60 seconds of
+  observation with a 10-second sampling allowance. Script exceptions carry a
+  redacted name and message in `script_errors`. Custom metrics can retain up to
+  64 keys, 1024 characters per string and three nested container levels under
+  the metrics object, within 16 KiB of serialized JSON. The native
   Windows blocker reports blocks and matched exceptions with bounded rule
   text, source layer, and policy digest. A block is marked applied after
   WebView2 accepts the synthetic response. Network diagnostics join these
@@ -404,7 +412,9 @@ in `observer_diagnostics` when it does so.
 The process-local `runs_store` retains up to 256 runs per scope across up
 to 48 scopes. Each `observe`, `experiment`, `ab_experiment`, or `trial`
 summary has a 1 MiB (1024 KiB) limit and can mark `history_truncated`. The
-16 MiB per-scope summary budget evicts the oldest runs first. Evicting a
+16 MiB per-scope summary budget evicts the oldest runs first. Run metadata
+and run timeline rows carry the witnessed tab's string `tab_id`, which can
+be searched with the existing substring filter. Evicting a
 scope also discards its drop counter.
 
 Work and the owner MCP bridge store each completed `zeus_page_cdp_observe`
@@ -513,12 +523,15 @@ boundaries. `observability_health` reports scope availability and stats for
 null store stats.
 `data_ops`, `data_layers`, and `self_discovery_hints` expose stored-data
 queries (including `batch` for up to 12 read-only `zeus_data` queries in one
-96 KiB-bounded call), CDP methods (including `batch`, `inspect_targets`, and
-`runtime_metrics`), tab management, `zeus_probes` (`save`/`list`/`get`/`delete`
-for up to 32 scoped reusable probe presets referenced via `probe_name`), and
-experiment `steps` (1 to 8 sequential setup/scenario actions per trial in
+96 KiB-bounded call), CDP methods (including `batch` accepting any non-blocked
+CDP method allowed by `call`, `inspect_targets`, and `runtime_metrics`), tab
+management, `zeus_probes` (`save`/`list`/`get`/`delete` for up to 32 scoped
+reusable probe presets persisted locally to `%LOCALAPPDATA%\Zeus\qa-probes.json`
+across restarts with profile-level fallback and referenced via `probe_name`),
+and experiment `steps` (1 to 8 sequential setup/scenario actions per trial in
 `zeus_page_experiment` and `zeus_ab_experiment`). The capability response
-also describes A/B outcomes, correlation IDs and observer metrics. Its
+also describes A/B outcomes, correlation IDs, observer metrics, 60-second
+observation windows, redacted `script_errors`, and structured `custom_metrics`. Its
 `body_capture` entry documents the limits, lifecycle fields and error fields.
 
 ## Sequenced roadmap and stop conditions

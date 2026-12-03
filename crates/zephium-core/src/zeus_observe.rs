@@ -18,7 +18,7 @@ use crate::ids::{ItemId, ProfileId, SpaceId, WindowId};
 /// Maximum per-user Observe consent for a single document. A new grant needs
 /// another direct user action; page code, models and existing Work leases may
 /// not silently renew it.
-const MAX_OBSERVE_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_OBSERVE_LIFETIME: Duration = Duration::from_secs(65);
 // One process-wide non-repeating receipt sequence. A fresh Work/authority
 // instance must never re-admit a stale receipt from an earlier instance.
 // No token survives a process restart: receipt is not serializable or IPC.
@@ -338,7 +338,7 @@ mod tests {
     #[test]
     fn no_zero_length_or_oversized_grants() {
         let mut authority = ObserveAuthority::new();
-        for ttl in [Duration::ZERO, Duration::from_secs(61)] {
+        for ttl in [Duration::ZERO, Duration::from_secs(66)] {
             assert!(matches!(
                 authority.start(
                     DirectUserConsent::SelectedBrowseTab,

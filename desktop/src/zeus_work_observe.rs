@@ -548,6 +548,7 @@ impl WorkObserveOwner {
         engine: &zephium_engine::WebviewEngine,
         consent: &NativeConsentGuard<'_>,
         preflight_document: BrowseDocument,
+        budget: Option<Duration>,
     ) -> Option<LocalLeaseExpiry> {
         if !consent.current() {
             return None;
@@ -568,6 +569,7 @@ impl WorkObserveOwner {
             preflight_document,
             candidate,
             Instant::now(),
+            budget.unwrap_or_default().max(LOCAL_LEASE_LIFETIME),
         )
     }
 
@@ -578,11 +580,12 @@ impl WorkObserveOwner {
         preflight_document: BrowseDocument,
         candidate: BrowseDocument,
         now: Instant,
+        lifetime: Duration,
     ) -> Option<LocalLeaseExpiry> {
         if candidate != preflight_document || !consent.current() {
             return None;
         }
-        self.arm_attested(guard, candidate, now)
+        self.arm_attested(guard, candidate, now, lifetime)
     }
 
     fn arm_attested(
@@ -590,6 +593,7 @@ impl WorkObserveOwner {
         guard: &ProbeGuard<'_>,
         document: BrowseDocument,
         now: Instant,
+        lifetime: Duration,
     ) -> Option<LocalLeaseExpiry> {
         let Ok(mut state) = self.0.lock() else {
             return None;
@@ -610,7 +614,7 @@ impl WorkObserveOwner {
         {
             return None;
         }
-        let deadline = now.checked_add(LOCAL_LEASE_LIFETIME)?;
+        let deadline = now.checked_add(lifetime)?;
         let target = state.consent_pending.map_or(
             BrowseTarget::Selected {
                 require_foreground: true,
@@ -625,7 +629,7 @@ impl WorkObserveOwner {
             },
             document,
             now,
-            LOCAL_LEASE_LIFETIME,
+            lifetime,
         ) else {
             return None;
         };
@@ -1072,11 +1076,11 @@ mod tests {
             ..before
         };
         assert!(owner
-            .arm_after_consent(&consent, &guard, before, after, now)
+            .arm_after_consent(&consent, &guard, before, after, now, LOCAL_LEASE_LIFETIME)
             .is_none());
         assert!(owner.0.lock().unwrap().lease.is_none());
         assert!(owner
-            .arm_after_consent(&consent, &guard, before, before, now)
+            .arm_after_consent(&consent, &guard, before, before, now, LOCAL_LEASE_LIFETIME)
             .is_some());
     }
 
@@ -1114,7 +1118,9 @@ mod tests {
         let now = Instant::now();
         let guard = owner.begin_preflight().unwrap();
         assert!(guard.scope(shell_scope()));
-        assert!(owner.arm_attested(&guard, document(), now).is_some());
+        assert!(owner
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_some());
         drop(guard);
         assert!(
             owner.stop_on_window_focus_loss(),
@@ -1138,10 +1144,19 @@ mod tests {
         assert!(guard.current());
 
         let document = document();
+        let now = Instant::now();
         let expiry = owner
-            .arm_after_consent(&consent, &guard, document, document, Instant::now())
+            .arm_after_consent(
+                &consent,
+                &guard,
+                document,
+                document,
+                now,
+                Duration::from_secs(65),
+            )
             .unwrap();
         drop(guard);
+        assert_eq!(expiry.deadline(), now + Duration::from_secs(65));
         let permit = owner.live_permit(expiry).unwrap();
         assert!(!owner.stop_on_window_focus_loss());
         assert!(!permit.load(Ordering::Acquire));
@@ -1178,7 +1193,7 @@ mod tests {
         let guard = owner.begin_preflight().expect("fresh local preflight");
         assert!(guard.scope(shell_scope()));
         let _expiry = owner
-            .arm_attested(&guard, document(), now)
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
             .expect("synthetic native lease");
         drop(guard);
         let lease = owner.0.lock().unwrap().lease.unwrap();
@@ -1267,7 +1282,9 @@ mod tests {
         let second = WorkObserveOwner::default();
         let guard = second.begin_preflight().unwrap();
         assert!(guard.scope(shell_scope()));
-        second.arm_attested(&guard, document(), now).unwrap();
+        second
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .unwrap();
         drop(guard);
         let stale = second.0.lock().unwrap().lease.unwrap();
         assert!(second
@@ -1294,7 +1311,9 @@ mod tests {
         let now = Instant::now();
         let guard = owner.begin_preflight().expect("single selected probe");
         assert!(guard.scope(shell_scope()));
-        assert!(owner.arm_attested(&guard, document(), now).is_some());
+        assert!(owner
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_some());
         drop(guard);
         assert!(owner.validate_local_lease(Some(document()), now + Duration::from_secs(29)));
         assert!(!owner.validate_local_lease(Some(document()), now + Duration::from_secs(30)));
@@ -1308,7 +1327,9 @@ mod tests {
         let now = Instant::now();
         let guard = owner.begin_preflight().unwrap();
         assert!(guard.scope(shell_scope()));
-        let expiry = owner.arm_attested(&guard, document(), now).unwrap();
+        let expiry = owner
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .unwrap();
         drop(guard);
         assert_eq!(expiry.deadline(), now + LOCAL_LEASE_LIFETIME);
         assert!(!owner.expire_if_matching(expiry, now + Duration::from_secs(29)));
@@ -1325,12 +1346,16 @@ mod tests {
         let now = Instant::now();
         let first = owner.begin_preflight().unwrap();
         assert!(first.scope(shell_scope()));
-        let old = owner.arm_attested(&first, document(), now).unwrap();
+        let old = owner
+            .arm_attested(&first, document(), now, LOCAL_LEASE_LIFETIME)
+            .unwrap();
         drop(first);
         owner.stop();
         let second = owner.begin_preflight().unwrap();
         assert!(second.scope(shell_scope()));
-        let current = owner.arm_attested(&second, document(), now).unwrap();
+        let current = owner
+            .arm_attested(&second, document(), now, LOCAL_LEASE_LIFETIME)
+            .unwrap();
         drop(second);
         assert_eq!(old.deadline(), current.deadline());
         assert_ne!(old.receipt, current.receipt);
@@ -1346,13 +1371,17 @@ mod tests {
         let now = Instant::now();
         let first = owner.begin_preflight().unwrap();
         assert!(first.scope(shell_scope()));
-        let old = owner.arm_attested(&first, document(), now).unwrap();
+        let old = owner
+            .arm_attested(&first, document(), now, LOCAL_LEASE_LIFETIME)
+            .unwrap();
         drop(first);
         assert!(owner.stop_if_matching(old));
         assert!(owner.0.lock().unwrap().lease.is_none());
         let second = owner.begin_preflight().unwrap();
         assert!(second.scope(shell_scope()));
-        let new = owner.arm_attested(&second, document(), now).unwrap();
+        let new = owner
+            .arm_attested(&second, document(), now, LOCAL_LEASE_LIFETIME)
+            .unwrap();
         drop(second);
         assert_ne!(old.receipt, new.receipt);
         assert!(!owner.stop_if_matching(old));
@@ -1367,7 +1396,9 @@ mod tests {
         let now = Instant::now();
         let guard = owner.begin_preflight().unwrap();
         assert!(guard.scope(shell_scope()));
-        let expiry = owner.arm_attested(&guard, document(), now).unwrap();
+        let expiry = owner
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .unwrap();
         drop(guard);
         owner.stop();
         assert!(!owner.expire_if_matching(expiry, now + Duration::from_secs(40)));
@@ -1380,8 +1411,12 @@ mod tests {
         let now = Instant::now();
         let first = owner.begin_preflight().unwrap();
         assert!(first.scope(shell_scope()));
-        assert!(owner.arm_attested(&first, document(), now).is_some());
-        assert!(owner.arm_attested(&first, document(), now).is_none());
+        assert!(owner
+            .arm_attested(&first, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_some());
+        assert!(owner
+            .arm_attested(&first, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_none());
         drop(first);
         assert!(!owner.validate_local_lease(
             Some(BrowseDocument {
@@ -1399,7 +1434,9 @@ mod tests {
         let now = Instant::now();
         let guard = owner.begin_preflight().unwrap();
         assert!(guard.scope(shell_scope()));
-        assert!(owner.arm_attested(&guard, document(), now).is_some());
+        assert!(owner
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_some());
         drop(guard);
         owner.engine_event(&EngineEvent::LoadingChanged {
             id: ItemId::from(777),
@@ -1420,7 +1457,9 @@ mod tests {
         let guard = owner.begin_preflight().unwrap();
         assert!(guard.scope(shell_scope()));
         owner.stop();
-        assert!(owner.arm_attested(&guard, document(), now).is_none());
+        assert!(owner
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_none());
         drop(guard);
         assert!(owner.0.lock().unwrap().lease.is_none());
     }
@@ -1438,6 +1477,7 @@ mod tests {
                     ..document()
                 },
                 Instant::now(),
+                LOCAL_LEASE_LIFETIME,
             )
             .is_none());
         drop(guard);
@@ -1450,7 +1490,9 @@ mod tests {
         let now = Instant::now();
         let first_guard = owner.begin_preflight().unwrap();
         assert!(first_guard.scope(shell_scope()));
-        assert!(owner.arm_attested(&first_guard, document(), now).is_some());
+        assert!(owner
+            .arm_attested(&first_guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_some());
         drop(first_guard);
         let first = owner.0.lock().unwrap().lease.unwrap();
 
@@ -1459,7 +1501,9 @@ mod tests {
         owner.stop();
         let next_guard = owner.begin_preflight().unwrap();
         assert!(next_guard.scope(shell_scope()));
-        assert!(owner.arm_attested(&next_guard, document(), now).is_some());
+        assert!(owner
+            .arm_attested(&next_guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_some());
         drop(next_guard);
         let second = owner.0.lock().unwrap().lease.unwrap();
         assert_ne!(first.receipt, second.receipt);
@@ -1477,7 +1521,9 @@ mod tests {
         let now = Instant::now();
         let guard = owner.begin_preflight().unwrap();
         assert!(guard.scope(shell_scope()));
-        assert!(owner.arm_attested(&guard, document(), now).is_some());
+        assert!(owner
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_some());
         drop(guard);
         let expected = owner.0.lock().unwrap().lease.unwrap();
 
@@ -1492,7 +1538,9 @@ mod tests {
         let now = Instant::now();
         let guard = owner.begin_preflight().unwrap();
         assert!(guard.scope(shell_scope()));
-        assert!(owner.arm_attested(&guard, document(), now).is_some());
+        assert!(owner
+            .arm_attested(&guard, document(), now, LOCAL_LEASE_LIFETIME)
+            .is_some());
         drop(guard);
         let old = owner.0.lock().unwrap().lease.unwrap();
         owner.stop();

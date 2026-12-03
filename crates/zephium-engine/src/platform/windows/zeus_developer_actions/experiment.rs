@@ -5,8 +5,9 @@ use super::super::zeus_developer_telemetry::{
 };
 use super::{
     add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
-    http_url, mark_zero_events, network, redact_sensitive_json, sample_failure,
-    scriptlet_trace_event, unavailable, youtube_timeline_event, BodyCaptures, Receiver, Target,
+    http_url, mark_zero_events, network, redact_sensitive_json, runtime_evaluation, sample_failure,
+    script_evaluation, scriptlet_trace_event, unavailable, youtube_timeline_event, BodyCaptures,
+    Receiver, Target,
 };
 use crate::navigation_epoch::NavigationEpochTracker;
 use crate::ZeusPageExperiment;
@@ -48,7 +49,7 @@ impl ZeusPageExperiment {
                     None => false,
                 };
                 let millis = match args.get("observe_ms") {
-                    Some(value) => value.as_u64()?.clamp(1500, 20_000),
+                    Some(value) => value.as_u64()?.clamp(1500, crate::ZEUS_MAX_OBSERVE_MS),
                     None => 6000,
                 };
                 Some((ignore_cache, Duration::from_millis(millis)))
@@ -1115,7 +1116,7 @@ fn finish_sample(
             };
             // Coerce in the renderer so only the predicate's boolean leaves it.
             let expression = format!(
-                "({}).then(result => result.ok ? !!result.value : null)",
+                "({}).then(result => result.ok ? {{ok:true,value:!!result.value}} : result)",
                 eval_js_expression(&source)
             );
             let current = target.clone();
@@ -1124,13 +1125,18 @@ fn finish_sample(
                 expression,
                 target.deadline.saturating_duration_since(Instant::now()),
                 move |value| {
-                    let Some(ok) = value.and_then(|value| value.as_bool()) else {
-                        done(sample_failure(
-                            &current,
-                            "target_eval",
-                            "predicate_evaluation_failed",
-                        ));
-                        return;
+                    let ok = match value.map(script_evaluation) {
+                        Some(Ok(Value::Bool(ok))) => ok,
+                        outcome => {
+                            done(script_failure(
+                                &current,
+                                "target_eval",
+                                "predicate_evaluation_failed",
+                                "target_ok_script",
+                                outcome.and_then(Result::err),
+                            ));
+                            return;
+                        }
                     };
                     result["target_ok"] = json!(ok);
                     done(Some(result));
@@ -1148,11 +1154,19 @@ fn finish_sample(
         eval_js_expression(&script_src),
         target.deadline.saturating_duration_since(Instant::now()),
         move |reply| {
-            let Some(mut value) = reply.filter(|value| value["ok"] == true) else {
-                done(sample_failure(&current, "script_eval", "evaluation_failed"));
-                return;
+            let mut result = match reply.map(script_evaluation) {
+                Some(Ok(value)) => value,
+                outcome => {
+                    done(script_failure(
+                        &current,
+                        "script_eval",
+                        "evaluation_failed",
+                        "script",
+                        outcome.and_then(Result::err),
+                    ));
+                    return;
+                }
             };
-            let mut result = value["value"].take();
             redact_sensitive_json(&mut result);
             done(payload(
                 raw,
@@ -1166,14 +1180,28 @@ fn finish_sample(
     );
 }
 
+fn script_failure(
+    target: &Target,
+    stage: &'static str,
+    reason: &'static str,
+    script: &'static str,
+    error: Option<Value>,
+) -> Option<Value> {
+    let mut payload = sample_failure(target, stage, reason)?;
+    if let Some(error) = error.filter(|_| payload["failure_stage"] == stage) {
+        payload["script_errors"][script] = error;
+    }
+    Some(payload)
+}
+
 fn evaluate_trial(
     target: &Target,
     expression: String,
     timeout: Duration,
-    done: impl FnOnce(Option<Value>) + 'static,
+    done: impl FnOnce(Option<Result<Value, Value>>) + 'static,
 ) {
     let current = target.clone();
-    let done: super::Completion = Rc::new(RefCell::new(Some(Box::new(done))));
+    let done: super::Completion<Result<Value, Value>> = Rc::new(RefCell::new(Some(Box::new(done))));
     let expired = done.clone();
     let Some(timer) = super::super::schedule_browser_timeout(timeout, move || {
         super::settle(&expired, None);
@@ -1191,14 +1219,15 @@ fn evaluate_trial(
         move |reply| {
             drop(timer);
             let value = reply
-                .filter(|value| current.active() && value.get("exceptionDetails").is_none())
-                .and_then(|mut value| value.pointer_mut("/result/value").map(Value::take));
+                .filter(|_| current.active())
+                .and_then(runtime_evaluation);
             super::settle(&done, value);
         },
     );
 }
 
-type StopReply = Box<dyn FnOnce(Result<Option<u64>, &'static str>, Duration)>;
+type StopError = (&'static str, Option<Value>);
+type StopReply = Box<dyn FnOnce(Result<Option<u64>, StopError>, Duration)>;
 
 struct StopPoll {
     target: Target,
@@ -1212,7 +1241,7 @@ struct StopPoll {
 }
 
 impl StopPoll {
-    fn settle(&self, matched: Result<Option<u64>, &'static str>) {
+    fn settle(&self, matched: Result<Option<u64>, StopError>) {
         drop(self.timeout.take());
         let finish = self.finish.borrow_mut().take();
         if let Some(finish) = finish {
@@ -1247,15 +1276,22 @@ impl StopPoll {
                 return;
             }
             next.record_evaluation_time();
-            if !value.as_ref().is_some_and(Value::is_boolean) && Instant::now() < next.ends {
-                next.settle(Err("predicate_evaluation_failed"));
+            if Instant::now() >= next.ends {
+                next.settle(Ok(None));
                 return;
             }
-            if value == Some(Value::Bool(true)) && Instant::now() < next.ends {
-                next.settle(Ok(Some(next.started.elapsed().as_millis() as u64)));
-                return;
+            match value.map(script_evaluation) {
+                Some(Ok(Value::Bool(true))) => {
+                    next.settle(Ok(Some(next.started.elapsed().as_millis() as u64)));
+                }
+                Some(Ok(Value::Bool(false))) => {
+                    next.schedule_check(Duration::from_millis(250).saturating_sub(now.elapsed()));
+                }
+                outcome => next.settle(Err((
+                    "predicate_evaluation_failed",
+                    outcome.and_then(Result::err),
+                ))),
             }
-            next.schedule_check(Duration::from_millis(250).saturating_sub(now.elapsed()));
         });
     }
 
@@ -1271,29 +1307,61 @@ impl StopPoll {
             },
         );
         if handle.is_none() {
-            self.settle(Err("timer_registration_failed"));
+            self.settle(Err(("timer_registration_failed", None)));
         }
         timer.set(handle);
     }
 }
 
+const MAX_CUSTOM_METRICS_BYTES: usize = 16 * 1024;
+
+fn metric_key_allowed(key: &str) -> bool {
+    !key.is_empty() && key.chars().count() <= 128 && !body_store::text_has_credentials(key)
+}
+
+fn bound_metric(value: &mut Value, levels: u8) -> bool {
+    match value {
+        Value::Object(map) if levels > 0 => {
+            map.retain(|key, value| metric_key_allowed(key) && bound_metric(value, levels - 1));
+            true
+        }
+        Value::Array(items) if levels > 0 => {
+            items.iter_mut().all(|item| bound_metric(item, levels - 1))
+        }
+        Value::String(text) if body_store::text_has_credentials(text) => {
+            *text = "[redacted]".to_owned();
+            true
+        }
+        Value::String(text) => text.chars().count() <= 1024,
+        Value::Number(_) => value.as_f64().is_some_and(f64::is_finite),
+        Value::Bool(_) | Value::Null => true,
+        _ => false,
+    }
+}
+
 fn custom_metrics(value: Value) -> Option<Value> {
-    let Value::Object(mut map) = value else {
+    let Value::Object(map) = value else {
         return None;
     };
-    map.retain(|key, value| {
-        !key.is_empty()
-            && key.chars().count() <= 128
-            && !body_store::text_has_credentials(key)
-            && (value.as_f64().is_some_and(f64::is_finite)
-                || value.is_boolean()
-                || value
-                    .as_str()
-                    .is_some_and(|text| text.chars().count() <= 128))
-    });
-    let mut bounded = Value::Object(map.into_iter().take(32).collect());
-    redact_sensitive_json(&mut bounded);
-    Some(bounded)
+    let mut metrics = serde_json::Map::new();
+    let mut bytes = 2; // Object braces.
+    for (key, mut value) in map {
+        if !metric_key_allowed(&key) || value.is_null() || !bound_metric(&mut value, 3) {
+            continue;
+        }
+        let mut entry = json!({key.clone():value});
+        redact_sensitive_json(&mut entry);
+        let entry_bytes = entry.to_string().len() - 2 + usize::from(!metrics.is_empty());
+        if bytes + entry_bytes <= MAX_CUSTOM_METRICS_BYTES {
+            bytes += entry_bytes;
+            let value = entry[key.as_str()].take();
+            metrics.insert(key, value);
+            if metrics.len() == 64 {
+                break;
+            }
+        }
+    }
+    Some(Value::Object(metrics))
 }
 
 pub(super) struct TransitionClock {
@@ -1444,7 +1512,7 @@ fn sample_window(
     }) {
         let source = experiment.stop_condition_script.as_ref().map(|source| {
             format!(
-                "({}).then(result => result.ok ? Boolean(result.value) : null)",
+                "({}).then(result => result.ok ? {{ok:true,value:Boolean(result.value)}} : result)",
                 eval_js_expression(source)
             )
         });
@@ -1452,11 +1520,13 @@ fn sample_window(
         let finish: StopReply = Box::new(move |matched, poll_overhead| {
             let matched = match matched {
                 Ok(matched) => matched,
-                Err(reason) => {
-                    done(sample_failure(
+                Err((reason, error)) => {
+                    done(script_failure(
                         &sample_target,
                         "stop_condition_eval",
                         reason,
+                        "stop_condition_script",
+                        error,
                     ));
                     return;
                 }
@@ -1490,7 +1560,7 @@ fn sample_window(
             poll.timeout.set(timer);
             poll.check();
         } else {
-            poll.settle(Err("timer_registration_failed"));
+            poll.settle(Err(("timer_registration_failed", None)));
         }
         return;
     }
@@ -1611,7 +1681,7 @@ fn start_spa(
                             .saturating_sub(SPA_SAMPLE_RESERVE),
                     ),
                     move |value| {
-                        let value = value.unwrap_or(Value::Null);
+                        let value = value.and_then(Result::ok).unwrap_or(Value::Null);
                         if value["missing_probe"] == true {
                             done(failure(
                                 "transition_trigger",
@@ -1663,7 +1733,7 @@ fn start_spa(
                     expression,
                     ready.deadline.saturating_duration_since(Instant::now()),
                     move |value| {
-                        if value == Some(Value::Bool(true)) {
+                        if matches!(value, Some(Ok(Value::Bool(true)))) {
                             trigger(done);
                         } else {
                             done(sample_failure(
@@ -2061,10 +2131,7 @@ fn collect_sample(
                         finish_sample(for_script, raw, qa, experiment, is_youtube, window, done);
                         return;
                     };
-                    let expression = format!(
-                        "({}).then(result => result.ok ? result.value : null)",
-                        eval_js_expression(source)
-                    );
+                    let expression = eval_js_expression(source);
                     let next = for_script.clone();
                     evaluate_trial(
                         &for_script,
@@ -2077,7 +2144,14 @@ fn collect_sample(
                             };
                             let done: super::Done = Box::new(move |result| {
                                 done(result.map(|mut payload| {
-                                    payload["custom_metrics"] = json!(custom_metrics(value));
+                                    match script_evaluation(value) {
+                                        Ok(value) => {
+                                            payload["custom_metrics"] = json!(custom_metrics(value))
+                                        }
+                                        Err(error) => {
+                                            payload["script_errors"]["metric_script"] = error
+                                        }
+                                    }
                                     payload
                                 }));
                             });
@@ -2328,8 +2402,8 @@ mod tests {
         for (supplied, expected) in [
             (None, 6000),
             (Some(1), 1500),
-            (Some(20_000), 20_000),
-            (Some(20_001), 20_000),
+            (Some(60_000), 60_000),
+            (Some(60_001), 60_000),
         ] {
             let mut args = json!({"mode":"reload_benchmark","ignore_cache":true});
             if let Some(ms) = supplied {
@@ -2617,19 +2691,30 @@ mod tests {
     fn custom_metrics_bound_fields_and_redact_sensitive_values() {
         let metrics = custom_metrics(json!({
             "number":42,"bool":true,"text":"ready",
-            "object":{},"array":[],"missing":null,"long":"x".repeat(129),
+            "object":{"array":[{"secret":"synthetic","ready":true}],"deep":{"again":{"omitted":{}}}},
+            "array":[1,null],"missing":null,"long":"x".repeat(1025),"text_limit":"x".repeat(1024),
             "auth_token":"sensitive"
         }))
         .unwrap();
         assert_eq!(
             metrics,
-            json!({"number":42,"bool":true,"text":"ready","auth_token":"[redacted]"})
+            json!({"number":42,"bool":true,"text":"ready","text_limit":"x".repeat(1024),
+                "object":{"array":[{"secret":"[redacted]","ready":true}],"deep":{"again":{}}},
+                "array":[1,null],"auth_token":"[redacted]"})
         );
-        let too_many = Value::Object((0..40).map(|n| (format!("entry_{n}"), json!(n))).collect());
+        let too_many = Value::Object((0..70).map(|n| (format!("entry_{n}"), json!(n))).collect());
         assert_eq!(
             custom_metrics(too_many).unwrap().as_object().unwrap().len(),
-            32
+            64
         );
+        let oversized = Value::Object(
+            (0..64)
+                .map(|n| (format!("entry_{n}"), json!("x".repeat(1024))))
+                .collect(),
+        );
+        let bounded = custom_metrics(oversized).unwrap();
+        assert!(bounded.to_string().len() <= MAX_CUSTOM_METRICS_BYTES);
+        assert_eq!(bounded.as_object().unwrap().len(), 15);
     }
 
     #[test]

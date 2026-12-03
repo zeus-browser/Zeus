@@ -48,6 +48,8 @@ pub(super) struct RunMetadata {
     run_id: String,
     pub(super) kind: Kind,
     epoch_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab_id: Option<String>,
     url: Option<String>,
     captured_body_ids: Vec<String>,
     #[serde(flatten)]
@@ -141,6 +143,7 @@ impl RunsStore {
                 run_id,
                 kind,
                 epoch_ms: time,
+                tab_id: result["tab_id"].as_str().map(str::to_owned),
                 url,
                 captured_body_ids,
                 trial,
@@ -314,6 +317,9 @@ impl Run {
                 };
                 fields.insert("run_id".into(), json!(self.metadata.run_id));
                 fields.insert("sub_kind".into(), json!(sub_kind));
+                if let Some(tab_id) = &self.metadata.tab_id {
+                    fields.insert("tab_id".into(), json!(tab_id));
+                }
                 if !event["epoch_ms"].is_u64() {
                     let epoch = event["epoch_ms"]
                         .as_f64()
@@ -384,6 +390,8 @@ fn bounded_summary(result: &Value, url: Option<&str>) -> Value {
     let Some(fields) = summary.as_object_mut() else {
         return json!({"history_truncated":true});
     };
+    // The witnessed tab is stored in run metadata and projected onto timeline rows.
+    fields.remove("tab_id");
     if let Some(field) = fields.get_mut("url") {
         *field = json!(url);
     }
@@ -464,8 +472,8 @@ mod tests {
                 ..TrialMetadata::default()
             },
             &json!({
-                "epoch_ms":10,"observer_diagnostics":{"nav_id":"nav12"},
-                "network":{"responses":[null,{"request_id":"1","epoch_ms":11}],
+                "epoch_ms":10,"tab_id":"tab-a","observer_diagnostics":{"nav_id":"nav12"},
+                "network":{"responses":[null,{"request_id":"1","epoch_ms":11,"tab_id":"untrusted"}],
                            "failures":[{"request_id":"2","nav_id":"nav13","parent_run_id":"r8"}]},
                 "network_events":[{"request_id":"3"}],
                 "early_network_events":[{"request_id":"4"}],
@@ -475,6 +483,8 @@ mod tests {
         let rows = runs.timeline_items(scope);
         assert_eq!(rows.len(), 6);
         assert!(rows.iter().all(|row| row["run_id"] == id));
+        assert!(rows.iter().all(|row| row["tab_id"] == "tab-a"));
+        assert_eq!(json!(runs.list(scope)[0])["tab_id"], "tab-a");
         assert_eq!(rows[0]["nav_id"], "nav12");
         for (row, request_id) in rows[1..4].iter().zip(["1", "3", "4"]) {
             assert_eq!(row["sub_kind"], "network_response");

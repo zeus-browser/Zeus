@@ -1455,7 +1455,13 @@ mod tests {
             .collect();
         let detail = json!({"ok":true,"runtime_diagnostics":{"long_timers":timers}});
         assert!(detail.to_string().len() > 256 * 1024);
-        let reply = super::super::store_capture_reply(&runs, scope, Kind::Observe, detail.clone());
+        let reply = super::super::store_capture_reply(
+            &runs,
+            scope,
+            zephium_core::ids::ItemId::from(2),
+            Kind::Observe,
+            detail.clone(),
+        );
         assert!(reply.to_string().len() <= 96 * 1024);
         assert_eq!(reply["reply_truncated"], true);
         assert_eq!(reply["full_detail_in_runs_store"], true);

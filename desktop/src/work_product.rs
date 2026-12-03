@@ -144,6 +144,7 @@ impl WorkProductState {
         shell: &zephium_app::Handle,
         consent: &super::zeus_work_observe::NativeConsentGuard<'_>,
         preflight_document: zephium_core::zeus_observe::BrowseDocument,
+        budget: Option<std::time::Duration>,
     ) -> Option<super::zeus_work_observe::LocalLeaseExpiry> {
         if !self.operations.developer_observe_preflight_allowed() {
             return None;
@@ -155,6 +156,7 @@ impl WorkProductState {
                 &self.native_observe_engine,
                 consent,
                 preflight_document,
+                budget,
             )
             .await;
         if !self.operations.developer_observe_preflight_allowed() {
