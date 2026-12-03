@@ -1486,6 +1486,7 @@ const TIMELINE: &str = r#"(() => {
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events?.slice(-60)},
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
+                              dropped_long_timers:runtime?.dropped_long_timers,
                               data_consumptions:runtime?.data_consumptions},
         media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped,
                          buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary} };

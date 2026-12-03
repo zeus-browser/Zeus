@@ -183,7 +183,88 @@ test("timer rows correlate firing, cancellation, callback arguments and the call
     assert.equal(rows[1].cleared_epoch_ms, 1005);
     assert.equal(rows[2].timer_id, pending);
     assert.equal(rows[2].status, "pending");
-    for (let i = 0; i < 121; i++) page.setTimeout(() => {}, 250);
-    assert.equal(diag.long_timers.length, 120);
-    assert.equal(diag.total_long_timers, 124);
+});
+
+test("pinned timers survive tail rotation and keep their synchronous fetch and XHR", () => {
+    const fetchResult = Promise.resolve();
+    const xhrResult = {};
+    const error = new Error("nested callback");
+    class Xhr extends EventTarget {
+        open(method, url) {
+            assert.equal(method, "POST");
+            assert.equal(url, "/token/private?secret=query");
+            assert.equal(this.send("private body"), xhrResult);
+        }
+        send(body) {
+            assert.equal(body, "private body");
+            return xhrResult;
+        }
+    }
+    const { page, at, fire } = installProbe({
+        Request,
+        XMLHttpRequest: Xhr,
+        fetch(input, init) {
+            assert.equal(this, page);
+            assert.ok(input);
+            if (init) assert.equal(init.method, "PUT");
+            return fetchResult;
+        }
+    });
+    const xhr = new page.XMLHttpRequest();
+    let nested;
+    const initial = page.setTimeout(() => {
+        assert.throws(() => fire(nested), error);
+        xhr.open("POST", "/token/private?secret=query");
+        for (let i = 0; i < 8; i++) {
+            assert.equal(page.fetch("/api?token=secret#frag", { method: "PUT" }), fetchResult);
+        }
+        return "forwarded";
+    }, 250);
+    nested = page.setTimeout(() => {
+        page.fetch(new Request("https://example.test/nested?secret", { method: "DELETE" }));
+        throw error;
+    }, 250);
+    for (let i = 2; i < 320; i++) page.setTimeout(() => {}, 250);
+    at(280);
+    assert.equal(fire(initial), "forwarded");
+    page.fetch("/outside");
+
+    const diag = page.__zeusQaRuntimeDiag;
+    const rows = diag.long_timers;
+    assert.equal(diag.total_long_timers, 320);
+    assert.equal(diag.dropped_long_timers, 64);
+    assert.deepEqual(Array.from(rows, row => row.timer_id), [
+        ...Array.from({ length: 64 }, (_, i) => i + 1),
+        ...Array.from({ length: 192 }, (_, i) => i + 129),
+    ]);
+    const first = rows.find(row => row.timer_id === initial);
+    assert.equal(first.triggered_requests.length, 8);
+    assert.deepEqual({ ...first.triggered_requests[0] }, {
+        method: "POST", url: "https://example.test/token/[redacted]", epoch_ms: 1280, t_ms: 280,
+    });
+    assert.deepEqual({ ...first.triggered_requests[7] }, {
+        method: "PUT", url: "https://example.test/api", epoch_ms: 1280, t_ms: 280,
+    });
+    const second = rows.find(row => row.timer_id === nested);
+    assert.equal(second.triggered_requests.length, 1);
+    assert.deepEqual({ ...second.triggered_requests[0] }, {
+        method: "DELETE", url: "https://example.test/nested", epoch_ms: 1280, t_ms: 280,
+    });
+    assert.equal(rows[2].triggered_requests, undefined);
+});
+
+test("request output limits keep timer rows even when every timer starts eight requests", () => {
+    const { page, fire } = installProbe({ fetch() {} });
+    const path = "/" + "x".repeat(600);
+    for (let i = 0; i < 256; i++) {
+        fire(page.setTimeout(() => {
+            for (let j = 0; j < 8; j++) page.fetch(path);
+        }, 250));
+    }
+    const rows = page.__zeusQaRuntimeDiag.long_timers;
+    assert.equal(rows.length, 256);
+    assert.equal(rows[0].triggered_requests.length, 8);
+    assert.equal(rows.at(-1).status, "fired");
+    assert.equal(rows.at(-1).triggered_requests_truncated, true);
+    assert.ok(JSON.stringify(rows).length < 192 * 1024);
 });

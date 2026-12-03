@@ -42,8 +42,11 @@ Blocker and CDP network events use a shared `event_id` sequence. Network
 observation and reload collections retain up to 512 responses and 256 failures
 before output and history limits apply. A network response row preserves
 `started_epoch_ms`, `response_epoch_ms`, `finished_epoch_ms`, and
-`encoded_data_length` when available, alongside its correlation IDs. Available
-phases are monotonic per request, and `completeness.network.timestamp_clamped_count`
+`encoded_data_length` when available, alongside its correlation IDs. The first
+valid CDP timestamp/wall time pair anchors events without request metadata.
+Response header offsets and `timing.requestTime` align response and finish
+phases on the network service clock when available. Phases are monotonic per
+request, and `completeness.network.timestamp_clamped_count`
 counts timestamp clamps. Only clamped phases add `timestamp_adjustments`
 entries with `field`, `raw_epoch_ms`, `clamped_epoch_ms`, and `reason`.
 `observer_diagnostics` reports
@@ -85,11 +88,18 @@ metrics per `playback_session_id`, using `session_id` in each summary row.
 `runtime_diagnostics.data_consumptions` includes `fetch_arraybuffer` and
 `xhr_binary` with `byte_length`, and `stream_read` aggregates ReadableStream
 chunks with `chunk_count`, `first_epoch_ms`, `last_epoch_ms`, and `byte_length`.
-`runtime_diagnostics.long_timers` retains up to 120 timeouts with
-`delay_ms >= 250`. Each `timer_id` ties `scheduled_epoch_ms` and `caller` to a
+`runtime_diagnostics.long_timers` retains up to 256 timeouts with
+`delay_ms >= 250`, pinning the first 64 per document and rotating the newest
+192. `total_long_timers` counts observed timers and `dropped_long_timers`
+counts evicted middle entries. Capture windows and output limits still apply.
+Each `timer_id` ties `scheduled_epoch_ms` and `caller` to a
 `status` of `pending`, `fired`, or `cleared`. Fired timers record
 `fired_epoch_ms` and `actual_delay_ms`. Cleared timers record
-`cleared_epoch_ms`. `retry_summary` groups repeated network attempts by method
+`cleared_epoch_ms`. Fired timers can retain up to eight synchronous fetch or
+XHR send calls in `triggered_requests`, with method, redacted origin and path,
+`epoch_ms`, and `t_ms`. Rows shortened by the combined request output budget
+carry `triggered_requests_truncated`. The array stays attached to the expanded
+`long_timer` row in `trace_chain`. `retry_summary` groups repeated network attempts by method
 and redacted URL path. Media lifecycle rows can expose `media_instance_id`,
 `playback_session_id`, `lifecycle_phase`, `state_diff`, and
 `recreation_reason` to correlate element reuse with the SPA transition.

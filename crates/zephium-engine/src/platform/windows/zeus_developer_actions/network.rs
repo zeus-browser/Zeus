@@ -65,12 +65,13 @@ pub(super) fn listen(
 pub(super) struct Trace {
     requests: HashMap<String, Request>,
     order: VecDeque<String>,
-    responses: Vec<(u8, f64, Value)>,
+    responses: Vec<Response>,
     failures: Vec<Value>,
     scope: Option<AdblockViewScope>,
     nav_id: String,
     pub(super) overhead: Duration,
     clock_origin_epoch_ms: Option<u64>,
+    cdp_anchor: Option<(f64, u64)>,
     dropped_requests: usize,
     dropped_responses: usize,
     dropped_failures: usize,
@@ -100,6 +101,23 @@ struct Request {
     initiator_stack: Vec<Value>,
     request_timestamp_ms: Option<f64>,
     retry_attempt: Option<usize>,
+}
+
+struct Response {
+    priority: u8,
+    elapsed: f64,
+    row: Value,
+    // Prefer ResourceTiming.requestTime over the renderer timestamp for loadingFinished.
+    request_clock: Option<(f64, u64)>,
+}
+
+fn cdp_epoch(timestamp_ms: f64, (anchor_ms, epoch_ms): (f64, u64)) -> u64 {
+    let delta = timestamp_ms - anchor_ms;
+    if delta < 0.0 {
+        epoch_ms.saturating_sub((-delta).round() as u64)
+    } else {
+        epoch_ms.saturating_add(delta.round() as u64)
+    }
 }
 
 fn phase(timing: &Value, start: &str, end: &str) -> Option<f64> {
@@ -183,23 +201,21 @@ fn monotonic_timestamp_ms(item: &Value) -> Option<f64> {
 }
 
 fn event_epoch(
-    request: Option<&Request>,
+    request_clock: Option<(f64, u64)>,
+    cdp_anchor: Option<(f64, u64)>,
     timestamp_ms: Option<f64>,
     fallback: u64,
     floor: u64,
     floor_reason: &'static str,
 ) -> (u64, Option<(u64, &'static str)>) {
-    let anchored = request.and_then(|entry| {
-        let delta = timestamp_ms? - entry.request_timestamp_ms?;
-        let start = entry.started_epoch_ms;
-        Some(if delta < 0.0 {
-            (start.saturating_sub((-delta).round() as u64), start, true)
-        } else {
-            let epoch = start.saturating_add(delta.round() as u64);
-            (epoch, epoch, false)
-        })
-    });
-    let (raw, epoch, delta_clamped) = anchored.unwrap_or((fallback, fallback, false));
+    let anchored = timestamp_ms
+        .zip(request_clock.or(cdp_anchor))
+        .map(|(timestamp, clock)| cdp_epoch(timestamp, clock));
+    let raw = anchored.unwrap_or(fallback);
+    let before_start = timestamp_ms
+        .zip(request_clock)
+        .filter(|(timestamp, (start, _))| timestamp < start);
+    let epoch = before_start.map_or(raw, |(_, (_, start))| start);
     let adjustment = if epoch < floor {
         Some((
             raw,
@@ -209,7 +225,7 @@ fn event_epoch(
                 "fallback_wall_clock_skew"
             },
         ))
-    } else if delta_clamped {
+    } else if before_start.is_some() {
         Some((raw, "clamped_to_started"))
     } else {
         None
@@ -316,9 +332,21 @@ impl Trace {
             .clock_origin_epoch_ms
             .get_or_insert_with(|| wall_time(item).unwrap_or(received_epoch_ms));
         let timestamp_ms = monotonic_timestamp_ms(item);
-        let row_epoch = |request, floor| {
+        if method == REQUEST && self.cdp_anchor.is_none() {
+            self.cdp_anchor = timestamp_ms.zip(wall_time(item));
+        }
+        let cdp_anchor = self.cdp_anchor;
+        let renderer_clock = |request: Option<&Request>| {
+            request.and_then(|entry| {
+                entry
+                    .request_timestamp_ms
+                    .map(|t| (t, entry.started_epoch_ms))
+            })
+        };
+        let row_epoch = |request_clock, floor| {
             event_epoch(
-                request,
+                request_clock,
+                cdp_anchor,
                 timestamp_ms,
                 received_epoch_ms,
                 floor,
@@ -368,7 +396,13 @@ impl Trace {
                     .pointer("/redirectResponse/url")
                     .and_then(Value::as_str)
                     .and_then(origin_path);
-                let started_epoch_ms = wall_time(item).unwrap_or(received_epoch_ms);
+                let started_epoch_ms = wall_time(item)
+                    .or_else(|| {
+                        timestamp_ms
+                            .zip(cdp_anchor)
+                            .map(|(t, clock)| cdp_epoch(t, clock))
+                    })
+                    .unwrap_or(received_epoch_ms);
                 let method = raw_method.and_then(diagnostic_method);
                 let retry_attempt =
                     method
@@ -428,10 +462,35 @@ impl Trace {
                 let request = self.requests.get(id);
                 self.responses_without_request += usize::from(request.is_none());
                 let status = response["status"].as_u64();
-                let elapsed = request
-                    .and_then(|entry| entry.request_timestamp_ms)
-                    .zip(timestamp_ms)
-                    .map_or(0.0, |(start, end)| (end - start).max(0.0));
+                let timing_request_time_ms = timing["requestTime"]
+                    .as_f64()
+                    .map(|seconds| seconds * 1000.0)
+                    .filter(|ms| ms.is_finite() && *ms > 0.0);
+                let headers_ms = ["receiveHeadersEnd", "receiveHeadersStart", "sendEnd"]
+                    .into_iter()
+                    .find_map(|name| {
+                        timing[name]
+                            .as_f64()
+                            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+                    });
+                let timing_start = timing_request_time_ms
+                    .zip(cdp_anchor)
+                    .map(|(t, clock)| cdp_epoch(t, clock));
+                let started_epoch_ms = request
+                    .map(|entry| entry.started_epoch_ms)
+                    .or(timing_start)
+                    .unwrap_or_else(|| row_epoch(None, 0).0);
+                let service_clock = timing_request_time_ms
+                    .filter(|_| request.is_some() || timing_start.is_some())
+                    .map(|t| (t, started_epoch_ms));
+                let request_clock = service_clock.or_else(|| renderer_clock(request));
+                let (epoch, adjustment) = match headers_ms {
+                    Some(ms) if request.is_some() || timing_start.is_some() => {
+                        (started_epoch_ms.saturating_add(ms.round() as u64), None)
+                    }
+                    _ => row_epoch(request_clock, started_epoch_ms),
+                };
+                let elapsed = epoch.saturating_sub(started_epoch_ms) as f64;
                 let priority = if status.is_some_and(|status| status >= 400)
                     || url.ends_with("/youtubei/v1/player")
                     || url.ends_with("/youtubei/v1/next")
@@ -445,9 +504,6 @@ impl Trace {
                 } else {
                     0
                 };
-                let started_epoch_ms =
-                    request.map_or(received_epoch_ms, |entry| entry.started_epoch_ms);
-                let (epoch, adjustment) = row_epoch(request, started_epoch_ms);
                 self.timestamp_clamped_count += usize::from(adjustment.is_some());
                 let response_url = url::Url::parse(raw_url).ok();
                 let matched = if status == Some(403) {
@@ -503,22 +559,28 @@ impl Trace {
                 });
                 set_timestamp_adjustment(&mut row, "response_epoch_ms", epoch, adjustment);
                 attach_stack(&mut row, request);
+                let response = Response {
+                    priority,
+                    elapsed,
+                    row,
+                    request_clock,
+                };
                 if self.responses.len() < MAX_RESPONSES {
-                    self.responses.push((priority, elapsed, row));
+                    self.responses.push(response);
                 } else {
                     self.dropped_responses += 1;
                     if !reload {
                         return;
                     }
-                    let worst = self
-                        .responses
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-                    if let Some((index, (rank, time, _))) = worst {
-                        if (priority, elapsed) > (*rank, *time) {
+                    let worst = self.responses.iter().enumerate().min_by(|(_, a), (_, b)| {
+                        a.priority
+                            .cmp(&b.priority)
+                            .then(a.elapsed.total_cmp(&b.elapsed))
+                    });
+                    if let Some((index, worst)) = worst {
+                        if (priority, elapsed) > (worst.priority, worst.elapsed) {
                             self.responses.remove(index);
-                            self.responses.push((priority, elapsed, row));
+                            self.responses.push(response);
                         }
                     }
                 }
@@ -526,8 +588,10 @@ impl Trace {
             FAILED if self.failures.len() < MAX_FAILURES => {
                 let request = self.requests.get(id);
                 self.failures_without_request += usize::from(request.is_none());
-                let (epoch, adjustment) =
-                    row_epoch(request, request.map_or(0, |entry| entry.started_epoch_ms));
+                let (epoch, adjustment) = row_epoch(
+                    renderer_clock(request),
+                    request.map_or(0, |entry| entry.started_epoch_ms),
+                );
                 self.timestamp_clamped_count += usize::from(adjustment.is_some());
                 let matched = matching_block(request);
                 let query = request.and_then(|entry| entry.query_class.as_ref());
@@ -563,15 +627,19 @@ impl Trace {
             return;
         };
         let request = self.requests.get(id);
-        let Some((_, _, row)) = self.responses.iter_mut().rev().find(|(_, _, row)| {
-            row["request_id"] == id
-                && request.is_none_or(|request| row["started_epoch_ms"] == request.started_epoch_ms)
+        let Some(response) = self.responses.iter_mut().rev().find(|response| {
+            response.row["request_id"] == id
+                && request.is_none_or(|request| {
+                    response.row["started_epoch_ms"] == request.started_epoch_ms
+                })
         }) else {
             return;
         };
+        let row = &mut response.row;
         let floor = row["response_epoch_ms"].as_u64().unwrap_or_default();
         let (epoch, adjustment) = event_epoch(
-            request,
+            response.request_clock,
+            self.cdp_anchor,
             monotonic_timestamp_ms(item),
             epoch_ms(),
             floor,
@@ -646,7 +714,7 @@ impl Trace {
     pub(super) fn take(&mut self) -> (Vec<Value>, Vec<Value>) {
         let events = std::mem::take(&mut self.responses)
             .into_iter()
-            .map(|(_, _, row)| row)
+            .map(|response| response.row)
             .collect();
         (events, std::mem::take(&mut self.failures))
     }
@@ -701,7 +769,7 @@ mod tests {
             false,
         );
         trace.finish_request(&json!({"requestId":"skew","timestamp":10.25}));
-        assert_eq!(trace.responses[0].2["finished_epoch_ms"], start + 250);
+        assert_eq!(trace.responses[0].row["finished_epoch_ms"], start + 250);
         trace.finish_request(&json!({"requestId":"skew"}));
         assert_eq!(trace.completeness()["timestamp_clamped_count"], 2);
         let (rows, _) = trace.take();
@@ -760,6 +828,69 @@ mod tests {
                 "clamped_epoch_ms":start + 200,"reason":"clamped_to_response"
             }])
         );
+    }
+
+    #[test]
+    fn resource_timing_avoids_cross_process_timestamp_clamps() {
+        let mut trace = Trace::default();
+        let start = 1_700_000_000_000u64;
+        trace.record(
+            REQUEST,
+            &json!({"requestId":"jitter","wallTime":1700000000,"timestamp":10.005}),
+            false,
+        );
+        trace.record(
+            RESPONSE,
+            &json!({
+                "requestId":"jitter","timestamp":10.002,
+                "response":{"url":"https://example.test/media","status":200,
+                    "timing":{"requestTime":10.0,"receiveHeadersEnd":1.6}}
+            }),
+            false,
+        );
+        trace.finish_request(&json!({"requestId":"jitter","timestamp":10.004}));
+        assert_eq!(trace.completeness()["timestamp_clamped_count"], 0);
+        let (rows, _) = trace.take();
+        assert_eq!(rows[0]["started_epoch_ms"], start);
+        assert_eq!(rows[0]["response_epoch_ms"], start + 2);
+        assert_eq!(rows[0]["finished_epoch_ms"], start + 4);
+        assert!(rows[0].get("timestamp_adjustments").is_none());
+    }
+
+    #[test]
+    fn trace_clock_anchors_orphan_responses_and_finishes() {
+        let mut trace = Trace::default();
+        let start = epoch_ms() + 60_000;
+        trace.record(
+            REQUEST,
+            &json!({"requestId":"invalid","timestamp":1}),
+            false,
+        );
+        trace.record(
+            REQUEST,
+            &json!({"requestId":"anchor","wallTime":start as f64 / 1000.0,"timestamp":10.0}),
+            false,
+        );
+        trace.record(
+            REQUEST,
+            &json!({"requestId":"later","wallTime":1700000000,"timestamp":10.1}),
+            false,
+        );
+        trace.record(
+            RESPONSE,
+            &json!({"requestId":"orphan","timestamp":10.2,
+                "response":{"url":"https://example.test/media","status":200}}),
+            false,
+        );
+        trace.finish_request(&json!({"requestId":"orphan","timestamp":10.25}));
+        let counts = trace.completeness();
+        assert_eq!(counts["responses_without_request"], 1);
+        assert_eq!(counts["timestamp_clamped_count"], 0);
+        let (rows, _) = trace.take();
+        assert_eq!(rows[0]["started_epoch_ms"], start + 200);
+        assert_eq!(rows[0]["response_epoch_ms"], start + 200);
+        assert_eq!(rows[0]["finished_epoch_ms"], start + 250);
+        assert!(rows[0].get("timestamp_adjustments").is_none());
     }
 
     #[test]

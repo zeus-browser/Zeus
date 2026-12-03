@@ -72,7 +72,10 @@
   available, and a structural `media_role` with `query_class.media_role_reason`
   and `query_class.ad_signals`. A response row can retain `started_epoch_ms`,
   `response_epoch_ms`, `finished_epoch_ms`, and `encoded_data_length` for the
-  same request. Available phases satisfy `started_epoch_ms <= response_epoch_ms
+  same request. The first valid CDP timestamp/wall time pair anchors events
+  that lack request metadata. When available, response header offsets and
+  `timing.requestTime` align the response and finish phases on the network
+  service clock. Available phases satisfy `started_epoch_ms <= response_epoch_ms
   <= finished_epoch_ms`. `completeness.network.timestamp_clamped_count`
   counts timestamp clamps. A network row includes `timestamp_adjustments`
   only when a phase was clamped. Each entry records `field`, `raw_epoch_ms`,
@@ -109,11 +112,18 @@
   `runtime_diagnostics.data_consumptions` samples `fetch_arraybuffer` and
   `xhr_binary` with `byte_length`. It also aggregates ReadableStream reads as
   `stream_read` with `chunk_count`, `first_epoch_ms`, `last_epoch_ms`, and
-  `byte_length`. `runtime_diagnostics.long_timers` retains up to 120 timeouts
-  with `delay_ms >= 250`. Each `timer_id` ties `scheduled_epoch_ms` and `caller`
+  `byte_length`. `runtime_diagnostics.long_timers` retains up to 256 timeouts
+  with `delay_ms >= 250`, pinning the first 64 per document and rotating the
+  newest 192. `total_long_timers` counts observed timers and
+  `dropped_long_timers` counts evicted middle entries. Capture windows and
+  output limits still apply. Each `timer_id` ties `scheduled_epoch_ms` and `caller`
   to a `status` of `pending`, `fired`, or `cleared`. Fired timers record
   `fired_epoch_ms` and `actual_delay_ms`. Cleared timers record
-  `cleared_epoch_ms`. `retry_summary` groups repeated network attempts by
+  `cleared_epoch_ms`. A fired timer can include up to eight synchronous fetch
+  or XHR send calls in `triggered_requests`, with method, redacted origin and
+  path, `epoch_ms`, and `t_ms`. If the combined request samples exceed the
+  output budget, affected timer rows carry `triggered_requests_truncated`.
+  `retry_summary` groups repeated network attempts by
   method and redacted URL path when network collection is available.
 - **The owner-only localhost bridge exposes API version 2.** Its
   Bearer-authenticated `GET /tools` returns the currently permitted QA
@@ -400,6 +410,8 @@ into separate `runs` rows identified by `data.sub_kind`. They also expand
 `nav_id` orders the retained records by timestamp, so it can follow a network
 response through data consumption, buffer append, and playback, alongside long
 timers. This navigation-level correlation uses timestamps and navigation IDs.
+Expanded `long_timer` rows retain `triggered_requests` as direct evidence of
+which timer initiated those calls.
 Run headers expose
 `navigation_kind` and `page_session_id` when observed. An observed
 same-document transition or a positive `spa_nav_seq` on an existing

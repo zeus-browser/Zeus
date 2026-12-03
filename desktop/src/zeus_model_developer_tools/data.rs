@@ -1237,7 +1237,7 @@ mod tests {
     }
 
     #[test]
-    fn zeus_model_data_trace_chain_preserves_task_045_telemetry() {
+    fn zeus_model_data_trace_chain_preserves_timer_requests_and_phase_telemetry() {
         let runs = RunsStore::default();
         let scope = (ProfileId::from(9816), None);
         let network = json!({
@@ -1268,7 +1268,8 @@ mod tests {
         let fired = json!({
             "epoch_ms":102,"scheduled_epoch_ms":102,"timer_id":1,"delay_ms":250,
             "caller":"retry:12:9","status":"fired","fired_epoch_ms":362,
-            "actual_delay_ms":260,"cleared_epoch_ms":null
+            "actual_delay_ms":260,"cleared_epoch_ms":null,
+            "triggered_requests":[{"method":"POST","url":"https://example.test/api","epoch_ms":362,"t_ms":262}]
         });
         let cleared = json!({
             "epoch_ms":103,"scheduled_epoch_ms":103,"timer_id":2,"delay_ms":500,

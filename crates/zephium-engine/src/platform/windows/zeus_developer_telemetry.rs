@@ -177,7 +177,12 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     }
 
     if (!window.__zeusQaRuntimeDiag) {
-        const longTimers = [];
+        const initialTimers = [];
+        const recentTimers = new Array(192);
+        let nextTimer = 0;
+        let recentTimerCount = 0;
+        let droppedLongTimers = 0;
+        let activeTimerId = null;
         const timersById = new Map();
         const dataConsumptions = [];
         const listen = EventTarget.prototype.addEventListener;
@@ -199,8 +204,30 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         Object.defineProperty(window, "__zeusQaRuntimeDiag", {
             value: Object.freeze({
-                get long_timers() { return longTimers.map(timer => ({ ...timer })); },
+                get long_timers() {
+                    const rows = initialTimers.slice();
+                    const start = (nextTimer + recentTimers.length - recentTimerCount) % recentTimers.length;
+                    for (let i = 0; i < recentTimerCount; i++) {
+                        rows.push(recentTimers[(start + i) % recentTimers.length]);
+                    }
+                    // Leave room for timer lifecycle and other diagnostics in the 256 KiB capture.
+                    let requestBytes = 96 * 1024;
+                    return rows.map(timer => {
+                        const { triggered_requests, ...row } = timer;
+                        for (const request of triggered_requests ?? []) {
+                            const bytes = JSON.stringify(request).length + 1;
+                            if (bytes > requestBytes) {
+                                row.triggered_requests_truncated = true;
+                                break;
+                            }
+                            requestBytes -= bytes;
+                            (row.triggered_requests ??= []).push({ ...request });
+                        }
+                        return row;
+                    });
+                },
                 get total_long_timers() { return totalLongTimers; },
+                get dropped_long_timers() { return droppedLongTimers; },
                 get data_consumptions() { return dataConsumptions.map(row => ({ ...row })); }
             })
         });
@@ -218,6 +245,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                                 scheduled = __elapsed();
                                 caller = __traceCaller();
                                 wrapped = function (...params) {
+                                    const prev = activeTimerId;
+                                    activeTimerId = null;
                                     try {
                                         const row = timersById.get(id);
                                         if (row?.t_ms === scheduled && row.status === "pending") {
@@ -225,9 +254,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                                             row.status = "fired";
                                             row.fired_epoch_ms = Math.round(__origin + now);
                                             row.actual_delay_ms = Math.round(now - scheduled);
+                                            activeTimerId = id;
                                         }
                                     } catch {}
-                                    return apply(callback, this, params);
+                                    try {
+                                        return apply(callback, this, params);
+                                    } finally {
+                                        activeTimerId = prev;
+                                    }
                                 };
                                 args[0] = wrapped;
                             }
@@ -241,11 +275,19 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                                 t_ms:scheduled, delay_ms:delayMs, caller, status:"pending",
                                 fired_epoch_ms:null, actual_delay_ms:null, cleared_epoch_ms:null
                             };
-                            if (longTimers.length === 120) {
-                                const oldest = longTimers.shift();
-                                if (timersById.get(oldest.timer_id) === oldest) timersById.delete(oldest.timer_id);
+                            if (initialTimers.length < 64) {
+                                initialTimers.push(row);
+                            } else {
+                                const oldest = recentTimers[nextTimer];
+                                if (oldest) {
+                                    if (timersById.get(oldest.timer_id) === oldest) timersById.delete(oldest.timer_id);
+                                    droppedLongTimers++;
+                                } else {
+                                    recentTimerCount++;
+                                }
+                                recentTimers[nextTimer] = row;
+                                nextTimer = (nextTimer + 1) % recentTimers.length;
                             }
-                            longTimers.push(row);
                             timersById.set(id, row);
                             totalLongTimers++;
                         }
@@ -265,6 +307,61 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 }
             });
         }
+
+        const requestPrototype = window.Request?.prototype;
+        const requestUrl = requestPrototype && Object.getOwnPropertyDescriptor(requestPrototype, "url")?.get;
+        const requestMethod = requestPrototype && Object.getOwnPropertyDescriptor(requestPrototype, "method")?.get;
+        const urlHref = Object.getOwnPropertyDescriptor(URL.prototype, "href")?.get;
+        const requestMetadata = (method, input) => {
+            if (typeof method !== "string" || method.length > 7) return null;
+            method = method.toUpperCase();
+            if (!/^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE)$/.test(method)) return null;
+            const href = typeof input === "string" ? input : apply(urlHref, input, []);
+            const url = new URL(href, document.baseURI || location.href);
+            if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+            let privateTail = false;
+            const path = url.pathname.split("/").map(segment => {
+                const part = segment.split(";", 1)[0];
+                if (privateTail) return "[redacted]";
+                privateTail = /^(tokens?|access_token|refresh_token|id_token|api-key|apikey|password|reset-password|authorization)$/i.test(part);
+                return /^eyJ[^.]*\.[^.]*\./.test(part) ? "[redacted]" : part;
+            }).join("/");
+            return { method, url: (url.origin + path).slice(0, 512) };
+        };
+        const activeTimer = () => {
+            const timer = activeTimerId === null ? null : timersById.get(activeTimerId);
+            if (timer && (timer.triggered_requests?.length ?? 0) < 8) return timer;
+        };
+        const recordTriggeredRequest = (timer, request, t) => {
+            if (request && (timer.triggered_requests?.length ?? 0) < 8) {
+                (timer.triggered_requests ??= []).push({
+                    ...request, t_ms:t, epoch_ms:Math.round(__origin + t)
+                });
+            }
+        };
+        wrap(window, "fetch", (_, [input, init]) => {
+            const timer = activeTimer();
+            if (!timer) return;
+            let method = "GET";
+            let url = input;
+            if (requestUrl && typeof input === "object" && input !== null) {
+                try {
+                    url = apply(requestUrl, input, []);
+                    method = apply(requestMethod, input, []);
+                } catch {} // A URL object is handled by requestMetadata.
+            }
+            if (init != null) {
+                // Avoid invoking accessors or repeating the browser's argument coercion.
+                const descriptor = Object.getOwnPropertyDescriptor(init, "method");
+                if (descriptor) {
+                    if (!("value" in descriptor)) return;
+                    if (descriptor.value !== undefined) method = descriptor.value;
+                } else if ("method" in Object(init)) {
+                    return;
+                }
+            }
+            recordTriggeredRequest(timer, requestMetadata(method, url), __elapsed());
+        });
 
         const then = Promise.prototype.then;
         const responsePrototype = window.Response?.prototype;
@@ -325,6 +422,32 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         });
         const xhrs = new WeakSet();
         const xhrPrototype = window.XMLHttpRequest?.prototype;
+        const xhrRequests = new WeakMap();
+        try {
+            xhrPrototype.open = new Proxy(xhrPrototype.open, {
+                apply(native, xhr, args) {
+                    let previous, entry;
+                    try {
+                        previous = xhrRequests.get(xhr);
+                        entry = {};
+                        xhrRequests.set(xhr, entry);
+                        // open can synchronously call a ready-state handler that sends the request.
+                        entry.request = requestMetadata(args[0], args[1]);
+                    } catch {}
+                    try {
+                        return apply(native, xhr, args);
+                    } catch (error) {
+                        try {
+                            if (entry && xhrRequests.get(xhr) === entry) {
+                                if (previous) xhrRequests.set(xhr, previous);
+                                else xhrRequests.delete(xhr);
+                            }
+                        } catch {}
+                        throw error;
+                    }
+                }
+            });
+        } catch {}
         const watchXhr = xhr => {
             if (xhrs.has(xhr)) return;
             apply(listen, xhr, ["load", event => {
@@ -343,7 +466,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 apply(native, xhr, args) {
                     // Register before send for synchronous XHR as well.
                     try { watchXhr(xhr); } catch {}
-                    return apply(native, xhr, args);
+                    let timer, request, t;
+                    try {
+                        timer = activeTimer();
+                        if (timer) {
+                            request = xhrRequests.get(xhr)?.request;
+                            t = __elapsed();
+                        }
+                    } catch {}
+                    const result = apply(native, xhr, args);
+                    try { if (timer) recordTriggeredRequest(timer, request, t); } catch {}
+                    return result;
                 }
             });
         } catch {}
@@ -1488,7 +1621,7 @@ pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
 
 #[cfg(feature = "zeus-qa-trace")]
 pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
-    let long_timers: Vec<_> = recent_rows(&raw["long_timers"], 120, window_ms)
+    let long_timers: Vec<_> = recent_rows(&raw["long_timers"], 256, window_ms)
         .filter_map(|item| {
             let caller = item["caller"].as_str().and_then(|value| {
                 let (function, coords) = value.split_once(':')?;
@@ -1516,14 +1649,35 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
                 ),
                 _ => return None,
             };
-            Some(json!({
+            let mut row = json!({
                 "timer_id":opt_u64(item, "timer_id").filter(|id| (1..=i32::MAX as u64).contains(id))?,
                 "epoch_ms":scheduled, "scheduled_epoch_ms":scheduled,
                 "t_ms":opt_f64(item, "t_ms").filter(|n| *n >= 0.0)?,
                 "delay_ms":opt_u64(item, "delay_ms").filter(|delay| (250..=i32::MAX as u64).contains(delay))?,
                 "caller":caller, "status":status, "fired_epoch_ms":fired,
                 "actual_delay_ms":actual_delay, "cleared_epoch_ms":cleared
-            }))
+            });
+            let triggered_requests: Vec<_> = item["triggered_requests"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(8)
+                .filter_map(|request| {
+                    Some(json!({
+                        "method":diagnostic_method(request["method"].as_str()?)?,
+                        "url":diagnostic_origin_path(request["url"].as_str()?)?,
+                        "epoch_ms":opt_u64(request, "epoch_ms").filter(|epoch| fired.is_some_and(|fired| *epoch >= fired))?,
+                        "t_ms":opt_f64(request, "t_ms").filter(|n| *n >= 0.0)?
+                    }))
+                })
+                .collect();
+            if !triggered_requests.is_empty() {
+                row["triggered_requests"] = json!(triggered_requests);
+            }
+            if status == "fired" && item["triggered_requests_truncated"] == true {
+                row["triggered_requests_truncated"] = json!(true);
+            }
+            Some(row)
         }).collect();
     let data_consumptions: Vec<_> = recent_rows(&raw["data_consumptions"], 40, window_ms)
         .filter_map(|item| {
@@ -1551,6 +1705,7 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
         .collect();
     json!({
         "long_timers":long_timers, "total_long_timers":opt_u64(raw, "total_long_timers").unwrap_or(0),
+        "dropped_long_timers":opt_u64(raw, "dropped_long_timers").unwrap_or(0),
         "data_consumptions":data_consumptions, "retry_summary":[]
     })
 }
@@ -1857,10 +2012,16 @@ mod tests {
         let rows = runtime_diagnostics(
             &json!({
                 "total_long_timers":75,
+                "dropped_long_timers":3,
                 "long_timers":[
                     {"timer_id":1,"t_ms":10,"scheduled_epoch_ms":110,"delay_ms":500,"caller":"tick:12:9","status":"pending"},
                     {"timer_id":2,"t_ms":20,"scheduled_epoch_ms":120,"delay_ms":250,"caller":"https://example.test/?token=secret",
-                        "status":"fired","fired_epoch_ms":380,"actual_delay_ms":260},
+                        "status":"fired","fired_epoch_ms":380,"actual_delay_ms":260,"triggered_requests":[
+                            {"method":"post","url":"https://u:p@example.test/api?token=secret#frag",
+                                "epoch_ms":381,"t_ms":281,"body":"secret"},
+                            {"method":"GET","url":"file:///private","epoch_ms":381,"t_ms":281},
+                            {"method":"GET","url":"https://example.test/early","epoch_ms":379,"t_ms":279}
+                        ]},
                     {"timer_id":3,"t_ms":21,"scheduled_epoch_ms":121,"delay_ms":200,"caller":"short:12:9","status":"pending"},
                     {"timer_id":4,"t_ms":22,"scheduled_epoch_ms":122,"delay_ms":600,"caller":"tick:12:9",
                         "status":"cleared","cleared_epoch_ms":123}
@@ -1875,11 +2036,13 @@ mod tests {
             Some((20.0, 22.0)),
         );
         assert_eq!(rows["total_long_timers"], 75);
+        assert_eq!(rows["dropped_long_timers"], 3);
         assert_eq!(
             rows["long_timers"],
             json!([
                 {"timer_id":2,"t_ms":20.0,"epoch_ms":120,"scheduled_epoch_ms":120,"delay_ms":250,"caller":"unknown",
-                    "status":"fired","fired_epoch_ms":380,"actual_delay_ms":260,"cleared_epoch_ms":null},
+                    "status":"fired","fired_epoch_ms":380,"actual_delay_ms":260,"cleared_epoch_ms":null,
+                    "triggered_requests":[{"method":"POST","url":"https://example.test/api","epoch_ms":381,"t_ms":281.0}]},
                 {"timer_id":4,"t_ms":22.0,"epoch_ms":122,"scheduled_epoch_ms":122,"delay_ms":600,"caller":"tick:12:9",
                     "status":"cleared","fired_epoch_ms":null,"actual_delay_ms":null,"cleared_epoch_ms":123}
             ])

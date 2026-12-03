@@ -1258,7 +1258,7 @@ fn capabilities_report(
         "telemetry":{
             "network_capture_limits":{"responses":max_responses,"failures":max_failures},
             "network_response_fields":["started_epoch_ms","response_epoch_ms","finished_epoch_ms","encoded_data_length","timestamp_adjustments"],
-            "network_timestamps":"For each request, started_epoch_ms <= response_epoch_ms <= finished_epoch_ms when those phases are available. Only clamped timestamps have timestamp_adjustments entries with field, raw_epoch_ms, clamped_epoch_ms and reason. completeness.network.timestamp_clamped_count counts timestamp clamps.",
+            "network_timestamps":"A trace-wide CDP clock anchors events without request metadata. Response header offsets and ResourceTiming.requestTime align response and finish phases when available. Available phases satisfy started_epoch_ms <= response_epoch_ms <= finished_epoch_ms. Only clamped timestamps have timestamp_adjustments entries with field, raw_epoch_ms, clamped_epoch_ms and reason. completeness.network.timestamp_clamped_count counts timestamp clamps.",
             "clock_skew_ms":"Accepts integer or floating-point page clock samples. A missing or invalid sample yields null and collection continues.",
             "zero_event_degraded_reason":"zero_events_captured",
             "scriptlet_mutation_fields":["target","op","before_preview","after_preview"],
@@ -1276,11 +1276,11 @@ fn capabilities_report(
             "spa_transitions":"Navigation API currententrychange, history and URL changes. Transitions can report trigger=navigation_api and query_changed=true for a same-path query change.",
             "runtime_diagnostics":{
                 "data_consumptions":"fetch_arraybuffer and xhr_binary samples with byte_length. stream_read aggregates ReadableStream chunks with chunk_count, first_epoch_ms, last_epoch_ms and byte_length.",
-                "long_timers":"Up to 120 timeouts with delay_ms >= 250. timer_id correlates each row's scheduled_epoch_ms and caller with its status (pending, fired or cleared), fired_epoch_ms and actual_delay_ms when fired, or cleared_epoch_ms when cleared.",
+                "long_timers":"Up to 256 timeouts with delay_ms >= 250, with the first 64 pinned and the newest 192 rotating. total_long_timers counts observed timers and dropped_long_timers counts evicted middle timers. Each timer_id links scheduling, firing or clearing, and up to 8 synchronous fetch or XHR send calls in triggered_requests (method, redacted origin/path, epoch_ms, t_ms). triggered_requests_truncated marks rows shortened by the request output budget.",
                 "retry_summary":"Repeated network attempts grouped by method and redacted URL path."
             },
             "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition","data_consumption","buffer_append","long_timer"],
-            "trace_chain":"Use zeus_data trace_chain with nav_id to view retained network responses, data consumption, buffer appends, media lifecycle and long timers chronologically. query_timeline expands the same run rows."
+            "trace_chain":"Use zeus_data trace_chain with nav_id to view retained network responses, data consumption, buffer appends, media lifecycle and long timers chronologically. Expanded long_timer rows retain triggered_requests. query_timeline expands the same run rows."
         },
         "cdp":{
             "generic_call_available":browser_control,
