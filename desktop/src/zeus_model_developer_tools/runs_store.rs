@@ -117,7 +117,13 @@ impl RunsStore {
     ) {
         let time = result["epoch_ms"].as_u64().unwrap_or_else(epoch_ms);
         if trial.nav_id.is_none() {
-            trial.nav_id = result["nav_id"].as_str().map(str::to_owned);
+            trial.nav_id = result["nav_id"]
+                .as_str()
+                .or_else(|| result["observer_diagnostics"]["nav_id"].as_str())
+                .map(str::to_owned);
+        }
+        if trial.parent_run_id.is_none() {
+            trial.parent_run_id = result["parent_run_id"].as_str().map(str::to_owned);
         }
         let url = result["url"].as_str().and_then(origin_path);
         let captured_body_ids = body_ids(result);
@@ -218,9 +224,17 @@ impl RunsStore {
         .flatten()
     }
 
-    /// Provide lightweight rows with an epoch_ms for the existing timeline.
+    /// Project run metadata and retained events without putting the full summary on the timeline.
     pub(super) fn timeline_items(&self, scope: Scope) -> Vec<Value> {
-        self.list(scope).into_iter().map(|run| json!(run)).collect()
+        self.read(scope, |history| {
+            let mut rows = Vec::new();
+            for run in &history.runs {
+                rows.push(json!(run.metadata));
+                run.append_timeline_events(&mut rows);
+            }
+            rows
+        })
+        .unwrap_or_default()
     }
 
     pub(super) fn stats(&self, scope: Scope) -> Value {
@@ -245,6 +259,43 @@ impl RunsStore {
             "trial":trial,
             "capacity":MAX_RUNS,"detail_capacity_bytes":MAX_SUMMARY_BYTES
         })
+    }
+}
+
+impl Run {
+    fn append_timeline_events(&self, rows: &mut Vec<Value>) {
+        let summary = &self.summary;
+        for (events, sub_kind) in [
+            (&summary["network_responses"], "network_response"),
+            (&summary["network"]["responses"], "network_response"),
+            (&summary["network_events"], "network_response"),
+            (&summary["early_network_events"], "network_response"),
+            (&summary["network_failures"], "network_failure"),
+            (&summary["network"]["failures"], "network_failure"),
+            (&summary["scriptlet_trace"], "scriptlet_trace"),
+            (&summary["scriptlet_trace"]["events"], "scriptlet_trace"),
+            (&summary["media_pipeline"]["events"], "media_pipeline"),
+        ] {
+            for event in events.as_array().into_iter().flatten() {
+                let Some(mut fields) = event.as_object().cloned() else {
+                    continue;
+                };
+                fields.insert("run_id".into(), json!(self.metadata.run_id));
+                fields.insert("sub_kind".into(), json!(sub_kind));
+                if !event["epoch_ms"].is_u64() {
+                    fields.insert("epoch_ms".into(), json!(self.metadata.epoch_ms));
+                }
+                for (key, inherited) in [
+                    ("nav_id", &self.metadata.trial.nav_id),
+                    ("parent_run_id", &self.metadata.trial.parent_run_id),
+                ] {
+                    if let Some(id) = inherited.as_ref().filter(|_| !event[key].is_string()) {
+                        fields.insert(key.into(), json!(id));
+                    }
+                }
+                rows.push(Value::Object(fields));
+            }
+        }
     }
 }
 
@@ -364,6 +415,45 @@ mod tests {
             rows[0]["url"]
         );
         assert_eq!(runs.stats(scope)["observe"], 1);
+    }
+
+    #[test]
+    fn zeus_model_runs_store_projects_native_and_nested_events() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(1), None);
+        let id = runs.record_child(
+            scope,
+            TrialMetadata {
+                parent_run_id: Some("r9".into()),
+                ..TrialMetadata::default()
+            },
+            &json!({
+                "epoch_ms":10,"observer_diagnostics":{"nav_id":"nav12"},
+                "network":{"responses":[null,{"request_id":"1","epoch_ms":11}],
+                           "failures":[{"request_id":"2","nav_id":"nav13","parent_run_id":"r8"}]},
+                "network_events":[{"request_id":"3"}],
+                "early_network_events":[{"request_id":"4"}],
+                "scriptlet_trace":{"events":[{"epoch_ms":12}]}
+            }),
+        );
+        let rows = runs.timeline_items(scope);
+        assert_eq!(rows.len(), 6);
+        assert!(rows.iter().all(|row| row["run_id"] == id));
+        assert_eq!(rows[0]["nav_id"], "nav12");
+        for (row, request_id) in rows[1..4].iter().zip(["1", "3", "4"]) {
+            assert_eq!(row["sub_kind"], "network_response");
+            assert_eq!(row["request_id"], request_id);
+            assert_eq!(row["nav_id"], "nav12");
+            assert_eq!(row["parent_run_id"], "r9");
+        }
+        assert_eq!(rows[1]["epoch_ms"], 11);
+        assert_eq!(rows[4]["sub_kind"], "network_failure");
+        assert_eq!(rows[4]["nav_id"], "nav13");
+        assert_eq!(rows[4]["parent_run_id"], "r8");
+        assert_eq!(rows[4]["epoch_ms"], 10);
+        assert_eq!(rows[5]["sub_kind"], "scriptlet_trace");
+        assert_eq!(rows[5]["epoch_ms"], 12);
+        assert!(runs.timeline_items((ProfileId::from(2), None)).is_empty());
     }
 
     #[test]

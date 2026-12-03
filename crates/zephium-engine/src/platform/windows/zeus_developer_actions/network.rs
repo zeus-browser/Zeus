@@ -26,6 +26,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use windows::core::HSTRING;
 
+pub(crate) const MAX_RESPONSES: usize = 512;
+pub(crate) const MAX_FAILURES: usize = 256;
+
 pub(super) const REQUEST: &str = "Network.requestWillBeSent";
 pub(super) const RESPONSE: &str = "Network.responseReceived";
 pub(super) const FAILED: &str = "Network.loadingFailed";
@@ -372,7 +375,7 @@ impl Trace {
                     }
                 });
                 attach_stack(&mut row, request);
-                if self.responses.len() < if reload { 40 } else { 60 } {
+                if self.responses.len() < MAX_RESPONSES {
                     self.responses.push((priority, elapsed, row));
                 } else {
                     self.dropped_responses += 1;
@@ -392,7 +395,7 @@ impl Trace {
                     }
                 }
             }
-            FAILED if self.failures.len() < 40 => {
+            FAILED if self.failures.len() < MAX_FAILURES => {
                 let request = self.requests.get(id);
                 self.failures_without_request += usize::from(request.is_none());
                 let epoch = row_epoch(request);
@@ -545,7 +548,7 @@ mod tests {
     #[test]
     fn reload_keeps_key_responses_under_the_event_cap() {
         let mut trace = Trace::default();
-        for id in 0..45 {
+        for id in 0..MAX_RESPONSES + 5 {
             trace.record(
                 RESPONSE,
                 &json!({
@@ -561,9 +564,29 @@ mod tests {
         }), true);
         assert_eq!(trace.completeness()["dropped_responses"], 6);
         let (events, _) = trace.take();
-        assert_eq!(events.len(), 40);
+        assert_eq!(events.len(), MAX_RESPONSES);
         assert!(events.iter().any(|event| event["status"] == 403
             && event["url"] == "https://www.youtube.com/youtubei/v1/player"));
+    }
+
+    #[test]
+    fn live_network_retains_responses_and_failures_and_counts_overflow() {
+        let mut trace = Trace::default();
+        for id in 0..MAX_RESPONSES + 1 {
+            let item = json!({
+                "requestId":id.to_string(),
+                "response":{"url":"https://example.test/resource","status":200}
+            });
+            trace.record(RESPONSE, &item, false);
+            if id <= MAX_FAILURES {
+                trace.record(FAILED, &item, false);
+            }
+        }
+        let counts = trace.completeness();
+        assert_eq!(counts["recorded_counts"]["responses"], MAX_RESPONSES);
+        assert_eq!(counts["recorded_counts"]["failures"], MAX_FAILURES);
+        assert_eq!(counts["dropped_responses"], 1);
+        assert_eq!(counts["dropped_failures"], 1);
     }
 
     #[test]

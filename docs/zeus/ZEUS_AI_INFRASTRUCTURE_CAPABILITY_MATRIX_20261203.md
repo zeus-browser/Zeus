@@ -16,7 +16,7 @@
 | `zeus_native_control` | `full` + `confirm` | Profile-scoped temporary QA overrides with TTL auto-expiry & WebView2 scriptlet refresh ACK: `raw_mode` (disables network blocking + scriptlets + cosmetics for pure WebView2 comparison), `disable_network_blocking`, `disable_scriptlets`, `disabled_scriptlets` (named scriptlets), `disable_cosmetics`, `bypass_hosts`, immediate `reset`, and internal `diagnostics` |
 | `zeus_ab_experiment` | `full` + `confirm` | Async 2–6 arm runner with 1–10 interleaved or sequential trials per arm. Supports per-arm native and CDP overrides, `clear_cache`, `disable_cache`, `capture_body_url_patterns`, `metric_script`, `stop_condition_script` and `target_ok_script`. Reports linked `trial_run_ids`, restoration, missing samples and baseline deltas. `runner_ok_rate` uses all recorded trials. `target_ok_rate` uses boolean script results only and is null when none are available. Numeric and boolean custom metrics have independent statistics. |
 | `zeus_data` | `full` + `confirm` | `list` / `get` / `diff` read captured bodies. `list_runs` filters metadata by kind (including `trial`), `parent_run_id`, `nav_id` and substring. `get_run` projects retained detail by dot path and pages UTF-8 JSON text in up to 64 KiB, reporting `total_bytes`, `returned_bytes`, `has_more` and `next_offset`. `query_timeline` and `trace_chain` expose causal rows. `aggregate` counts one layer with optional substring and time filters and returns up to 50 dot-path groups. |
-| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds 256 runs per scope across at most 48 scopes, with a 256 KiB detail cap per run. `data_ops` includes `trace_chain`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs and observer diagnostics. |
+| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds 256 runs per scope across at most 48 scopes, with a 256 KiB detail cap per run. `data_ops` includes `trace_chain`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
 
 Timeline and trace read retained `adblock`, `bodies`, `jobs` and `runs`
 rows. Adblock is scoped to the regular profile. Other layers are scoped to
@@ -29,12 +29,19 @@ default to 50 items with a 200-item maximum, and report matched and returned
 counts, byte-budget truncation and queried layers in `completeness`.
 
 Blocker and CDP network events use a shared `event_id` sequence. Network
-observation and reload collections supply `nav_id` and
-`observer_diagnostics` with `clock_skew_ms`, `observer_overhead_ms` and drop
-counts. Native blocker rows currently carry no `nav_id`, `request_id` or
-`parent_run_id`. Captured body metadata carries `request_id`. Job rows
-expose the IDs on their event payloads. Run metadata retains the available
-`nav_id` and trial linkage. See the
+observation and reload collections retain up to 512 responses and 256 failures
+before output and history limits apply. `observer_diagnostics` reports
+`nav_id`, signed `clock_skew_ms` when the page clock sample is valid,
+`observer_overhead_ms` and drop counts. Captured body metadata carries
+`nav_id` and `request_id`. Job rows expose IDs on their event payloads.
+Both timeline operations expand saved run details into network response,
+network failure, scriptlet trace, and media pipeline rows. Each child links to
+its run and inherits the available navigation and parent-run IDs. A navigation
+query can return the run header, its saved events, and its captured body metadata.
+Scriptlet mutation rows can include bounded redacted `target`, `op`,
+`before_preview`, and `after_preview`. The generic `media_pipeline` probe
+captures HTML audio/video and MSE transitions on instrumented documents.
+See the
 [Native Developer Agent contract](NATIVE_DEVELOPER_AGENT_TARGET.md) for paging
 and validation details.
 

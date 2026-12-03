@@ -14,6 +14,7 @@ use wry::WebViewExtWindows;
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 const MAX_PATH_LENGTH: usize = 512;
 const MAX_TIMELINE_EVENTS: usize = 160;
+const MAX_MEDIA_PIPELINE_EVENTS: usize = 120;
 // Work chrome embeds pretty JSON in a Work objective (8 KiB), alongside
 // the tab context, numeric summary, and the person's diagnostic request.
 const MAX_PRETTY_TELEMETRY_BYTES: usize = 32 * 1024;
@@ -45,12 +46,13 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 const match = /^\s*at\s+(?:(.*?)\s+\()?(.+):(\d{1,9}):(\d{1,9})\)?$/.exec(frame);
                 if (!match) continue;
                 const name = match[1] || "<anonymous>";
-                if (/^(?:(?:Object\.)?record|__traceCaller|__zt|__run)$/.test(name)) continue;
+                if (/^(?:(?:Object\.)?record|__traceCaller|__zt|__ztMutation|traceMutation|__run|Object\.(?:apply|pruneJson|pruneXmlDocument)|pruneJson|pruneXmlDocument|sanitizeText)$/.test(name)) continue;
+                if (!/^(?:<anonymous>|[a-zA-Z_$][\w.$<>]{0,79})$/.test(name)) continue;
                 // Keep the function label and coordinates only. Stack locations can carry secrets.
                 return __traceText(name + ":" + match[3] + ":" + match[4]);
             }
         } catch {}
-        return null;
+        return "unknown";
     };
     if (!window.__zeusQaScriptletTrace) {
         Object.defineProperty(window, "__zeusQaScriptletTrace", {
@@ -63,13 +65,13 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         t_ms: Math.round(__elapsed()),
                         scriptlet: typeof entry.scriptlet === "string" ? entry.scriptlet.slice(0, 64) : "unknown",
                         phase: typeof entry.phase === "string" ? entry.phase.slice(0, 24) : "unknown",
-                        target: typeof entry.target === "string" ? entry.target.slice(0, 96) : null,
-                        op: typeof entry.op === "string" ? entry.op.slice(0, 32) : null,
+                        target: __traceText(entry.target)?.slice(0, 96) ?? null,
+                        op: __traceText(entry.op)?.slice(0, 32) ?? null,
                         fields: Array.isArray(entry.fields) ? entry.fields.slice(0, 12).filter(f => typeof f === "string").map(f => f.slice(0, 48)) : null,
-                        reason: typeof entry.reason === "string" ? entry.reason.slice(0, 120) : null,
+                        reason: __traceText(entry.reason),
                         before_preview: __traceText(entry.before_preview),
                         after_preview: __traceText(entry.after_preview),
-                        caller: typeof entry.caller === "string" ? __traceText(entry.caller) : __traceCaller()
+                        caller: __traceText(entry.caller) || __traceCaller()
                     });
                     __sNext = (__sNext + 1) % __sRing.length;
                     __sSize = Math.min(__sSize + 1, __sRing.length);
@@ -81,6 +83,114 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 }
             })
         });
+    }
+
+    if (!window.__zeusQaMediaPipeline) {
+        const mediaRing = new Array(120);
+        let mediaNext = 0;
+        let mediaSize = 0;
+        let mediaDropped = 0;
+        const recordMedia = event => {
+            event.t_ms = Math.round(__elapsed());
+            event.epoch_ms = Math.round(__origin + event.t_ms);
+            if (mediaSize === mediaRing.length) mediaDropped++;
+            mediaRing[mediaNext] = Object.freeze(event);
+            mediaNext = (mediaNext + 1) % mediaRing.length;
+            mediaSize = Math.min(mediaSize + 1, mediaRing.length);
+        };
+        Object.defineProperty(window, "__zeusQaMediaPipeline", {
+            value: Object.freeze({
+                get dropped() { return mediaDropped; },
+                get events() {
+                    const oldest = (mediaNext + mediaRing.length - mediaSize) % mediaRing.length;
+                    return __snap({ length: mediaSize }, (_, i) => mediaRing[(oldest + i) % mediaRing.length]);
+                }
+            })
+        });
+
+        const finite = n => Number.isFinite(n) ? n : null;
+        const mediaError = message => {
+            if (typeof message !== "string" || !message) return null;
+            // Keep Chromium's category. Details can contain URLs or media bytes.
+            const category = /^(?:PIPELINE_ERROR|DEMUXER_ERROR|DECODER_ERROR|MEDIA_ERR)_[A-Z_]{1,60}(?=[:\s]|$)/.exec(message)?.[0];
+            return category ? category + (category === message ? "" : ": [redacted]") : "[redacted]";
+        };
+        const mediaElement = HTMLMediaElement;
+        for (const ev of ["loadstart", "loadedmetadata", "canplay", "playing", "waiting",
+                          "stalled", "pause", "ended", "error"]) {
+            document.addEventListener(ev, event => {
+                try {
+                    const v = event.target;
+                    if (!event.isTrusted || !(v instanceof mediaElement)) return;
+                    const buffered = v.buffered;
+                    const error = v.error;
+                    recordMedia({
+                        kind: "media_element", tag: v.localName, ev,
+                        ready_state: v.readyState, network_state: v.networkState,
+                        current_time: finite(v.currentTime), duration: finite(v.duration),
+                        buffered_end: buffered.length ? finite(buffered.end(buffered.length - 1)) : null,
+                        error_code: error?.code ?? null, error_message: mediaError(error?.message)
+                    });
+                } catch {}
+            }, { capture: true, passive: true });
+        }
+
+        const safeMime = value => {
+            if (typeof value !== "string") return null;
+            const mime = /^(?:(?:audio|video|application)\/[a-z0-9.+-]+)(?:;\s*codecs\s*=\s*"?[a-z0-9., -]+"?)?$/i;
+            return mime.test(value) && !/[\r\n]/.test(value) ? __traceText(value)?.slice(0, 80) : "[redacted]";
+        };
+        const prototype = window.MediaSource?.prototype;
+        if (prototype) {
+            const apply = Reflect.apply;
+            const listen = EventTarget.prototype.addEventListener;
+            const readyState = Object.getOwnPropertyDescriptor(prototype, "readyState")?.get;
+            const watched = new WeakSet();
+            const mse = (source, op, mime, reason) => {
+                recordMedia({kind:"mse", op, mime, reason, ready_state:readyState ? apply(readyState, source, []) : null});
+            };
+            for (const op of ["addSourceBuffer", "endOfStream"]) {
+                try {
+                    const original = prototype[op];
+                    if (typeof original !== "function") continue;
+                    prototype[op] = new Proxy(original, {
+                        apply(native, source, args) {
+                            let result;
+                            try {
+                                result = apply(native, source, args);
+                            } catch (error) {
+                                try {
+                                    const name = error?.name;
+                                    const reason = typeof name === "string" &&
+                                        /^(InvalidAccessError|InvalidStateError|NotSupportedError|QuotaExceededError|TypeError)$/.test(name)
+                                        ? name : null;
+                                    mse(source, op, null, reason);
+                                } catch {}
+                                throw error;
+                            }
+                            try {
+                                const mime = op === "addSourceBuffer" ? safeMime(args[0]) : null;
+                                const reason = op === "endOfStream" && (args[0] === "network" || args[0] === "decode")
+                                    ? args[0] : null;
+                                mse(source, op, mime, reason);
+                                if (!watched.has(source)) {
+                                    apply(listen, source, ["sourceclose", event => {
+                                        if (event.isTrusted) try { mse(source, "sourceclose", null, null); } catch {}
+                                    }, { passive:true }]);
+                                    watched.add(source);
+                                }
+                                if (op === "addSourceBuffer") {
+                                    apply(listen, result, ["error", event => {
+                                        if (event.isTrusted) try { mse(source, "buffer_error", mime, null); } catch {}
+                                    }, { passive:true }]);
+                                }
+                            } catch {}
+                            return result;
+                        }
+                    });
+                } catch {}
+            }
+        }
     }
 
     if (location.hostname !== "www.youtube.com" && location.hostname !== "m.youtube.com") return;
@@ -269,6 +379,8 @@ const EXPRESSION: &str = r#"(() => {
     const byDuration = (a, b) => b.duration_ms - a.duration_ms;
     const failed = entry => entry.status >= 400;
     return {
+        page_epoch_ms: Date.now(),
+        media_pipeline: {events: window.__zeusQaMediaPipeline?.events, dropped: window.__zeusQaMediaPipeline?.dropped},
         clock_origin_epoch_ms: Math.round(timeOrigin),
         epoch_ms: Math.round(timeOrigin + sampled),
         origin_path: (location.origin + location.pathname).slice(0, 512),
@@ -363,8 +475,8 @@ pub(super) fn epoch_ms() -> u64 {
 
 #[cfg(feature = "zeus-qa-trace")]
 pub(super) fn clock_skew_ms(page_epoch_ms: &Value) -> Option<i64> {
-    let page_epoch_ms = page_epoch_ms.as_i64().filter(|epoch| *epoch > 0)?;
-    i64::try_from(epoch_ms()).ok()?.checked_sub(page_epoch_ms)
+    let page_epoch_ms = page_epoch_ms.as_i64()?;
+    Some((epoch_ms() as i64).saturating_sub(page_epoch_ms))
 }
 
 pub(super) fn diagnostic_method(method: &str) -> Option<&'static str> {
@@ -581,22 +693,13 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
     };
     let t_ms = item.get("t_ms").and_then(Value::as_u64);
     let epoch_ms = item.get("epoch_ms").and_then(Value::as_u64);
-    let target: Option<String> = item
-        .get("target")
-        .and_then(Value::as_str)
-        .map(|s| s.chars().take(96).collect());
-    let op: Option<String> = item
-        .get("op")
-        .and_then(Value::as_str)
-        .map(|s| s.chars().take(32).collect());
-    let reason: Option<String> = item
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(|s| s.chars().take(120).collect());
+    let target = scriptlet_preview(&item["target"]).map(|s| s.chars().take(96).collect::<String>());
+    let op = scriptlet_preview(&item["op"]).map(|s| s.chars().take(32).collect::<String>());
+    let reason = scriptlet_preview(&item["reason"]);
     let fields: Option<Vec<String>> = item.get("fields").and_then(Value::as_array).map(|arr| {
         arr.iter()
             .take(12)
-            .filter_map(|v| v.as_str().map(|s| s.chars().take(48).collect()))
+            .filter_map(|v| scriptlet_preview(v).map(|s| s.chars().take(48).collect()))
             .collect()
     });
     Some(json!({
@@ -612,6 +715,152 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         "after_preview": scriptlet_preview(&item["after_preview"]),
         "caller": scriptlet_preview(&item["caller"])
     }))
+}
+
+fn media_error_message(value: &Value) -> Option<String> {
+    let message = value.as_str().filter(|message| !message.is_empty())?;
+    let category = message.split([':', ' ']).next()?;
+    let known_category = [
+        "PIPELINE_ERROR_",
+        "DEMUXER_ERROR_",
+        "DECODER_ERROR_",
+        "MEDIA_ERR_",
+    ]
+    .iter()
+    .any(|prefix| {
+        category.strip_prefix(prefix).is_some_and(|suffix| {
+            (1..=60).contains(&suffix.len())
+                && suffix
+                    .bytes()
+                    .all(|ch| ch.is_ascii_uppercase() || ch == b'_')
+        })
+    });
+    Some(if !known_category {
+        "[redacted]".into()
+    } else if message == category {
+        category.into()
+    } else {
+        format!("{category}: [redacted]")
+    })
+}
+
+fn media_mime(value: &Value) -> Option<String> {
+    let mime = value.as_str()?;
+    let lower = mime.to_ascii_lowercase();
+    let (kind, parameters) = lower
+        .split_once(';')
+        .map_or((lower.as_str(), None), |(kind, params)| {
+            (kind, Some(params.trim()))
+        });
+    let valid_kind = kind.split_once('/').is_some_and(|(family, subtype)| {
+        matches!(family, "audio" | "video" | "application")
+            && !subtype.is_empty()
+            && subtype
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || b".+-".contains(&ch))
+    });
+    let valid_parameters = parameters.is_none_or(|params| {
+        params.split_once('=').is_some_and(|(key, codecs)| {
+            key.trim() == "codecs"
+                && codecs
+                    .trim()
+                    .trim_matches('"')
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || b"., -".contains(&ch))
+        })
+    });
+    if !valid_kind || !valid_parameters {
+        return Some("[redacted]".into());
+    }
+    scriptlet_preview(value).map(|text| text.chars().take(80).collect())
+}
+
+fn media_pipeline_event(item: &Value) -> Option<Value> {
+    let t_ms = opt_u64(item, "t_ms")?;
+    let epoch_ms = opt_u64(item, "epoch_ms")?;
+    let kind = item["kind"].as_str()?;
+    match kind {
+        "media_element" => {
+            let tag = item["tag"].as_str()?;
+            let ev = item["ev"].as_str()?;
+            if !matches!(tag, "video" | "audio")
+                || !matches!(
+                    ev,
+                    "loadstart"
+                        | "loadedmetadata"
+                        | "canplay"
+                        | "playing"
+                        | "waiting"
+                        | "stalled"
+                        | "pause"
+                        | "ended"
+                        | "error"
+                )
+            {
+                return None;
+            }
+            Some(json!({
+                "kind":kind,"t_ms":t_ms,"epoch_ms":epoch_ms,"tag":tag,"ev":ev,
+                "ready_state":opt_u64(item,"ready_state").filter(|state| *state <= 4),
+                "network_state":opt_u64(item,"network_state").filter(|state| *state <= 3),
+                "current_time":opt_f64(item,"current_time"),"duration":opt_f64(item,"duration"),
+                "buffered_end":opt_f64(item,"buffered_end"),
+                "error_code":opt_u64(item,"error_code").filter(|code| (1..=4).contains(code)),
+                "error_message":media_error_message(&item["error_message"])
+            }))
+        }
+        "mse" => {
+            let op = item["op"].as_str()?;
+            if !matches!(
+                op,
+                "addSourceBuffer" | "endOfStream" | "sourceclose" | "buffer_error"
+            ) {
+                return None;
+            }
+            Some(json!({
+                "kind":kind,"t_ms":t_ms,"epoch_ms":epoch_ms,"op":op,
+                "mime":media_mime(&item["mime"]),
+                "reason":item["reason"].as_str().filter(|reason| matches!(*reason,
+                    "network" | "decode" | "InvalidAccessError" | "InvalidStateError" |
+                    "NotSupportedError" | "QuotaExceededError" | "TypeError")),
+                "ready_state":item["ready_state"].as_str().filter(|state| matches!(*state, "closed" | "open" | "ended"))
+            }))
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn media_pipeline(raw: &Value, cutoff_ms: Option<f64>) -> Value {
+    let items = raw["events"].as_array().map_or(&[][..], Vec::as_slice);
+    let overflow = items.len().saturating_sub(MAX_MEDIA_PIPELINE_EVENTS);
+    let events: Vec<_> = items[overflow..]
+        .iter()
+        .filter(|item| {
+            cutoff_ms.is_none_or(|cutoff| item["t_ms"].as_f64().is_some_and(|t| t <= cutoff))
+        })
+        .filter_map(media_pipeline_event)
+        .collect();
+    let dropped = raw["dropped"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_add(overflow as u64);
+    json!({"events":events,"dropped":dropped})
+}
+
+pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
+    if pipeline["events"]
+        .as_array_mut()
+        .and_then(Vec::pop)
+        .is_none()
+    {
+        return false;
+    }
+    let dropped = pipeline["dropped"]
+        .as_u64()
+        .unwrap_or_default()
+        .saturating_add(1);
+    pipeline["dropped"] = json!(dropped);
+    true
 }
 
 pub(super) fn youtube_timeline_event(item: &Value) -> Option<Value> {
@@ -781,6 +1030,7 @@ fn read_reply(reply: &str) -> Option<Value> {
             "status": status,
         }));
     }
+    let mut pipeline = media_pipeline(&raw["media_pipeline"], None);
     loop {
         let telemetry = json!({
             "origin_path": origin,
@@ -789,6 +1039,7 @@ fn read_reply(reply: &str) -> Option<Value> {
             "title": title,
             "navigation": navigation,
             "media": media,
+            "media_pipeline": pipeline,
             "youtube": youtube,
             "youtube_timeline": youtube_timeline,
             "slow_resources": slow_resources,
@@ -797,7 +1048,7 @@ fn read_reply(reply: &str) -> Option<Value> {
             return Some(telemetry);
         }
         // Preserve the startup sequence ahead of unrelated resource snapshots.
-        if slow_resources.pop().is_none() {
+        if slow_resources.pop().is_none() && !drop_media_pipeline_event(&mut pipeline) {
             youtube_timeline.pop_front()?;
         }
     }
@@ -852,6 +1103,41 @@ pub(crate) fn sample(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn clock_skew_is_populated_for_a_page_epoch() {
+        assert!(clock_skew_ms(&json!(epoch_ms())).is_some());
+        assert_eq!(clock_skew_ms(&json!(i64::MIN)), Some(i64::MAX));
+        assert_eq!(clock_skew_ms(&Value::Null), None);
+    }
+
+    #[test]
+    fn media_pipeline_bounds_events_and_redacts_details() {
+        let event = json!({
+            "kind":"media_element","tag":"audio","ev":"error","t_ms":5,"epoch_ms":10,
+            "error_code":3,"error_message":"PIPELINE_ERROR_DECODE: https://example.test/private"
+        });
+        let mse = json!({
+            "kind":"mse","op":"addSourceBuffer","t_ms":6,"epoch_ms":11,
+            "mime":"video/mp4; codecs=\"avc1.640028\"","ready_state":"open"
+        });
+        let mut events = vec![event; 120];
+        events.push(mse);
+        let mut result = media_pipeline(&json!({"events":events,"dropped":2}), None);
+        assert_eq!(result["events"].as_array().unwrap().len(), 120);
+        assert_eq!(result["dropped"], 3);
+        assert_eq!(
+            result["events"][0]["error_message"],
+            "PIPELINE_ERROR_DECODE: [redacted]"
+        );
+        assert_eq!(
+            result["events"][119]["mime"],
+            r#"video/mp4; codecs="avc1.640028""#
+        );
+        assert!(drop_media_pipeline_event(&mut result));
+        assert_eq!(result["dropped"], 4);
+    }
 
     #[test]
     fn youtube_timeline_preserves_epoch_ms() {

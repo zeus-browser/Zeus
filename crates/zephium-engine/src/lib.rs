@@ -2288,6 +2288,21 @@ impl WebviewEngine {
     }
 
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub const ZEUS_NETWORK_CAPTURE_LIMITS: (usize, usize) = (
+        platform::windows::zeus_developer_actions::network::MAX_RESPONSES,
+        platform::windows::zeus_developer_actions::network::MAX_FAILURES,
+    );
+
+    /// Fixed synthetic response for the desktop correlation test, without a WebView.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace", debug_assertions))]
+    #[doc(hidden)]
+    pub fn zeus_capture_timeline_fixture(
+        scope: (ProfileId, Option<zephium_core::ids::WorkId>),
+    ) -> Vec<serde_json::Value> {
+        body_store::capture_timeline_fixture(scope)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
     pub fn zeus_body_store_list(
         &self,
         scope: (

@@ -5,6 +5,7 @@
 "use strict";
 // Check the current route for every transformation. Amazon may use SPA
 // navigation to leave /gp/video without recreating the document.
+const traceMutation=typeof __ztMutation==="function"?__ztMutation:null;
 function isPrimeRoute(){
  try {
   if(window.top!==window||location.protocol!=="https:")return false;
@@ -29,21 +30,40 @@ const sanitizer=(()=>{
  function pruneJson(root){
   if(!isObject(root))return false;
   let changed=false;
-  if(own(root,"cuepointPlaylist")){delete root.cuepointPlaylist;changed=true;}
-  if(own(root,"ads")){delete root.ads;changed=true;}
+  if(own(root,"cuepointPlaylist")){
+   delete root.cuepointPlaylist;
+   traceMutation?.("prime","cuepointPlaylist","prune","own property","absent");
+   changed=true;
+  }
+  if(own(root,"ads")){
+   delete root.ads;
+   traceMutation?.("prime","ads","prune","own property","absent");
+   changed=true;
+  }
 
   const vod=root?.vodPlaybackUrls?.result?.playbackUrls;
-  if(isObject(vod)&&own(vod,"cuepoints")){delete vod.cuepoints;changed=true;}
+  if(isObject(vod)&&own(vod,"cuepoints")){
+   delete vod.cuepoints;
+   traceMutation?.("prime","vodPlaybackUrls.result.playbackUrls.cuepoints","prune","own property","absent");
+   changed=true;
+  }
 
   const listed=root?.vodPlaylistedPlaybackUrls?.result?.playbackUrls;
   if(isObject(listed)){
    for(const key of ["pauseBehavior","pauseAdsResolution"]){
-    if(own(listed,key)){delete listed[key];changed=true;}
+    if(own(listed,key)){
+     delete listed[key];
+     traceMutation?.("prime","vodPlaylistedPlaybackUrls.result.playbackUrls."+key,"prune","own property","absent");
+     changed=true;
+    }
    }
    if(Array.isArray(listed.intraTitlePlaylist)){
     const before=listed.intraTitlePlaylist.length;
     listed.intraTitlePlaylist=listed.intraTitlePlaylist.filter(item=>!(isObject(item)&&own(item,"shouldShowOnScrubBar")));
-    if(listed.intraTitlePlaylist.length!==before)changed=true;
+    if(listed.intraTitlePlaylist.length!==before){
+     traceMutation?.("prime","intraTitlePlaylist","prune","array length "+before,"array length "+listed.intraTitlePlaylist.length);
+     changed=true;
+    }
    }
   }
   return changed;
@@ -68,6 +88,7 @@ const sanitizer=(()=>{
   for(const period of adPeriods)period.remove();
   root.removeAttribute("mediaPresentationDuration");
   for(const period of [...doc.getElementsByTagNameNS("*","Period")])period.removeAttribute("start");
+  traceMutation?.("prime","MPD.Period","prune","node count "+periods.length,"node count "+(periods.length-adPeriods.length));
   return true;
  }
 

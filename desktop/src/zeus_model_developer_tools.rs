@@ -1182,6 +1182,7 @@ fn capabilities_report(
     let scope_available = health.is_some();
     let (stored_bodies_count, recent_adblock_decisions_count, active_blocker_override, runs_store) =
         health.unwrap_or_default();
+    let (max_responses, max_failures) = WebviewEngine::ZEUS_NETWORK_CAPTURE_LIMITS;
     json!({
         "ok":true,
         "app_version":env!("CARGO_PKG_VERSION"),
@@ -1209,11 +1210,18 @@ fn capabilities_report(
         },
         "correlation":{
             "event_id":"Shared event identifier for native blocker and network telemetry.",
-            "nav_id":"Observation or reload collection identifier.",
+            "nav_id":"Observation or reload collection identifier retained on captured bodies and run events.",
             "request_id":"CDP request identifier.",
             "parent_run_id":"A/B run identifier linked to a trial."
         },
         "observer_diagnostics":["clock_skew_ms","observer_overhead_ms"],
+        "telemetry":{
+            "network_capture_limits":{"responses":max_responses,"failures":max_failures},
+            "clock_skew_ms":"Estimated from valid page clock samples.",
+            "scriptlet_mutation_fields":["target","op","before_preview","after_preview"],
+            "media_pipeline":["media_element","mse"],
+            "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline"]
+        },
         "cdp":{
             "generic_call_available":browser_control,
             "generic_subscribe_available":browser_control,
@@ -2484,6 +2492,10 @@ mod tests {
         );
         assert!(report["ab_experiment_outcomes"]["runner_ok"].is_string());
         assert!(report["correlation"]["nav_id"].is_string());
+        assert_eq!(
+            report["telemetry"]["network_capture_limits"],
+            json!({"responses":512,"failures":256})
+        );
         assert_eq!(
             report["observer_diagnostics"],
             json!(["clock_skew_ms", "observer_overhead_ms"])

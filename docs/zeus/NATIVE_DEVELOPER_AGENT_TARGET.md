@@ -72,13 +72,19 @@
   available, and a structural `media_role` with `query_class.media_role_reason`
   and `query_class.ad_signals`. The role `ump_stream` identifies multiplexed
   traffic without explicit ad signals. Observation and reload benchmark
-  `completeness` report collection limits, including dropped network records.
+  `completeness` reports dropped network records. Each collection retains up
+  to 512 responses and 256 failures before output and run-history limits apply.
   The document's performance time origin and Unix epoch timestamps support
   comparison across traces. Native blocker and CDP network rows draw
   `event_id` values from a shared sequence. Observation and reload
   collections expose `nav_id` and `observer_diagnostics`, including the
-  estimated `clock_skew_ms` (null when unavailable), `observer_overhead_ms`,
-  and counts for dropped requests, responses and failures and truncated bodies.
+  signed `clock_skew_ms` estimate from valid page clock samples,
+  `observer_overhead_ms`, and counts for dropped requests, responses and
+  failures and truncated bodies. `clock_skew_ms` is null when no valid sample
+  is available. Scriptlet mutation traces include bounded, redacted `target`,
+  `op`, `before_preview`, and `after_preview` when supplied by the scriptlet.
+  The generic `media_pipeline` probe captures HTML audio/video and MSE
+  transitions on instrumented documents, including sites outside YouTube.
 - **The owner-only localhost bridge exposes API version 2.** Its
   Bearer-authenticated `GET /tools` returns the currently permitted QA
   tool schemas. `GET /health` and `GET /tools` expose the same catalog hash
@@ -326,11 +332,15 @@ echoes the supplied filters, scans all four layers, and sorts by
 `(epoch_ms, event_id)`. Causal filters combine with AND. The ID formats are
 `nav` or `r` followed by a positive decimal integer without leading zeros,
 and a request ID is a non-empty string of at most 128 characters.
-Trace rows use null for unavailable IDs. Matching uses IDs on the stored
-rows or their Job event payload. Blocker rows currently carry only
-`event_id` among these IDs, body rows carry `request_id`, and run metadata
-carries available `nav_id` and trial linkage. Use `get_run` for the full
-network evidence retained inside a run.
+Trace rows use null for unavailable IDs. Matching uses IDs on stored rows or
+their job event payload. Blocker rows currently carry `event_id`. Captured body
+metadata carries `nav_id` and `request_id`, so a request can match both a saved
+network response and its stored body. Both operations return run metadata and
+expand retained network responses, network failures, scriptlet traces, and
+media transitions into separate `runs` rows identified by `data.sub_kind`.
+Child rows carry `run_id` and inherit the run's `nav_id` and `parent_run_id`
+when absent. Rows without a valid timestamp use the run's `epoch_ms`. Use
+`get_run` for the full retained summary, including observer diagnostics.
 List, timeline and trace pages default to 50 items and allow up to 200.
 Timeline and trace `completeness` reports `total_matched`, `returned`,
 `truncated_by_byte_budget` and `layers_queried`. Advance the offset by

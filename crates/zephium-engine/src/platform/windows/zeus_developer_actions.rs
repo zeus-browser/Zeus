@@ -16,12 +16,13 @@ use windows::core::HSTRING;
 use wry::WebViewExtWindows;
 
 use super::zeus_developer_telemetry::{
-    clock_skew_ms, epoch_ms, origin_path, scriptlet_trace_event, youtube_timeline_event,
+    clock_skew_ms, drop_media_pipeline_event, epoch_ms, media_pipeline, origin_path,
+    scriptlet_trace_event, youtube_timeline_event,
 };
 
 pub(crate) mod body_store;
 pub(crate) mod experiment;
-mod network;
+pub(crate) mod network;
 
 const MAX_REPLY_BYTES: usize = 512 * 1024;
 const MAX_OUTPUT_BYTES: usize = 96 * 1024;
@@ -774,12 +775,16 @@ fn bounded(mut value: Value, arrays: &[&str]) -> Option<Value> {
     let mut arrays = arrays.iter();
     while value.to_string().len() > MAX_OUTPUT_BYTES {
         let key = *arrays.clone().next()?;
-        if value
-            .get_mut(key)
-            .and_then(Value::as_array_mut)
-            .and_then(Vec::pop)
-            .is_some()
-        {
+        let removed = if key == "media_pipeline" {
+            value.get_mut(key).is_some_and(drop_media_pipeline_event)
+        } else {
+            value
+                .get_mut(key)
+                .and_then(Value::as_array_mut)
+                .and_then(Vec::pop)
+                .is_some()
+        };
+        if removed {
             let counter = match key {
                 "network_events" | "early_network_events" => Some("dropped_responses"),
                 "network_failures" => Some("dropped_failures"),
@@ -1411,7 +1416,9 @@ const TIMELINE: &str = r#"(() => {
     const st = window.__zeusQaScriptletTrace;
     const scriptlet = Array.isArray(st?.events) ? st.events.slice(-120) : [];
     const scriptlet_dropped = typeof st?.dropped === 'number' ? st.dropped : 0;
-    return { yt, scriptlet, scriptlet_dropped };
+    const pipeline = window.__zeusQaMediaPipeline;
+    return { yt, scriptlet, scriptlet_dropped,
+        media_pipeline: { events:pipeline?.events, dropped:pipeline?.dropped } };
 })()"#;
 
 fn metrics(raw: Value) -> Option<Value> {
@@ -1643,9 +1650,11 @@ impl Observation {
                     sample.settle(None);
                     return;
                 };
-                sample
-                    .clock_skew
-                    .set(clock_skew_ms(&reply["page_epoch_ms"]));
+                let Some(skew) = clock_skew_ms(&reply["page_epoch_ms"]) else {
+                    sample.settle(None);
+                    return;
+                };
+                sample.clock_skew.set(Some(skew));
                 let page_overhead =
                     Duration::from_millis(reply["observer_ms"].as_u64().unwrap_or(0));
                 let Some(payload) = observation_payload(reply, duration_ms) else {
@@ -1738,6 +1747,10 @@ impl Observation {
             .unwrap_or(0);
         let yt_len = yt_events.as_ref().map_or(0, Vec::len);
         let st_len = scriptlet_events.len();
+        let pipeline = media_pipeline(val.map_or(&Value::Null, |v| &v["media_pipeline"]), None);
+        let media_len = pipeline["events"].as_array().map_or(0, Vec::len);
+        let media_dropped = pipeline["dropped"].as_u64().unwrap_or(0);
+        payload["media_pipeline"] = pipeline;
         payload["youtube_timeline"] = json!(yt_events);
         payload["scriptlet_trace"] = json!(scriptlet_events);
         payload["scriptlet_trace_dropped"] = json!(scriptlet_dropped);
@@ -1777,12 +1790,14 @@ impl Observation {
                 "adblock_decisions": adblock_len,
                 "scriptlet_trace": st_len,
                 "youtube_timeline": yt_len,
+                "media_pipeline": media_len,
                 "console": console_len
             },
             "dropped_counts": {
-                "scriptlet_trace": scriptlet_dropped
+                "scriptlet_trace": scriptlet_dropped,
+                "media_pipeline": media_dropped
             },
-            "truncated": network_completeness.as_ref().is_some_and(|network| network["truncated"] == true),
+            "truncated": media_dropped > 0 || network_completeness.as_ref().is_some_and(|network| network["truncated"] == true),
             "network": &network_completeness,
             "stop_reason": "completed"
         });
@@ -1826,6 +1841,7 @@ impl Observation {
                             "long_tasks",
                             "console",
                             "youtube_timeline",
+                            "media_pipeline",
                         ],
                     )
                 })
@@ -1984,6 +2000,7 @@ fn capture_loading_finished(
             if let Some(preview) = body_store::capture(
                 obs.body_scope,
                 epoch_ms(),
+                Some(obs.network_trace.borrow().nav_id()),
                 meta,
                 req_id_owned,
                 &text,

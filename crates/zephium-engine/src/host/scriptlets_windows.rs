@@ -89,7 +89,10 @@ impl InstallTrace {
             "zeus: blocker phase={phase} generation={generation} scriptlet_install={result} elapsed_ms={elapsed_ms}"
         )?;
         if let Some((before, after)) = previews {
-            write!(out, " before_preview={before} after_preview={after}")?;
+            write!(
+                out,
+                " target=document_start_scriptlets op=register caller={phase} before_preview={before} after_preview={after}"
+            )?;
         }
         writeln!(out)
     }
@@ -591,7 +594,9 @@ mod tests {
 
         line.clear();
         trace.write(&mut line, InstallResult::Ok, 6).unwrap();
-        assert!(line.ends_with(b" before_preview=pending after_preview=registered\n"));
+        assert!(line.ends_with(
+            b" target=document_start_scriptlets op=register caller=before_load before_preview=pending after_preview=registered\n"
+        ));
 
         let mut slot = installed(4).unwrap();
         assert_eq!(unchanged_install(None), InstallResult::NoSource);

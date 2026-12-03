@@ -20,11 +20,12 @@ static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::defaul
 struct Store {
     next_id: u64,
     bytes: usize,
-    bodies: VecDeque<Body>,
+    bodies: VecDeque<StoredBody>,
 }
 
-struct Body {
+struct StoredBody {
     body_id: String,
+    nav_id: Option<String>,
     scope: Scope,
     epoch_ms: u64,
     response: TrackedResponse,
@@ -85,7 +86,7 @@ fn json_heap_bytes(value: &Value) -> usize {
     }
 }
 
-impl Body {
+impl StoredBody {
     fn json(&self) -> Option<Cow<'_, Value>> {
         if let Some(parsed) = &self.parsed_json {
             Some(Cow::Borrowed(parsed))
@@ -98,7 +99,7 @@ impl Body {
 
     fn metadata(&self) -> Value {
         json!({
-            "body_id":self.body_id, "epoch_ms":self.epoch_ms, "url":self.response.url,
+            "body_id":self.body_id, "nav_id":self.nav_id, "epoch_ms":self.epoch_ms, "url":self.response.url,
             "status":self.response.status, "mime_type":self.response.mime_type,
             "request_id":self.request_id, "total_bytes":self.raw_text.len(),
             "is_json":self.is_json, "stored_full":self.stored_full
@@ -121,7 +122,7 @@ impl Body {
 }
 
 impl Store {
-    fn insert(&mut self, mut body: Body, preview_limit: usize) -> Option<Value> {
+    fn insert(&mut self, mut body: StoredBody, preview_limit: usize) -> Option<Value> {
         self.next_id = self.next_id.checked_add(1)?;
         body.body_id = format!("b{}", self.next_id);
         while self.bodies.len() >= MAX_STORED_BODIES
@@ -135,7 +136,7 @@ impl Store {
         Some(preview)
     }
 
-    fn find(&self, scope: Scope, id: &str) -> Option<&Body> {
+    fn find(&self, scope: Scope, id: &str) -> Option<&StoredBody> {
         self.bodies
             .iter()
             .find(|body| body.scope == scope && body.body_id == id)
@@ -145,22 +146,44 @@ impl Store {
 pub(super) fn capture(
     scope: Scope,
     epoch_ms: u64,
+    nav_id: Option<&str>,
     response: TrackedResponse,
     request_id: String,
     text: &str,
     preview_limit: usize,
 ) -> Option<Value> {
-    let body = prepare(scope, epoch_ms, response, request_id, text)?;
+    let body = prepare(scope, epoch_ms, nav_id, response, request_id, text)?;
     STORE.lock().ok()?.insert(body, preview_limit)
+}
+
+#[cfg(debug_assertions)]
+pub(crate) fn capture_timeline_fixture(scope: Scope) -> Vec<Value> {
+    let response = TrackedResponse {
+        url: "https://example.test/data.json".into(),
+        status: 200,
+        mime_type: "application/json".into(),
+    };
+    capture(
+        scope,
+        30,
+        Some("nav12"),
+        response,
+        "99.1".into(),
+        r#"{"fixture":true}"#,
+        0,
+    )
+    .expect("capture timeline fixture body");
+    list(scope)
 }
 
 fn prepare(
     scope: Scope,
     epoch_ms: u64,
+    nav_id: Option<&str>,
     response: TrackedResponse,
     request_id: String,
     text: &str,
-) -> Option<Body> {
+) -> Option<StoredBody> {
     let mut parsed_json = serde_json::from_str::<Value>(text).ok();
     let mut raw_text = if let Some(value) = &mut parsed_json {
         redact_sensitive_json(value);
@@ -181,11 +204,13 @@ fn prepare(
     }
     let is_json = parsed_json.is_some();
     raw_text.shrink_to_fit();
-    let mut charge = size_of::<Body>()
+    let nav_id = nav_id.map(str::to_owned);
+    let mut charge = size_of::<StoredBody>()
         + raw_text.capacity()
         + response.url.capacity()
         + response.mime_type.capacity()
         + request_id.capacity()
+        + nav_id.as_ref().map_or(0, String::capacity)
         + 24;
     let cache_charge = parsed_json.as_ref().map_or(0, json_heap_bytes);
     if charge + cache_charge <= MAX_TOTAL_STORE_BYTES {
@@ -198,8 +223,9 @@ fn prepare(
     if charge > MAX_TOTAL_STORE_BYTES {
         return None;
     }
-    Some(Body {
+    Some(StoredBody {
         body_id: String::new(),
+        nav_id,
         scope,
         epoch_ms,
         response,
@@ -226,7 +252,7 @@ fn project<'a>(mut value: &'a Value, path: Option<&str>) -> Option<&'a Value> {
 }
 
 fn page(
-    body: &Body,
+    body: &StoredBody,
     path: Option<&str>,
     query: Option<&str>,
     offset: usize,
@@ -247,7 +273,7 @@ fn page(
     let page = prefix(&text[start..], limit.clamp(4, MAX_PAGE_BYTES));
     let end = start + page.len();
     Some(json!({
-        "body_id":body.body_id, "offset":start, "total_bytes":text.len(),
+        "body_id":body.body_id, "nav_id":body.nav_id, "offset":start, "total_bytes":text.len(),
         "next_offset":(end < text.len()).then_some(end), "text":page
     }))
 }
@@ -303,7 +329,7 @@ pub(crate) fn list(scope: Scope) -> Vec<Value> {
                 .iter()
                 .rev()
                 .filter(|body| body.scope == scope)
-                .map(Body::metadata)
+                .map(StoredBody::metadata)
                 .collect()
         })
         .unwrap_or_default()
@@ -344,6 +370,7 @@ mod tests {
         let body = prepare(
             (ProfileId::from(1), None),
             1,
+            Some("nav1"),
             TrackedResponse {
                 url: "https://example.test/player".into(),
                 status: 200,
@@ -363,6 +390,7 @@ mod tests {
         let text = json!({"streamingData":{"formats":[{"id":1}]},"bulk":large,"zz_end":"tail","cookie":"private"}).to_string();
         let preview = store_body(&mut store, &text);
         assert_eq!(preview["stored_full"], true);
+        assert_eq!(preview["nav_id"], "nav1");
         assert_eq!(preview["truncated"], true);
         assert_eq!(preview["body"].as_str().unwrap().len(), 20 * 1024);
         let body = store.find((ProfileId::from(1), None), "b1").unwrap();
@@ -370,6 +398,7 @@ mod tests {
         assert!(!body.raw_text.contains("private"));
         assert!(store.find((ProfileId::from(2), None), "b1").is_none());
         let projected = page(body, Some("streamingData.formats.0"), None, 0, 1024).unwrap();
+        assert_eq!(projected["nav_id"], "nav1");
         assert_eq!(projected["text"], "{\"id\":1}");
         let first = page(body, None, None, 0, 20_000).unwrap();
         let next = page(

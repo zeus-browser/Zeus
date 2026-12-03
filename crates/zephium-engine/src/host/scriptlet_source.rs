@@ -15,7 +15,7 @@ impl EngineHost {
             crate::platform::windows::scriptlet_override_for(profile);
         #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
         if disable_all {
-            return Some("window.__zeusQaScriptletTrace?.record({scriptlet:'all',phase:'skipped',reason:'qa_override_raw_or_disabled'});".into());
+            return Some("window.__zeusQaScriptletTrace?.record({scriptlet:'all',phase:'skipped',target:'document_start_scriptlets',op:'register',before_preview:'policy_selected',after_preview:'disabled',reason:'qa_override_raw_or_disabled'});".into());
         }
         let sites = self
             .blocker_sites
@@ -93,9 +93,25 @@ fn bundled_scriptlet_source<'a>(
         // adapters only in top-level HTTPS documents on the exact reviewed
         // hosts; Amazon also requires its /gp/video route.
         #[cfg(feature = "zeus-qa-trace")]
-        let trace_fn = "const __zt = (n,p,r) => { try { window.__zeusQaScriptletTrace?.record({scriptlet:n,phase:p,reason:r??null,before_preview:p==='applied'||p==='error'?'started':null,after_preview:p==='applied'?'completed':p==='error'?'threw':null}); } catch {} };\n";
+        let trace_fn = r#"const __zt = (scriptlet, phase, reason) => {
+    try {
+        window.__zeusQaScriptletTrace?.record({
+            scriptlet, phase, reason, target: scriptlet, op: 'register',
+            before_preview: phase === 'applied' || phase === 'error' ? 'running' : 'not_run',
+            after_preview: phase === 'applied' ? 'returned' : phase === 'error' ? 'threw' : phase
+        });
+    } catch {}
+};
+const __ztMutation = (scriptlet, target, op, before_preview, after_preview) => {
+    try {
+        window.__zeusQaScriptletTrace?.record({
+            scriptlet, phase: 'mutation', target, op, before_preview, after_preview
+        });
+    } catch {}
+};
+"#;
         #[cfg(not(feature = "zeus-qa-trace"))]
-        let trace_fn = "const __zt = () => {};\n";
+        let trace_fn = "const __zt = () => {}; const __ztMutation = null;\n";
         let skipped = |name| format!("__zt('{name}','skipped','qa_override_disabled');");
         let disabled = |name: &str| disabled_names.iter().any(|entry| entry == name);
         let adapter = |name, source| {
@@ -113,7 +129,7 @@ fn bundled_scriptlet_source<'a>(
 try {{
 {filter_scriptlets}
 __zt('filter_scriptlets','applied');
-}} catch (e) {{ __zt('filter_scriptlets','error', String(e && e.message ? e.message : e)); }}"
+}} catch {{ __zt('filter_scriptlets','error', 'execution_failed'); }}"
             )
         };
         format!(
@@ -123,7 +139,7 @@ __zt('filter_scriptlets','applied');
   if (window.top !== window || location.protocol !== 'https:') return;
   const host = location.hostname.toLowerCase().replace(/\\.$/, '');
   const path = location.pathname;
-  const __run = (name, fn) => {{ __zt(name,'started'); try {{ fn(); __zt(name,'applied'); }} catch (e) {{ __zt(name,'error', String(e && e.message ? e.message : e)); }} }};
+  const __run = (name, fn) => {{ __zt(name,'started'); try {{ fn(); __zt(name,'applied'); }} catch {{ __zt(name,'error', 'execution_failed'); }} }};
   if (host === 'www.primevideo.com' ||
       ((host === 'www.amazon.co.jp' || host === 'www.amazon.com') &&
        (path === '/gp/video' || path.startsWith('/gp/video/')))) {{
@@ -189,6 +205,17 @@ mod tests {
         for name in ["filter_scriptlets", "youtube-midroll"] {
             assert!(source.contains(&format!("__zt('{name}','skipped','qa_override_disabled')")));
         }
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn generated_source_traces_scriptlet_mutations() {
+        let source = bundled_scriptlet_source(Some(""), [], &[]).unwrap();
+        assert!(source.contains("phase: 'mutation', target, op, before_preview, after_preview"));
+        assert!(
+            source.contains(r#"traceMutation?.("prime","ads","prune","own property","absent")"#)
+        );
+        assert!(source.contains(r#"traceMutation?.("prime","MPD.Period","prune","#));
     }
 
     #[test]

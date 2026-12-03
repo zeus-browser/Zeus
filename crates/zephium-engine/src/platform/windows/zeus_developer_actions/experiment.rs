@@ -1,5 +1,5 @@
 //! Fixed startup sampling and a one-shot native reload witness.
-use super::super::zeus_developer_telemetry::{clock_skew_ms, next_nav_id};
+use super::super::zeus_developer_telemetry::{clock_skew_ms, media_pipeline, next_nav_id};
 use super::{
     body_store, bounded, developer_script_allowed, eval_js_expression, http_url,
     matching_body_response, network, redact_sensitive_json, response_body_text,
@@ -433,12 +433,16 @@ impl ZeusReloadWitness {
 
 type TrialBody = (u64, String, TrackedResponse, String);
 
-fn store_trial_bodies(scope: body_store::Scope, captured: Vec<TrialBody>) -> Vec<Value> {
+fn store_trial_bodies(
+    scope: body_store::Scope,
+    nav_id: &str,
+    captured: Vec<TrialBody>,
+) -> Vec<Value> {
     captured
         .into_iter()
         .filter_map(|(epoch, id, response, text)| {
             let Value::Object(mut metadata) =
-                body_store::capture(scope, epoch, response, id, &text, 0)?
+                body_store::capture(scope, epoch, Some(nav_id), response, id, &text, 0)?
             else {
                 return None;
             };
@@ -785,9 +789,11 @@ const SNAPSHOT: &str = r#"(cutoff, isYouTube) => {
 const STARTUP_TIMELINE: &str = r#"(() => {
     const qa = window.__zeusQaYtTimeline;
     const st = window.__zeusQaScriptletTrace;
+    const pipeline = window.__zeusQaMediaPipeline;
     return {
         events: qa?.events,
         startup: qa?.startup,
+        media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped},
         scriptlet: Array.isArray(st?.events) ? st.events.slice(-120) : [],
         scriptlet_dropped: typeof st?.dropped === 'number' ? st.dropped : 0
     };
@@ -917,6 +923,9 @@ fn payload(
         .get("scriptlet_dropped")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let pipeline = media_pipeline(&qa["media_pipeline"], Some(cutoff));
+    let media_len = pipeline["events"].as_array().map_or(0, Vec::len);
+    let media_dropped = pipeline["dropped"].as_u64().unwrap_or(0);
     let yt_len = timeline.len();
     let st_len = scriptlet_trace.len();
     bounded(
@@ -931,6 +940,7 @@ fn payload(
             "sampled_at_ms":sampled_at_ms,"script_result":script_result,
             "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),"epoch_ms":raw["epoch_ms"].as_u64(),
             "navigation":navigation,"media":media,"youtube_timeline":timeline,
+            "media_pipeline":pipeline,
             "youtube_timeline_available":events.is_some(),
             "youtube_timeline_may_be_truncated":events.is_some_and(|events| events.len() >= TIMELINE_LIMIT),
             "scriptlet_trace":scriptlet_trace,
@@ -945,17 +955,19 @@ fn payload(
                 "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),
                 "recorded_counts":{
                     "youtube_timeline":yt_len,
+                    "media_pipeline":media_len,
                     "scriptlet_trace":st_len,
                     "slow_resources":slow_resources.len()
                 },
                 "dropped_counts":{
-                    "scriptlet_trace":scriptlet_dropped
+                    "scriptlet_trace":scriptlet_dropped,
+                    "media_pipeline":media_dropped
                 },
-                "truncated":raw["resources_truncated"] == true,
+                "truncated":media_dropped > 0 || raw["resources_truncated"] == true,
                 "stop_reason":"completed"
             }
         }),
-        &["youtube_timeline", "scriptlet_trace"],
+        &["youtube_timeline", "scriptlet_trace", "media_pipeline"],
     )
 }
 
@@ -1321,7 +1333,7 @@ fn sample_now(
                 })
                 .map(|(captured, pending, oversized)| {
                     (
-                        store_trial_bodies(witness.body_scope, captured),
+                        store_trial_bodies(witness.body_scope, &nav_id, captured),
                         pending,
                         oversized,
                     )
@@ -1358,6 +1370,7 @@ fn sample_now(
                 "adblock_decisions",
                 "early_network_events",
                 "network_failures",
+                "media_pipeline",
             ],
         ));
     });
@@ -1381,7 +1394,11 @@ fn sample_now(
                 done(None);
                 return;
             };
-            sampled_skew.set(clock_skew_ms(&raw["page_epoch_ms"]));
+            let Some(skew) = clock_skew_ms(&raw["page_epoch_ms"]) else {
+                done(None);
+                return;
+            };
+            sampled_skew.set(Some(skew));
             let still_current = timeline.clone();
             let for_script = timeline.clone();
             timeline.command(
@@ -1751,6 +1768,7 @@ mod tests {
         assert!(bodies.begin("2").is_none());
         let captured = store_trial_bodies(
             scope,
+            "nav_trial",
             vec![(
                 1,
                 "2".into(),
@@ -1758,11 +1776,13 @@ mod tests {
                 r#"{"ok":true,"password":"secret"}"#.into(),
             )],
         );
+        assert_eq!(captured[0]["nav_id"], "nav_trial");
         assert_eq!(captured[0]["url"], "https://example.test/data.json");
         assert!(captured[0].get("body").is_none());
         let id = captured[0]["body_id"].as_str().unwrap();
         assert!(body_store::get((profile, None), id, None, None, 0, 128).is_none());
         let stored = body_store::get(scope, id, None, None, 0, 128).unwrap();
+        assert_eq!(stored["nav_id"], "nav_trial");
         assert!(stored.to_string().contains("[redacted]"));
         assert!(!stored.to_string().contains("secret"));
     }
@@ -1833,7 +1853,11 @@ mod tests {
                 {"kind":"media_events","ev":"playing","t_ms":1000,"rs":4,"ns":2,"ct":1},
                 {"kind":"ad_state","t_ms":1800,"ad_showing":true,"ad_interrupting":false}
             ],
-            "startup":{"first_playing_ms":730.25,"first_ad_showing_ms":1800.0}
+            "startup":{"first_playing_ms":730.25,"first_ad_showing_ms":1800.0},
+            "media_pipeline":{"events":[
+                {"kind":"media_element","tag":"audio","ev":"playing","t_ms":1000,"epoch_ms":1_700_000_001_000u64},
+                {"kind":"mse","op":"endOfStream","t_ms":1800,"epoch_ms":1_700_000_001_800u64}
+            ],"dropped":2}
         });
         let live = ZeusPageExperiment::parse(&json!({"mode":"measure_now"})).unwrap();
         let result = payload(input.clone(), timeline.clone(), None, &live, true).unwrap();
@@ -1858,7 +1882,25 @@ mod tests {
         assert_eq!(result["ttfb_ms"], 110.2);
         assert_eq!(result["dom_content_loaded_ms"], Value::Null);
         assert_eq!(result["youtube_timeline"].as_array().unwrap().len(), 1);
+        let generic_reload =
+            payload(input.clone(), timeline.clone(), None, &reload, false).unwrap();
+        assert_eq!(
+            generic_reload["media_pipeline"]["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            generic_reload["media_pipeline"]["events"][0]["tag"],
+            "audio"
+        );
+        assert_eq!(generic_reload["media_pipeline"]["dropped"], 2);
         let result = payload(input, timeline, None, &live, false).unwrap();
+        assert_eq!(
+            result["media_pipeline"]["events"].as_array().unwrap().len(),
+            2
+        );
         assert_eq!(result["nav_to_playing_ms"], Value::Null);
         assert_eq!(result["ad_showing_seen"], Value::Null);
         assert_eq!(result["player_api_count"], Value::Null);
