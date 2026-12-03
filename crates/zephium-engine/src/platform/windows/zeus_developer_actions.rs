@@ -16,7 +16,7 @@ use windows::core::HSTRING;
 use wry::WebViewExtWindows;
 
 use super::zeus_developer_telemetry::{
-    epoch_ms, origin_path, scriptlet_trace_event, youtube_timeline_event,
+    clock_skew_ms, epoch_ms, origin_path, scriptlet_trace_event, youtube_timeline_event,
 };
 
 pub(crate) mod body_store;
@@ -780,6 +780,16 @@ fn bounded(mut value: Value, arrays: &[&str]) -> Option<Value> {
             .and_then(Vec::pop)
             .is_some()
         {
+            let counter = match key {
+                "network_events" | "early_network_events" => Some("dropped_responses"),
+                "network_failures" => Some("dropped_failures"),
+                _ => None,
+            };
+            if let Some(dropped) =
+                counter.and_then(|field| value.get_mut("observer_diagnostics")?.get_mut(field))
+            {
+                *dropped = json!(dropped.as_u64().unwrap_or(0) + 1);
+            }
             if let Some(completeness) = value
                 .get_mut("completeness")
                 .filter(|entry| entry.is_object())
@@ -1337,13 +1347,16 @@ async duration => {
     const timeOrigin = performance.timeOrigin;
     const initial = new Set(performance.getEntriesByType('resource'));
     const longTasks = [];
+    let observer_ms = 0;
     let observer = null;
     const collect = list => {
+        const started = performance.now();
         for (const entry of list) {
             if (longTasks.length === 25) break;
             longTasks.push({start_ms:entry.startTime - start,t_ms:entry.startTime,duration_ms:entry.duration,
                 epoch_ms:Math.round(timeOrigin + entry.startTime)});
         }
+        observer_ms += performance.now() - started;
     };
     try {
         observer = new PerformanceObserver(list => collect(list.getEntries()));
@@ -1351,7 +1364,10 @@ async duration => {
     } catch {
         observer = null;
     }
+    const waitStart = performance.now();
     await new Promise(resolve => setTimeout(resolve, duration));
+    const resumed = performance.now();
+    const duringWait = observer_ms;
     if (observer) {
         collect(observer.takeRecords());
         observer.disconnect();
@@ -1370,6 +1386,8 @@ async duration => {
     resources.sort((a,b) => Number(b.status >= 400) - Number(a.status >= 400) ||
         b.duration_ms - a.duration_ms);
     return {resources:resources.slice(0,25), long_tasks:observer ? longTasks : null,
+        page_epoch_ms:Date.now(),
+        observer_ms:Math.round(waitStart - start + duringWait + performance.now() - resumed),
         clock_origin_epoch_ms:Math.round(timeOrigin),
         epoch_ms:Math.round(timeOrigin + performance.now()), sampled_ms:performance.now() - start};
 }
@@ -1518,6 +1536,9 @@ struct Observation {
     console: RefCell<Vec<Value>>,
     receivers: RefCell<Vec<Receiver>>,
     window_start: Cell<Option<f64>>,
+    setup_started: Instant,
+    overhead: Cell<Duration>,
+    clock_skew: Cell<Option<i64>>,
     console_enabled: Cell<bool>,
     performance_enabled: Cell<bool>,
     network_enabled: Cell<bool>,
@@ -1530,6 +1551,7 @@ struct Observation {
     tracked_responses: RefCell<std::collections::HashMap<String, TrackedResponse>>,
     captured_bodies: RefCell<Vec<Value>>,
     pending_bodies: Cell<usize>,
+    oversized_bodies: Cell<usize>,
     timer: RefCell<Option<super::ContentPolicyTimeout>>,
 }
 
@@ -1583,7 +1605,11 @@ impl Observation {
                 let Some(start) = sample.window_start.get() else {
                     return Ok(());
                 };
+                let entered = Instant::now();
                 handler(&sample, start, args);
+                sample
+                    .overhead
+                    .set(sample.overhead.get() + entered.elapsed());
                 Ok(())
             }));
         let mut token = 0;
@@ -1598,6 +1624,7 @@ impl Observation {
     }
 
     fn start(self: &Rc<Self>, context: i64, duration_ms: u64, is_youtube: bool) {
+        self.overhead.set(self.setup_started.elapsed());
         self.window_start.set(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1611,12 +1638,22 @@ impl Observation {
             true,
             move |reply| {
                 sample.window_start.take();
-                let Some(payload) = reply.and_then(|reply| observation_payload(reply, duration_ms))
-                else {
+                let finish_started = Instant::now();
+                let Some(reply) = reply else {
                     sample.settle(None);
                     return;
                 };
-                sample.finish(payload, is_youtube);
+                sample
+                    .clock_skew
+                    .set(clock_skew_ms(&reply["page_epoch_ms"]));
+                let page_overhead =
+                    Duration::from_millis(reply["observer_ms"].as_u64().unwrap_or(0));
+                let Some(payload) = observation_payload(reply, duration_ms) else {
+                    sample.settle(None);
+                    return;
+                };
+                sample.overhead.set(sample.overhead.get() + page_overhead);
+                sample.finish(payload, is_youtube, finish_started);
             },
         );
     }
@@ -1652,7 +1689,7 @@ impl Observation {
         });
     }
 
-    fn finish(self: &Rc<Self>, mut payload: Value, is_youtube: bool) {
+    fn finish(self: &Rc<Self>, mut payload: Value, is_youtube: bool, started: Instant) {
         let sample = self.clone();
         self.target.command("Performance.getMetrics", json!({}), move |reply| {
             payload["metrics"] = json!(reply.and_then(metrics));
@@ -1660,11 +1697,17 @@ impl Observation {
             sample.target.command("Runtime.evaluate", json!({
                 "expression":TIMELINE,"returnByValue":true,"silent":true,
                 "timeout":sample.target.deadline.saturating_duration_since(Instant::now()).as_millis() as u64
-            }), move |reply| last.deliver(payload, reply, is_youtube));
+            }), move |reply| last.deliver(payload, reply, is_youtube, started));
         });
     }
 
-    fn deliver(&self, mut payload: Value, timeline: Option<Value>, is_youtube: bool) {
+    fn deliver(
+        &self,
+        mut payload: Value,
+        timeline: Option<Value>,
+        is_youtube: bool,
+        started: Instant,
+    ) {
         let val = timeline
             .as_ref()
             .filter(|value| value.get("exceptionDetails").is_none())
@@ -1709,6 +1752,7 @@ impl Observation {
             .then(|| self.loading_failed.get()));
         let mut trace = self.network_trace.borrow_mut();
         let network_completeness = self.network_enabled.get().then(|| trace.completeness());
+        let nav_id = trace.nav_id().to_owned();
         let (events, failures) = trace.take();
         drop(trace);
         let net_ev_len = events.len();
@@ -1739,7 +1783,7 @@ impl Observation {
                 "scriptlet_trace": scriptlet_dropped
             },
             "truncated": network_completeness.as_ref().is_some_and(|network| network["truncated"] == true),
-            "network": network_completeness,
+            "network": &network_completeness,
             "stop_reason": "completed"
         });
         self.settle(
@@ -1757,6 +1801,20 @@ impl Observation {
                             payload["truncated"] = Value::Bool(true);
                         }
                     }
+                    let truncated_bodies = payload["captured_bodies"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|body| body["truncated"] == true)
+                        .count();
+                    payload["nav_id"] = json!(nav_id);
+                    payload["observer_diagnostics"] = network::observer_diagnostics(
+                        &nav_id,
+                        self.clock_skew.get(),
+                        self.overhead.get() + started.elapsed(),
+                        network_completeness.as_ref().unwrap_or(&Value::Null),
+                        truncated_bodies + self.oversized_bodies.get(),
+                    );
                     bounded(
                         payload,
                         &[
@@ -1852,20 +1910,27 @@ fn capture_response_received(sample: &Observation, item: &Value) {
     }
 }
 
-fn response_body_text(mut reply: Value) -> Option<String> {
+enum ResponseBody {
+    Text(String),
+    Oversized,
+    Unavailable,
+}
+
+fn response_body_text(mut reply: Value) -> ResponseBody {
     let Value::String(text) = reply["body"].take() else {
-        return None;
+        return ResponseBody::Unavailable;
     };
     if reply["base64Encoded"] != true {
-        return Some(text);
+        return ResponseBody::Text(text);
     }
     if text.len() > body_store::MAX_SINGLE_BODY_BYTES.div_ceil(3) * 4 {
-        return None;
+        return ResponseBody::Oversized;
     }
-    let bytes = base64::engine::general_purpose::STANDARD
+    base64::engine::general_purpose::STANDARD
         .decode(text)
-        .ok()?;
-    String::from_utf8(bytes).ok()
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map_or(ResponseBody::Unavailable, ResponseBody::Text)
 }
 
 fn capture_loading_finished(
@@ -1907,8 +1972,13 @@ fn capture_loading_finished(
             if !obs.target.active() || obs.done.borrow().is_none() {
                 return;
             }
-            let Some(text) = response_body_text(reply) else {
-                return;
+            let text = match response_body_text(reply) {
+                ResponseBody::Text(text) => text,
+                ResponseBody::Oversized => {
+                    obs.oversized_bodies.set(obs.oversized_bodies.get() + 1);
+                    return;
+                }
+                ResponseBody::Unavailable => return,
             };
             let mut bodies = obs.captured_bodies.borrow_mut();
             if let Some(preview) = body_store::capture(
@@ -1934,6 +2004,7 @@ pub(crate) fn observe(
     current: impl Fn() -> bool + 'static,
     done: Done,
 ) {
+    let setup_started = Instant::now();
     let duration_ms = duration_ms.clamp(500, MAX_OBSERVE_MS);
     let target = Target {
         core: view.webview(),
@@ -1959,6 +2030,9 @@ pub(crate) fn observe(
         console: RefCell::new(Vec::with_capacity(25)),
         receivers: RefCell::new(Vec::with_capacity(4)),
         window_start: Cell::new(None),
+        setup_started,
+        overhead: Cell::new(Duration::ZERO),
+        clock_skew: Cell::new(None),
         console_enabled: Cell::new(false),
         performance_enabled: Cell::new(false),
         network_enabled: Cell::new(false),
@@ -1973,6 +2047,7 @@ pub(crate) fn observe(
         tracked_responses: RefCell::new(std::collections::HashMap::new()),
         captured_bodies: RefCell::new(Vec::new()),
         pending_bodies: Cell::new(0),
+        oversized_bodies: Cell::new(0),
         timer: RefCell::new(None),
     });
     sample.watch();

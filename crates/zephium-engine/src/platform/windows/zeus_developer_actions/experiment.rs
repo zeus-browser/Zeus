@@ -1,11 +1,13 @@
 //! Fixed startup sampling and a one-shot native reload witness.
+use super::super::zeus_developer_telemetry::{clock_skew_ms, next_nav_id};
 use super::{
     body_store, bounded, developer_script_allowed, eval_js_expression, http_url,
     matching_body_response, network, redact_sensitive_json, response_body_text,
-    scriptlet_trace_event, youtube_timeline_event, Receiver, Target, TrackedResponse,
+    scriptlet_trace_event, youtube_timeline_event, Receiver, ResponseBody, Target, TrackedResponse,
     MAX_CAPTURED_BODIES,
 };
 use crate::navigation_epoch::NavigationEpochTracker;
+use crate::ZeusPageExperiment;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -23,19 +25,7 @@ use wry::{NavigationId, WebViewExtWindows};
 
 const RESOURCE_LIMIT: usize = 2500;
 const TIMELINE_LIMIT: usize = 200;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ZeusPageExperiment {
-    reload: Option<(bool, Duration)>,
-    script: Option<String>,
-    block_url_patterns: Vec<String>,
-    preload_script: Option<String>,
-    pub clear_cache: bool,
-    pub disable_cache: bool,
-    pub capture_body_url_patterns: Vec<String>,
-    pub metric_script: Option<String>,
-    pub stop_condition_script: Option<String>,
-}
+const MAX_TARGET_SCRIPT_BYTES: usize = 8 * 1024;
 
 impl ZeusPageExperiment {
     pub fn parse(args: &Value) -> Option<Self> {
@@ -74,6 +64,7 @@ impl ZeusPageExperiment {
                     | "disable_cache"
                     | "capture_body_url_patterns"
                     | "metric_script"
+                    | "target_ok_script"
                     | "stop_condition_script"
             )
         }) {
@@ -129,6 +120,7 @@ impl ZeusPageExperiment {
             disable_cache: flag("disable_cache")?,
             capture_body_url_patterns: patterns("capture_body_url_patterns", 8)?,
             metric_script: trial_script("metric_script", 16 * 1024)?,
+            target_ok_script: trial_script("target_ok_script", MAX_TARGET_SCRIPT_BYTES)?,
             stop_condition_script: trial_script("stop_condition_script", 8 * 1024)?,
         })
     }
@@ -136,6 +128,7 @@ impl ZeusPageExperiment {
     pub fn has_script(&self) -> bool {
         self.script.is_some()
             || self.metric_script.is_some()
+            || self.target_ok_script.is_some()
             || self.stop_condition_script.is_some()
     }
 
@@ -461,6 +454,7 @@ struct TrialBodies {
     tracked: std::collections::HashMap<String, TrackedResponse>,
     captured: Vec<TrialBody>,
     pending: usize,
+    oversized: usize,
 }
 
 impl TrialBodies {
@@ -537,6 +531,7 @@ impl ReloadNetwork {
                 if !active() {
                     return;
                 }
+                let started = Instant::now();
                 if let Some(item) = network::event(args) {
                     if let Ok(mut trace) = trace.lock() {
                         trace.record(method, &item, true);
@@ -546,6 +541,9 @@ impl ReloadNetwork {
                             bodies.record(&capture.0, &capture.1, &item);
                         }
                     }
+                }
+                if let Ok(mut trace) = trace.lock() {
+                    trace.overhead += started.elapsed();
                 }
             })?);
         }
@@ -590,11 +588,16 @@ impl ReloadNetwork {
                             bodies.pending -= 1;
                             if !revoked.load(Ordering::Acquire) && !finished.load(Ordering::Acquire)
                             {
-                                if let Some(text) = reply
-                                    .and_then(response_body_text)
-                                    .filter(|text| text.len() <= body_store::MAX_SINGLE_BODY_BYTES)
-                                {
-                                    bodies.captured.push((epoch, id, response, text));
+                                match reply.map(response_body_text) {
+                                    Some(ResponseBody::Text(text))
+                                        if text.len() <= body_store::MAX_SINGLE_BODY_BYTES =>
+                                    {
+                                        bodies.captured.push((epoch, id, response, text));
+                                    }
+                                    Some(ResponseBody::Text(_) | ResponseBody::Oversized) => {
+                                        bodies.oversized += 1;
+                                    }
+                                    Some(ResponseBody::Unavailable) | None => {}
                                 }
                             }
                         },
@@ -774,6 +777,7 @@ const SNAPSHOT: &str = r#"(cutoff, isYouTube) => {
             document.getElementById('movie_player')?.classList.contains('ad-showing') === true,
         player_timings:playerTimings,
         slow_resources:resources.slice(0, 10), resources_truncated:entries.length > 2500,
+        page_epoch_ms:Date.now(),
         clock_origin_epoch_ms:Math.round(timeOrigin), epoch_ms:Math.round(timeOrigin + elapsed),
         resource_count:entries.length, video_count:videos.length, sampled_at_ms:elapsed};
 }"#;
@@ -917,7 +921,7 @@ fn payload(
     let st_len = scriptlet_trace.len();
     bounded(
         json!({
-            "ok":true,"mode":if reload.is_some() {"reload_benchmark"} else {"measure_now"},
+            "ok":true,"runner_ok":true,"mode":if reload.is_some() {"reload_benchmark"} else {"measure_now"},
             "observe_ms":reload.map(|(_, window)| window.as_millis() as u64),
             "ignore_cache":reload.map(|(ignore_cache, _)| ignore_cache),
             "clear_cache":experiment.clear_cache,
@@ -964,6 +968,36 @@ fn finish_sample(
     deadline: Instant,
     done: super::Done,
 ) {
+    let done: super::Done = {
+        let target = target.clone();
+        let source = experiment.target_ok_script.clone();
+        Box::new(move |result| {
+            let Some(mut result) = result else {
+                done(None);
+                return;
+            };
+            let Some(source) = source else {
+                result["target_ok"] = Value::Null;
+                done(Some(result));
+                return;
+            };
+            // Coerce in the renderer so only the predicate's boolean leaves it.
+            let expression = format!(
+                "({}).then(result => result.ok ? !!result.value : null)",
+                eval_js_expression(&source)
+            );
+            let current = target.clone();
+            evaluate_trial(
+                &target,
+                expression,
+                deadline.saturating_duration_since(Instant::now()),
+                move |value| {
+                    result["target_ok"] = json!(value.and_then(|value| value.as_bool()));
+                    done(current.active().then_some(result));
+                },
+            );
+        })
+    };
     let Some(script_src) = experiment.script.clone() else {
         done(payload(raw, qa, None, &experiment, is_youtube));
         return;
@@ -1033,13 +1067,15 @@ fn evaluate_trial(
     );
 }
 
-type StopReply = Box<dyn FnOnce(Option<u64>)>;
+type StopReply = Box<dyn FnOnce(Option<u64>, Duration)>;
 
 struct StopPoll {
     target: Target,
     expression: String,
     started: Instant,
     ends: Instant,
+    evaluation_started: Cell<Option<Instant>>,
+    overhead: Cell<Duration>,
     finish: RefCell<Option<StopReply>>,
     timeout: Cell<Option<super::super::ContentPolicyTimeout>>,
 }
@@ -1049,7 +1085,14 @@ impl StopPoll {
         drop(self.timeout.take());
         let finish = self.finish.borrow_mut().take();
         if let Some(finish) = finish {
-            finish(matched);
+            self.record_evaluation_time();
+            finish(matched, self.overhead.get());
+        }
+    }
+
+    fn record_evaluation_time(&self) {
+        if let Some(started) = self.evaluation_started.take() {
+            self.overhead.set(self.overhead.get() + started.elapsed());
         }
     }
 
@@ -1063,6 +1106,7 @@ impl StopPoll {
             return;
         }
         let next = self.clone();
+        self.evaluation_started.set(Some(now));
         evaluate_trial(
             &self.target,
             self.expression.clone(),
@@ -1071,6 +1115,7 @@ impl StopPoll {
                 if next.finish.borrow().is_none() {
                     return;
                 }
+                next.record_evaluation_time();
                 if value == Some(Value::Bool(true)) && Instant::now() < next.ends {
                     next.settle(Some(next.started.elapsed().as_millis() as u64));
                     return;
@@ -1126,6 +1171,10 @@ pub(crate) fn sample(
 ) {
     if experiment.metric_script.as_ref().is_some_and(|script| {
         reload.is_none() || script.len() > 16 * 1024 || !developer_script_allowed(script)
+    }) || experiment.target_ok_script.as_ref().is_some_and(|script| {
+        reload.is_none()
+            || script.len() > MAX_TARGET_SCRIPT_BYTES
+            || !developer_script_allowed(script)
     }) || experiment
         .stop_condition_script
         .as_ref()
@@ -1169,13 +1218,16 @@ pub(crate) fn sample(
                 expression,
                 started,
                 ends,
-                finish: RefCell::new(Some(Box::new(move |matched| {
+                evaluation_started: Cell::new(None),
+                overhead: Cell::new(Duration::ZERO),
+                finish: RefCell::new(Some(Box::new(move |matched, poll_overhead| {
                     sample_now(
                         (sample_target, adblock),
                         experiment,
                         reload,
                         is_youtube,
                         matched,
+                        poll_overhead,
                         done,
                     );
                 }))),
@@ -1202,6 +1254,7 @@ pub(crate) fn sample(
         reload,
         is_youtube,
         None,
+        Duration::ZERO,
         done,
     );
 }
@@ -1212,19 +1265,32 @@ fn sample_now(
     reload: Option<ZeusReloadWitness>,
     is_youtube: bool,
     matched: Option<u64>,
+    poll_overhead: Duration,
     done: super::Done,
 ) {
     if !target.active() {
         done(None);
         return;
     }
+    let sampling_started = Instant::now();
     let network = reload.as_ref().and_then(|witness| {
         witness.finished.store(true, Ordering::Release);
         let mut trace = witness.network.lock().ok()?;
         let completeness = trace.completeness();
         let (events, failures) = trace.take();
-        Some((completeness, events, failures))
+        Some((
+            trace.nav_id().to_owned(),
+            trace.overhead,
+            completeness,
+            events,
+            failures,
+        ))
     });
+    let nav_id = network
+        .as_ref()
+        .map_or_else(next_nav_id, |(id, ..)| id.clone());
+    let skew = Rc::new(Cell::new(None));
+    let sampled_skew = skew.clone();
     let deadline = target.deadline;
     let current = target.clone();
     let done: super::Done = Box::new(move |result| {
@@ -1233,28 +1299,52 @@ fn sample_now(
             return;
         };
         payload["adblock_decisions"] = json!(adblock.recent());
-        if let Some((completeness, events, failures)) = network {
+        let mut network_completeness = Value::Null;
+        let mut overhead = poll_overhead;
+        if let Some((_, network_overhead, completeness, events, failures)) = network {
+            overhead += network_overhead;
             if completeness["truncated"] == true {
                 payload["completeness"]["truncated"] = json!(true);
             }
-            payload["completeness"]["network"] = completeness;
+            network_completeness = completeness;
             payload["early_network_events"] = json!(events);
             payload["network_failures"] = json!(failures);
         }
+        let mut truncated_bodies = 0;
         if let Some(witness) = reload {
-            let (bodies, pending) = witness
+            let (bodies, pending, oversized) = witness
                 .bodies
                 .lock()
                 .map(|mut bodies| {
                     let captured = std::mem::take(&mut bodies.captured);
-                    (captured, bodies.pending)
+                    (captured, bodies.pending, bodies.oversized)
                 })
-                .map(|(captured, pending)| {
-                    (store_trial_bodies(witness.body_scope, captured), pending)
+                .map(|(captured, pending, oversized)| {
+                    (
+                        store_trial_bodies(witness.body_scope, captured),
+                        pending,
+                        oversized,
+                    )
                 })
                 .unwrap_or_default();
+            truncated_bodies = oversized
+                + bodies
+                    .iter()
+                    .filter(|body| body["stored_full"] == false)
+                    .count();
             payload["captured_bodies"] = json!(bodies);
             payload["completeness"]["body_reads_pending_at_stop"] = json!(pending);
+        }
+        payload["nav_id"] = json!(nav_id);
+        payload["observer_diagnostics"] = network::observer_diagnostics(
+            &nav_id,
+            skew.get(),
+            overhead + sampling_started.elapsed(),
+            &network_completeness,
+            truncated_bodies,
+        );
+        if !network_completeness.is_null() {
+            payload["completeness"]["network"] = network_completeness;
         }
         if let Some(ms) = matched {
             payload["stop_condition_matched_ms"] = json!(ms);
@@ -1291,6 +1381,7 @@ fn sample_now(
                 done(None);
                 return;
             };
+            sampled_skew.set(clock_skew_ms(&raw["page_epoch_ms"]));
             let still_current = timeline.clone();
             let for_script = timeline.clone();
             timeline.command(
@@ -1359,6 +1450,9 @@ pub(crate) fn start_reload(
             .metric_script
             .as_ref()
             .is_some_and(|script| script.len() > 16 * 1024 || !developer_script_allowed(script))
+        || experiment.target_ok_script.as_ref().is_some_and(|script| {
+            script.len() > MAX_TARGET_SCRIPT_BYTES || !developer_script_allowed(script)
+        })
         || experiment
             .stop_condition_script
             .as_ref()
@@ -1427,6 +1521,7 @@ fn reload_document(
     (patterns, revoked): (Vec<String>, Arc<AtomicBool>),
     done: impl FnOnce(Option<ZeusReloadWitness>) + 'static,
 ) {
+    let setup_started = Instant::now();
     let reload = target.clone();
     target.reload_loader(&url, {
         let url = url.clone();
@@ -1491,6 +1586,9 @@ fn reload_document(
                 {
                     done(None);
                     return;
+                }
+                if let Ok(mut trace) = pending.network.trace.lock() {
+                    trace.overhead += setup_started.elapsed();
                 }
                 pending.network.started.set(Some(Instant::now()));
                 ready.command(
@@ -1597,6 +1695,28 @@ mod tests {
         let mut wrong_mode = valid;
         wrong_mode["mode"] = json!("measure_now");
         assert!(ZeusPageExperiment::parse(&wrong_mode).is_none());
+    }
+
+    #[test]
+    fn target_predicate_is_optional_and_uses_the_trial_script_guard() {
+        assert!(ZeusPageExperiment::default().target_ok_script.is_none());
+        let parse = |mode, source| {
+            ZeusPageExperiment::parse(&json!({"mode":mode,"target_ok_script":source}))
+        };
+        let valid = format!("{}false", " ".repeat(MAX_TARGET_SCRIPT_BYTES - 5));
+        let trial = parse("reload_benchmark", valid.as_str()).unwrap();
+        assert_eq!(trial.target_ok_script.as_deref(), Some(valid.as_str()));
+        assert!(trial.has_script());
+        assert!(parse("measure_now", "true").is_none());
+        for blocked in [
+            "document.cookie",
+            "localStorage.length",
+            "navigator.credentials",
+            "document.querySelector('input[type=\"password\"]')",
+            &format!("{valid} "),
+        ] {
+            assert!(parse("reload_benchmark", blocked).is_none());
+        }
     }
 
     #[test]

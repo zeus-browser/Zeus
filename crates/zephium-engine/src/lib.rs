@@ -58,9 +58,23 @@ pub use haptics::{haptic, Haptic};
 #[cfg(all(target_os = "windows", feature = "zeus"))]
 pub use host::zeus_scroll::{ZeusScrollResult, ZeusScrollTarget};
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
-pub use platform::windows::zeus_developer_actions::experiment::{
-    ZeusPageExperiment, ZeusReloadWitness,
-};
+pub use platform::windows::zeus_developer_actions::experiment::ZeusReloadWitness;
+
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ZeusPageExperiment {
+    reload: Option<(bool, std::time::Duration)>,
+    script: Option<String>,
+    block_url_patterns: Vec<String>,
+    preload_script: Option<String>,
+    pub clear_cache: bool,
+    pub disable_cache: bool,
+    pub capture_body_url_patterns: Vec<String>,
+    pub metric_script: Option<String>,
+    /// Optional reload-trial predicate (up to 8 KiB of JavaScript).
+    pub target_ok_script: Option<String>,
+    pub stop_condition_script: Option<String>,
+}
 
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 use platform::windows::zeus_developer_actions::body_store;
@@ -1878,6 +1892,28 @@ impl WebviewEngine {
             done,
             |done| done(None),
             move |host, done| done(host.zeus_native_document_witness(id, profile)),
+        );
+    }
+
+    /// Native presence and HTTP commit flags for already enumerated Shell tabs.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    #[doc(hidden)]
+    pub fn zeus_browse_tab_readiness(
+        &self,
+        profile: ProfileId,
+        tabs: Vec<ItemId>,
+        done: impl FnOnce(Option<Vec<(bool, bool)>>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                done(Some(
+                    tabs.into_iter()
+                        .map(|id| host.zeus_browse_tab_readiness(id, profile))
+                        .collect(),
+                ));
+            },
         );
     }
 

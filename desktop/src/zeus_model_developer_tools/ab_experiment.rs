@@ -16,7 +16,7 @@ use zephium_engine::{
     WebviewEngine, ZeusBlockerOverride, ZeusNativeDocumentWitness, ZeusPageExperiment,
 };
 
-use super::runs_store::{epoch_ms, Kind, RunsStore};
+use super::runs_store::{epoch_ms, Kind, RunsStore, TrialMetadata};
 
 pub(super) const NAME: &str = "zeus_ab_experiment";
 const MAX_EXPERIMENTS: usize = 6;
@@ -24,12 +24,12 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
 const SCOPE_CHANGED: &str = "The experiment tab or document changed.";
 const UNAVAILABLE: &str = "The experiment is unavailable or outside the current scope.";
 const ARM_OVERRIDES: &[&str] = &["clear_cache", "disable_cache", "capture_body_url_patterns"];
-const PLAN_SCRIPTS: &[&str] = &["metric_script", "stop_condition_script"];
+const PLAN_SCRIPTS: &[&str] = &["metric_script", "stop_condition_script", "target_ok_script"];
 
 pub(super) fn definition() -> WorkModelTool {
     WorkModelTool {
         name: NAME.into(),
-        description: "Run alternating or sequential reload trials on one ordinary Zeus QA tab. Start returns an experiment ID immediately. Poll status for per-arm statistics and baseline deltas, or stop to restore native blocking. Raw trial summaries are optional. Requires Developer full permission and browser control. Keep the Work run open while its experiment is active.".into(),
+        description: "Run alternating or sequential reload trials on one ordinary Zeus QA tab. Start returns an experiment ID immediately. Poll status for per-arm statistics and baseline deltas, or stop to restore native blocking. Status returns lightweight trial IDs. Use zeus_data get_run with a trial ID for full observation details. runner_ok measures execution and restoration. target_ok measures the configured boolean script. Requires Developer full permission and browser control. Keep the Work run open while its experiment is active.".into(),
         schema: json!({
             "type":"object","required":["op"],"additionalProperties":false,
             "properties":{
@@ -56,6 +56,7 @@ pub(super) fn definition() -> WorkModelTool {
                 "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Default for all arms. An empty array on an arm disables capture for that arm."},
                 "metric_script":{"type":"string","maxLength":16384,"description":"Shared diagnostic metrics script evaluated at sample time."},
                 "stop_condition_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. A truthy result ends the trial early."},
+                "target_ok_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. Return a boolean for target success at sample time."},
                 "trials_per_arm":{"type":"integer","minimum":1,"maximum":10,"default":3},
                 "observe_ms":{"type":"integer","minimum":1500,"maximum":20000,"default":6000},
                 "interleave":{"type":"boolean","default":true},
@@ -253,6 +254,12 @@ struct TrialOutcome {
     arm: String,
     trial_index: usize,
     ok: bool,
+    runner_ok: bool,
+    target_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trial_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nav_id: Option<String>,
     epoch_ms: u64,
     nav_to_playing_ms: Option<f64>,
     ttfb_ms: Option<f64>,
@@ -274,14 +281,13 @@ struct TrialOutcome {
 }
 
 impl TrialOutcome {
-    fn new(arm: &str, trial_index: usize, result: Result<Value, &'static str>) -> Self {
+    fn new(arm: &str, trial_index: usize, result: Result<&Value, &'static str>) -> Self {
         let (sample, error) = match result {
-            Ok(value) if value["ok"] == true => (value, None),
-            Ok(_) => (
-                Value::Null,
-                Some("The native benchmark did not yield a sample."),
-            ),
-            Err(error) => (Value::Null, Some(error)),
+            Ok(value) if value["runner_ok"].as_bool().unwrap_or(value["ok"] == true) => {
+                (value, None)
+            }
+            Ok(value) => (value, Some("The native benchmark did not yield a sample.")),
+            Err(error) => (&Value::Null, Some(error)),
         };
         let time_origin = sample["clock_origin_epoch_ms"].as_u64();
         let time_end = sample["epoch_ms"].as_u64();
@@ -302,6 +308,10 @@ impl TrialOutcome {
             arm: arm.to_owned(),
             trial_index,
             ok: error.is_none(),
+            runner_ok: error.is_none(),
+            target_ok: sample["target_ok"].as_bool(),
+            trial_run_id: None,
+            nav_id: sample["nav_id"].as_str().map(str::to_owned),
             epoch_ms: time_end.unwrap_or_else(epoch_ms),
             nav_to_playing_ms: sample["nav_to_playing_ms"].as_f64(),
             ttfb_ms: sample["ttfb_ms"].as_f64(),
@@ -515,6 +525,11 @@ struct ArmStats<'a> {
     success_count: usize,
     failure_count: usize,
     success_rate: Option<f64>,
+    runner_ok_rate: Option<f64>,
+    target_ok_rate: Option<f64>,
+    target_ok_count: usize,
+    target_ok_missing: usize,
+    trial_run_ids: Vec<String>,
     nav_to_playing_ms: MetricStats,
     ttfb_ms: MetricStats,
     dom_content_loaded_ms: MetricStats,
@@ -549,13 +564,25 @@ fn compute_arm_stats<'a>(arms: &'a [String], outcomes: &[TrialOutcome]) -> Vec<A
             let metric = |get: fn(&TrialOutcome) -> Option<f64>| {
                 summarize(trials.iter().filter_map(|trial| get(trial)).collect(), n)
             };
-            let success_count = trials.iter().filter(|trial| trial.ok).count();
+            let success_count = trials.iter().filter(|trial| trial.runner_ok).count();
+            let targets = trials.iter().filter_map(|trial| trial.target_ok);
+            let target_count = targets.clone().count();
+            let target_ok_count = targets.filter(|&ok| ok).count();
             ArmStats {
                 arm,
                 trials_completed: n,
                 success_count,
                 failure_count: n - success_count,
                 success_rate: rate(success_count),
+                runner_ok_rate: rate(success_count),
+                target_ok_rate: (target_count > 0)
+                    .then(|| target_ok_count as f64 / target_count as f64),
+                target_ok_count,
+                target_ok_missing: n - target_count,
+                trial_run_ids: trials
+                    .iter()
+                    .filter_map(|trial| trial.trial_run_id.clone())
+                    .collect(),
                 nav_to_playing_ms: metric(|trial| trial.nav_to_playing_ms),
                 ttfb_ms: metric(|trial| trial.ttfb_ms),
                 dom_content_loaded_ms: metric(|trial| trial.dom_content_loaded_ms),
@@ -589,6 +616,8 @@ fn compute_deltas(stats: &[ArmStats<'_>]) -> Vec<Value> {
         "delta_nav_to_playing_median_ms": delta(treatment.nav_to_playing_ms.median, baseline.nav_to_playing_ms.median),
         "delta_ttfb_median_ms": delta(treatment.ttfb_ms.median, baseline.ttfb_ms.median),
         "delta_success_rate": delta(treatment.success_rate, baseline.success_rate),
+        "delta_runner_ok_rate": delta(treatment.runner_ok_rate, baseline.runner_ok_rate),
+        "delta_target_ok_rate": delta(treatment.target_ok_rate, baseline.target_ok_rate),
     })).collect()
 }
 
@@ -610,6 +639,7 @@ struct Progress {
 
 struct Experiment {
     id: String,
+    run_id: String,
     owner: Owner,
     runs: RunsStore,
     arms: Vec<String>,
@@ -639,6 +669,42 @@ impl Experiment {
         self.wake.notify_one();
     }
 
+    fn record_trial(
+        &self,
+        arm: &str,
+        index: usize,
+        result: Result<Value, &'static str>,
+        restored: bool,
+    ) {
+        let mut trial = TrialOutcome::new(arm, index, result.as_ref().map_err(|&error| error));
+        if !restored {
+            trial.runner_ok = false;
+            trial.ok = false;
+            trial.error = Some("WebView2 did not confirm trial restoration.");
+        }
+        let mut detail = result.unwrap_or_else(|_| json!({}));
+        if !detail.is_object() {
+            detail = json!({"sample":detail});
+        }
+        detail["epoch_ms"] = json!(trial.epoch_ms);
+        detail["runner_ok"] = json!(trial.runner_ok);
+        detail["target_ok"] = json!(trial.target_ok);
+        detail["restored"] = json!(restored);
+        detail["error"] = json!(trial.error);
+        let mut progress = self.progress();
+        trial.trial_run_id = Some(self.runs.record_child(
+            (self.owner.profile, self.owner.work),
+            TrialMetadata {
+                parent_run_id: Some(self.run_id.clone()),
+                trial_index: Some(index),
+                arm_name: Some(arm.to_owned()),
+                nav_id: trial.nav_id.clone(),
+            },
+            &detail,
+        ));
+        progress.trials.push(trial);
+    }
+
     fn finish(&self, status: Status, restored: bool) {
         let mut progress = self.progress();
         if progress.status != Status::Running {
@@ -658,8 +724,9 @@ impl Experiment {
             .iter()
             .flat_map(|trial| &trial.captured_body_ids)
             .collect::<Vec<_>>());
-        self.runs.record(
+        self.runs.record_reserved(
             (self.owner.profile, self.owner.work),
+            self.run_id.clone(),
             Kind::AbExperiment,
             &summary,
         );
@@ -678,9 +745,11 @@ impl Experiment {
             json!(progress.status)
         };
         let mut value = json!({
-            "ok":true,"experiment_id":self.id,"status":status,
+            "ok":true,"experiment_id":self.id,"run_id":self.run_id,"status":status,
             "total_trials":self.total_trials,"trials_completed":progress.trials.len(),
-            "arms":stats,"comparisons":compute_deltas(&stats),"restored":progress.restored
+            "arms":stats,"comparisons":compute_deltas(&stats),"restored":progress.restored,
+            "runner_ok":progress.status == Status::Completed && progress.restored && progress.trials.iter().all(|trial| trial.runner_ok),
+            "trial_run_ids":progress.trials.iter().filter_map(|trial| trial.trial_run_id.as_deref()).collect::<Vec<_>>()
         });
         if include_raw_trials {
             let mut remaining_metrics_bytes = 48 * 1024;
@@ -801,6 +870,7 @@ pub(super) async fn execute(
             let total_trials = arms.len() * plan.trials_per_arm;
             let experiment = Arc::new(Experiment {
                 id: id.clone(),
+                run_id: work.developer_runs.reserve_id(),
                 owner,
                 runs: work.developer_runs.clone(),
                 arms: arms.clone(),
@@ -1039,15 +1109,7 @@ async fn run(
                 }
                 Err(error) => (Err(error), reload_dispatched || error == SCOPE_CHANGED),
             };
-            let payload = if restored && cdp_restored {
-                payload
-            } else {
-                Err("WebView2 did not confirm trial restoration.")
-            };
-            experiment
-                .progress()
-                .trials
-                .push(TrialOutcome::new(&arm.name, trial_index, payload));
+            experiment.record_trial(&arm.name, trial_index, payload, restored && cdp_restored);
             if !restored || !cdp_restored || abort {
                 status = Status::Failed;
                 break;
@@ -1277,7 +1339,7 @@ mod tests {
             "op":"start",
             "clear_cache":true,"disable_cache":true,
             "capture_body_url_patterns":["/metrics.json"],
-            "metric_script":"({duration: 5})","stop_condition_script":"true",
+            "metric_script":"({duration: 5})","stop_condition_script":"true","target_ok_script":"false",
             "arms":[{"name":"baseline"},{"name":"treatment","clear_cache":false,
                 "disable_cache":false,"capture_body_url_patterns":[]}]
         });
@@ -1293,12 +1355,15 @@ mod tests {
         for arm in &plan.arms {
             assert_eq!(arm.reload.metric_script.as_deref(), Some("({duration: 5})"));
             assert_eq!(arm.reload.stop_condition_script.as_deref(), Some("true"));
+            assert_eq!(arm.reload.target_ok_script.as_deref(), Some("false"));
         }
         for (key, value) in [
             ("clear_cache", json!("true")),
             ("capture_body_url_patterns", json!(vec!["pattern"; 9])),
             ("metric_script", json!("document.cookie")),
             ("stop_condition_script", json!("x".repeat(8193))),
+            ("target_ok_script", json!("x".repeat(8193))),
+            ("target_ok_script", json!("document.cookie")),
         ] {
             let mut invalid = args.clone();
             invalid[key] = value;
@@ -1316,7 +1381,7 @@ mod tests {
             TrialOutcome::new(
                 arm,
                 index,
-                Ok(json!({
+                Ok(&json!({
                     "ok":true,"custom_metrics":custom,"stop_condition_matched_ms":stop,
                     "captured_bodies":[{"body_id":"b2","mime_type":"application/json"}]
                 })),
@@ -1402,7 +1467,7 @@ mod tests {
             TrialOutcome::new(
                 arm,
                 index,
-                Ok(json!({
+                Ok(&json!({
                     "ok":true, "nav_to_playing_ms":nav, "ttfb_ms":ttfb, "ad_showing_seen":ad
                 })),
             )
@@ -1457,7 +1522,7 @@ mod tests {
         let trial = TrialOutcome::new(
             "baseline",
             1,
-            Ok(json!({
+            Ok(&json!({
                 "ok":true, "clock_origin_epoch_ms":100, "epoch_ms":150,
                 "network_failures":[{}],
                 "adblock_decisions":[
@@ -1479,6 +1544,84 @@ mod tests {
         );
     }
 
+    fn test_experiment(id: usize, owner: Owner, runs: &RunsStore) -> Arc<Experiment> {
+        Arc::new(Experiment {
+            id: id.to_string(),
+            run_id: runs.reserve_id(),
+            owner,
+            runs: runs.clone(),
+            arms: vec!["baseline".into(), "treatment".into()],
+            total_trials: 6,
+            generation: 0,
+            cancelled: AtomicBool::new(false),
+            wake: Notify::new(),
+            progress: Mutex::new(Progress {
+                status: Status::Running,
+                restored: false,
+                trials: Vec::new(),
+                trial_attempt: None,
+            }),
+        })
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_separates_runner_and_target_and_links_complete_trial_runs() {
+        let runs = RunsStore::default();
+        let owner = Owner {
+            profile: ProfileId::from(1),
+            work: None,
+        };
+        let scope = (owner.profile, owner.work);
+        let experiment = test_experiment(0, owner, &runs);
+        let detail = json!({"ok":true,"runner_ok":true,"target_ok":false,"nav_id":"n1",
+            "network_failures":[{"reason":"example"}],"scriptlets":[{"name":"example"}],
+            "custom_metrics":{"ready":false,"latency":10}});
+        experiment.record_trial("baseline", 1, Ok(detail.clone()), true);
+        experiment.record_trial("baseline", 2, Err("sampling failed"), true);
+        experiment.record_trial(
+            "treatment",
+            1,
+            Ok(json!({"ok":true,"runner_ok":true,
+            "target_ok":true,"custom_metrics":{"ready":true,"latency":5}})),
+            false,
+        );
+        experiment.finish(Status::Failed, false);
+
+        let status = experiment.summary(false);
+        assert!(status.get("raw_trials").is_none());
+        assert_eq!(status["trial_run_ids"], json!(["r2", "r3", "r4"]));
+        assert_eq!(status["arms"][0]["trial_run_ids"], json!(["r2", "r3"]));
+        assert_eq!(status["arms"][0]["runner_ok_rate"], 0.5);
+        assert_eq!(status["arms"][0]["target_ok_rate"], 0.0);
+        assert_eq!(status["arms"][0]["target_ok_missing"], 1);
+        assert!(status["arms"][0].get("network_failures").is_none());
+        assert_eq!(status["arms"][1]["runner_ok_rate"], 0.0);
+        assert_eq!(status["arms"][1]["target_ok_rate"], 1.0);
+        assert_eq!(status["comparisons"][0]["delta_target_ok_rate"], 1.0);
+        assert_eq!(
+            status["arms"][1]["custom_metrics_stats"]["ready"]["true_rate"],
+            1.0
+        );
+        let raw = experiment.summary(true);
+        assert_eq!(raw["raw_trials"][0]["trial_run_id"], "r2");
+        assert_eq!(raw["raw_trials"][0]["nav_id"], "n1");
+        let stored = json!(runs.get(scope, "r2").unwrap());
+        assert_eq!(stored["parent_run_id"], "r1");
+        assert_eq!(
+            stored["summary"]["network_failures"],
+            detail["network_failures"]
+        );
+        assert_eq!(stored["summary"]["scriptlets"], detail["scriptlets"]);
+        assert_eq!(
+            json!(runs.get(scope, "r4").unwrap())["summary"]["runner_ok"],
+            false
+        );
+        assert_eq!(
+            json!(runs.get(scope, "r1").unwrap())["summary"]["trial_run_ids"],
+            status["trial_run_ids"]
+        );
+    }
+
     #[test]
     fn zeus_model_ab_experiment_stop_revokes_trial_and_keeps_registry_slot_until_restoration() {
         let registry = Experiments::default();
@@ -1488,25 +1631,9 @@ mod tests {
         };
         let trial_attempt = Arc::new(AtomicBool::new(false));
         let runs = RunsStore::default();
-        let make = |id: usize| {
-            Arc::new(Experiment {
-                id: id.to_string(),
-                owner,
-                runs: runs.clone(),
-                arms: vec!["baseline".into(), "treatment".into()],
-                total_trials: 6,
-                generation: 0,
-                cancelled: AtomicBool::new(false),
-                wake: Notify::new(),
-                progress: Mutex::new(Progress {
-                    status: Status::Running,
-                    restored: false,
-                    trials: Vec::new(),
-                    trial_attempt: Some(trial_attempt.clone()),
-                }),
-            })
-        };
+        let make = |id| test_experiment(id, owner, &runs);
         let active = make(0);
+        active.progress().trial_attempt = Some(trial_attempt.clone());
         registry.insert(active.clone()).unwrap();
         registry.revoke();
         assert!(trial_attempt.load(Ordering::Acquire));

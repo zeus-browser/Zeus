@@ -9,9 +9,9 @@ use zephium_core::{ids::ProfileId, work::WorkId};
 
 /// The owner bridge uses its own profile scope, separate from every Work.
 pub(super) type Scope = (ProfileId, Option<WorkId>);
-const MAX_RUNS: usize = 48;
+const MAX_RUNS: usize = 256;
 const MAX_SCOPES: usize = 48;
-const MAX_SUMMARY_BYTES: usize = 64 * 1024;
+const MAX_SUMMARY_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,6 +19,27 @@ pub(super) enum Kind {
     Observe,
     Experiment,
     AbExperiment,
+    Trial,
+}
+
+#[derive(Default)]
+pub(super) struct RunFilters<'a> {
+    pub(super) kind: Option<Kind>,
+    pub(super) parent_run_id: Option<&'a str>,
+    pub(super) nav_id: Option<&'a str>,
+    pub(super) query: Option<&'a str>,
+}
+
+#[derive(Clone, Default, Serialize)]
+pub(super) struct TrialMetadata {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) parent_run_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) trial_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) arm_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) nav_id: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -28,6 +49,8 @@ pub(super) struct RunMetadata {
     epoch_ms: u64,
     url: Option<String>,
     captured_body_ids: Vec<String>,
+    #[serde(flatten)]
+    trial: TrialMetadata,
 }
 
 #[derive(Clone, Serialize)]
@@ -60,19 +83,54 @@ impl RunsStore {
     }
 
     pub(super) fn record(&self, scope: Scope, kind: Kind, result: &Value) {
+        self.record_reserved(scope, self.reserve_id(), kind, result);
+    }
+
+    pub(super) fn reserve_id(&self) -> String {
+        let mut store = self.lock();
+        store.next_id += 1;
+        format!("r{}", store.next_id)
+    }
+
+    pub(super) fn record_reserved(&self, scope: Scope, run_id: String, kind: Kind, result: &Value) {
+        self.insert(scope, run_id, kind, TrialMetadata::default(), result);
+    }
+
+    pub(super) fn record_child(
+        &self,
+        scope: Scope,
+        trial: TrialMetadata,
+        result: &Value,
+    ) -> String {
+        let run_id = self.reserve_id();
+        self.insert(scope, run_id.clone(), Kind::Trial, trial, result);
+        run_id
+    }
+
+    fn insert(
+        &self,
+        scope: Scope,
+        run_id: String,
+        kind: Kind,
+        mut trial: TrialMetadata,
+        result: &Value,
+    ) {
         let time = result["epoch_ms"].as_u64().unwrap_or_else(epoch_ms);
+        if trial.nav_id.is_none() {
+            trial.nav_id = result["nav_id"].as_str().map(str::to_owned);
+        }
         let url = result["url"].as_str().and_then(origin_path);
         let captured_body_ids = body_ids(result);
         let summary = bounded_summary(result, url.as_deref());
         let mut store = self.lock();
-        store.next_id += 1;
         let run = Run {
             metadata: RunMetadata {
-                run_id: format!("r{}", store.next_id),
+                run_id,
                 kind,
                 epoch_ms: time,
                 url,
                 captured_body_ids,
+                trial,
             },
             summary,
         };
@@ -114,6 +172,41 @@ impl RunsStore {
         .unwrap_or_default()
     }
 
+    pub(super) fn list_filtered(
+        &self,
+        scope: Scope,
+        filters: RunFilters<'_>,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<Value>, usize) {
+        let mut total = 0;
+        let page = self
+            .list(scope)
+            .into_iter()
+            .filter(|run| filters.kind.is_none_or(|kind| run.kind == kind))
+            .filter(|run| {
+                filters
+                    .parent_run_id
+                    .is_none_or(|id| run.trial.parent_run_id.as_deref() == Some(id))
+                    && filters
+                        .nav_id
+                        .is_none_or(|id| run.trial.nav_id.as_deref() == Some(id))
+            })
+            .map(|run| json!(run))
+            .filter(|run| {
+                filters
+                    .query
+                    .is_none_or(|query| run.to_string().contains(query))
+            })
+            .filter_map(|run| {
+                let index = total;
+                total += 1;
+                (index >= offset && index - offset < limit).then_some(run)
+            })
+            .collect();
+        (page, total)
+    }
+
     pub(super) fn get(&self, scope: Scope, run_id: &str) -> Option<Run> {
         self.read(scope, |history| {
             history
@@ -131,24 +224,26 @@ impl RunsStore {
     }
 
     pub(super) fn stats(&self, scope: Scope) -> Value {
-        let ([observe, experiment, ab_experiment], dropped_runs) = self
+        let ([observe, experiment, ab_experiment, trial], dropped_runs) = self
             .read(scope, |history| {
-                let mut counts = [0; 3];
+                let mut counts = [0; 4];
                 for run in &history.runs {
                     counts[match run.metadata.kind {
                         Kind::Observe => 0,
                         Kind::Experiment => 1,
                         Kind::AbExperiment => 2,
+                        Kind::Trial => 3,
                     }] += 1;
                 }
                 (counts, history.dropped_runs)
             })
             .unwrap_or_default();
         json!({
-            "stored_runs":observe + experiment + ab_experiment,
+            "stored_runs":observe + experiment + ab_experiment + trial,
             "dropped_runs":dropped_runs,
             "observe":observe,"experiment":experiment,"ab_experiment":ab_experiment,
-            "capacity":MAX_RUNS
+            "trial":trial,
+            "capacity":MAX_RUNS,"detail_capacity_bytes":MAX_SUMMARY_BYTES
         })
     }
 }
@@ -304,5 +399,63 @@ mod tests {
         assert_eq!(run.summary["history_truncated"], true);
         assert!(run.summary["captured_bodies"][0].get("body").is_none());
         assert!(run.summary.to_string().len() <= MAX_SUMMARY_BYTES);
+    }
+
+    #[test]
+    fn zeus_model_runs_store_keeps_trial_detail_and_filters_by_parent() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(1), None);
+        let parent = runs.reserve_id();
+        let detail = json!({"network":[{"response":"x".repeat(255 * 1024)}],"scriptlets":[{}],"diagnostics":{"count":1}});
+        let trial = runs.record_child(
+            scope,
+            TrialMetadata {
+                parent_run_id: Some(parent.clone()),
+                trial_index: Some(1),
+                arm_name: Some("baseline".into()),
+                nav_id: Some("nav7".into()),
+            },
+            &detail,
+        );
+        runs.record_reserved(
+            scope,
+            parent.clone(),
+            Kind::AbExperiment,
+            &json!({"trial_run_ids":[trial]}),
+        );
+        let (rows, total) = runs.list_filtered(
+            scope,
+            RunFilters {
+                kind: Some(Kind::Trial),
+                parent_run_id: Some(&parent),
+                nav_id: Some("nav7"),
+                query: Some("baseline"),
+            },
+            0,
+            1,
+        );
+        assert_eq!(total, 1);
+        assert_eq!(rows[0]["run_id"], trial);
+        assert_eq!(rows[0]["kind"], "trial");
+        assert_eq!(rows[0]["parent_run_id"], parent);
+        assert_eq!(rows[0]["trial_index"], 1);
+        assert_eq!(rows[0]["arm_name"], "baseline");
+        assert_eq!(rows[0]["nav_id"], "nav7");
+        assert!(rows[0].get("summary").is_none());
+        assert_eq!(runs.get(scope, &trial).unwrap().summary, detail);
+        assert!(runs.get((ProfileId::from(2), None), &trial).is_none());
+        assert_eq!(
+            runs.list_filtered(
+                scope,
+                RunFilters {
+                    parent_run_id: Some("r99"),
+                    ..RunFilters::default()
+                },
+                0,
+                1
+            )
+            .1,
+            0
+        );
     }
 }

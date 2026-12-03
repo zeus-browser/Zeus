@@ -93,7 +93,7 @@ fn bundled_scriptlet_source<'a>(
         // adapters only in top-level HTTPS documents on the exact reviewed
         // hosts; Amazon also requires its /gp/video route.
         #[cfg(feature = "zeus-qa-trace")]
-        let trace_fn = "const __zt = (n,p,r) => { try { window.__zeusQaScriptletTrace?.record({scriptlet:n,phase:p,reason:r??null}); } catch {} };\n";
+        let trace_fn = "const __zt = (n,p,r) => { try { window.__zeusQaScriptletTrace?.record({scriptlet:n,phase:p,reason:r??null,before_preview:p==='applied'||p==='error'?'started':null,after_preview:p==='applied'?'completed':p==='error'?'threw':null}); } catch {} };\n";
         #[cfg(not(feature = "zeus-qa-trace"))]
         let trace_fn = "const __zt = () => {};\n";
         let skipped = |name| format!("__zt('{name}','skipped','qa_override_disabled');");

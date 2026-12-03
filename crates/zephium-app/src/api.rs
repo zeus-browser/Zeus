@@ -218,11 +218,11 @@ pub struct ZeusSelectedBrowseScope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZeusBrowseTab {
     pub tab_id: ItemId,
-    pub window: zephium_core::ids::WindowId,
-    pub space: zephium_core::ids::SpaceId,
     pub title: String,
-    pub url_origin_path: String,
+    pub url_origin_path: Option<String>,
     pub selected: bool,
+    pub webview_ready: bool,
+    pub committed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -829,6 +829,14 @@ pub enum Command {
     ZeusBrowseTabs {
         profile: ProfileId,
         reply: SyncSender<Option<Vec<ZeusBrowseTab>>>,
+    },
+    #[cfg(feature = "zeus")]
+    ZeusFocusBrowseTab {
+        profile: ProfileId,
+        tab: ItemId,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: TabCompletion,
     },
     #[cfg(feature = "zeus")]
     ZeusOpenBrowseTab {

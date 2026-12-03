@@ -1,6 +1,7 @@
 //! In-memory QA blocker evidence for ordinary WebViews.
 use serde_json::{json, Value};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use zephium_core::blocker::{
@@ -9,12 +10,14 @@ use zephium_core::blocker::{
 use zephium_core::ids::ProfileId;
 
 use super::super::zeus_developer_telemetry::{
-    classify_diagnostic_query, diagnostic_method, diagnostic_path, diagnostic_request_key, epoch_ms,
+    classification_field, classify_diagnostic_query, diagnostic_method, diagnostic_path,
+    diagnostic_request_key, epoch_ms, next_event_id,
 };
 
-const CAPACITY: usize = 160;
+const CAPACITY: usize = 1024;
 const RECENT: Duration = Duration::from_secs(120);
 static EVENTS: Mutex<(u64, VecDeque<AdblockDecisionEvent>)> = Mutex::new((0, VecDeque::new()));
+static DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
 static CLOCK_ORIGIN: LazyLock<u64> = LazyLock::new(epoch_ms);
 static BLOCKER_OVERRIDE: Mutex<Option<BlockerOverride>> = Mutex::new(None);
 
@@ -206,13 +209,14 @@ pub(super) fn bypasses_block(profile: ProfileId, request_url: &str) -> bool {
 pub(super) struct AdblockDecisionEvent {
     at: Instant,
     seq_id: u64,
+    event_id: String,
     epoch_ms: u64,
     scope: AdblockViewScope,
     profile: ProfileId,
     host: String,
     path: String,
     method: Option<&'static str>,
-    query_class: Option<Value>,
+    query_class: Value,
     request_key: u64,
     resource_type: NetworkResourceType,
     decision: &'static str,
@@ -309,6 +313,7 @@ pub(super) fn prepare(
     Some(AdblockDecisionEvent {
         at: Instant::now(),
         seq_id: 0,
+        event_id: String::new(),
         epoch_ms: epoch_ms(),
         scope: AdblockViewScope {
             view: view.to_owned(),
@@ -330,14 +335,17 @@ pub(super) fn prepare(
 pub(super) fn record(mut event: AdblockDecisionEvent, applied: bool) {
     // WebResourceRequested must never wait on a diagnostic reader.
     let Ok(mut state) = EVENTS.try_lock() else {
+        DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed);
         return;
     };
     let (seq, events) = &mut *state;
     if events.len() == CAPACITY {
         events.pop_front();
+        DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed);
     }
     *seq += 1;
     event.seq_id = *seq;
+    event.event_id = next_event_id();
     event.applied = applied;
     events.push_back(event);
 }
@@ -366,13 +374,15 @@ fn recent(limit: usize, matches: impl Fn(&AdblockDecisionEvent) -> bool) -> Vec<
         .filter(|event| event.at.elapsed() <= RECENT && matches(event))
         .take(limit)
         .map(|event| {
+            let query = Some(&event.query_class);
             json!({
-                "seq_id":event.seq_id,"epoch_ms":event.epoch_ms,
+                "event_id":event.event_id,"seq_id":event.seq_id,"epoch_ms":event.epoch_ms,
                 "clock_origin_epoch_ms":*CLOCK_ORIGIN,
                 "t_ms":event.epoch_ms.saturating_sub(*CLOCK_ORIGIN),
                 "host":event.host,"path":event.path,"method":event.method,"decision":event.decision,
-                "query_class":event.query_class,"media_role":event.query_class.as_ref()
-                    .and_then(|query| query.get("media_role")).and_then(Value::as_str).unwrap_or("unknown"),
+                "query_class":query,"media_role":classification_field(query, "media_role", "unknown"),
+                "classification_status":classification_field(query, "classification_status", "undetermined"),
+                "confidence":classification_field(query, "confidence", "low"),
                 "resource_type":format!("{:?}",event.resource_type),"filter_hint":event.trace.filter_rule,
                 "filter_rule":event.trace.filter_rule,"exception_rule":event.trace.exception_rule,
                 "filter_source":event.trace.filter_source,"filter_set_version":event.trace.filter_set_version,
@@ -522,6 +532,9 @@ mod tests {
 
         let row = &scope.recent()[0];
         let now = row["epoch_ms"].as_u64().unwrap();
+        assert!(row["event_id"].as_str().unwrap().starts_with("ev"));
+        assert_eq!(row["classification_status"], "undetermined");
+        assert_eq!(row["confidence"], "low");
         assert_eq!(row["filter_hint"], row["filter_rule"]);
         assert_eq!(row["applied"], true);
         assert_eq!(

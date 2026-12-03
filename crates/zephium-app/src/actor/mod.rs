@@ -1081,6 +1081,25 @@ impl Handle {
     }
 
     #[cfg(feature = "zeus")]
+    pub async fn zeus_focus_browse_tab(
+        &self,
+        profile: ProfileId,
+        tab: ItemId,
+        revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+    ) -> Option<ItemId> {
+        let (replier, reply) = crate::reply::channel();
+        let _ = self.queue.try_push(Command::ZeusFocusBrowseTab {
+            profile,
+            tab,
+            revoked,
+            deadline,
+            done: crate::TabCompletion::new(move |tab| replier.send(tab)),
+        });
+        reply.await.flatten()
+    }
+
+    #[cfg(feature = "zeus")]
     pub async fn zeus_open_browse_tab(
         &self,
         source: crate::ZeusSelectedBrowseScope,

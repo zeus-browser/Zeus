@@ -25,6 +25,25 @@ fn admits_document(
 
 impl EngineHost {
     #[cfg(feature = "zeus-qa-trace")]
+    pub(crate) fn zeus_browse_tab_readiness(&self, id: ItemId, profile: ProfileId) -> (bool, bool) {
+        if !matches!(self.partitions.get(&id), Some(Partition::Default(owner) | Partition::Persistent(owner)) if *owner == profile)
+        {
+            return (false, false);
+        }
+        self.views.get(&id).map_or((false, false), |view| {
+            let committed = view
+                .navigation
+                .committed_snapshot()
+                .is_some_and(|(epoch, target)| {
+                    !view.navigation.document_replaced(epoch)
+                        && url::Url::parse(&target)
+                            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                });
+            (true, committed)
+        })
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
     pub(crate) fn zeus_experiment_reload_committed(
         &self,
         expected: ZeusNativeDocumentWitness,

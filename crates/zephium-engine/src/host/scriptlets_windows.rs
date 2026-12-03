@@ -64,6 +64,14 @@ impl InstallTrace {
             InstallPhase::BeforeLoad => "before_load",
             InstallPhase::Refresh => "refresh",
         };
+        // Use fixed registration states. Script source and registration IDs
+        // can contain private information and are never used as previews.
+        let previews = match result {
+            InstallResult::Ok => Some(("pending", "registered")),
+            InstallResult::Reused => Some(("registered", "registered")),
+            InstallResult::Pending => Some(("pending", "pending")),
+            _ => None,
+        };
         let result = match result {
             InstallResult::Ok => "ok",
             InstallResult::NoSource => "no_source",
@@ -76,10 +84,14 @@ impl InstallTrace {
             InstallResult::Superseded => "superseded",
         };
         let generation = self.generation;
-        writeln!(
+        write!(
             out,
             "zeus: blocker phase={phase} generation={generation} scriptlet_install={result} elapsed_ms={elapsed_ms}"
-        )
+        )?;
+        if let Some((before, after)) = previews {
+            write!(out, " before_preview={before} after_preview={after}")?;
+        }
+        writeln!(out)
     }
 
     fn record(self, result: InstallResult) {
@@ -554,7 +566,7 @@ mod tests {
 
     #[cfg(feature = "zeus-qa-trace")]
     #[test]
-    fn qa_scriptlet_trace_uses_only_generation_fixed_codes_and_elapsed_ms() {
+    fn qa_scriptlet_trace_reports_fixed_registration_states() {
         let trace = InstallTrace {
             phase: InstallPhase::BeforeLoad,
             generation: 7,
@@ -576,6 +588,10 @@ mod tests {
             line,
             b"zeus: blocker phase=refresh generation=7 scriptlet_install=timeout elapsed_ms=2001\n"
         );
+
+        line.clear();
+        trace.write(&mut line, InstallResult::Ok, 6).unwrap();
+        assert!(line.ends_with(b" before_preview=pending after_preview=registered\n"));
 
         let mut slot = installed(4).unwrap();
         assert_eq!(unchanged_install(None), InstallResult::NoSource);

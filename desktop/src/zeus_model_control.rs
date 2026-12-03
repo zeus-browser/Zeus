@@ -14,7 +14,7 @@ use zephium_app::work_lead::tools::{
     LeadRunView, LeadScope, LeadToolContext, LeadToolFuture, LeadToolOutcome, LeadToolSet,
 };
 use zephium_app::{Handle, ZeusSelectedBrowseScope};
-use zephium_core::ids::ProfileId;
+use zephium_core::ids::{ItemId, ProfileId};
 use zephium_core::work::model::{WorkModelTool, WorkModelToolCall};
 use zephium_core::work::runtime::{WorkExecutionStatus, WorkRuntimeProjection};
 use zephium_core::work::{WorkAttemptId, WorkExecutionId, WorkId};
@@ -220,14 +220,18 @@ impl WorkControlOwner {
         scope: ZeusSelectedBrowseScope,
         explicit_tab: bool,
     ) -> Option<ControlCall<'_>> {
+        let call = self.begin_owner_tab_action()?;
+        call.select_target(scope, explicit_tab)?;
+        Some(call)
+    }
+
+    pub(super) fn begin_owner_tab_action(&self) -> Option<ControlCall<'_>> {
         let revoked = self.state.lock().ok()?.begin_pending(None, true)?;
-        let call = ControlCall {
+        Some(ControlCall {
             owner: self,
             revoked,
             retain_undo: false,
-        };
-        call.select_target(scope, explicit_tab)?;
-        Some(call)
+        })
     }
 
     pub(crate) fn stop_live_action(&self) {
@@ -590,6 +594,7 @@ async fn wait_approval(
 /// Live operations use the Full and Control settings as consent and share
 /// the selected-document checks and synchronous Stop fence of QA scroll.
 pub(crate) enum LivePageOperation {
+    FocusTab(ItemId),
     Action(serde_json::Value),
     Benchmark(ZeusPageExperiment),
     OpenTab { url: String, background: bool },
@@ -617,6 +622,28 @@ pub(crate) async fn live_page_action(
     let Some(call) = owner.begin_live_action(run, steps) else {
         return denied("unavailable");
     };
+    if let LivePageOperation::FocusTab(tab) = operation {
+        if context.cancelled().await || !live_control_allowed(work) || !call.current() {
+            return denied("scope_changed");
+        }
+        let result = tokio::select! {
+            biased;
+            _ = context.probe().wait_cancelled() => return denied("cancelled"),
+            result = dispatch_focus_tab(shell, run.profile, tab, &call) => result,
+        };
+        if context.cancelled().await
+            || !live_control_allowed(work)
+            || super::zeus_work_observe::receive_shell(shell.zeus_browse_profile())
+                .await
+                .is_none_or(|(profile, _)| profile != run.profile)
+        {
+            return denied("scope_changed");
+        }
+        return result.map_or_else(
+            || denied("unavailable"),
+            |value| LeadToolOutcome::ok(value.to_string()),
+        );
+    }
     let Some(scope) = target
         .query(shell)
         .await
@@ -642,6 +669,7 @@ pub(crate) async fn live_page_action(
         return denied("scope_changed");
     }
     let arguments = match operation {
+        LivePageOperation::FocusTab(_) => unreachable!(),
         LivePageOperation::Action(arguments) => arguments,
         LivePageOperation::Benchmark(experiment) => {
             return reload_benchmark(&call, shell, context, (target, scope, identity), experiment, work)
@@ -722,6 +750,23 @@ pub(crate) async fn live_page_action(
         || LeadToolOutcome::error("Page action was refused or could not be confirmed. Check the current page state before issuing another action."),
         |value| LeadToolOutcome::ok(value.to_string()),
     )
+}
+
+pub(super) async fn dispatch_focus_tab(
+    shell: &Handle,
+    profile: ProfileId,
+    tab: ItemId,
+    call: &ControlCall<'_>,
+) -> Option<serde_json::Value> {
+    let deadline = Instant::now() + APPLY_TIMEOUT;
+    tokio::time::timeout_at(
+        deadline.into(),
+        shell.zeus_focus_browse_tab(profile, tab, call.revocation(), deadline),
+    )
+    .await
+    .ok()
+    .flatten()?;
+    Some(json!({"ok":true,"action":"focus_tab","tab_id":tab,"selected":true}))
 }
 
 fn live_control_allowed(work: &super::work_product::WorkProductState) -> bool {

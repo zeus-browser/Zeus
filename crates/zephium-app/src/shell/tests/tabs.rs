@@ -86,7 +86,7 @@ fn opening_new_tabs_from_settings_waits_for_exact_restore_then_lays_out_once() {
 
 #[cfg(feature = "zeus")]
 #[test]
-fn zeus_same_profile_scope_lists_and_resolves_only_committed_ordinary_tabs() {
+fn zeus_browse_tabs_list_pending_and_blank_tabs_without_granting_document_scope() {
     let (mut shell, _engine, screen) = setup();
     shell.handle(Command::Bootstrap);
     let selected = active_id(&screen);
@@ -98,6 +98,10 @@ fn zeus_same_profile_scope_lists_and_resolves_only_committed_ordinary_tabs() {
         .open_background_tab(profile, space, Some(selected), background_url)
         .unwrap();
     assert_eq!(shell.zeus_browse_scope_for_tab(profile, background), None);
+    let tabs = shell.zeus_browse_tabs(profile).unwrap();
+    assert_eq!(tabs[1].tab_id, background);
+    assert!(!tabs[1].selected);
+    assert!(!tabs[1].committed);
     commit_url(&mut shell, background, background_url);
     present_committed(&mut shell, background, background_url);
     for id in [selected, background] {
@@ -126,8 +130,15 @@ fn zeus_same_profile_scope_lists_and_resolves_only_committed_ordinary_tabs() {
             .collect::<Vec<_>>(),
         vec![(selected, true), (background, false)]
     );
-    assert_eq!(tabs[1].url_origin_path, "https://example.test/watch");
-    assert_eq!(tabs[1].title, tabs[1].url_origin_path);
+    assert_eq!(
+        tabs[1].url_origin_path.as_deref(),
+        Some("https://example.test/watch")
+    );
+    assert_eq!(
+        Some(tabs[1].title.as_str()),
+        tabs[1].url_origin_path.as_deref()
+    );
+    assert!(tabs[1].webview_ready && tabs[1].committed);
     assert_eq!(
         shell.zeus_browse_scope_for_tab(ProfileId::from(999), background),
         None
@@ -155,9 +166,11 @@ fn zeus_same_profile_scope_lists_and_resolves_only_committed_ordinary_tabs() {
     assert_eq!(selected_scope.space, space);
     assert_eq!(selected_scope.window, scope.window);
     let tabs = shell.zeus_browse_tabs(profile).unwrap();
-    assert_eq!(tabs.len(), 1);
-    assert_eq!(tabs[0].tab_id, selected);
-    assert!(!tabs[0].selected);
+    let old = tabs.iter().find(|tab| tab.tab_id == selected).unwrap();
+    assert!(!old.selected);
+    let blank = tabs.iter().find(|tab| tab.tab_id == background).unwrap();
+    assert_eq!(blank.url_origin_path.as_deref(), Some("about:blank"));
+    assert!(!blank.committed);
 
     shell.handle(Command::Run("window.newPrivate".into()));
     let private = focused_scope(&shell).0;
@@ -234,9 +247,66 @@ fn zeus_browse_profile_resolves_ordinary_tabs_when_new_tab_is_selected() {
         Some(ordinary)
     );
     let tabs = shell.zeus_browse_tabs(ordinary.profile).unwrap();
-    assert_eq!(tabs.len(), 1);
+    assert_eq!(tabs.len(), 2);
     assert_eq!(tabs[0].tab_id, tab);
     assert!(!tabs[0].selected);
+    assert!(tabs[1].selected);
+    assert_eq!(tabs[1].url_origin_path.as_deref(), Some("zeus://newtab"));
+    assert!(!tabs[1].webview_ready && !tabs[1].committed);
+}
+
+#[cfg(feature = "zeus")]
+#[test]
+fn zeus_browse_tabs_include_all_lazy_tabs_and_focus_recreates_a_view() {
+    let (mut shell, _engine, _) = setup();
+    shell.handle(Command::Bootstrap);
+    let (profile, space) = focused_scope(&shell);
+    let mut lazy = Vec::new();
+    for _ in 0..51 {
+        let id = ItemId::generate();
+        assert!(shell.items.insert_tab(
+            id,
+            Placement::Space {
+                space,
+                section: SpaceSection::Today
+            }
+        ));
+        assert!(shell
+            .items
+            .set_committed_url_str(id, "https://example.test/lazy"));
+        lazy.push(id);
+    }
+    shell.windows.focused_mut().unwrap().active = None;
+    let tabs = shell.zeus_browse_tabs(profile).unwrap();
+    assert_eq!(tabs.len(), 52);
+    assert!(tabs
+        .iter()
+        .all(|tab| !tab.selected && !tab.webview_ready && !tab.committed));
+    assert!(tabs.iter().any(|tab| tab.tab_id == lazy[50]));
+
+    let target = lazy[50];
+    let focus = |shell: &mut Shell, profile, revoked, deadline| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        shell.handle(Command::ZeusFocusBrowseTab {
+            profile,
+            tab: target,
+            revoked: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(revoked)),
+            deadline,
+            done: crate::TabCompletion::new(move |tab| send.send(tab).unwrap()),
+        });
+        receive.try_recv().unwrap()
+    };
+    let now = std::time::Instant::now();
+    let deadline = now + std::time::Duration::from_secs(1);
+    assert_eq!(
+        focus(&mut shell, ProfileId::from(999), false, deadline),
+        None
+    );
+    assert_eq!(focus(&mut shell, profile, true, deadline), None);
+    assert_eq!(focus(&mut shell, profile, false, now), None);
+    assert_eq!(focus(&mut shell, profile, false, deadline), Some(target));
+    assert_eq!(shell.windows.focused().unwrap().active, Some(target));
+    assert!(shell.items.tab(target).unwrap().has_view());
 }
 
 #[cfg(feature = "zeus")]

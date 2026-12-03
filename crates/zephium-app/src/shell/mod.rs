@@ -1459,6 +1459,19 @@ impl Shell {
                 let _ = reply.send(self.zeus_browse_tabs(profile));
             }
             #[cfg(feature = "zeus")]
+            Command::ZeusFocusBrowseTab {
+                profile,
+                tab,
+                revoked,
+                deadline,
+                done,
+            } => {
+                let focused = !revoked.load(std::sync::atomic::Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                    && self.zeus_focus_browse_tab(profile, tab);
+                done.finish(focused.then_some(tab));
+            }
+            #[cfg(feature = "zeus")]
             Command::ZeusOpenBrowseTab {
                 source,
                 selected_source,

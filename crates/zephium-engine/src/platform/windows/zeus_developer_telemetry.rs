@@ -1,6 +1,8 @@
 //! Fixed main-document probe for the explicitly authorized Zeus QA full mode.
 
 use std::hash::{BuildHasher, RandomState};
+#[cfg(feature = "zeus-qa-trace")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +29,29 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     const __snap = Array.from.bind(Array);
     const __elapsed = performance.now.bind(performance);
     const __origin = performance.timeOrigin;
+    const __stackError = Error;
+    const __traceText = value => {
+        if (typeof value !== "string") return null;
+        if (/cookie|token|passw(?:ord|d)|secret|credential|authorization|bearer|session[_-]?id|api[_ -]?key|eyJ[\w-]+\.[\w-]+\./i.test(value)
+            || /[:][/][/]|[?#]/.test(value)) return "[redacted]";
+        return value.slice(0, 120).replace(/[\x00-\x1f\x7f]/g, " ")
+            .replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+    };
+    const __traceCaller = () => {
+        try {
+            const stack = new __stackError().stack;
+            if (typeof stack !== "string") return null;
+            for (const frame of stack.slice(0, 8192).split("\n").slice(1, 16)) {
+                const match = /^\s*at\s+(?:(.*?)\s+\()?(.+):(\d{1,9}):(\d{1,9})\)?$/.exec(frame);
+                if (!match) continue;
+                const name = match[1] || "<anonymous>";
+                if (/^(?:(?:Object\.)?record|__traceCaller|__zt|__run)$/.test(name)) continue;
+                // Keep the function label and coordinates only. Stack locations can carry secrets.
+                return __traceText(name + ":" + match[3] + ":" + match[4]);
+            }
+        } catch {}
+        return null;
+    };
     if (!window.__zeusQaScriptletTrace) {
         Object.defineProperty(window, "__zeusQaScriptletTrace", {
             value: Object.freeze({
@@ -41,7 +66,10 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         target: typeof entry.target === "string" ? entry.target.slice(0, 96) : null,
                         op: typeof entry.op === "string" ? entry.op.slice(0, 32) : null,
                         fields: Array.isArray(entry.fields) ? entry.fields.slice(0, 12).filter(f => typeof f === "string").map(f => f.slice(0, 48)) : null,
-                        reason: typeof entry.reason === "string" ? entry.reason.slice(0, 120) : null
+                        reason: typeof entry.reason === "string" ? entry.reason.slice(0, 120) : null,
+                        before_preview: __traceText(entry.before_preview),
+                        after_preview: __traceText(entry.after_preview),
+                        caller: typeof entry.caller === "string" ? __traceText(entry.caller) : __traceCaller()
                     });
                     __sNext = (__sNext + 1) % __sRing.length;
                     __sSize = Math.min(__sSize + 1, __sRing.length);
@@ -315,10 +343,28 @@ pub(super) fn diagnostic_path(url: &url::Url) -> String {
         .collect()
 }
 
+#[cfg(feature = "zeus-qa-trace")]
+pub(crate) fn next_event_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("ev{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(crate) fn next_nav_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("nav{}", NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 pub(super) fn epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_millis() as u64)
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) fn clock_skew_ms(page_epoch_ms: &Value) -> Option<i64> {
+    let page_epoch_ms = page_epoch_ms.as_i64().filter(|epoch| *epoch > 0)?;
+    i64::try_from(epoch_ms()).ok()?.checked_sub(page_epoch_ms)
 }
 
 pub(super) fn diagnostic_method(method: &str) -> Option<&'static str> {
@@ -336,7 +382,7 @@ pub(super) fn diagnostic_request_key(url: &url::Url, method: &str) -> u64 {
     HASHER.hash_one((before_fragment, diagnostic_method(method)))
 }
 
-pub(super) fn classify_diagnostic_query(url: &url::Url) -> Option<Value> {
+pub(super) fn classify_diagnostic_query(url: &url::Url) -> Value {
     use serde_json::Map;
     let mut class = Map::new();
     let mut signals = [false; 6];
@@ -456,20 +502,74 @@ pub(super) fn classify_diagnostic_query(url: &url::Url) -> Option<Value> {
     .zip(signals)
     .filter_map(|(name, matched)| matched.then_some(name))
     .collect();
-    if class.is_empty() && ad_signals.is_empty() && mime_kind.is_none() {
-        return None;
-    }
-    let (role, reason) = if !ad_signals.is_empty() {
-        ("ad", "ad_query_signals")
+    let (role, reason, status, confidence) = if !ad_signals.is_empty() {
+        ("ad", "ad_query_signals", "confirmed", "high")
     } else if class.get("ump").and_then(Value::as_str) == Some("1") {
-        ("ump_stream", "ump_multiplexed_without_ad_signals")
+        (
+            "ump_stream",
+            "ump_multiplexed_without_ad_signals",
+            "undetermined",
+            "low",
+        )
+    } else if let Some((role, reason)) = mime_kind {
+        (role, reason, "inferred", "medium")
     } else {
-        mime_kind.unwrap_or(("unknown", "insufficient_signals"))
+        ("unknown", "insufficient_signals", "undetermined", "low")
     };
+    class.insert("classification_status".into(), json!(status));
+    class.insert("confidence".into(), json!(confidence));
     class.insert("media_role".into(), json!(role));
     class.insert("media_role_reason".into(), json!(reason));
     class.insert("ad_signals".into(), json!(ad_signals));
-    Some(Value::Object(class))
+    Value::Object(class)
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) fn classification_field<'a>(
+    query: Option<&'a Value>,
+    key: &str,
+    fallback: &'static str,
+) -> &'a str {
+    query
+        .and_then(|class| class[key].as_str())
+        .unwrap_or(fallback)
+}
+
+fn scriptlet_preview(value: &Value) -> Option<String> {
+    let text = value.as_str()?;
+    let lower = text.to_ascii_lowercase();
+    if [
+        "cookie",
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "credential",
+        "authorization",
+        "bearer",
+        "session_id",
+        "session-id",
+        "sessionid",
+        "api_key",
+        "api-key",
+        "api key",
+        "apikey",
+        "://",
+        "?",
+        "#",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || (text.contains("eyJ") && text.matches('.').count() >= 2)
+    {
+        return Some("[redacted]".into());
+    }
+    Some(
+        text.chars()
+            .take(120)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect(),
+    )
 }
 
 pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
@@ -507,7 +607,10 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         "target": target,
         "op": op,
         "fields": fields,
-        "reason": reason
+        "reason": reason,
+        "before_preview": scriptlet_preview(&item["before_preview"]),
+        "after_preview": scriptlet_preview(&item["after_preview"]),
+        "caller": scriptlet_preview(&item["caller"])
     }))
 }
 
@@ -774,46 +877,62 @@ mod tests {
                 "mime=video%2Fmp4&itag=137&oad=1&ctier=L&source=youtube&c=WEB&dur=10.52",
                 "&sig=secret&lsig=secret&pot=secret&token=secret&ip=1.2.3.4&cpn=secret"
             )),
-            Some(json!({
+            json!({
                 "mime":"video/mp4","itag":"137","oad":"1","ctier":"L","source":"youtube",
                 "c":"WEB","dur":"10.52","cpn_present":true,"media_role":"ad",
-                "media_role_reason":"ad_query_signals","ad_signals":["oad","ctier=L"]
-            }))
+                "media_role_reason":"ad_query_signals","classification_status":"confirmed","confidence":"high","ad_signals":["oad","ctier=L"]
+            })
         );
         assert_eq!(
-            parse("mime=audio%2Fwebm&ctier=A").unwrap()["media_role"],
+            parse("mime=audio%2Fwebm&ctier=A")["media_role"],
             "main_audio"
         );
+        assert_eq!(parse("mime=video%2Fwebm")["media_role"], "main_video");
+        assert_eq!(parse("acont=1")["media_role"], "ad");
+        assert_eq!(parse("ctier=L")["media_role"], "ad");
         assert_eq!(
-            parse("mime=video%2Fwebm").unwrap()["media_role"],
-            "main_video"
-        );
-        assert_eq!(parse("acont=1").unwrap()["media_role"], "ad");
-        assert_eq!(parse("ctier=L").unwrap()["media_role"], "ad");
-        assert_eq!(
-            parse("oad=secret").unwrap(),
-            json!({"oad":null,"media_role":"ad","media_role_reason":"ad_query_signals","ad_signals":["oad"]})
+            parse("oad=secret"),
+            json!({"oad":null,"media_role":"ad","media_role_reason":"ad_query_signals","classification_status":"confirmed","confidence":"high","ad_signals":["oad"]})
         );
         assert_eq!(
-            parse("mime=video%2Fwebm&ump=1").unwrap()["media_role_reason"],
+            parse("mime=video%2Fwebm&ump=1")["media_role_reason"],
             "ump_multiplexed_without_ad_signals"
         );
         assert_eq!(
-            parse("ump=1&adformat=secret&ad_type=&source=yt_promo").unwrap(),
+            parse("ump=1&adformat=secret&ad_type=&source=yt_promo"),
             json!({"ump":"1","adformat":true,"ad_type":true,"media_role":"ad",
-                "media_role_reason":"ad_query_signals","ad_signals":["adformat","ad_type","source_ad"]})
+                "media_role_reason":"ad_query_signals","classification_status":"confirmed","confidence":"high","ad_signals":["adformat","ad_type","source_ad"]})
         );
         assert_eq!(
-            parse("mime=video%2Funlisted").unwrap(),
-            json!({"media_role":"main_video","media_role_reason":"video_mime_no_ad_signals","ad_signals":[]})
+            parse("mime=video%2Funlisted"),
+            json!({"media_role":"main_video","media_role_reason":"video_mime_no_ad_signals","classification_status":"inferred","confidence":"medium","ad_signals":[]})
         );
-        assert_eq!(parse("itag=140").unwrap()["media_role"], "unknown");
+        assert_eq!(parse("itag=140")["media_role"], "unknown");
         assert_eq!(
             parse(
                 "cpn_present=1&sig=secret&mime=secret%2Fvideo&source=1.2.3.4&itag=1.2.3.4&c=secret"
             ),
-            None
+            json!({"media_role":"unknown","media_role_reason":"insufficient_signals",
+                "classification_status":"undetermined","confidence":"low","ad_signals":[]})
         );
+    }
+
+    #[test]
+    fn scriptlet_mutation_evidence_is_redacted_before_truncating() {
+        let safe = "\u{754c}".repeat(120);
+        let traced = scriptlet_trace_event(&json!({
+            "scriptlet":"generic","phase":"mutation",
+            "before_preview":format!("{safe} password=private"),
+            "after_preview":format!("{safe}more"),
+            "caller":"https://example.test/app.js?key=private",
+        }))
+        .unwrap();
+        assert_eq!(traced["before_preview"], "[redacted]");
+        assert_eq!(traced["after_preview"], safe);
+        assert_eq!(traced["caller"], "[redacted]");
+        let omitted =
+            scriptlet_trace_event(&json!({"scriptlet":"generic","phase":"mutation"})).unwrap();
+        assert!(omitted["before_preview"].is_null());
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Bounded, header-free CDP network metadata shared by live and reload sampling.
 use super::super::content_filter::AdblockViewScope;
 use super::super::zeus_developer_telemetry::{
-    classify_diagnostic_query, diagnostic_method, diagnostic_request_key, epoch_ms,
+    classification_field, classify_diagnostic_query, diagnostic_method, diagnostic_request_key,
+    epoch_ms, next_event_id, next_nav_id,
 };
 use super::Receiver;
 
@@ -18,6 +19,7 @@ fn origin_path(raw: &str) -> Option<String> {
 }
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::time::Duration;
 use webview2_com::DevToolsProtocolEventReceivedEventHandler;
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2DevToolsProtocolEventReceivedEventArgs,
@@ -60,6 +62,8 @@ pub(super) struct Trace {
     responses: Vec<(u8, f64, Value)>,
     failures: Vec<Value>,
     scope: Option<AdblockViewScope>,
+    nav_id: String,
+    pub(super) overhead: Duration,
     clock_origin_epoch_ms: Option<u64>,
     dropped_requests: usize,
     dropped_responses: usize,
@@ -156,12 +160,6 @@ fn wall_time(item: &Value) -> Option<u64> {
         .then(|| epoch.round() as u64)
 }
 
-fn media_role(query: Option<&Value>) -> &str {
-    query
-        .and_then(|class| class["media_role"].as_str())
-        .unwrap_or("unknown")
-}
-
 pub(super) fn request_id(item: &Value) -> Option<&str> {
     item["requestId"].as_str().filter(|id| {
         !id.is_empty()
@@ -210,8 +208,13 @@ impl Trace {
     pub(super) fn for_scope(scope: AdblockViewScope) -> Self {
         Self {
             scope: Some(scope),
+            nav_id: next_nav_id(),
             ..Self::default()
         }
+    }
+
+    pub(super) fn nav_id(&self) -> &str {
+        &self.nav_id
     }
 
     pub(super) fn record(&mut self, method: &str, item: &Value, reload: bool) {
@@ -272,7 +275,7 @@ impl Trace {
                             .map(|(url, method)| diagnostic_request_key(url, method)),
                         method: raw_method.and_then(diagnostic_method),
                         redirect_from,
-                        query_class: parsed.as_ref().and_then(classify_diagnostic_query),
+                        query_class: parsed.as_ref().map(classify_diagnostic_query),
                         started_epoch_ms: wall_time(item).unwrap_or(received_epoch_ms),
                         initiator_type: match item
                             .pointer("/initiator/type")
@@ -334,15 +337,17 @@ impl Trace {
                     None
                 };
                 let origin = response_origin(matched.is_some(), response);
-                let response_query = response_url.as_ref().and_then(classify_diagnostic_query);
+                let response_query = response_url.as_ref().map(classify_diagnostic_query);
                 let query = response_query.as_ref();
                 let mut row = json!({
-                    "request_id":id,
+                    "event_id":next_event_id(),"nav_id":self.nav_id,"request_id":id,
                     "method":request.and_then(|entry| entry.method),
                     "redirect_from":request.and_then(|entry| entry.redirect_from.as_deref()),
                     "epoch_ms":epoch,"t_ms":epoch.saturating_sub(clock_origin),
                     "clock_origin_epoch_ms":clock_origin,
-                    "query_class":query,"media_role":media_role(query),
+                    "query_class":query,"media_role":classification_field(query, "media_role", "unknown"),
+                    "classification_status":classification_field(query, "classification_status", "undetermined"),
+                    "confidence":classification_field(query, "confidence", "low"),
                     "response_origin":origin,
                     "failure_source": match origin {
                         "zeus_synthetic" => Some("zeus_adblock"),
@@ -394,12 +399,14 @@ impl Trace {
                 let matched = matching_block(request);
                 let query = request.and_then(|entry| entry.query_class.as_ref());
                 let mut row = json!({
-                    "request_id":id,
+                    "event_id":next_event_id(),"nav_id":self.nav_id,"request_id":id,
                     "method":request.and_then(|entry| entry.method),
                     "redirect_from":request.and_then(|entry| entry.redirect_from.as_deref()),
                     "epoch_ms":epoch,"t_ms":epoch.saturating_sub(clock_origin),
                     "clock_origin_epoch_ms":clock_origin,
-                    "query_class":query,"media_role":media_role(query),
+                    "query_class":query,"media_role":classification_field(query, "media_role", "unknown"),
+                    "classification_status":classification_field(query, "classification_status", "undetermined"),
+                    "confidence":classification_field(query, "confidence", "low"),
                     "failure_source":failure_source(matched.is_some(), item),
                     "matched_adblock_seq_id":matched.as_ref().map(|entry| entry.0),
                     "matched_adblock_rule":matched.as_ref().and_then(|entry| entry.1.as_deref()),
@@ -440,6 +447,24 @@ impl Trace {
             .collect();
         (events, std::mem::take(&mut self.failures))
     }
+}
+
+pub(super) fn observer_diagnostics(
+    nav_id: &str,
+    clock_skew_ms: Option<i64>,
+    overhead: Duration,
+    network: &Value,
+    truncated_bodies: usize,
+) -> Value {
+    json!({
+        "nav_id": nav_id,
+        "clock_skew_ms": clock_skew_ms,
+        "observer_overhead_ms": overhead.as_millis() as u64,
+        "dropped_requests": network["dropped_requests"].as_u64().unwrap_or(0),
+        "dropped_responses": network["dropped_responses"].as_u64().unwrap_or(0),
+        "dropped_failures": network["dropped_failures"].as_u64().unwrap_or(0),
+        "truncated_bodies": truncated_bodies,
+    })
 }
 
 #[cfg(test)]
@@ -509,7 +534,8 @@ mod tests {
         assert_eq!(
             row["query_class"],
             json!({"mime":"audio/mp4","itag":"140","media_role":"main_audio",
-                "media_role_reason":"audio_mime_no_ad_signals","ad_signals":[]})
+                "media_role_reason":"audio_mime_no_ad_signals","classification_status":"inferred",
+                "confidence":"medium","ad_signals":[]})
         );
         assert_eq!(row["epoch_ms"], 1_700_000_000_250u64);
         assert_eq!(row["t_ms"], 250);
@@ -542,7 +568,11 @@ mod tests {
 
     #[test]
     fn bounds_initiator_stack_and_distinguishes_evicted_request_metadata() {
-        let mut trace = Trace::default();
+        let mut trace = Trace {
+            nav_id: next_nav_id(),
+            ..Trace::default()
+        };
+        let nav_id = trace.nav_id().to_owned();
         let frame = json!({
             "functionName":"f".repeat(70),"url":"https://user:pass@example.test/app.js?token=secret#private",
             "lineNumber":12,"columnNumber":3
@@ -582,6 +612,22 @@ mod tests {
         assert_eq!(&failures[0]["initiator_stack"], stack);
         assert!(failures[1].get("initiator_stack").is_none());
         assert_eq!(responses[0]["media_role"], "ump_stream");
+        assert_eq!(responses[0]["classification_status"], "undetermined");
+        assert_eq!(responses[0]["confidence"], "low");
+        assert_eq!(responses[0]["nav_id"], nav_id);
+        assert_eq!(failures[0]["nav_id"], nav_id);
+        let event_number = |row: &Value| {
+            row["event_id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("ev")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        assert!(event_number(&responses[0]) < event_number(&failures[0]));
+        assert_eq!(failures[1]["classification_status"], "undetermined");
+        assert_eq!(failures[1]["confidence"], "low");
         assert_eq!(
             responses[0]["query_class"]["media_role_reason"],
             "ump_multiplexed_without_ad_signals"

@@ -30,7 +30,7 @@
   per attempt without a per-action popup. Under the 2026-12-02 owner decision,
   live page actions, CDP observations and benchmarks can run while Zeus
   is behind another app. With both permissions, Work can list up to 50
-  committed ordinary tabs in the same regular profile, open an HTTP(S)
+  ordinary Browse tabs in the same regular profile, including lazy tabs, open an HTTP(S)
   comparison tab (in the background by default), and target a specific tab.
   Listed addresses omit credentials, query strings and fragments. Page
   operations recheck the target's Shell scope and native document witness.
@@ -74,7 +74,11 @@
   traffic without explicit ad signals. Observation and reload benchmark
   `completeness` report collection limits, including dropped network records.
   The document's performance time origin and Unix epoch timestamps support
-  comparison across traces.
+  comparison across traces. Native blocker and CDP network rows draw
+  `event_id` values from a shared sequence. Observation and reload
+  collections expose `nav_id` and `observer_diagnostics`, including the
+  estimated `clock_skew_ms` (null when unavailable), `observer_overhead_ms`,
+  and counts for dropped requests, responses and failures and truncated bodies.
 - **The owner-only localhost bridge exposes API version 2.** Its
   Bearer-authenticated `GET /tools` returns the currently permitted QA
   tool schemas. `GET /health` and `GET /tools` expose the same catalog hash
@@ -272,30 +276,63 @@ WebView2 to acknowledge the scriptlet program for the next document.
 Bypassed network blocks are recorded as `bypassed_qa_override` when the
 trace buffer is available.
 The diagnostics operation reports recent blocker trace counts and observed
-filter-set versions for the current profile.
+filter-set versions for the current profile. The process-wide blocker trace
+holds up to 1024 decisions and exposes only recent decisions (up to 120
+seconds old) for the requested profile.
 
 CDP observation and reload benchmarks capture matching redacted responses
 in the same scoped `body_store` and return body IDs. The process-local ring
 holds up to 32 bodies, with a 2 MiB per-body limit and a 16 MiB store budget.
-The process-local `runs_store` retains metadata and bounded summaries for up
-to 48 runs per scope across up to 48 scopes, including `observe`,
-`experiment`, and `ab_experiment`. Run summaries can mark
-`history_truncated`. Evicting a scope also discards its drop counter.
+The process-local `runs_store` retains up to 256 runs per scope across up
+to 48 scopes. Each `observe`, `experiment`, `ab_experiment`, or `trial`
+summary has a 256 KiB limit and can mark `history_truncated`. Evicting a
+scope also discards its drop counter.
 
 With both developer permissions, the Work lead and owner bridge can use
 read-only `zeus_data` within their respective scopes. `list` filters body
 metadata by URL, MIME type or body ID. `get` and `diff` read or compare
-captured bodies. `list_runs` filters run metadata by kind and substring.
+captured bodies. `list_runs` filters lightweight run metadata by kind,
+`parent_run_id`, `nav_id`, and substring. The kinds are `observe`,
+`experiment`, `ab_experiment`, and `trial`.
 `get_run` pages a run as UTF-8 JSON text, with optional dot-path projection
-and numeric array indices. Invalid arguments return specific errors for
-unknown fields, operations, IDs, limits and reversed time bounds.
+and numeric array indices. The default page is 4096 bytes and the maximum
+is 64 KiB. Read `total_bytes`, `returned_bytes`, and `has_more` and follow
+`next_offset` to reconstruct the full retained detail. Invalid arguments
+identify the field, operation, ID, limit or reversed time bounds.
+
+`zeus_page_action` with `list_tabs` lists logical Browse tabs throughout
+the admitted regular profile. Native `webview_ready` and `committed` flags
+describe current view and HTTP(S) document availability. `focus_tab` selects
+the given same-profile tab in the Shell and requests a view for a lazy tab
+with a saved URL. Use `list_tabs` to check readiness after selection.
+
+An A/B experiment links each recorded trial to its parent run. Status
+returns `trial_run_ids` overall and per arm. Use `zeus_data` with `get_run`
+to retrieve the trial's full stored observation. `runner_ok_rate` counts
+execution with acknowledged restoration over all recorded trials.
+`target_ok_rate` counts true `target_ok_script` results over boolean
+results. Status reports missing target results and returns a null rate
+when no boolean result is available. Numeric and boolean custom metrics
+have independent statistics.
 
 `query_timeline` merges `adblock`, `bodies`, `jobs` and `runs` rows in
 ascending Unix epoch order. Adblock is regular-profile scoped. The other
 layers use the current caller scope. Timeline and `aggregate` accept
 inclusive time bounds and case-sensitive substring search over row JSON.
-List and timeline pages default to 50 items and allow up to 200. Timeline
-`completeness` reports `total_matched`, `returned`,
+`query_timeline` also filters by exact `nav_id`, `request_id`, and
+`parent_run_id` and projects available `event_id`, `nav_id`, and
+`request_id` values. `trace_chain` requires at least one causal filter,
+echoes the supplied filters, scans all four layers, and sorts by
+`(epoch_ms, event_id)`. Causal filters combine with AND. The ID formats are
+`nav` or `r` followed by a positive decimal integer without leading zeros,
+and a request ID is a non-empty string of at most 128 characters.
+Trace rows use null for unavailable IDs. Matching uses IDs on the stored
+rows or their Job event payload. Blocker rows currently carry only
+`event_id` among these IDs, body rows carry `request_id`, and run metadata
+carries available `nav_id` and trial linkage. Use `get_run` for the full
+network evidence retained inside a run.
+List, timeline and trace pages default to 50 items and allow up to 200.
+Timeline and trace `completeness` reports `total_matched`, `returned`,
 `truncated_by_byte_budget` and `layers_queried`. Advance the offset by
 `returned`. `aggregate` counts matching rows in one layer and optionally
 returns the 50 largest groups by a JSON dot path, such as `media_role`,
@@ -306,10 +343,11 @@ available with browser control off. It reports the current tool catalog,
 permission state, CDP availability, supported native controls, and known
 boundaries. `observability_health` reports scope availability and stats for
 `body_store`, `adblock_trace` and `runs_store`. Run stats include
-`stored_runs`, `dropped_runs` from the retained scope's ring and `capacity`.
-An unavailable scope has null store stats. `data_ops`, `data_layers` and
-`self_discovery_hints` expose stored-data queries, diagnostic CDP methods and
-A/B experiment options.
+`stored_runs`, `dropped_runs` from the retained scope's ring, `capacity`
+and `detail_capacity_bytes`. An unavailable scope has null store stats.
+`data_ops`, `data_layers`, and `self_discovery_hints` expose stored-data
+queries, CDP methods, tab management and A/B options. The capability response
+also describes A/B outcomes, correlation IDs and observer metrics.
 
 ## Sequenced roadmap and stop conditions
 

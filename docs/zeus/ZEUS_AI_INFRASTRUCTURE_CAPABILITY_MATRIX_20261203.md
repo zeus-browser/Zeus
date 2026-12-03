@@ -8,15 +8,35 @@
 
 | Tool | Required Permissions | Core Capabilities |
 |---|---|---|
-| `zeus_page_action` | `full` (mutations/tabs/eval/screenshot/batch require `confirm`) | `ax_snapshot` (up to 150 visible interactive refs `e1`..`e150`), `query_dom` (up to 100), `click`/`type` (selector, coordinates, or `ref`), `navigate`, `reload`, `wait`, `wait_for_selector` (0ms MutationObserver), `batch` (up to 12 steps sharing one isolated world + `after` state), `eval_js` (redacted), `screenshot` (JPEG 65 default / PNG, viewport or selector clip), `adblock_log`, `runtime_config`, `list_tabs`, `open_tab` |
+| `zeus_page_action` | `full` (mutations/tabs/eval/screenshot/batch require `confirm`) | `ax_snapshot` (up to 150 visible interactive refs `e1`..`e150`), `query_dom` (up to 100), `click`/`type` (selector, coordinates, or `ref`), `navigate`, `reload`, `wait`, `wait_for_selector` (0ms MutationObserver), `batch` (up to 12 steps sharing one isolated world + `after` state), `eval_js` (redacted), `screenshot` (JPEG 65 default / PNG, viewport or selector clip), `adblock_log`, `runtime_config`, `open_tab`, `list_tabs` (includes lazy tabs and reports `webview_ready` / `committed`), `focus_tab` (selects a same-profile tab and requests a WebView for a lazy tab with a saved URL). |
 | `zeus_page_cdp_observe` | `full` (`tab_id` requires `confirm`) | 500–20,000 ms live sampling of network phases, initiators and bounded `initiator_stack`, `failure_source`, `response_origin`, long tasks, classified console, `youtube_timeline`, `scriptlet_trace` and blocker rule provenance. Structural media diagnostics include `media_role` (including `ump_stream`), `query_class.media_role_reason` and `query_class.ad_signals`. Includes scoped body capture, collection `completeness` and `epoch_ms`. |
 | `zeus_page_experiment` | `full` (`reload_benchmark` & `script` require `confirm`) | `measure_now` and `reload_benchmark` (1.5–20s) with a pre-reload Network listener, `ignore_cache`, `clear_cache`, `disable_cache`, temporary `block_url_patterns` and `preload_script`, diagnostic scripts, and `capture_body_url_patterns` into the scoped `body_store`. Results include `scriptlet_trace`, blocker decisions and collection `completeness`. |
 | `zeus_observe_job` | `full` (`tab_id` requires `confirm`) | Async long-running observation (5–120s) resilient across reloads & navigations, local in-memory ring store (8 jobs), filtering by `kind`/`query` and pagination (`offset`/`limit`) |
 | `zeus_cdp` | `full` + `confirm` | Generic low-level CDP primitive: `op: "call"` (any diagnostic/DOM/CSS/JS/Media/Debugger/Profiler/HeapProfiler/Emulation/Performance/Target method) and `op: "subscribe"` (up to 16 arbitrary CDP events for 500–20,000 ms with auto domain enable & receiver cleanup). Blocks only 9 direct cookie/browser-kill methods and redacts sensitive keys. |
 | `zeus_native_control` | `full` + `confirm` | Profile-scoped temporary QA overrides with TTL auto-expiry & WebView2 scriptlet refresh ACK: `raw_mode` (disables network blocking + scriptlets + cosmetics for pure WebView2 comparison), `disable_network_blocking`, `disable_scriptlets`, `disabled_scriptlets` (named scriptlets), `disable_cosmetics`, `bypass_hosts`, immediate `reset`, and internal `diagnostics` |
-| `zeus_ab_experiment` | `full` + `confirm` | Async 2–6 arm runner with 1–10 interleaved or sequential trials per arm and restoration status. Supports per-arm native and CDP overrides, `clear_cache`, `disable_cache`, `capture_body_url_patterns`, `metric_script` and `stop_condition_script`. Reports per-arm metrics, missing samples and baseline deltas, including numeric and boolean `custom_metrics_stats`. |
-| `zeus_data` | `full` + `confirm` | `list` filters and pages body metadata, `get` reads body text, and `diff` compares JSON fields. `list_runs` filters scoped `runs_store` metadata by kind and substring, and `get_run` projects and pages retained summaries. `query_timeline` merges `adblock`, `bodies`, `jobs` and `runs` by `epoch_ms`, reporting `completeness` with matched and returned counts, byte truncation and queried layers. `aggregate` counts one layer with optional substring and time filters and returns up to 50 dot-path groups. Invalid arguments identify the invalid field, operation, ID, time bounds or limit. |
-| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health for `body_store`, `adblock_trace` and `runs_store` (`stored_runs`, `dropped_runs`, `capacity`). `data_ops`, `data_layers` and `self_discovery_hints` advertise read operations, layers, CDP method families and A/B options. |
+| `zeus_ab_experiment` | `full` + `confirm` | Async 2–6 arm runner with 1–10 interleaved or sequential trials per arm. Supports per-arm native and CDP overrides, `clear_cache`, `disable_cache`, `capture_body_url_patterns`, `metric_script`, `stop_condition_script` and `target_ok_script`. Reports linked `trial_run_ids`, restoration, missing samples and baseline deltas. `runner_ok_rate` uses all recorded trials. `target_ok_rate` uses boolean script results only and is null when none are available. Numeric and boolean custom metrics have independent statistics. |
+| `zeus_data` | `full` + `confirm` | `list` / `get` / `diff` read captured bodies. `list_runs` filters metadata by kind (including `trial`), `parent_run_id`, `nav_id` and substring. `get_run` projects retained detail by dot path and pages UTF-8 JSON text in up to 64 KiB, reporting `total_bytes`, `returned_bytes`, `has_more` and `next_offset`. `query_timeline` and `trace_chain` expose causal rows. `aggregate` counts one layer with optional substring and time filters and returns up to 50 dot-path groups. |
+| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds 256 runs per scope across at most 48 scopes, with a 256 KiB detail cap per run. `data_ops` includes `trace_chain`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs and observer diagnostics. |
+
+Timeline and trace read retained `adblock`, `bodies`, `jobs` and `runs`
+rows. Adblock is scoped to the regular profile. Other layers are scoped to
+the caller. `query_timeline` supports layer selection, time and substring
+filters and sorts by epoch. Both accept exact `nav_id`, `request_id` and
+`parent_run_id` filters, combined with AND, and expose available correlation
+IDs directly on items. `trace_chain` requires at least one causal ID, searches
+all layers and sorts by `(epoch_ms, event_id)`. It echoes the filters. Both
+default to 50 items with a 200-item maximum, and report matched and returned
+counts, byte-budget truncation and queried layers in `completeness`.
+
+Blocker and CDP network events use a shared `event_id` sequence. Network
+observation and reload collections supply `nav_id` and
+`observer_diagnostics` with `clock_skew_ms`, `observer_overhead_ms` and drop
+counts. Native blocker rows currently carry no `nav_id`, `request_id` or
+`parent_run_id`. Captured body metadata carries `request_id`. Job rows
+expose the IDs on their event payloads. Run metadata retains the available
+`nav_id` and trial linkage. See the
+[Native Developer Agent contract](NATIVE_DEVELOPER_AGENT_TARGET.md) for paging
+and validation details.
 
 ## 2. §25 Exhaustive Capability Classification
 

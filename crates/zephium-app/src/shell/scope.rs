@@ -2,9 +2,6 @@
 
 use super::*;
 
-#[cfg(feature = "zeus")]
-const ZEUS_BROWSE_TAB_LIMIT: usize = 50;
-
 impl Shell {
     /// QA-only authoritative selected ordinary Browse scope, with no page
     /// bytes, URL, navigation identity, consent or model-visible output.
@@ -120,31 +117,79 @@ impl Shell {
                 .map(|space| space.id),
         ) {
             for tab in self.keyboard_tabs(space) {
-                let Some(scope) = self.zeus_browse_scope_for_tab(profile, tab) else {
+                if self
+                    .work_pane
+                    .as_ref()
+                    .is_some_and(|pane| pane.owned && pane.tab == tab)
+                {
+                    continue;
+                }
+                let Some(state) = self.items.tab(tab) else {
                     continue;
                 };
-                let state = self.items.tab(tab)?;
-                let url = state.url.as_ref()?;
-                let origin_path = format!("{}{}", url.origin().ascii_serialization(), url.path());
-                let title = if state.title == url.as_str() {
-                    &origin_path
+                let url = match state.url.as_ref() {
+                    Some(url) if matches!(url.scheme(), "http" | "https") => Some(format!(
+                        "{}{}",
+                        url.origin().ascii_serialization(),
+                        url.path()
+                    )),
+                    Some(url) if url.as_str() == "about:blank" => Some("about:blank".into()),
+                    None if self.is_untouched_new_tab(tab) => Some("zeus://newtab".into()),
+                    _ => None,
+                };
+                let title = if state
+                    .url
+                    .as_ref()
+                    .is_some_and(|url| state.title == url.as_str())
+                {
+                    url.as_deref().unwrap_or_default()
                 } else {
                     &state.title
                 };
                 tabs.push(crate::ZeusBrowseTab {
                     tab_id: tab,
-                    window: scope.window,
-                    space: scope.space,
                     title: zephium_core::work::agent::clip_text(title, 160),
-                    url_origin_path: zephium_core::work::agent::clip_text(&origin_path, 2048),
+                    url_origin_path: url
+                        .map(|url| zephium_core::work::agent::clip_text(&url, 2048)),
                     selected: focused.active == Some(tab),
+                    webview_ready: state.has_view(),
+                    committed: self.zeus_has_committed_http_document(tab, state),
                 });
-                if tabs.len() == ZEUS_BROWSE_TAB_LIMIT {
-                    return Some(tabs);
-                }
             }
         }
         Some(tabs)
+    }
+
+    #[cfg(feature = "zeus")]
+    pub(super) fn zeus_focus_browse_tab(&mut self, profile: ProfileId, tab: ItemId) -> bool {
+        let Some(window) = self.zeus_browse_window(profile) else {
+            return false;
+        };
+        if self.windows.focused().map(|focused| focused.id) != Some(window.id)
+            || self
+                .work_pane
+                .as_ref()
+                .is_some_and(|pane| pane.owned && pane.tab == tab)
+        {
+            return false;
+        }
+        let Some(item) = self.items.get(tab) else {
+            return false;
+        };
+        let (Placement::Favorites { space } | Placement::Space { space, .. }) = item.placement;
+        if !self.item_in_scope(tab, profile, space) {
+            return false;
+        }
+        let effects = if window.space == space {
+            self.focus_tab(tab)
+        } else {
+            // Switch to the requested tab without discarding the New Tab left behind.
+            self.show_space_at(space, tab).0
+        };
+        self.commit(effects);
+        self.windows
+            .focused()
+            .is_some_and(|window| window.active == Some(tab))
     }
 
     #[cfg(feature = "zeus")]
@@ -171,16 +216,7 @@ impl Shell {
             return None;
         }
         let state = self.items.tab(tab)?;
-        if state.content != zephium_core::item::TabContent::Web
-            || !state.has_view()
-            || state.loading
-            || self.items.pending_navigation_request(tab).is_some()
-            || state.failure.is_some()
-            || state
-                .url
-                .as_ref()
-                .is_none_or(|url| !matches!(url.scheme(), "http" | "https"))
-        {
+        if !self.zeus_has_committed_http_document(tab, state) {
             return None;
         }
         Some(crate::ZeusSelectedBrowseScope {
@@ -189,6 +225,23 @@ impl Shell {
             tab,
             window: window.id,
         })
+    }
+
+    #[cfg(feature = "zeus")]
+    fn zeus_has_committed_http_document(
+        &self,
+        tab: ItemId,
+        state: &zephium_core::item::TabState,
+    ) -> bool {
+        state.content == zephium_core::item::TabContent::Web
+            && state.has_view()
+            && !state.loading
+            && self.items.pending_navigation_request(tab).is_none()
+            && state.failure.is_none()
+            && state
+                .url
+                .as_ref()
+                .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
     }
 
     /// Extensions may address Browse tabs throughout their profile, but never
