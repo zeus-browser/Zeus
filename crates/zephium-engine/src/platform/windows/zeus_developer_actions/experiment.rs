@@ -33,6 +33,11 @@ const MAX_TRANSITION_SCRIPT_BYTES: usize = 8 * 1024;
 const SPA_SAMPLE_RESERVE: Duration = Duration::from_millis(750);
 
 impl ZeusPageExperiment {
+    /// Apply the same credentials redaction used for experiment evidence.
+    pub fn redact_sensitive_json(value: &mut Value) {
+        redact_sensitive_json(value);
+    }
+
     pub fn parse(args: &Value) -> Option<Self> {
         let mode = args.get("mode")?.as_str()?;
         let reload = match mode {

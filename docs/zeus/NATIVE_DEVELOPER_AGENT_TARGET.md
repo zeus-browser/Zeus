@@ -661,11 +661,47 @@ queries (including `batch` for up to 12 read-only `zeus_data` queries in one
 96 KiB-bounded call), CDP methods (including `batch` accepting any non-blocked
 CDP method allowed by `call`, plus `inspect_targets`, `runtime_metrics`,
 `discover_domains`, and `list_contexts`), tab
-management, `zeus_probes` (`save`/`list`/`get`/`delete` for up to 32 scoped
-reusable probe presets persisted locally to `%LOCALAPPDATA%\Zeus\qa-probes.json`
-across restarts with profile-level fallback and referenced via `probe_name`),
-and experiment `steps` (1 to 8 sequential setup/scenario actions per trial in
-`zeus_page_experiment` and `zeus_ab_experiment`). The capability response
+management, and experiment `steps` (1 to 8 sequential setup/scenario actions
+per trial in `zeus_page_experiment` and `zeus_ab_experiment`).
+
+### Probe registry
+
+`zeus_probes` requires Windows Native QA, Developer full permission and
+browser control. `probe_ops` lists `save`, `list`, `get`, `delete`, `history`,
+`export`, and `import`. A scope holds up to 32 presets. Saving a new name
+starts at version 1 and overwriting the same local name increments its version.
+Presets and timestamps persist in `%LOCALAPPDATA%\Zeus\qa-probes.json`.
+Legacy records start at version 1. Work resolution checks its own scope first
+and falls back to the same profile's presets.
+
+Both experiment tools accept `probe_name`, up to six `probe_names`, and
+`probe_params`. A/B arms can add names and override parameters from the plan.
+Dependencies in `compose` resolve depth-first before each referring probe.
+Each name contributes once, with up to eight unique presets. Cycles, missing
+dependencies and combined fields exceeding native limits are rejected.
+URL patterns are deduplicated and steps are concatenated in resolved order.
+The last provided value wins for each single-script slot. Inline experiment
+fields override the corresponding resolved fields.
+
+Parameters merge by top-level key in resolved order, then caller overrides
+apply. The resulting object allows up to 32 keys and 4 KiB serialized and is
+checked for credential data. For reload and SPA trials, the preload initializes
+`window.__zeusProbeParams` as a frozen object and retains
+`window.__zeusProbeContext` as the shared handoff object. Each preload block
+runs in its own IIFE. All script stages and scenario steps use the existing
+native validators.
+
+`history` returns the newest executions in the current in-memory scope, with
+an optional probe-name filter and a limit from 1 to 128 (default 50). Each
+entry carries the resolved names and versions, run ID, duration and settlement
+status. When research SQLite is available, executions are also visible across
+restarts through `zeus_data(op: "sql")` using
+`SELECT * FROM v_events WHERE layer = 'probes' ORDER BY id DESC`.
+`export` returns a schema-version-1 bundle and includes the dependencies of
+selected names. `import` accepts the bundle as an object or JSON text, validates
+it before writing, and skips names already stored in the caller's scope.
+
+The capability response
 also describes A/B outcomes, correlation IDs, observer metrics, 60-second
 observation windows, redacted `script_errors`, and structured `custom_metrics`. Its
 `body_capture` entry documents the limits, lifecycle fields and error fields.

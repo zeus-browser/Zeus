@@ -259,6 +259,31 @@ impl ZeusResearchDb {
         tx.commit().map_err(db_error)
     }
 
+    /// Append a research event independently of a retained run summary.
+    pub fn append_event(&self, scope_key: &str, run_id: &str, event: &Value) -> Result<(), String> {
+        let layer = event["layer"]
+            .as_str()
+            .ok_or("Missing research event layer.")?;
+        let epoch_ms = event["epoch_ms"]
+            .as_i64()
+            .ok_or("Missing research event timestamp.")?;
+        self.connection()?
+            .execute(
+                "INSERT INTO events (scope_key,run_id,layer,sub_kind,epoch_ms,payload_json)
+                 VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    scope_key,
+                    run_id,
+                    layer,
+                    event["sub_kind"].as_str(),
+                    epoch_ms,
+                    event.to_string()
+                ],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
     pub fn get_run_json(&self, scope_key: &str, run_id: &str) -> Result<Option<String>, String> {
         self.connection()?
             .query_row(

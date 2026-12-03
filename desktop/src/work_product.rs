@@ -89,6 +89,15 @@ impl WorkProductState {
     }
 
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub(crate) fn probe_execution<'a>(
+        &'a self,
+        scope: (ProfileId, Option<WorkId>),
+        chain: &'a [super::zeus_model_developer_tools::ProbeVersion],
+    ) -> super::zeus_model_developer_tools::ProbeExecution<'a> {
+        super::zeus_model_developer_tools::ProbeExecution::new(self, scope, chain)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) fn developer_engine(&self) -> &zephium_engine::WebviewEngine {
         &self.native_observe_engine
     }

@@ -16,6 +16,7 @@ use zephium_engine::{
     WebviewEngine, ZeusBlockerOverride, ZeusNativeDocumentWitness, ZeusPageExperiment,
 };
 
+use super::probes::{self, ExecutionStatus, ProbeVersion};
 use super::runs_store::{epoch_ms, Kind, RunsStore, TrialMetadata};
 
 pub(super) const NAME: &str = "zeus_ab_experiment";
@@ -24,15 +25,45 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
 const SCOPE_CHANGED: &str = "The experiment tab or document changed.";
 const UNAVAILABLE: &str = "The experiment is unavailable or outside the current scope.";
 const ARM_OVERRIDES: &[&str] = &[
+    "ignore_cache",
+    "preload_script",
+    "block_url_patterns",
     "clear_cache",
     "disable_cache",
     "capture_body_url_patterns",
     "transition_mode",
     "transition_script",
 ];
-const PLAN_SCRIPTS: &[&str] = &["metric_script", "stop_condition_script", "target_ok_script"];
+const PLAN_SCRIPTS: &[&str] = &[
+    "script",
+    "metric_script",
+    "stop_condition_script",
+    "target_ok_script",
+];
 
 pub(super) fn definition() -> WorkModelTool {
+    let arms = json!({"type":"array","minItems":2,"maxItems":6,"description":"Required for start. The first arm is the baseline. Names must be unique.",
+    "items":{"type":"object","required":["name"],"additionalProperties":false,"properties":{
+        "name":{"type":"string","minLength":1,"maxLength":48},
+        "raw_mode":{"type":"boolean","default":false},
+        "disable_network_blocking":{"type":"boolean","default":false},
+        "disable_scriptlets":{"type":"boolean","default":false},
+        "disabled_scriptlets":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"}},
+        "disable_cosmetics":{"type":"boolean","default":false},
+        "bypass_hosts":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":253}},
+        "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256}},
+        "preload_script":{"type":"string","maxLength":16384},
+        "clear_cache":{"type":"boolean"},
+        "disable_cache":{"type":"boolean"},
+        "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256}},
+        "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"description":"Override the plan mode. reload discards an inherited transition_script."},
+        "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Override the plan script. Required after inheritance for spa_navigate only."},
+        "probe_name":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[a-z0-9][a-z0-9_-]{0,47}$","description":"Optional saved zeus_probes preset name for this arm."},
+        "probe_names":probes::names_schema(probes::MAX_COMPOSE),
+        "probe_params":probes::params_schema(),
+        "steps":super::probes::steps_schema(),
+        "ignore_cache":{"type":"boolean","default":false}
+    }}});
     WorkModelTool {
         name: NAME.into(),
         description: "Run alternating or sequential reload or same-document SPA trials on one ordinary Zeus QA tab. Start returns an experiment ID immediately. Poll status for per-arm statistics and baseline deltas, or stop to restore native blocking. Status returns lightweight trial IDs. Use zeus_data get_run with a trial ID for full observation details. runner_ok measures execution and restoration. target_ok measures the configured boolean script. Requires Developer full permission and browser control. Keep the Work run open while its experiment is active.".into(),
@@ -41,27 +72,14 @@ pub(super) fn definition() -> WorkModelTool {
             "properties":{
                 "op":{"type":"string","enum":["start","status","stop"]},
                 "tab_id":{"type":"string","minLength":26,"maxLength":26,"description":TAB_ID_DESCRIPTION},
-                "arms":{"type":"array","minItems":2,"maxItems":6,"description":"Required for start. The first arm is the baseline. Names must be unique.",
-                    "items":{"type":"object","required":["name"],"additionalProperties":false,"properties":{
-                        "name":{"type":"string","minLength":1,"maxLength":48},
-                        "raw_mode":{"type":"boolean","default":false},
-                        "disable_network_blocking":{"type":"boolean","default":false},
-                        "disable_scriptlets":{"type":"boolean","default":false},
-                        "disabled_scriptlets":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"}},
-                        "disable_cosmetics":{"type":"boolean","default":false},
-                        "bypass_hosts":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":253}},
-                        "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256}},
-                        "preload_script":{"type":"string","maxLength":16384},
-                        "clear_cache":{"type":"boolean"},
-                        "disable_cache":{"type":"boolean"},
-                        "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256}},
-                        "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"description":"Override the plan mode. reload discards an inherited transition_script."},
-                        "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Override the plan script. Required after inheritance for spa_navigate only."},
-                        "probe_name":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[a-z0-9][a-z0-9_-]{0,47}$","description":"Optional saved zeus_probes preset name for this arm."},
-                        "steps":super::probes::steps_schema(),
-                        "ignore_cache":{"type":"boolean","default":false}
-                    }}},
+                "arms":arms,
                 "probe_name":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[a-z0-9][a-z0-9_-]{0,47}$","description":"Optional saved zeus_probes preset name shared by all arms."},
+                "probe_names":probes::names_schema(probes::MAX_COMPOSE),
+                "probe_params":probes::params_schema(),
+                "script":{"type":"string","maxLength":16384},
+                "preload_script":{"type":"string","maxLength":16384},
+                "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256}},
+                "ignore_cache":{"type":"boolean"},
                 "steps":super::probes::steps_schema(),
                 "clear_cache":{"type":"boolean","default":false,"description":"Default for all arms."},
                 "disable_cache":{"type":"boolean","default":false,"description":"Default for all arms."},
@@ -104,10 +122,56 @@ struct Arm {
     name: String,
     blocker: ZeusBlockerOverride,
     reload: ZeusPageExperiment,
-    steps: Vec<super::probes::ScenarioStep>,
+    steps: Vec<probes::ScenarioStep>,
+    probe_chain: Vec<ProbeVersion>,
+}
+
+pub(super) fn prepare_probes(
+    store: &probes::ProbeStore,
+    scope: Option<probes::Scope>,
+    plan: &mut serde_json::Map<String, Value>,
+) -> Result<Vec<Vec<ProbeVersion>>, String> {
+    let shared = probes::Selection::take(plan)?;
+    let defaults: Vec<_> = ARM_OVERRIDES
+        .iter()
+        .copied()
+        .chain(["steps"])
+        .filter_map(|key| plan.get(key).map(|value| (key.to_owned(), value.clone())))
+        .collect();
+    let arms = plan
+        .get_mut("arms")
+        .and_then(Value::as_array_mut)
+        .filter(|arms| (2..=6).contains(&arms.len()))
+        .ok_or("A/B experiment requires two to six arms.")?;
+    let selections = arms
+        .iter_mut()
+        .map(|arm| {
+            let arm = arm
+                .as_object_mut()
+                .ok_or("Each A/B arm must be an object.")?;
+            if PLAN_SCRIPTS.iter().any(|key| arm.contains_key(*key)) {
+                return Err("Use plan-level scripts or a named probe for an A/B arm.".into());
+            }
+            let selection = shared.combine(probes::Selection::take(arm)?)?;
+            for (key, value) in &defaults {
+                if key == "transition_script"
+                    && arm.get("transition_mode").and_then(Value::as_str) == Some("reload")
+                {
+                    continue;
+                }
+                arm.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+            Ok::<_, String>((selection, arm))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    store.expand_arms(scope, selections)
 }
 
 pub(super) fn parse(args: &Value) -> Option<Request> {
+    parse_prepared(args, Vec::new())
+}
+
+pub(super) fn parse_prepared(args: &Value, chains: Vec<Vec<ProbeVersion>>) -> Option<Request> {
     let fields = args.as_object()?;
     let keys = |allowed: &[&str]| {
         fields
@@ -157,9 +221,20 @@ pub(super) fn parse(args: &Value) -> Option<Request> {
                 }
             }
             ZeusPageExperiment::parse(&defaults)?;
+            if !chains.is_empty() && chains.len() != arms.len() {
+                return None;
+            }
+            let mut chains = chains.into_iter();
             let arms = arms
                 .iter()
-                .map(|arm| parse_arm(arm, defaults.clone(), &plan_steps))
+                .map(|arm| {
+                    parse_arm(
+                        arm,
+                        defaults.clone(),
+                        &plan_steps,
+                        chains.next().unwrap_or_default(),
+                    )
+                })
                 .collect::<Option<Vec<_>>>()?;
             if arms
                 .iter()
@@ -204,6 +279,7 @@ fn parse_arm(
     value: &Value,
     mut reload: Value,
     plan_steps: &[super::probes::ScenarioStep],
+    probe_chain: Vec<ProbeVersion>,
 ) -> Option<Arm> {
     let fields = value.as_object()?;
     if value["transition_mode"] == "reload" {
@@ -229,6 +305,12 @@ fn parse_arm(
             | "capture_body_url_patterns"
             | "transition_mode"
             | "transition_script" => reload[key] = value.clone(),
+            key if PLAN_SCRIPTS.contains(&key) && !probe_chain.is_empty() => {
+                reload
+                    .as_object_mut()?
+                    .entry(key)
+                    .or_insert_with(|| value.clone());
+            }
             "raw_mode"
             | "disable_network_blocking"
             | "disable_scriptlets"
@@ -286,6 +368,7 @@ fn parse_arm(
         // Uses the native developer_script_allowed and URL pattern validation.
         reload: ZeusPageExperiment::parse(&reload)?,
         steps: arm_steps,
+        probe_chain,
     })
 }
 
@@ -764,7 +847,7 @@ impl Experiment {
         index: usize,
         result: Result<Value, &'static str>,
         restored: bool,
-    ) {
+    ) -> (String, bool) {
         let mut trial = TrialOutcome::new(arm, index, result.as_ref().map_err(|&error| error));
         if !restored {
             trial.runner_ok = false;
@@ -782,7 +865,7 @@ impl Experiment {
         detail["restored"] = json!(restored);
         detail["error"] = json!(trial.error);
         let mut progress = self.progress();
-        trial.trial_run_id = Some(self.runs.record_child(
+        let run_id = self.runs.record_child(
             (self.owner.profile, self.owner.work),
             TrialMetadata {
                 parent_run_id: Some(self.run_id.clone()),
@@ -791,8 +874,11 @@ impl Experiment {
                 nav_id: trial.nav_id.clone(),
             },
             &detail,
-        ));
+        );
+        trial.trial_run_id = Some(run_id.clone());
+        let runner_ok = trial.runner_ok;
         progress.trials.push(trial);
+        (run_id, runner_ok)
     }
 
     fn finish(&self, status: Status, restored: bool) {
@@ -1152,6 +1238,10 @@ async fn run(
         for (index, trial_index) in schedule(plan.arms.len(), plan.trials_per_arm, plan.interleave)
         {
             let arm = &plan.arms[index];
+            let mut history = work.probe_execution(
+                (experiment.owner.profile, experiment.owner.work),
+                &arm.probe_chain,
+            );
             let (restored, restoration) = oneshot::channel();
             let (cdp, cdp_cleanup) = oneshot::channel();
             let attempt = {
@@ -1228,6 +1318,15 @@ async fn run(
                 tokio::join!(acknowledged(restoration), acknowledged(cdp_cleanup));
             cdp_restored = cdp_clean;
             let Some(result) = result.filter(|_| permitted()) else {
+                history.finish(
+                    None,
+                    if trial_dispatched {
+                        ExecutionStatus::Aborted
+                    } else {
+                        ExecutionStatus::NotExecuted
+                    },
+                    Some("A/B trial was stopped or its permission was revoked."),
+                );
                 status = Status::Stopped;
                 break;
             };
@@ -1239,7 +1338,22 @@ async fn run(
                 Ok((None, failure)) => (Ok(failure), true),
                 Err(error) => (Err(error), trial_dispatched || error == SCOPE_CHANGED),
             };
-            experiment.record_trial(&arm.name, trial_index, payload, restored && cdp_restored);
+            let (run_id, runner_ok) =
+                experiment.record_trial(&arm.name, trial_index, payload, restored && cdp_restored);
+            let (outcome, error) = if runner_ok {
+                (ExecutionStatus::Ok, None)
+            } else if !trial_dispatched {
+                (
+                    ExecutionStatus::NotExecuted,
+                    Some("A/B trial setup failed."),
+                )
+            } else {
+                (
+                    ExecutionStatus::Failed,
+                    Some("A/B trial or restoration failed."),
+                )
+            };
+            history.finish(Some(&run_id), outcome, error);
             if !restored || !cdp_restored || abort {
                 status = Status::Failed;
                 break;

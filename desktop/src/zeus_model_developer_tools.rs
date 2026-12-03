@@ -25,7 +25,7 @@ pub(crate) use ab_experiment::Experiments;
 mod jobs;
 pub(crate) use jobs::Jobs;
 mod probes;
-pub(crate) use probes::ProbeStore;
+pub(crate) use probes::{Execution as ProbeExecution, ProbeStore, ProbeVersion};
 mod runs_store;
 pub(crate) use runs_store::RunsStore;
 
@@ -504,30 +504,54 @@ fn optional_duration(args: &Value, default: u64, min: u64, max: u64) -> Option<u
     })
 }
 
+#[derive(Default)]
+struct PreparedExperiment {
+    steps: Vec<probes::ScenarioStep>,
+    page_chain: Vec<probes::ProbeVersion>,
+    arm_chains: Vec<Vec<probes::ProbeVersion>>,
+}
+
+impl PreparedExperiment {
+    fn request(
+        &mut self,
+        call: &WorkModelToolCall,
+        tab_id: Option<ItemId>,
+    ) -> Result<Request, String> {
+        if !self.arm_chains.is_empty() {
+            return ab_experiment::parse_prepared(
+                &call.arguments,
+                std::mem::take(&mut self.arm_chains),
+            )
+            .map(Request::AbExperiment)
+            .ok_or_else(|| "Invalid A/B experiment arguments.".to_owned());
+        }
+        request(call, tab_id)
+    }
+
+    fn uses_probes(&self) -> bool {
+        !self.page_chain.is_empty() || self.arm_chains.iter().any(|chain| !chain.is_empty())
+    }
+}
+
 fn prepare_experiment_args(
-    probes: &ProbeStore,
-    scope: probes::Scope,
+    store: &ProbeStore,
+    scope: Option<probes::Scope>,
     name: &str,
     args: &mut Value,
-) -> Result<Vec<probes::ScenarioStep>, String> {
+) -> Result<PreparedExperiment, String> {
+    let mut prepared = PreparedExperiment::default();
     let Some(map) = args.as_object_mut() else {
-        return Ok(Vec::new());
+        return Ok(prepared);
     };
     if name == EXPERIMENT {
-        probes.expand_probe_into_object(scope, map)?;
-        return probes::take_and_parse_steps(map);
+        let selection = probes::Selection::take(map)?;
+        prepared.page_chain = selection.expand(store, scope, map)?;
+        prepared.steps = probes::take_and_parse_steps(map)?;
+    } else if name == ab_experiment::NAME && map.get("op").and_then(Value::as_str) == Some("start")
+    {
+        prepared.arm_chains = ab_experiment::prepare_probes(store, scope, map)?;
     }
-    if name == ab_experiment::NAME && map.get("op").and_then(Value::as_str) == Some("start") {
-        probes.expand_probe_into_object(scope, map)?;
-        if let Some(arms) = map.get_mut("arms").and_then(Value::as_array_mut) {
-            for arm in arms.iter_mut() {
-                if let Some(arm_obj) = arm.as_object_mut() {
-                    probes.expand_probe_into_object(scope, arm_obj)?;
-                }
-            }
-        }
-    }
-    Ok(Vec::new())
+    Ok(prepared)
 }
 
 fn request(call: &WorkModelToolCall, tab_id: Option<ItemId>) -> Result<Request, String> {
@@ -834,6 +858,8 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
                         "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Benchmark only. Temporarily block matching resource URLs for this trial."},
                         "preload_script":{"type":"string","maxLength":16384,"description":"Benchmark only. Register temporary document-start JS for a reload, or evaluate the setup script in the current document before an SPA transition."},
                         "probe_name":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[a-z0-9][a-z0-9_-]{0,47}$","description":"Optional saved zeus_probes preset name. Fills unset scripts and capture patterns."},
+                        "probe_names":probes::names_schema(probes::MAX_COMPOSE),
+                        "probe_params":probes::params_schema(),
                         "steps":probes::steps_schema(),
                         "script":{"type":"string","maxLength":16384,"description":"Optional diagnostic JS expression/block evaluated at sample time (cookies/storage/passwords forbidden)."}
                     },
@@ -1048,19 +1074,20 @@ impl LeadToolSet for NativeDeveloperTools {
                     require_foreground: false,
                 },
             };
-            let scenario_steps = match prepare_experiment_args(
+            let mut prepared = match prepare_experiment_args(
                 &work.developer_probes,
-                (context.profile(), Some(context.work())),
+                Some((context.profile(), Some(context.work()))),
                 &call.name,
                 &mut call.arguments,
             ) {
                 Ok(steps) => steps,
                 Err(message) => return LeadToolOutcome::error(message),
             };
-            let request = match request(&call, tab_id) {
+            let request = match prepared.request(&call, tab_id) {
                 Ok(request) => request,
                 Err(message) => return LeadToolOutcome::error(message),
             };
+            let scenario_steps = prepared.steps;
             if target.explicit_tab()
                 && matches!(
                     &request,
@@ -1143,6 +1170,77 @@ impl LeadToolSet for NativeDeveloperTools {
                     if let Some(error) = error {
                         return LeadToolOutcome::error(error);
                     }
+                }
+            }
+            if !scenario_steps.is_empty() && !live_tools_allowed(&work, true) {
+                return LeadToolOutcome::error(NATIVE_CONTROL_REQUIRED);
+            }
+            let mut probe_history = work.probe_execution(
+                (context.profile(), Some(context.work())),
+                &prepared.page_chain,
+            );
+            if !scenario_steps.is_empty() {
+                let Some(scope) = target
+                    .query(&shell)
+                    .await
+                    .filter(|s| s.profile == context.profile())
+                else {
+                    probe_history.finish(
+                        None,
+                        probes::ExecutionStatus::NotExecuted,
+                        Some("No eligible scenario tab."),
+                    );
+                    return LeadToolOutcome::error("Target browser tab could not be resolved.");
+                };
+                let Some(identity) = witness(work.developer_engine(), scope).await else {
+                    probe_history.finish(
+                        None,
+                        probes::ExecutionStatus::NotExecuted,
+                        Some("No eligible scenario document."),
+                    );
+                    return LeadToolOutcome::error("Target browser document is unavailable.");
+                };
+                let Some(control) = work.developer_control.begin_work_scenario(
+                    context,
+                    scope,
+                    target.explicit_tab(),
+                    scenario_steps.len(),
+                ) else {
+                    probe_history.finish(
+                        None,
+                        probes::ExecutionStatus::NotExecuted,
+                        Some("Scenario control was unavailable."),
+                    );
+                    return LeadToolOutcome::error(OPERATIONS_UNAVAILABLE);
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = context.probe().wait_cancelled() => return LeadToolOutcome::error(CANCELLED),
+                    result = probes::run_scenario_steps(
+                        &shell, work.developer_engine(), target, scope, identity,
+                        &scenario_steps, control.revocation(),
+                    ) => result,
+                };
+                if context.cancelled().await
+                    || !control.current()
+                    || target.query(&shell).await != Some(scope)
+                    || !live_tools_allowed(&work, true)
+                {
+                    return LeadToolOutcome::error(CANCELLED);
+                }
+                if let Err((failed_index, results, reason)) = result {
+                    let failure = json!({
+                        "ok":false,"runner_ok":false,"failure_stage":"scenario_step",
+                        "failed_step_index":failed_index,"failure_reason":reason,"step_results":results
+                    });
+                    let reply = record_page_experiment(
+                        &work,
+                        (scope.profile, Some(context.work())),
+                        identity.tab,
+                        failure,
+                    );
+                    probe_history.finish_payload(&reply);
+                    return diagnostic_outcome(reply);
                 }
             }
             let operation = match request {
@@ -1306,108 +1404,34 @@ impl LeadToolSet for NativeDeveloperTools {
                     LivePageOperation::OpenTab { url, background }
                 }
                 Request::Experiment(experiment) if experiment.reload_options().is_some() => {
-                    if !scenario_steps.is_empty() {
-                        let Some(scope) = target
-                            .query(&shell)
-                            .await
-                            .filter(|s| s.profile == context.profile())
-                        else {
-                            return LeadToolOutcome::error(
-                                "Target browser tab could not be resolved.",
-                            );
-                        };
-                        let Some(identity) = witness(work.developer_engine(), scope).await else {
-                            return LeadToolOutcome::error(
-                                "Target browser document is unavailable.",
-                            );
-                        };
-                        let revoked =
-                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        if let Err((failed_index, results, reason)) = probes::run_scenario_steps(
-                            &shell,
-                            work.developer_engine(),
-                            target,
-                            scope,
-                            identity,
-                            &scenario_steps,
-                            revoked,
-                        )
-                        .await
-                        {
-                            let failure = json!({
-                                "ok": false,
-                                "runner_ok": false,
-                                "failure_stage": "scenario_step",
-                                "failed_step_index": failed_index,
-                                "failure_reason": reason,
-                                "step_results": results
-                            });
-                            return diagnostic_outcome(record_page_experiment(
-                                &work,
-                                (context.profile(), Some(context.work())),
-                                identity.tab,
-                                failure,
-                            ));
-                        }
-                    }
                     LivePageOperation::Benchmark(experiment)
                 }
                 request => {
-                    if !scenario_steps.is_empty() {
-                        let Some(scope) = target
-                            .query(&shell)
-                            .await
-                            .filter(|s| s.profile == context.profile())
-                        else {
-                            return LeadToolOutcome::error(
-                                "Target browser tab could not be resolved.",
-                            );
-                        };
-                        let Some(identity) = witness(work.developer_engine(), scope).await else {
-                            return LeadToolOutcome::error(
-                                "Target browser document is unavailable.",
-                            );
-                        };
-                        let revoked =
-                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                        if let Err((failed_index, results, reason)) = probes::run_scenario_steps(
-                            &shell,
-                            work.developer_engine(),
-                            target,
-                            scope,
-                            identity,
-                            &scenario_steps,
-                            revoked,
-                        )
-                        .await
-                        {
-                            let failure = json!({
-                                "ok": false,
-                                "runner_ok": false,
-                                "failure_stage": "scenario_step",
-                                "failed_step_index": failed_index,
-                                "failure_reason": reason,
-                                "step_results": results
-                            });
-                            return diagnostic_outcome(record_page_experiment(
-                                &work,
-                                (context.profile(), Some(context.work())),
-                                identity.tab,
-                                failure,
-                            ));
-                        }
-                    }
                     return match observe(&work, &shell, context, target, request, call.arguments)
                         .await
                     {
-                        Some(payload) => diagnostic_outcome(payload),
-                        None => LeadToolOutcome::error(
-                            "The page sample expired, was revoked, or could not be obtained. Treat the page state as unknown.",
-                        ),
+                        Some(payload) => {
+                            probe_history.finish_payload(&payload);
+                            diagnostic_outcome(payload)
+                        }
+                        None => {
+                            probe_history.finish(
+                                None,
+                                probes::ExecutionStatus::Aborted,
+                                Some(
+                                    "Page sampling expired, was revoked or could not be verified.",
+                                ),
+                            );
+                            LeadToolOutcome::error(
+                                "The page sample expired, was revoked, or could not be obtained. Treat the page state as unknown.",
+                            )
+                        }
                     };
                 }
             };
-            live_page_action(&work, &shell, context, target, operation).await
+            let result = live_page_action(&work, &shell, context, target, operation).await;
+            probe_history.finish_reply(&result.content);
+            result
         })
     }
 }
@@ -1631,7 +1655,24 @@ fn capabilities_report(
     let (stored_bodies_count, recent_adblock_decisions_count, active_blocker_override, runs_store) =
         health.unwrap_or_default();
     let (max_responses, max_failures) = WebviewEngine::ZEUS_NETWORK_CAPTURE_LIMITS;
-    json!({
+    let hints = json!({
+        "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*","batch","inspect_targets","runtime_metrics","discover_domains","list_contexts"],
+        "zeus_probes":probes::OPS,
+        "zeus_ab_experiment":[
+            "metric_script","stop_condition_script","target_ok_script","clear_cache","disable_cache",
+            "capture_body_url_patterns","transition_mode","transition_script","spa_transition_to_playing_ms",
+            "probe_name","probe_names","probe_params","steps"
+        ],
+        "zeus_page_experiment":["transition_mode","transition_script","spa_transition_to_playing_ms","probe_name","probe_names","probe_params","steps"],
+        "zeus_page_action":["list_tabs","focus_tab","webview_ready","committed"]
+    });
+    let transitions = json!({
+        "transition_mode":["reload","spa_navigate"],
+        "transition_script":{"required_for":"spa_navigate","max_bytes":8192},
+        "metrics":["spa_transition_to_playing_ms"],
+        "spa_playing_guard":"A playing event from the pre-transition playback session is marked stale_pre_transition_session and cannot set first_playing_since_transition_ms or spa_transition_to_playing_ms."
+    });
+    let mut report = json!({
         "ok":true,
         "app_version":env!("CARGO_PKG_VERSION"),
         "build_profile":if cfg!(debug_assertions) { "debug" } else { "release" },
@@ -1661,17 +1702,7 @@ fn capabilities_report(
             "run_id":"Assigned before trimming. Use zeus_data get_run to page retained detail in the same scope.",
             "truncation_fields":["reply_truncated","full_detail_in_runs_store"]
         },
-        "self_discovery_hints":{
-            "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*","batch","inspect_targets","runtime_metrics","discover_domains","list_contexts"],
-            "zeus_probes":["save","list","get","delete","probe_name"],
-            "zeus_ab_experiment":[
-                "metric_script","stop_condition_script","target_ok_script","clear_cache","disable_cache",
-                "capture_body_url_patterns","transition_mode","transition_script","spa_transition_to_playing_ms",
-                "probe_name","steps"
-            ],
-            "zeus_page_experiment":["transition_mode","transition_script","spa_transition_to_playing_ms","probe_name","steps"],
-            "zeus_page_action":["list_tabs","focus_tab","webview_ready","committed"]
-        },
+        "self_discovery_hints":hints,
         "ab_experiment_outcomes":{
             "runner_ok":"Trial execution and acknowledged restoration.",
             "target_ok":"Boolean result of target_ok_script, or null when unavailable."
@@ -1685,12 +1716,7 @@ fn capabilities_report(
             "media_instance_id":"Media element identity within the page session.",
             "playback_session_id":"Playback identity that can change when a media element is reused."
         },
-        "experiment_transitions":{
-            "transition_mode":["reload","spa_navigate"],
-            "transition_script":{"required_for":"spa_navigate","max_bytes":8192},
-            "metrics":["spa_transition_to_playing_ms"],
-            "spa_playing_guard":"A playing event from the pre-transition playback session is marked stale_pre_transition_session and cannot set first_playing_since_transition_ms or spa_transition_to_playing_ms."
-        },
+        "experiment_transitions":transitions,
         "failure_fields":["failure_stage","failure_reason"],
         "observer_diagnostics":["clock_skew_ms","observer_overhead_ms","degraded","degraded_reasons"],
         "telemetry":{
@@ -1761,7 +1787,14 @@ fn capabilities_report(
             "cookies_and_auth_tokens_redacted","drm_decrypted_media_frames_unavailable",
             "server_side_internal_state_out_of_boundary","no_arbitrary_os_shell_or_filesystem_via_mcp"
         ]
-    })
+    });
+    report["probe_ops"] = json!(probes::OPS);
+    report["probe_composition"] =
+        json!({"max_requested_names":probes::MAX_COMPOSE,"max_resolved_probes":probes::MAX_CHAIN});
+    report["probe_versioning"] = json!(true);
+    report["probe_parameterization"] =
+        json!({"defaults":"default_params","overrides":"probe_params"});
+    report
 }
 
 async fn list_tabs(
@@ -2294,33 +2327,20 @@ pub(crate) async fn execute_owner_bridge_tool(
     } else {
         None
     };
-    let scenario_steps = if let Some((profile, _)) = browse_profile_early {
-        prepare_experiment_args(
-            &work.developer_probes,
-            (profile, None),
-            name,
-            &mut arguments,
-        )?
-    } else if name == EXPERIMENT {
-        if let Some(map) = arguments.as_object_mut() {
-            if map.get("probe_name").is_some_and(|v| !v.is_null()) {
-                return Err(
-                    "No regular Browse profile is available to resolve probe_name.".to_owned(),
-                );
-            }
-            probes::take_and_parse_steps(map)?
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
+    let mut prepared = prepare_experiment_args(
+        &work.developer_probes,
+        browse_profile_early.map(|(profile, _)| (profile, None)),
+        name,
+        &mut arguments,
+    )?;
     let call = WorkModelToolCall {
         id: "owner-mcp-bridge".into(),
         name: name.to_owned(),
         arguments,
     };
-    let req = request(&call, tab_id)?;
+    let uses_probes = prepared.uses_probes();
+    let req = prepared.request(&call, tab_id)?;
+    let scenario_steps = prepared.steps;
     if tab_id.is_some()
         && matches!(
             &req,
@@ -2389,6 +2409,9 @@ pub(crate) async fn execute_owner_bridge_tool(
     }
     let (profile, _) =
         browse_profile.ok_or_else(|| "No regular Browse profile is available.".to_owned())?;
+    if uses_probes && browse_profile_early.is_none_or(|(early, _)| early != profile) {
+        return Err("The Browse profile changed after probe resolution.".into());
+    }
     if let Request::Data(request) = req {
         if !live_tools_allowed(&work, true)
             || super::shutdown_started(app)
@@ -2787,19 +2810,42 @@ pub(crate) async fn execute_owner_bridge_tool(
             ))
         }
         Request::Experiment(experiment) => {
+            let mut probe_history =
+                work.probe_execution((scope.profile, None), &prepared.page_chain);
             let mut identity = identity;
             let step_results = if !scenario_steps.is_empty() {
-                match probes::run_scenario_steps(
+                let Some(control) = work
+                    .developer_control
+                    .begin_owner_batch(scope, target.explicit_tab())
+                else {
+                    probe_history.finish(
+                        None,
+                        probes::ExecutionStatus::NotExecuted,
+                        Some("Scenario control was unavailable."),
+                    );
+                    return Err(OPERATIONS_UNAVAILABLE.into());
+                };
+                control.arm_benchmark_reload().ok_or(CANCELLED)?;
+                if !control.current() || !current(identity).await {
+                    return Err(CANCELLED.into());
+                }
+                let result = probes::run_scenario_steps(
                     &shell,
                     engine,
                     target,
                     scope,
                     identity,
                     &scenario_steps,
-                    revoked.clone(),
+                    control.revocation(),
                 )
-                .await
+                .await;
+                if !control.current()
+                    || !live_tools_allowed(&work, true)
+                    || target.query(&shell).await != Some(scope)
                 {
+                    return Err(CANCELLED.into());
+                }
+                match result {
                     Ok((fresh_id, results)) => {
                         identity = fresh_id;
                         Some(results)
@@ -2813,12 +2859,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                             "failure_reason": reason,
                             "step_results": results
                         });
-                        return diagnostic_reply(&record_page_experiment(
-                            &work,
-                            (scope.profile, None),
-                            identity.tab,
-                            failure,
-                        ));
+                        return probe_history.page_reply(&work, identity.tab, failure);
                     }
                 }
             } else {
@@ -2863,12 +2904,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                         {
                             return Err("Experiment scope or permission changed.".to_owned());
                         }
-                        return diagnostic_reply(&record_page_experiment(
-                            &work,
-                            (scope.profile, None),
-                            identity.tab,
-                            failure,
-                        ));
+                        return probe_history.page_reply(&work, identity.tab, failure);
                     }
                 };
                 let observe_until = reload.started_at() + window;
@@ -2911,12 +2947,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                 if let Some(results) = step_results {
                     out["step_results"] = json!(results);
                 }
-                diagnostic_reply(&record_page_experiment(
-                    &work,
-                    (scope.profile, None),
-                    identity.tab,
-                    out,
-                ))
+                probe_history.page_reply(&work, identity.tab, out)
             } else {
                 let deadline = Instant::now() + experiment_sample_budget(&experiment);
                 let (send, receive) = tokio::sync::oneshot::channel();
@@ -2942,12 +2973,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                 if let Some(results) = step_results {
                     out["step_results"] = json!(results);
                 }
-                diagnostic_reply(&record_page_experiment(
-                    &work,
-                    (scope.profile, None),
-                    identity.tab,
-                    out,
-                ))
+                probe_history.page_reply(&work, identity.tab, out)
             }
         }
         Request::ListTabs
@@ -3044,6 +3070,49 @@ fn store_capture_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeus_model_experiments_parse_probe_names_and_params() {
+        let store = ProbeStore::default();
+        let scope = (ProfileId::from(76), None);
+        for name in ["base", "extra"] {
+            store
+                .execute(
+                    scope,
+                    probes::parse(&json!({"op":"save","name":name,
+                        "preload_script":"const marker = window.__zeusProbeParams.level;",
+                        "metric_script":"({ ready: true })"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let mut page = json!({"mode":"reload_benchmark","probe_names":["base","extra"],"probe_params":{"level":2}});
+        let prepared = prepare_experiment_args(&store, Some(scope), EXPERIMENT, &mut page).unwrap();
+        assert_eq!(prepared.page_chain.len(), 2);
+        assert!(page.get("probe_names").is_none() && page.get("probe_params").is_none());
+        assert!(page["preload_script"]
+            .as_str()
+            .unwrap()
+            .contains(r#"\"level\":2"#));
+        assert!(parse(EXPERIMENT, page).is_some());
+        let mut ab = json!({"op":"start","probe_names":["base"],"probe_params":{"level":2},
+            "arms":[{"name":"baseline"},{"name":"variant","probe_name":"extra","probe_params":{"level":3}}]});
+        let prepared =
+            prepare_experiment_args(&store, Some(scope), ab_experiment::NAME, &mut ab).unwrap();
+        assert_eq!(
+            prepared.arm_chains.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert!(ab["arms"][1]["preload_script"]
+            .as_str()
+            .unwrap()
+            .contains(r#"\"level\":3"#));
+        assert!(ab_experiment::parse_prepared(&ab, prepared.arm_chains).is_some());
+        let mut invalid =
+            json!({"mode":"reload_benchmark","probe_names":["base"],"probe_params":[]});
+        assert!(prepare_experiment_args(&store, Some(scope), EXPERIMENT, &mut invalid).is_err());
+    }
 
     #[test]
     fn zeus_model_owner_mcp_catalog_has_flat_top_level_schemas() {

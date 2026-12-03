@@ -215,6 +215,19 @@ impl WorkControlOwner {
         })
     }
 
+    pub(super) fn begin_work_scenario(
+        &self,
+        context: LeadToolContext<'_>,
+        scope: ZeusSelectedBrowseScope,
+        explicit_tab: bool,
+        steps: usize,
+    ) -> Option<ControlCall<'_>> {
+        let call = self.begin_live_action(WorkScope::from(context), steps)?;
+        call.select_target(scope, explicit_tab)?;
+        call.arm_benchmark_reload()?;
+        Some(call)
+    }
+
     pub(super) fn begin_owner_batch(
         &self,
         scope: ZeusSelectedBrowseScope,
@@ -407,7 +420,7 @@ impl ControlCall<'_> {
         Some(())
     }
 
-    fn arm_benchmark_reload(&self) -> Option<()> {
+    pub(super) fn arm_benchmark_reload(&self) -> Option<()> {
         self.owner
             .state
             .lock()
