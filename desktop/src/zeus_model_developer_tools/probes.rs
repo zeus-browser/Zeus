@@ -17,7 +17,7 @@ pub(super) const OPS: &[&str] = &[
 ];
 const MAX_PROBES_PER_SCOPE: usize = 32;
 const MAX_SCOPES: usize = 48;
-const MAX_SCENARIO_STEPS: usize = 8;
+pub(super) const MAX_SCENARIO_STEPS: usize = 16;
 pub(super) const MAX_COMPOSE: usize = 6;
 pub(super) const MAX_CHAIN: usize = 8;
 const MAX_HISTORY: usize = 128;
@@ -83,6 +83,7 @@ pub(crate) struct ProbeVersion {
 pub(super) struct ResolvedProbe {
     fields: Map<String, Value>,
     preload_preamble: Option<String>,
+    parameters: Value,
     pub(super) resolved_chain: Vec<ProbeVersion>,
 }
 
@@ -190,7 +191,7 @@ pub(super) fn params_schema() -> Value {
         "description":"JSON parameters, up to 4 KiB serialized. Credentials are rejected."})
 }
 
-fn params(value: &Value) -> Result<&Map<String, Value>, String> {
+pub(super) fn params(value: &Value) -> Result<&Map<String, Value>, String> {
     let map = value
         .as_object()
         .filter(|map| map.len() <= MAX_PARAM_KEYS && value.to_string().len() <= MAX_PARAM_BYTES)
@@ -250,26 +251,27 @@ impl Selection {
         scope: Option<Scope>,
         map: &mut Map<String, Value>,
     ) -> Result<Vec<ProbeVersion>, String> {
-        self.expand_with(scope, map, |scope, names, params| {
+        self.expand_with(map, false, |names, params| {
+            let scope = scope.ok_or("No regular Browse profile is available to resolve probes.")?;
             store.resolve_composed(scope, names, params)
         })
+        .map(|(chain, _)| chain)
     }
 
     fn expand_with(
         &self,
-        scope: Option<Scope>,
         map: &mut Map<String, Value>,
-        resolve_probe: impl FnOnce(Scope, &[String], Option<&Value>) -> Result<ResolvedProbe, String>,
-    ) -> Result<Vec<ProbeVersion>, String> {
-        if self.names.is_empty() {
+        allow_inline_params: bool,
+        resolve_probe: impl FnOnce(&[String], Option<&Value>) -> Result<ResolvedProbe, String>,
+    ) -> Result<(Vec<ProbeVersion>, Value), String> {
+        if self.names.is_empty() && (!allow_inline_params || self.params.is_none()) {
             return if self.params.is_some() {
                 Err("probe_params requires at least one probe name.".into())
             } else {
-                Ok(Vec::new())
+                Ok((Vec::new(), json!({})))
             };
         }
-        let scope = scope.ok_or("No regular Browse profile is available to resolve probes.")?;
-        let mut resolved = resolve_probe(scope, &self.names, self.params.as_ref())?;
+        let mut resolved = resolve_probe(&self.names, self.params.as_ref())?;
         if map.get("transition_mode").and_then(Value::as_str) == Some("reload") {
             resolved.fields.remove("transition_script");
             resolved.fields.remove("transition_mode");
@@ -286,7 +288,7 @@ impl Selection {
                 }
             }
         }
-        Ok(resolved.resolved_chain)
+        Ok((resolved.resolved_chain, resolved.parameters))
     }
 }
 
@@ -431,11 +433,16 @@ const PREAMBLE_START: &str = "Object.defineProperty(window, '__zeusProbeParams',
 
 fn resolve(
     registry: &Registry,
-    scope: Scope,
+    scope: Option<Scope>,
     names: &[String],
     override_params: Option<&Value>,
 ) -> Result<ResolvedProbe, String> {
-    let ordered = ordered_probes(registry, scope, names)?;
+    let ordered = if names.is_empty() {
+        Vec::new()
+    } else {
+        let scope = scope.ok_or("No regular Browse profile is available to resolve probes.")?;
+        ordered_probes(registry, scope, names)?
+    };
     let mut fields = Map::new();
     let mut parameters = Map::new();
     let mut has_params = override_params.is_some();
@@ -480,8 +487,8 @@ fn resolve(
     if let Some(value) = override_params {
         parameters.extend(params(value)?.clone());
     }
+    let parameters = Value::Object(parameters);
     let preload_preamble = if !preload.is_empty() || has_params {
-        let parameters = Value::Object(parameters);
         params(&parameters)?;
         // Parse a JSON string so special object keys retain JSON semantics.
         let literal = json!(parameters.to_string());
@@ -509,6 +516,7 @@ fn resolve(
     Ok(ResolvedProbe {
         fields,
         preload_preamble,
+        parameters,
         resolved_chain,
     })
 }
@@ -535,7 +543,13 @@ fn load_persisted(path: &Path) -> Registry {
     let mut checked = registry.clone();
     for (&scope, probes) in &mut checked {
         probes.retain(|probe| {
-            resolve(&registry, scope, std::slice::from_ref(&probe.name), None).is_ok()
+            resolve(
+                &registry,
+                Some(scope),
+                std::slice::from_ref(&probe.name),
+                None,
+            )
+            .is_ok()
         });
     }
     checked.retain(|_, probes| !probes.is_empty());
@@ -694,19 +708,20 @@ impl ProbeStore {
         override_params: Option<&Value>,
     ) -> Result<ResolvedProbe, String> {
         let state = self.0.lock().map_err(|_| "Probe store is unavailable.")?;
-        resolve(&state.scopes, scope, names, override_params)
+        resolve(&state.scopes, Some(scope), names, override_params)
     }
 
     pub(super) fn expand_arms<'a>(
         &self,
         scope: Option<Scope>,
         arms: impl IntoIterator<Item = (Selection, &'a mut Map<String, Value>)>,
-    ) -> Result<Vec<Vec<ProbeVersion>>, String> {
+        sweep: bool,
+    ) -> Result<Vec<(Vec<ProbeVersion>, Value)>, String> {
         // Every arm observes the same registry revision during preparation.
         let state = self.0.lock().map_err(|_| "Probe store is unavailable.")?;
         arms.into_iter()
             .map(|(selection, map)| {
-                selection.expand_with(scope, map, |scope, names, params| {
+                selection.expand_with(map, sweep, |names, params| {
                     resolve(&state.scopes, scope, names, params)
                 })
             })
@@ -832,7 +847,12 @@ impl ProbeStore {
                     incoming_scope.push(probe.clone());
                 }
                 for probe in &bundle.probes {
-                    resolve(&incoming, scope, std::slice::from_ref(&probe.name), None)?;
+                    resolve(
+                        &incoming,
+                        Some(scope),
+                        std::slice::from_ref(&probe.name),
+                        None,
+                    )?;
                 }
                 let mut next = local.to_vec();
                 let mut imported = Vec::new();
@@ -874,7 +894,12 @@ fn commit_scope(state: &mut State, scope: Scope, next: Vec<ProbePreset>) -> Resu
     for (&other, probes) in &registry {
         if other == scope || (other.0 == scope.0 && scope.1.is_none()) {
             for probe in probes {
-                resolve(&registry, other, std::slice::from_ref(&probe.name), None)?;
+                resolve(
+                    &registry,
+                    Some(other),
+                    std::slice::from_ref(&probe.name),
+                    None,
+                )?;
             }
         }
     }
@@ -1048,7 +1073,7 @@ pub(super) fn steps_schema() -> Value {
         "type": "array",
         "minItems": 1,
         "maxItems": MAX_SCENARIO_STEPS,
-        "description": "Optional multi-step scenario (1 to 8 steps) run sequentially before/with measurement: navigate, reload, click, wait, wait_for_selector, eval_js.",
+        "description": "Optional sequential scenario actions: navigate, reload, click, wait, wait_for_selector, eval_js.",
         "items": {
             "type": "object",
             "required": ["action"],
@@ -1082,7 +1107,7 @@ pub(super) fn take_and_parse_steps(
 
 pub(super) fn parse_steps_value(raw: &Value) -> Result<Vec<ScenarioStep>, String> {
     let Some(items) = raw.as_array() else {
-        return Err("Invalid steps: expected an array of 1 to 8 step objects.".to_owned());
+        return Err("Invalid steps: expected an array of step objects.".to_owned());
     };
     if items.is_empty() || items.len() > MAX_SCENARIO_STEPS {
         return Err(format!(
@@ -1452,7 +1477,7 @@ mod tests {
         registry.get_mut(&scope).unwrap()[0]
             .compose
             .push("child".into());
-        assert!(resolve(&registry, scope, &["child".into()], None).is_err());
+        assert!(resolve(&registry, Some(scope), &["child".into()], None).is_err());
     }
 
     #[test]

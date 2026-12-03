@@ -508,7 +508,7 @@ fn optional_duration(args: &Value, default: u64, min: u64, max: u64) -> Option<u
 struct PreparedExperiment {
     steps: Vec<probes::ScenarioStep>,
     page_chain: Vec<probes::ProbeVersion>,
-    arm_chains: Vec<Vec<probes::ProbeVersion>>,
+    prepared_arms: Vec<(Vec<probes::ProbeVersion>, Value)>,
 }
 
 impl PreparedExperiment {
@@ -517,10 +517,10 @@ impl PreparedExperiment {
         call: &WorkModelToolCall,
         tab_id: Option<ItemId>,
     ) -> Result<Request, String> {
-        if !self.arm_chains.is_empty() {
+        if !self.prepared_arms.is_empty() {
             return ab_experiment::parse_prepared(
                 &call.arguments,
-                std::mem::take(&mut self.arm_chains),
+                std::mem::take(&mut self.prepared_arms),
             )
             .map(Request::AbExperiment)
             .ok_or_else(|| "Invalid A/B experiment arguments.".to_owned());
@@ -529,7 +529,11 @@ impl PreparedExperiment {
     }
 
     fn uses_probes(&self) -> bool {
-        !self.page_chain.is_empty() || self.arm_chains.iter().any(|chain| !chain.is_empty())
+        !self.page_chain.is_empty()
+            || self
+                .prepared_arms
+                .iter()
+                .any(|(chain, _)| !chain.is_empty())
     }
 }
 
@@ -549,7 +553,7 @@ fn prepare_experiment_args(
         prepared.steps = probes::take_and_parse_steps(map)?;
     } else if name == ab_experiment::NAME && map.get("op").and_then(Value::as_str) == Some("start")
     {
-        prepared.arm_chains = ab_experiment::prepare_probes(store, scope, map)?;
+        prepared.prepared_arms = ab_experiment::prepare_probes(store, scope, map)?;
     }
     Ok(prepared)
 }
@@ -1095,6 +1099,9 @@ impl LeadToolSet for NativeDeveloperTools {
                         | Request::AbExperiment(
                             ab_experiment::Request::Status { .. }
                                 | ab_experiment::Request::Stop { .. }
+                                | ab_experiment::Request::Pause { .. }
+                                | ab_experiment::Request::Resume { .. }
+                                | ab_experiment::Request::List { .. }
                         )
                 )
             {
@@ -1661,7 +1668,8 @@ fn capabilities_report(
         "zeus_ab_experiment":[
             "metric_script","stop_condition_script","target_ok_script","clear_cache","disable_cache",
             "capture_body_url_patterns","transition_mode","transition_script","spa_transition_to_playing_ms",
-            "probe_name","probe_names","probe_params","steps"
+            "probe_name","probe_names","probe_params","steps","sweep_params","order","seed",
+            "pause","resume","list","stop_after_consecutive_failures"
         ],
         "zeus_page_experiment":["transition_mode","transition_script","spa_transition_to_playing_ms","probe_name","probe_names","probe_params","steps"],
         "zeus_page_action":["list_tabs","focus_tab","webview_ready","committed"]
@@ -1703,6 +1711,7 @@ fn capabilities_report(
             "truncation_fields":["reply_truncated","full_detail_in_runs_store"]
         },
         "self_discovery_hints":hints,
+        "ab_experiment":ab_experiment::capabilities(),
         "ab_experiment_outcomes":{
             "runner_ok":"Trial execution and acknowledged restoration.",
             "target_ok":"Boolean result of target_ok_script, or null when unavailable."
@@ -2346,7 +2355,11 @@ pub(crate) async fn execute_owner_bridge_tool(
             &req,
             Request::Job(jobs::Request::Status { .. } | jobs::Request::Stop { .. })
                 | Request::AbExperiment(
-                    ab_experiment::Request::Status { .. } | ab_experiment::Request::Stop { .. }
+                    ab_experiment::Request::Status { .. }
+                        | ab_experiment::Request::Stop { .. }
+                        | ab_experiment::Request::Pause { .. }
+                        | ab_experiment::Request::Resume { .. }
+                        | ab_experiment::Request::List { .. }
                 )
         )
     {
@@ -3101,17 +3114,41 @@ mod tests {
         let prepared =
             prepare_experiment_args(&store, Some(scope), ab_experiment::NAME, &mut ab).unwrap();
         assert_eq!(
-            prepared.arm_chains.iter().map(Vec::len).collect::<Vec<_>>(),
+            prepared
+                .prepared_arms
+                .iter()
+                .map(|(chain, _)| chain.len())
+                .collect::<Vec<_>>(),
             [1, 2]
         );
         assert!(ab["arms"][1]["preload_script"]
             .as_str()
             .unwrap()
             .contains(r#"\"level\":3"#));
-        assert!(ab_experiment::parse_prepared(&ab, prepared.arm_chains).is_some());
+        assert!(ab_experiment::parse_prepared(&ab, prepared.prepared_arms).is_some());
         let mut invalid =
             json!({"mode":"reload_benchmark","probe_names":["base"],"probe_params":[]});
         assert!(prepare_experiment_args(&store, Some(scope), EXPERIMENT, &mut invalid).is_err());
+    }
+
+    #[test]
+    fn zeus_model_experiment_step_limit_is_shared_with_page_experiment() {
+        let store = ProbeStore::default();
+        for (count, accepted) in [(1, true), (16, true), (17, false)] {
+            let steps = vec![json!({"action":"wait","ms":50}); count];
+            let mut page = json!({"mode":"reload_benchmark","steps":steps});
+            assert_eq!(
+                prepare_experiment_args(&store, None, EXPERIMENT, &mut page).is_ok(),
+                accepted
+            );
+            let mut ab = json!({"op":"start","arms":[{"name":"baseline","steps":steps}]});
+            let prepared =
+                prepare_experiment_args(&store, None, ab_experiment::NAME, &mut ab).unwrap();
+            assert_eq!(
+                ab_experiment::parse_prepared(&ab, prepared.prepared_arms).is_some(),
+                accepted
+            );
+        }
     }
 
     #[test]
@@ -4121,6 +4158,20 @@ mod tests {
             report["self_discovery_hints"]["zeus_page_action"][2],
             "webview_ready"
         );
+        assert_eq!(
+            report["ab_experiment"]["ops"],
+            json!(["start", "status", "pause", "resume", "stop", "list"])
+        );
+        assert_eq!(
+            report["ab_experiment"]["orders"],
+            json!(["interleaved", "sequential", "randomized"])
+        );
+        assert_eq!(
+            report["ab_experiment"]["sweep_params"]["max_combinations"],
+            16
+        );
+        assert_eq!(report["ab_experiment"]["limits"]["total_trials"], 120);
+        assert_eq!(report["ab_experiment"]["limits"]["steps"], json!([1, 16]));
         assert!(report["ab_experiment_outcomes"]["runner_ok"].is_string());
         assert!(report["correlation"]["nav_id"].is_string());
         assert_eq!(

@@ -3,7 +3,7 @@ use super::{
     TAB_ID_DESCRIPTION,
 };
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,10 +17,18 @@ use zephium_engine::{
 };
 
 use super::probes::{self, ExecutionStatus, ProbeVersion};
-use super::runs_store::{epoch_ms, Kind, RunsStore, TrialMetadata};
+use super::runs_store::{epoch_ms, Kind, RunFilters, RunsStore, TrialMetadata};
 
 pub(super) const NAME: &str = "zeus_ab_experiment";
+const MAX_ARMS: usize = 16;
+const MAX_TRIALS_PER_ARM: u64 = 30;
+const MAX_TOTAL_TRIALS: usize = 120;
+const MAX_SWEEP_DIMENSIONS: usize = 4;
+const MAX_CONSECUTIVE_FAILURES: u64 = 10;
+const OPS: &[&str] = &["start", "status", "pause", "resume", "stop", "list"];
+const ORDERS: &[&str] = &["interleaved", "sequential", "randomized"];
 const MAX_EXPERIMENTS: usize = 6;
+const MAX_BLOCKER_OVERRIDE_MS: u64 = 120_000;
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
 const SCOPE_CHANGED: &str = "The experiment tab or document changed.";
 const UNAVAILABLE: &str = "The experiment is unavailable or outside the current scope.";
@@ -41,8 +49,18 @@ const PLAN_SCRIPTS: &[&str] = &[
     "target_ok_script",
 ];
 
+pub(super) fn capabilities() -> Value {
+    json!({
+        "ops": OPS, "orders": ORDERS, "seed": "Optional u64. Defaults to start epoch in milliseconds.",
+        "sweep_params": {"max_dimensions": MAX_SWEEP_DIMENSIONS, "max_combinations": MAX_ARMS},
+        "limits": {"arms": [1, MAX_ARMS], "trials_per_arm": [1, MAX_TRIALS_PER_ARM],
+            "total_trials": MAX_TOTAL_TRIALS, "steps": [1, probes::MAX_SCENARIO_STEPS],
+            "stop_after_consecutive_failures": [1, MAX_CONSECUTIVE_FAILURES]}
+    })
+}
+
 pub(super) fn definition() -> WorkModelTool {
-    let arms = json!({"type":"array","minItems":2,"maxItems":6,"description":"Required for start. The first arm is the baseline. Names must be unique.",
+    let arms = json!({"type":"array","maxItems":MAX_ARMS,"description":"One or more explicit arms for start, or omit/leave empty with sweep_params. The first arm is the baseline. Names must be unique.",
     "items":{"type":"object","required":["name"],"additionalProperties":false,"properties":{
         "name":{"type":"string","minLength":1,"maxLength":48},
         "raw_mode":{"type":"boolean","default":false},
@@ -66,13 +84,22 @@ pub(super) fn definition() -> WorkModelTool {
     }}});
     WorkModelTool {
         name: NAME.into(),
-        description: "Run alternating or sequential reload or same-document SPA trials on one ordinary Zeus QA tab. Start returns an experiment ID immediately. Poll status for per-arm statistics and baseline deltas, or stop to restore native blocking. Status returns lightweight trial IDs. Use zeus_data get_run with a trial ID for full observation details. runner_ok measures execution and restoration. target_ok measures the configured boolean script. Requires Developer full permission and browser control. Keep the Work run open while its experiment is active.".into(),
+        description: "Run interleaved, sequential or seeded randomized reload or same-document SPA trials on one ordinary Zeus QA tab. Start returns an experiment ID immediately. Poll status for live statistics, pause between trials, resume, stop, or list archived runs. Status returns lightweight trial IDs. Use zeus_data get_run with a trial ID for full observation details. runner_ok measures execution and restoration. target_ok measures the configured boolean script. Requires Developer full permission and browser control. Keep the Work run open while its experiment is active.".into(),
         schema: super::capture_limit_schema(json!({
             "type":"object","required":["op"],"additionalProperties":false,
             "properties":{
-                "op":{"type":"string","enum":["start","status","stop"]},
+                "op":{"type":"string","enum":OPS},
                 "tab_id":{"type":"string","minLength":26,"maxLength":26,"description":TAB_ID_DESCRIPTION},
                 "arms":arms,
+                "sweep_params":{"type":"object","minProperties":1,"maxProperties":MAX_SWEEP_DIMENSIONS,
+                    "additionalProperties":{"type":"array","minItems":1,"maxItems":MAX_ARMS,
+                        "items":{"type":["null","boolean","number","string"]}},
+                    "description":"Cartesian probe parameters for start. The product must fit within 16 arms."},
+                "order":{"type":"string","enum":ORDERS},
+                "seed":{"type":"integer","minimum":0},
+                "stop_after_consecutive_failures":{"type":"integer","minimum":1,"maximum":MAX_CONSECUTIVE_FAILURES},
+                "offset":{"type":"integer","minimum":0,"description":"Archive offset for list."},
+                "limit":{"type":"integer","minimum":1,"maximum":200,"default":50,"description":"Archive page size for list."},
                 "probe_name":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[a-z0-9][a-z0-9_-]{0,47}$","description":"Optional saved zeus_probes preset name shared by all arms."},
                 "probe_names":probes::names_schema(probes::MAX_COMPOSE),
                 "probe_params":probes::params_schema(),
@@ -89,10 +116,10 @@ pub(super) fn definition() -> WorkModelTool {
                 "metric_script":{"type":"string","maxLength":16384,"description":"Shared diagnostic metrics script evaluated at sample time."},
                 "stop_condition_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. A truthy result ends the trial early."},
                 "target_ok_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. Return a boolean for target success at sample time."},
-                "trials_per_arm":{"type":"integer","minimum":1,"maximum":10,"default":3},
+                "trials_per_arm":{"type":"integer","minimum":1,"maximum":MAX_TRIALS_PER_ARM,"default":3},
                 "observe_ms":{"type":"integer","minimum":1500,"maximum":super::ZEUS_MAX_OBSERVE_MS,"default":6000},
-                "interleave":{"type":"boolean","default":true},
-                "experiment_id":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"Required for status and stop."},
+                "interleave":{"type":"boolean","description":"Legacy order selector when order is omitted."},
+                "experiment_id":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"Required for status, pause, resume and stop."},
                 "include_raw_trials":{"type":"boolean","default":false,"description":"Status only."}
             }
         })),
@@ -109,13 +136,26 @@ pub(super) enum Request {
     Stop {
         id: String,
     },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    List {
+        offset: usize,
+        limit: usize,
+    },
 }
 
 pub(super) struct Plan {
     arms: Vec<Arm>,
     trials_per_arm: usize,
     observe_ms: u64,
-    interleave: bool,
+    order: Order,
+    seed: Option<u64>,
+    sweep_params: Value,
+    stop_after_consecutive_failures: Option<usize>,
 }
 
 struct Arm {
@@ -124,13 +164,106 @@ struct Arm {
     reload: ZeusPageExperiment,
     steps: Vec<probes::ScenarioStep>,
     probe_chain: Vec<ProbeVersion>,
+    probe_params: Value,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Order {
+    Interleaved,
+    Sequential,
+    Randomized,
+}
+
+fn expand_sweep(plan: &mut Map<String, Value>) -> Result<(), String> {
+    let Some(sweep) = plan.get("sweep_params") else {
+        return Ok(());
+    };
+    if plan
+        .get("arms")
+        .is_some_and(|arms| !arms.as_array().is_some_and(Vec::is_empty))
+    {
+        return Err("Provide either explicit arms or sweep_params, not both.".into());
+    }
+    let dimensions = probes::params(sweep)?;
+    if !(1..=MAX_SWEEP_DIMENSIONS).contains(&dimensions.len()) {
+        return Err("sweep_params requires one to four dimensions.".into());
+    }
+    let mut combinations = vec![Map::new()];
+    for (key, raw) in dimensions.iter().collect::<BTreeMap<_, _>>() {
+        let values = raw
+            .as_array()
+            .filter(|values| {
+                !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|value| !value.is_array() && !value.is_object())
+            })
+            .ok_or(
+                "Each sweep_params dimension requires a non-empty array of JSON scalar values.",
+            )?;
+        if values.len() > MAX_ARMS / combinations.len() {
+            return Err("sweep_params exceeds the 16-arm Cartesian limit.".into());
+        }
+        combinations = combinations
+            .iter()
+            .flat_map(|combination| {
+                values.iter().map(|value| {
+                    let mut next = combination.clone();
+                    next.insert(key.clone(), value.clone());
+                    next
+                })
+            })
+            .collect();
+    }
+    let labels: Vec<_> = combinations
+        .iter()
+        .map(|combination| {
+            combination
+                .iter()
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
+                .map(|(key, value)| {
+                    let label = value.as_str().filter(|s| {
+                        !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c))
+                    });
+                    match label {
+                        Some(label) => format!("{key}={label}"),
+                        None => format!("{key}={value}"),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .collect();
+    let use_labels = labels
+        .iter()
+        .all(|label| !label.chars().any(char::is_control) && label.chars().count() <= 48)
+        && labels.iter().collect::<HashSet<_>>().len() == labels.len();
+    let arms = combinations
+        .into_iter()
+        .zip(labels)
+        .enumerate()
+        .map(|(i, (params, label))| {
+            let name = if use_labels {
+                label
+            } else {
+                format!("sweep {}", i + 1)
+            };
+            json!({"name":name,"probe_params":params})
+        })
+        .collect::<Vec<_>>();
+    plan.insert("arms".into(), json!(arms));
+    Ok(())
 }
 
 pub(super) fn prepare_probes(
     store: &probes::ProbeStore,
     scope: Option<probes::Scope>,
     plan: &mut serde_json::Map<String, Value>,
-) -> Result<Vec<Vec<ProbeVersion>>, String> {
+) -> Result<Vec<(Vec<ProbeVersion>, Value)>, String> {
+    expand_sweep(plan)?;
+    let sweep = plan.contains_key("sweep_params");
     let shared = probes::Selection::take(plan)?;
     let defaults: Vec<_> = ARM_OVERRIDES
         .iter()
@@ -141,8 +274,8 @@ pub(super) fn prepare_probes(
     let arms = plan
         .get_mut("arms")
         .and_then(Value::as_array_mut)
-        .filter(|arms| (2..=6).contains(&arms.len()))
-        .ok_or("A/B experiment requires two to six arms.")?;
+        .filter(|arms| (1..=MAX_ARMS).contains(&arms.len()))
+        .ok_or("A/B experiment requires one to sixteen arms.")?;
     let selections = arms
         .iter_mut()
         .map(|arm| {
@@ -164,14 +297,17 @@ pub(super) fn prepare_probes(
             Ok::<_, String>((selection, arm))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    store.expand_arms(scope, selections)
+    store.expand_arms(scope, selections, sweep)
 }
 
 pub(super) fn parse(args: &Value) -> Option<Request> {
     parse_prepared(args, Vec::new())
 }
 
-pub(super) fn parse_prepared(args: &Value, chains: Vec<Vec<ProbeVersion>>) -> Option<Request> {
+pub(super) fn parse_prepared(
+    args: &Value,
+    prepared_arms: Vec<(Vec<ProbeVersion>, Value)>,
+) -> Option<Request> {
     let fields = args.as_object()?;
     let keys = |allowed: &[&str]| {
         fields
@@ -190,6 +326,10 @@ pub(super) fn parse_prepared(args: &Value, chains: Vec<Vec<ProbeVersion>>) -> Op
                 "trials_per_arm",
                 "observe_ms",
                 "interleave",
+                "order",
+                "seed",
+                "sweep_params",
+                "stop_after_consecutive_failures",
                 "steps",
             ];
             allowed.extend_from_slice(ARM_OVERRIDES);
@@ -203,10 +343,43 @@ pub(super) fn parse_prepared(args: &Value, chains: Vec<Vec<ProbeVersion>>) -> Op
                 Some(raw) => super::probes::parse_steps_value(raw).ok()?,
             };
             let arms = args["arms"].as_array()?;
-            if !(2..=6).contains(&arms.len()) {
+            if !(1..=MAX_ARMS).contains(&arms.len())
+                || (args.get("sweep_params").is_some() && prepared_arms.is_empty())
+            {
                 return None;
             }
-            let trials_per_arm = bounded_number(args, "trials_per_arm", 3, 1..=10)? as usize;
+            let trials_per_arm =
+                bounded_number(args, "trials_per_arm", 3, 1..=MAX_TRIALS_PER_ARM)? as usize;
+            if arms.len() * trials_per_arm > MAX_TOTAL_TRIALS {
+                return None;
+            }
+            let interleave = optional_bool(args, "interleave", true)?;
+            let order = match args.get("order") {
+                None if interleave => Order::Interleaved,
+                None => Order::Sequential,
+                Some(value) => match value.as_str()? {
+                    "interleaved" => Order::Interleaved,
+                    "sequential" => Order::Sequential,
+                    "randomized" => Order::Randomized,
+                    _ => return None,
+                },
+            };
+            let seed = if args.get("seed").is_some() {
+                Some(args["seed"].as_u64()?)
+            } else {
+                None
+            };
+            let stop_after_consecutive_failures =
+                if args.get("stop_after_consecutive_failures").is_some() {
+                    Some(bounded_number(
+                        args,
+                        "stop_after_consecutive_failures",
+                        1,
+                        1..=MAX_CONSECUTIVE_FAILURES,
+                    )? as usize)
+                } else {
+                    None
+                };
             let observe_ms =
                 bounded_number(args, "observe_ms", 6000, 1500..=super::ZEUS_MAX_OBSERVE_MS)?;
             let mut defaults = json!({"mode":"reload_benchmark","observe_ms":observe_ms});
@@ -221,10 +394,10 @@ pub(super) fn parse_prepared(args: &Value, chains: Vec<Vec<ProbeVersion>>) -> Op
                 }
             }
             ZeusPageExperiment::parse(&defaults)?;
-            if !chains.is_empty() && chains.len() != arms.len() {
+            if !prepared_arms.is_empty() && prepared_arms.len() != arms.len() {
                 return None;
             }
-            let mut chains = chains.into_iter();
+            let mut prepared_arms = prepared_arms.into_iter();
             let arms = arms
                 .iter()
                 .map(|arm| {
@@ -232,7 +405,9 @@ pub(super) fn parse_prepared(args: &Value, chains: Vec<Vec<ProbeVersion>>) -> Op
                         arm,
                         defaults.clone(),
                         &plan_steps,
-                        chains.next().unwrap_or_default(),
+                        prepared_arms
+                            .next()
+                            .unwrap_or_else(|| (Vec::new(), json!({}))),
                     )
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -249,7 +424,10 @@ pub(super) fn parse_prepared(args: &Value, chains: Vec<Vec<ProbeVersion>>) -> Op
                 arms,
                 trials_per_arm,
                 observe_ms,
-                interleave: optional_bool(args, "interleave", true)?,
+                order,
+                seed,
+                sweep_params: args["sweep_params"].clone(),
+                stop_after_consecutive_failures,
             }))
         }
         "status" if keys(&["experiment_id", "include_raw_trials"]) => Some(Request::Status {
@@ -257,6 +435,12 @@ pub(super) fn parse_prepared(args: &Value, chains: Vec<Vec<ProbeVersion>>) -> Op
             include_raw_trials: optional_bool(args, "include_raw_trials", false)?,
         }),
         "stop" if keys(&["experiment_id"]) => Some(Request::Stop { id: id()? }),
+        "pause" if keys(&["experiment_id"]) => Some(Request::Pause { id: id()? }),
+        "resume" if keys(&["experiment_id"]) => Some(Request::Resume { id: id()? }),
+        "list" if keys(&["offset", "limit"]) => Some(Request::List {
+            offset: bounded_number(args, "offset", 0, 0..=i64::MAX as u64)? as usize,
+            limit: bounded_number(args, "limit", 50, 1..=200)? as usize,
+        }),
         _ => None,
     }
 }
@@ -279,7 +463,7 @@ fn parse_arm(
     value: &Value,
     mut reload: Value,
     plan_steps: &[super::probes::ScenarioStep],
-    probe_chain: Vec<ProbeVersion>,
+    (probe_chain, probe_params): (Vec<ProbeVersion>, Value),
 ) -> Option<Arm> {
     let fields = value.as_object()?;
     if value["transition_mode"] == "reload" {
@@ -369,17 +553,32 @@ fn parse_arm(
         reload: ZeusPageExperiment::parse(&reload)?,
         steps: arm_steps,
         probe_chain,
+        probe_params,
     })
 }
 
-fn schedule(arms: usize, trials: usize, interleave: bool) -> impl Iterator<Item = (usize, usize)> {
-    (0..arms * trials).map(move |index| {
-        if interleave {
-            (index % arms, index / arms + 1)
-        } else {
-            (index / trials, index % trials + 1)
+fn schedule(arms: usize, trials: usize, order: Order, mut seed: u64) -> Vec<(usize, usize)> {
+    let mut scheduled: Vec<_> = (0..arms * trials)
+        .map(|index| {
+            if order == Order::Sequential {
+                (index / trials, index % trials + 1)
+            } else {
+                (index % arms, index / arms + 1)
+            }
+        })
+        .collect();
+    if order == Order::Randomized {
+        for index in (1..scheduled.len()).rev() {
+            // SplitMix64 with fixed-width wrapping arithmetic for reproducibility.
+            seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+            let mut value = seed;
+            value = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            value = (value ^ (value >> 27)).wrapping_mul(0x94d049bb133111eb);
+            value ^= value >> 31;
+            scheduled.swap(index, (value % (index as u64 + 1)) as usize);
         }
-    })
+    }
+    scheduled
 }
 
 #[derive(Serialize)]
@@ -796,9 +995,16 @@ fn compute_deltas(stats: &[ArmStats<'_>]) -> Vec<Value> {
 #[serde(rename_all = "snake_case")]
 enum Status {
     Running,
+    Paused,
     Completed,
     Stopped,
     Failed,
+}
+
+impl Status {
+    fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Paused)
+    }
 }
 
 struct Progress {
@@ -806,6 +1012,8 @@ struct Progress {
     restored: bool,
     trials: Vec<TrialOutcome>,
     trial_attempt: Option<Arc<AtomicBool>>,
+    consecutive_failures: usize,
+    early_stop_reason: Option<&'static str>,
 }
 
 struct Experiment {
@@ -816,6 +1024,11 @@ struct Experiment {
     runs: RunsStore,
     arms: Vec<String>,
     total_trials: usize,
+    seed: u64,
+    order: Order,
+    sweep_params: Value,
+    plan_summary: Value,
+    stop_after_consecutive_failures: Option<usize>,
     generation: u64,
     cancelled: AtomicBool,
     wake: Notify,
@@ -829,9 +1042,48 @@ impl Experiment {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn set_paused(&self, paused: bool) -> Result<Value, &'static str> {
+        let mut progress = self.progress();
+        let (from, to, error) = if paused {
+            (
+                Status::Running,
+                Status::Paused,
+                "Only a running experiment can be paused.",
+            )
+        } else {
+            (
+                Status::Paused,
+                Status::Running,
+                "Only a paused experiment can be resumed.",
+            )
+        };
+        if progress.status != from || self.cancelled.load(Ordering::Acquire) {
+            return Err(error);
+        }
+        progress.status = to;
+        if !paused {
+            self.wake.notify_one();
+        }
+        Ok(
+            json!({"ok":true,"experiment_id":self.id,"state":to,"status":to,
+            "restored":progress.restored,"trial_in_flight":progress.trial_attempt.is_some()}),
+        )
+    }
+
+    fn begin_trial(&self) -> Option<Arc<AtomicBool>> {
+        let mut progress = self.progress();
+        if progress.status != Status::Running || self.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let attempt = Arc::new(AtomicBool::new(false));
+        progress.trial_attempt = Some(attempt.clone());
+        progress.restored = false;
+        Some(attempt)
+    }
+
     fn stop(&self) {
         let progress = self.progress();
-        if progress.status != Status::Running {
+        if !progress.status.active() {
             return;
         }
         self.cancelled.store(true, Ordering::Release);
@@ -877,16 +1129,36 @@ impl Experiment {
         );
         trial.trial_run_id = Some(run_id.clone());
         let runner_ok = trial.runner_ok;
+        progress.consecutive_failures = if runner_ok && trial.target_ok != Some(false) {
+            0
+        } else {
+            progress.consecutive_failures + 1
+        };
         progress.trials.push(trial);
         (run_id, runner_ok)
     }
 
+    fn should_stop_early(&self) -> bool {
+        let mut progress = self.progress();
+        if self
+            .stop_after_consecutive_failures
+            .is_some_and(|limit| progress.consecutive_failures >= limit)
+            && progress.trials.len() < self.total_trials
+        {
+            progress.early_stop_reason = Some("consecutive_failures");
+            true
+        } else {
+            false
+        }
+    }
+
     fn finish(&self, status: Status, restored: bool) {
         let mut progress = self.progress();
-        if progress.status != Status::Running {
+        if !progress.status.active() {
             return;
         }
         progress.restored = restored;
+        progress.trial_attempt = None;
         progress.status = if !restored {
             Status::Failed
         } else if self.cancelled.load(Ordering::Acquire) && status == Status::Completed {
@@ -914,15 +1186,18 @@ impl Experiment {
 
     fn summarize_progress(&self, progress: &Progress, include_raw_trials: bool) -> Value {
         let stats = compute_arm_stats(&self.arms, &progress.trials);
-        let status = if progress.status == Status::Running && self.cancelled.load(Ordering::Acquire)
-        {
+        let status = if progress.status.active() && self.cancelled.load(Ordering::Acquire) {
             json!("stopping")
         } else {
             json!(progress.status)
         };
         let mut value = json!({
-            "ok":true,"experiment_id":self.id,"run_id":self.run_id,"status":status,"tab_id":self.tab.to_string(),
+            "ok":true,"experiment_id":self.id,"run_id":self.run_id,"status":status,"state":progress.status,"tab_id":self.tab.to_string(),
             "total_trials":self.total_trials,"trials_completed":progress.trials.len(),
+            "completed_trials":progress.trials.len(),"pending_trials":self.total_trials - progress.trials.len(),
+            "trial_in_flight":progress.trial_attempt.is_some(),
+            "seed":self.seed,"order":self.order,"sweep_params":self.sweep_params,
+            "plan_summary":self.plan_summary,"early_stop_reason":progress.early_stop_reason,
             "arms":stats,"comparisons":compute_deltas(&stats),"restored":progress.restored,
             "runner_ok":progress.status == Status::Completed && progress.restored && progress.trials.iter().all(|trial| trial.runner_ok),
             "trial_run_ids":progress.trials.iter().filter_map(|trial| trial.trial_run_id.as_deref()).collect::<Vec<_>>()
@@ -972,16 +1247,16 @@ impl Experiments {
         // There is at most one active experiment, always at the back.
         self.entries()
             .back()
-            .is_some_and(|experiment| experiment.progress().status == Status::Running)
+            .is_some_and(|experiment| experiment.progress().status.active())
     }
 
     fn insert(&self, experiment: Arc<Experiment>) -> Result<(), &'static str> {
         let mut entries = self.entries();
         if entries
             .back()
-            .is_some_and(|experiment| experiment.progress().status == Status::Running)
+            .is_some_and(|experiment| experiment.progress().status.active())
         {
-            return Err("An A/B experiment is already running or restoring.");
+            return Err("An A/B experiment is already running, paused or restoring.");
         }
         if entries.len() == MAX_EXPERIMENTS {
             entries.pop_front();
@@ -1044,6 +1319,15 @@ pub(super) async fn execute(
                 .map(|arm| arm.name.clone())
                 .collect::<Vec<_>>();
             let total_trials = arms.len() * plan.trials_per_arm;
+            let seed = plan.seed.unwrap_or_else(epoch_ms);
+            let plan_summary = json!({
+                "arms":plan.arms.iter().map(|arm| json!({
+                    "name":arm.name,"probe_params":arm.probe_params,"probe_chain":arm.probe_chain,
+                    "steps":arm.steps.len()
+                })).collect::<Vec<_>>(),
+                "baseline":arms.first(),"trials_per_arm":plan.trials_per_arm,"observe_ms":plan.observe_ms,
+                "stop_after_consecutive_failures":plan.stop_after_consecutive_failures
+            });
             let experiment = Arc::new(Experiment {
                 id: id.clone(),
                 run_id: work.developer_runs.reserve_id(),
@@ -1052,6 +1336,11 @@ pub(super) async fn execute(
                 runs: work.developer_runs.clone(),
                 arms: arms.clone(),
                 total_trials,
+                seed,
+                order: plan.order,
+                sweep_params: plan.sweep_params.clone(),
+                plan_summary,
+                stop_after_consecutive_failures: plan.stop_after_consecutive_failures,
                 generation,
                 cancelled: AtomicBool::new(false),
                 wake: Notify::new(),
@@ -1060,6 +1349,8 @@ pub(super) async fn execute(
                     restored: false,
                     trials: Vec::with_capacity(total_trials),
                     trial_attempt: None,
+                    consecutive_failures: 0,
+                    early_stop_reason: None,
                 }),
             });
             let current = work
@@ -1085,7 +1376,7 @@ pub(super) async fn execute(
             drop(current);
             tauri::async_runtime::spawn(run(
                 app.clone(),
-                experiment,
+                experiment.clone(),
                 target,
                 scope,
                 document,
@@ -1093,7 +1384,8 @@ pub(super) async fn execute(
                 probe,
             ));
             Ok(
-                json!({"ok":true,"experiment_id":id,"status":"running","total_trials":total_trials,"arms":arms}),
+                json!({"ok":true,"experiment_id":id,"run_id":experiment.run_id,"status":"running","state":"running",
+                    "seed":seed,"order":experiment.order,"total_trials":total_trials,"arms":arms}),
             )
         }
         Request::Status {
@@ -1104,13 +1396,38 @@ pub(super) async fn execute(
             let value = experiment.summary(include_raw_trials);
             allowed().then_some(value).ok_or(super::CANCELLED)
         }
+        Request::Pause { id } => work
+            .developer_ab_experiments
+            .get(&id, owner)?
+            .set_paused(true),
+        Request::Resume { id } => work
+            .developer_ab_experiments
+            .get(&id, owner)?
+            .set_paused(false),
+        Request::List { offset, limit } => {
+            let (experiments, total_matched) = work.developer_runs.list_filtered(
+                (owner.profile, owner.work),
+                RunFilters {
+                    kind: Some(Kind::AbExperiment),
+                    ..Default::default()
+                },
+                offset,
+                limit,
+            );
+            allowed()
+                .then(|| {
+                    json!({"ok":true,"experiments":experiments,
+                "offset":offset,"limit":limit,"total_matched":total_matched})
+                })
+                .ok_or(super::CANCELLED)
+        }
         Request::Stop { id } => {
             let experiment = work.developer_ab_experiments.get(&id, owner)?;
             experiment.stop();
             let progress = experiment.progress();
             Ok(json!({
-                "ok":true,"experiment_id":id,"restored":progress.restored,
-                "status":if progress.status == Status::Running { json!("stopping") } else { json!(progress.status) }
+                "ok":true,"experiment_id":id,"restored":progress.restored,"state":progress.status,
+                "status":if progress.status.active() { json!("stopping") } else { json!(progress.status) }
             }))
         }
     }
@@ -1221,7 +1538,7 @@ async fn run(
                     return;
                 }
                 tokio::select! {
-                    _ = experiment.wake.notified() => return,
+                    _ = experiment.wake.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(150)) => {}
                 }
             }
@@ -1235,8 +1552,35 @@ async fn run(
         };
         tokio::pin!(interrupted, work_stopped);
         status = Status::Completed;
-        for (index, trial_index) in schedule(plan.arms.len(), plan.trials_per_arm, plan.interleave)
-        {
+        'trials: for (index, trial_index) in schedule(
+            plan.arms.len(),
+            plan.trials_per_arm,
+            plan.order,
+            experiment.seed,
+        ) {
+            let attempt = loop {
+                if !permitted() {
+                    status = Status::Stopped;
+                    break 'trials;
+                }
+                if target.query(&shell).await != Some(scope)
+                    || witness(engine, scope).await != Some(document)
+                {
+                    status = Status::Failed;
+                    break 'trials;
+                }
+                if let Some(attempt) = experiment.begin_trial() {
+                    break attempt;
+                }
+                tokio::select! {
+                    _ = &mut work_stopped => {
+                        status = Status::Stopped;
+                        break 'trials;
+                    }
+                    _ = experiment.wake.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
+            };
             let arm = &plan.arms[index];
             let mut history = work.probe_execution(
                 (experiment.owner.profile, experiment.owner.work),
@@ -1244,12 +1588,6 @@ async fn run(
             );
             let (restored, restoration) = oneshot::channel();
             let (cdp, cdp_cleanup) = oneshot::channel();
-            let attempt = {
-                let mut progress = experiment.progress();
-                let attempt = Arc::new(AtomicBool::new(!permitted()));
-                progress.trial_attempt = Some(attempt.clone());
-                attempt
-            };
             let cleanup = TrialCleanup {
                 engine,
                 profile: scope.profile,
@@ -1262,7 +1600,13 @@ async fn run(
                 _ = &mut work_stopped => None,
                 _ = &mut interrupted => None,
                 result = async {
-                    apply_override(&work, &experiment, arm, plan.observe_ms, &permitted).await?;
+                    let sample_ttl_ms = plan.observe_ms + 20_000;
+                    let ttl_ms = if arm.steps.is_empty() {
+                        sample_ttl_ms
+                    } else {
+                        MAX_BLOCKER_OVERRIDE_MS
+                    };
+                    apply_override(&work, &experiment, arm, (ttl_ms, false), &permitted).await?;
                     let current = wait_for_document(&shell, engine, target, scope).await.ok_or(SCOPE_CHANGED)?;
                     if current != document || !permitted() {
                         return Err(SCOPE_CHANGED);
@@ -1283,6 +1627,7 @@ async fn run(
                         {
                             Ok((fresh, results)) => {
                                 current = fresh;
+                                apply_override(&work, &experiment, arm, (sample_ttl_ms, true), &permitted).await?;
                                 Some(results)
                             }
                             Err((failed_index, results, reason)) => {
@@ -1313,10 +1658,14 @@ async fn run(
                 experiment.stop();
             }
             drop(cleanup);
-            experiment.progress().trial_attempt = None;
             let (restored, cdp_clean) =
                 tokio::join!(acknowledged(restoration), acknowledged(cdp_cleanup));
             cdp_restored = cdp_clean;
+            {
+                let mut progress = experiment.progress();
+                progress.trial_attempt = None;
+                progress.restored = restored && cdp_restored;
+            }
             let Some(result) = result.filter(|_| permitted()) else {
                 history.finish(
                     None,
@@ -1358,6 +1707,10 @@ async fn run(
                 status = Status::Failed;
                 break;
             }
+            if experiment.should_stop_early() {
+                status = Status::Stopped;
+                break;
+            }
         }
     }
     let (restored, restoration) = oneshot::channel();
@@ -1376,7 +1729,7 @@ async fn apply_override(
     work: &WorkProductState,
     experiment: &Experiment,
     arm: &Arm,
-    observe_ms: u64,
+    (ttl_ms, renew): (u64, bool),
     permitted: impl Fn() -> bool,
 ) -> Result<(), &'static str> {
     let (send, receive) = oneshot::channel();
@@ -1391,6 +1744,9 @@ async fn apply_override(
         let blocker = &arm.blocker;
         let profile = experiment.owner.profile;
         let engine = work.developer_engine();
+        if renew && engine.zeus_blocker_override_status(profile)["active"] != true {
+            return Err("The blocker override expired during scenario setup.");
+        }
         engine
             .zeus_set_blocker_override(
                 profile,
@@ -1402,7 +1758,7 @@ async fn apply_override(
                     disable_cosmetics: blocker.disable_cosmetics,
                     bypass_hosts: blocker.bypass_hosts.clone(),
                 },
-                observe_ms + 20_000,
+                ttl_ms,
             )
             .ok_or("The experiment blocker override was rejected.")?;
         engine.zeus_refresh_profile_scriptlets(profile, move |ok| {
@@ -1539,7 +1895,7 @@ mod tests {
                 .map(|i| json!({"name":format!("arm {i}")}))
                 .collect::<Vec<_>>())
         };
-        for (count, expected) in [(0, false), (1, false), (2, true), (6, true), (7, false)] {
+        for (count, expected) in [(0, false), (1, true), (2, true), (16, true), (17, false)] {
             assert_eq!(
                 parse(&json!({"op":"start","arms":make(count)})).is_some(),
                 expected
@@ -1550,15 +1906,12 @@ mod tests {
             panic!("valid start");
         };
         assert_eq!(
-            (
-                defaults.trials_per_arm,
-                defaults.observe_ms,
-                defaults.interleave
-            ),
-            (3, 6000, true)
+            (defaults.trials_per_arm, defaults.observe_ms, defaults.order),
+            (3, 6000, Order::Interleaved)
         );
         for (field, valid, invalid) in [
-            ("trials_per_arm", [1, 10], [0, 11]),
+            ("trials_per_arm", [1, 30], [0, 31]),
+            ("stop_after_consecutive_failures", [1, 10], [0, 11]),
             ("observe_ms", [1500, 60_000], [1499, 60_001]),
         ] {
             for (value, expected) in valid
@@ -1594,6 +1947,91 @@ mod tests {
             matches!(parse(&json!({"op":"status","experiment_id":"F".repeat(32),"include_raw_trials":true})),
             Some(Request::Status { id, include_raw_trials: true }) if id == "f".repeat(32))
         );
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_validates_the_total_trial_cap_and_seed() {
+        let arms: Vec<_> = (0..16)
+            .map(|i| json!({"name":format!("arm {i}")}))
+            .collect();
+        assert!(parse(&json!({"op":"start","arms":arms,"trials_per_arm":7})).is_some());
+        assert!(parse(&json!({"op":"start","arms":arms,"trials_per_arm":8})).is_none());
+        let mut args = json!({"op":"start","arms":&arms[..4],"trials_per_arm":30,
+            "order":"randomized","seed":u64::MAX});
+        let Some(Request::Start(plan)) = parse(&args) else {
+            panic!("valid 120-trial plan");
+        };
+        assert_eq!(plan.seed, Some(u64::MAX));
+        assert_eq!(plan.order, Order::Randomized);
+        args["seed"] = json!(-1);
+        assert!(parse(&args).is_none());
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_expands_cartesian_sweeps_and_injects_parameters() {
+        let store = probes::ProbeStore::default();
+        let mut args = json!({"op":"start","arms":[],
+            "sweep_params":{"workers":[1,2],"mode":["fast","slow"]},
+            "probe_params":{"workers":0,"constant":true},
+            "preload_script":"window.test = window.__zeusProbeParams.workers;"});
+        let prepared = prepare_probes(&store, None, args.as_object_mut().unwrap()).unwrap();
+        assert_eq!(prepared.len(), 4);
+        assert_eq!(
+            prepared[0].1,
+            json!({"mode":"fast","workers":1,"constant":true})
+        );
+        assert_eq!(
+            prepared[3].1,
+            json!({"mode":"slow","workers":2,"constant":true})
+        );
+        let preload = args["arms"][3]["preload_script"].as_str().unwrap();
+        assert!(preload.contains(r#"\"workers\":2"#));
+        assert!(preload.contains("window.test = window.__zeusProbeParams.workers;"));
+        let Some(Request::Start(plan)) = parse_prepared(&args, prepared) else {
+            panic!("valid sweep");
+        };
+        assert_eq!(plan.arms[0].name, "mode=fast,workers=1");
+        assert_eq!(plan.arms[3].probe_params["workers"], 2);
+
+        let mut limit = json!({"op":"start","sweep_params":{"a":[1,2,3,4],"b":[1,2,3,4]}});
+        assert_eq!(
+            prepare_probes(&store, None, limit.as_object_mut().unwrap())
+                .unwrap()
+                .len(),
+            16
+        );
+        let mut excess = json!({"op":"start","sweep_params":{"a":[1,2,3,4,5],"b":[1,2,3,4]}});
+        assert!(
+            prepare_probes(&store, None, excess.as_object_mut().unwrap())
+                .unwrap_err()
+                .contains("16-arm")
+        );
+        let mut conflict = json!({"op":"start","arms":[{"name":"base"}],"sweep_params":{"a":[1]}});
+        assert!(
+            prepare_probes(&store, None, conflict.as_object_mut().unwrap())
+                .unwrap_err()
+                .contains("not both")
+        );
+        for invalid in [
+            json!({}),
+            json!({"a":[]}),
+            json!({"a":[{}]}),
+            json!({"a":[[]]}),
+            json!({"a":[1],"b":[1],"c":[1],"d":[1],"e":[1]}),
+        ] {
+            let mut args = json!({"op":"start","sweep_params":invalid});
+            assert!(prepare_probes(&store, None, args.as_object_mut().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_randomized_schedule_is_seeded_and_complete() {
+        let first = schedule(4, 5, Order::Randomized, 0);
+        assert_eq!(first, schedule(4, 5, Order::Randomized, 0));
+        assert_ne!(first, schedule(4, 5, Order::Randomized, 1));
+        let mut sorted = first;
+        sorted.sort_unstable();
+        assert_eq!(sorted, schedule(4, 5, Order::Sequential, 0));
     }
 
     #[test]
@@ -1821,11 +2259,11 @@ mod tests {
     #[test]
     fn zeus_model_ab_experiment_schedule_preserves_arm_and_trial_order() {
         assert_eq!(
-            schedule(3, 2, true).collect::<Vec<_>>(),
+            schedule(3, 2, Order::Interleaved, 0),
             [(0, 1), (1, 1), (2, 1), (0, 2), (1, 2), (2, 2)]
         );
         assert_eq!(
-            schedule(3, 2, false).collect::<Vec<_>>(),
+            schedule(3, 2, Order::Sequential, 0),
             [(0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2)]
         );
     }
@@ -1923,6 +2361,11 @@ mod tests {
             runs: runs.clone(),
             arms: vec!["baseline".into(), "treatment".into()],
             total_trials: 6,
+            seed: 1,
+            order: Order::Randomized,
+            sweep_params: Value::Null,
+            plan_summary: json!({}),
+            stop_after_consecutive_failures: Some(2),
             generation: 0,
             cancelled: AtomicBool::new(false),
             wake: Notify::new(),
@@ -1931,6 +2374,8 @@ mod tests {
                 restored: false,
                 trials: Vec::new(),
                 trial_attempt: None,
+                consecutive_failures: 0,
+                early_stop_reason: None,
             }),
         })
     }
@@ -1991,6 +2436,80 @@ mod tests {
             json!(runs.get(scope, "r1").unwrap())["summary"]["trial_run_ids"],
             status["trial_run_ids"]
         );
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_pause_resume_and_stop_are_cooperative() {
+        let runs = RunsStore::default();
+        let owner = Owner {
+            profile: ProfileId::from(1),
+            work: None,
+        };
+        let experiment = test_experiment(0, owner, &runs);
+        let registry = Experiments::default();
+        registry.insert(experiment.clone()).unwrap();
+        assert!(experiment.set_paused(false).is_err());
+        let attempt = experiment.begin_trial().unwrap();
+        assert_eq!(experiment.set_paused(true).unwrap()["state"], "paused");
+        assert!(!attempt.load(Ordering::Acquire));
+        assert!(experiment.begin_trial().is_none());
+        assert!(experiment.set_paused(true).is_err());
+        assert!(registry.running());
+        assert!(registry.insert(test_experiment(1, owner, &runs)).is_err());
+        assert_eq!(experiment.summary(false)["pending_trials"], 6);
+        assert_eq!(experiment.set_paused(false).unwrap()["state"], "running");
+        assert!(experiment.set_paused(false).is_err());
+        experiment.set_paused(true).unwrap();
+        registry.revoke();
+        assert!(attempt.load(Ordering::Acquire));
+        assert!(experiment.set_paused(false).is_err());
+        experiment.finish(Status::Stopped, true);
+        assert_eq!(experiment.summary(false)["state"], "stopped");
+        assert!(experiment.set_paused(true).is_err());
+        assert!(!registry.running());
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_adaptive_stop_archives_summary() {
+        let runs = RunsStore::default();
+        let owner = Owner {
+            profile: ProfileId::from(1),
+            work: None,
+        };
+        let experiment = test_experiment(0, owner, &runs);
+        let failed_target = || Ok(json!({"runner_ok":true,"target_ok":false}));
+        experiment.record_trial("baseline", 1, failed_target(), true);
+        assert!(!experiment.should_stop_early());
+        experiment.record_trial("baseline", 2, Ok(json!({"runner_ok":true})), true);
+        experiment.record_trial("baseline", 3, Err("setup failed"), true);
+        assert!(!experiment.should_stop_early());
+        experiment.record_trial("treatment", 1, failed_target(), true);
+        assert!(experiment.should_stop_early());
+        experiment.finish(Status::Stopped, true);
+        let scope = (owner.profile, owner.work);
+        let stored = json!(runs.get(scope, &experiment.run_id).unwrap());
+        assert_eq!(stored["kind"], "ab_experiment");
+        let summary = &stored["summary"];
+        assert_eq!(summary["seed"], 1);
+        assert_eq!(summary["order"], "randomized");
+        assert_eq!(summary["early_stop_reason"], "consecutive_failures");
+        assert_eq!(summary["completed_trials"], 4);
+        assert_eq!(summary["pending_trials"], 2);
+        assert_eq!(
+            summary["comparisons"],
+            experiment.summary(false)["comparisons"]
+        );
+        let (archive, total) = runs.list_filtered(
+            scope,
+            RunFilters {
+                kind: Some(Kind::AbExperiment),
+                ..Default::default()
+            },
+            0,
+            50,
+        );
+        assert_eq!(total, 1);
+        assert_eq!(archive[0]["run_id"], experiment.run_id);
     }
 
     #[test]

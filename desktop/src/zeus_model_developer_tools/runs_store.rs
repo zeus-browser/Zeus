@@ -205,6 +205,20 @@ impl RunsStore {
             for event in &mut events {
                 event["layer"] = json!("runs");
             }
+            // Persist the exact aggregate for large experiment plans while
+            // keeping the same bounded fallback for the process-local cache.
+            let archived = if kind == Kind::AbExperiment && run.summary["history_truncated"] == true
+            {
+                let cached = std::mem::replace(
+                    &mut run.summary,
+                    normalized_summary(result, run.metadata.url.as_deref()),
+                );
+                let archived = json!(run).to_string();
+                run.summary = cached;
+                archived
+            } else {
+                json!(run).to_string()
+            };
             let metadata = &run.metadata;
             database.upsert_run(
                 &research_scope_key(scope),
@@ -214,7 +228,7 @@ impl RunsStore {
                 metadata.trial.nav_id.as_deref(),
                 metadata.trial.parent_run_id.as_deref(),
                 metadata.tab_id.as_deref(),
-                &json!(run).to_string(),
+                &archived,
                 &events,
             )?;
             Ok(true)
@@ -532,7 +546,7 @@ fn body_ids(result: &Value) -> Vec<String> {
     ids
 }
 
-fn bounded_summary(result: &Value, url: Option<&str>) -> Value {
+fn normalized_summary(result: &Value, url: Option<&str>) -> Value {
     let mut summary = result.clone();
     let Some(fields) = summary.as_object_mut() else {
         return json!({"history_truncated":true});
@@ -551,6 +565,11 @@ fn bounded_summary(result: &Value, url: Option<&str>) -> Value {
             body.remove("body");
         }
     }
+    summary
+}
+
+fn bounded_summary(result: &Value, url: Option<&str>) -> Value {
+    let mut summary = normalized_summary(result, url);
     if summary.to_string().len() <= MAX_SUMMARY_BYTES {
         return summary;
     }
@@ -757,6 +776,31 @@ mod tests {
         assert_eq!(run.summary["history_truncated"], true);
         assert!(run.summary["captured_bodies"][0].get("body").is_none());
         assert!(run.summary.to_string().len() <= MAX_SUMMARY_BYTES);
+    }
+
+    #[test]
+    fn zeus_model_runs_store_archives_full_ab_statistics_beyond_the_cache_budget() {
+        let database = Arc::new(ZeusResearchDb::open_in_memory().unwrap());
+        let scope = (ProfileId::from(1), None);
+        let detail = json!({"arms":[{"custom_metrics_stats":{"large":"x".repeat(MAX_SUMMARY_BYTES)}}],
+            "order":"randomized","seed":42,"plan_summary":{"arms":[{"name":"baseline"}]}});
+        let id = {
+            let store = RunsStore {
+                test_database: Some(database.clone()),
+                ..RunsStore::default()
+            };
+            let id = store.record(scope, Kind::AbExperiment, &detail);
+            assert!(
+                store.read(scope, |history| history.summary_bytes).unwrap() <= MAX_SUMMARY_BYTES
+            );
+            id
+        };
+        let store = RunsStore {
+            test_database: Some(database),
+            ..RunsStore::default()
+        };
+        assert_eq!(store.get(scope, &id).unwrap().summary, detail);
+        assert!(store.get((ProfileId::from(2), None), &id).is_none());
     }
 
     #[test]

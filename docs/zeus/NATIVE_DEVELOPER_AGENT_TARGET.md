@@ -171,7 +171,7 @@
   QA with Work. Observation jobs keep up to eight recent jobs in memory
   and fence result delivery to the original regular profile and document.
 - **Windows Native QA statistical experiments.** With `full` and `confirm`,
-  Work AI and the owner bridge can start, poll and stop a background
+  Work AI and the owner bridge can start, poll, pause, resume and stop a background
   `zeus_ab_experiment` on one witnessed Browse tab. Arms can set different
   cache and blocker conditions. Use `clear_cache` before reload,
   `disable_cache` during the trial, and `capture_body_url_patterns` for
@@ -432,7 +432,9 @@ the response rows and their causal IDs. It sets `response_details_truncated`
 in `observer_diagnostics` when it does so.
 The process-local `runs_store` retains up to 256 runs per scope across up
 to 48 scopes. Each `observe`, `experiment`, `ab_experiment`, or `trial`
-summary has a 1 MiB (1024 KiB) limit and can mark `history_truncated`. The
+summary in the live cache has a 1 MiB (1024 KiB) limit and can mark
+`history_truncated`. SQLite retains the full A/B aggregate even when its
+cache copy exceeds that limit. The
 16 MiB per-scope summary budget evicts the oldest runs first. Run metadata
 and run timeline rows carry the witnessed tab's string `tab_id`, which can
 be searched with the existing substring filter. Evicting a
@@ -587,6 +589,53 @@ describe current view and HTTP(S) document availability. `focus_tab` selects
 the given same-profile tab in the Shell and requests a view for a lazy tab
 with a saved URL. Use `list_tabs` to check readiness after selection.
 
+### Universal experiment plans
+
+`zeus_ab_experiment` accepts `start`, `status`, `pause`, `resume`,
+`stop`, and `list` in Windows Native QA with Developer full permission and
+browser control. A start accepts 1–16 arms, 1–30 trials per arm, and up to 120
+scheduled trials overall. The first arm is the baseline. The default order
+is interleaved. The legacy `interleave` flag applies when `order` is omitted.
+`order` accepts `interleaved`, `sequential`, and `randomized`. Randomization
+shuffles the fixed arm and trial pairs with SplitMix64 and Fisher-Yates.
+Reuse the reported unsigned 64-bit `seed` with the same plan to reproduce the
+schedule. When omitted, the seed is the Unix epoch in milliseconds at start.
+
+With `arms` omitted or empty, `sweep_params` expands up to four named
+dimensions into at most 16 Cartesian combinations. Each dimension takes a
+nonempty JSON scalar array. Dimension names sort lexically and values keep
+their array order. Generated arm bindings override shared `probe_params`
+and are visible as `window.__zeusProbeParams` even for inline experiments.
+Named probes contribute defaults before the shared and swept overrides.
+The tool uses binding labels such as `mode=fast,workers=1` or numbered
+labels when binding labels are too long or ambiguous.
+
+`pause` marks a running experiment paused immediately. An active trial
+continues through native CDP and blocker restoration before the runner waits.
+Poll `trial_in_flight` and `restored` to distinguish a requested pause from
+an idle paused runner. Scenario setup has a bounded native blocker lease
+of up to 120 seconds. The runner checks that lease and renews it for
+measurement after successful setup. `resume` continues the pending schedule. `stop` and
+permission loss revoke an active trial and release a paused runner.
+The status `state` is `running`, `paused`, `completed`, `stopped`, or
+`failed`. It includes `completed_trials`, `total_trials`, `pending_trials`,
+`plan_summary` and intermediate per-arm statistics. A final status can
+report pending trials that were never started.
+
+Set `stop_after_consecutive_failures` to 1–10. A recorded trial fails this
+criterion when its runner fails or its target explicitly reports false.
+A successful runner with an unavailable target result resets the streak.
+If the limit is reached with trials remaining, the run ends as `stopped`
+with `early_stop_reason: "consecutive_failures"`. Scope loss and failed
+restoration retain their existing termination behavior.
+
+`list` pages scoped archive headers using `offset` and `limit`. Use the
+returned `run_id` with `zeus_data get_run` to page the retained
+`ab_experiment` summary, including order, seed, sweep dimensions, effective
+arm parameters, early-stop reason and statistics. Live `status` uses the
+`experiment_id` returned by `start`. Archives persist across restarts when
+the scoped research database is available.
+
 An A/B experiment links each recorded trial to its parent run. Status
 returns `trial_run_ids` overall and per arm. Use `zeus_data` with `get_run`
 to retrieve the trial's full stored observation. `runner_ok_rate` counts
@@ -661,7 +710,7 @@ queries (including `batch` for up to 12 read-only `zeus_data` queries in one
 96 KiB-bounded call), CDP methods (including `batch` accepting any non-blocked
 CDP method allowed by `call`, plus `inspect_targets`, `runtime_metrics`,
 `discover_domains`, and `list_contexts`), tab
-management, and experiment `steps` (1 to 8 sequential setup/scenario actions
+management, and experiment `steps` (1 to 16 sequential setup/scenario actions
 per trial in `zeus_page_experiment` and `zeus_ab_experiment`).
 
 ### Probe registry
