@@ -110,6 +110,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     const navTransitions = [];
     let navSeq = 0;
     let lastTransition = null;
+    let activeMedia = null;
     let checkUrl = () => {};
     if (!window.__zeusQaNavTransitions) {
         const pageHistory = history;
@@ -129,6 +130,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 from_path: previousPath.slice(0, 512), to_path: toPath.slice(0, 512),
                 query_changed: previousPath === toPath && previousQuery !== query,
                 epoch_ms: Math.round(__origin + t), t_ms: t,
+                pre_transition_session_id: activeMedia?.session?.id ?? null,
+                awaiting_new_session: true,
+                first_playing_session_id: null,
                 first_playing_since_transition_ms: null
             };
             previousHref = href;
@@ -142,6 +146,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             value: Object.freeze({
                 page_session_id: pageSessionId,
                 get spa_nav_seq() { checkUrl(); return navSeq; },
+                get pre_transition_session_id() { checkUrl(); return lastTransition?.pre_transition_session_id ?? null; },
+                get awaiting_new_session() { checkUrl(); return lastTransition?.awaiting_new_session ?? false; },
                 get events() { checkUrl(); return navTransitions.map(event => ({ ...event })); }
             })
         });
@@ -172,6 +178,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
 
     if (!window.__zeusQaRuntimeDiag) {
         const longTimers = [];
+        const timersById = new Map();
         const dataConsumptions = [];
         const listen = EventTarget.prototype.addEventListener;
         let totalLongTimers = 0;
@@ -180,31 +187,136 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             if (rows.length === 40) rows.shift();
             rows.push(Object.freeze({ ...fields, t_ms:t, epoch_ms:Math.round(__origin + t) }));
         };
+        const consumptionUrl = rawUrl => {
+            const url = new URL(rawUrl);
+            if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+            return (url.origin + url.pathname).slice(0, 512);
+        };
         const consume = (kind, rawUrl, byteLength) => {
             if (!Number.isSafeInteger(byteLength) || byteLength < 0) return;
-            const url = new URL(rawUrl);
-            if (url.protocol !== "http:" && url.protocol !== "https:") return;
-            record(dataConsumptions, { kind, url:(url.origin + url.pathname).slice(0, 512), byte_length:byteLength });
+            const url = consumptionUrl(rawUrl);
+            if (url) record(dataConsumptions, { kind, url, byte_length:byteLength });
         };
         Object.defineProperty(window, "__zeusQaRuntimeDiag", {
             value: Object.freeze({
-                get long_timers() { return longTimers.slice(); },
+                get long_timers() { return longTimers.map(timer => ({ ...timer })); },
                 get total_long_timers() { return totalLongTimers; },
-                get data_consumptions() { return dataConsumptions.slice(); }
+                get data_consumptions() { return dataConsumptions.map(row => ({ ...row })); }
             })
         });
-        wrap(window, "setTimeout", function recordLongTimer(_, [, delay]) {
-            // Avoid coercing objects or inspecting timer callbacks.
-            if (typeof delay !== "number" && typeof delay !== "string") return;
-            const delayMs = Number(delay) | 0;
-            if (delayMs < 500) return;
-            totalLongTimers++;
-            record(longTimers, { delay_ms:delayMs, caller:__traceCaller() });
-        });
+        try {
+            window.setTimeout = new Proxy(window.setTimeout, {
+                apply(native, receiver, args) {
+                    const [callback, delay] = args;
+                    let delayMs, scheduled, caller, wrapped, id;
+                    try {
+                        // Leave string callbacks and delays with custom coercion to the browser.
+                        if (typeof callback === "function" &&
+                            (typeof delay === "number" || typeof delay === "string")) {
+                            delayMs = Number(delay) | 0;
+                            if (delayMs >= 250) {
+                                scheduled = __elapsed();
+                                caller = __traceCaller();
+                                wrapped = function (...params) {
+                                    try {
+                                        const row = timersById.get(id);
+                                        if (row?.t_ms === scheduled && row.status === "pending") {
+                                            const now = __elapsed();
+                                            row.status = "fired";
+                                            row.fired_epoch_ms = Math.round(__origin + now);
+                                            row.actual_delay_ms = Math.round(now - scheduled);
+                                        }
+                                    } catch {}
+                                    return apply(callback, this, params);
+                                };
+                                args[0] = wrapped;
+                            }
+                        }
+                    } catch {}
+                    id = apply(native, receiver, args);
+                    try {
+                        if (wrapped) {
+                            const row = {
+                                timer_id:id, scheduled_epoch_ms:Math.round(__origin + scheduled),
+                                t_ms:scheduled, delay_ms:delayMs, caller, status:"pending",
+                                fired_epoch_ms:null, actual_delay_ms:null, cleared_epoch_ms:null
+                            };
+                            if (longTimers.length === 120) {
+                                const oldest = longTimers.shift();
+                                if (timersById.get(oldest.timer_id) === oldest) timersById.delete(oldest.timer_id);
+                            }
+                            longTimers.push(row);
+                            timersById.set(id, row);
+                            totalLongTimers++;
+                        }
+                    } catch {}
+                    return id;
+                }
+            });
+        } catch {}
+        // Both native clear methods accept IDs returned by setTimeout.
+        for (const method of ["clearTimeout", "clearInterval"]) {
+            wrap(window, method, (_, [id]) => {
+                if (typeof id !== "number" && typeof id !== "string") return;
+                const row = timersById.get(Number(id) | 0);
+                if (row?.status === "pending") {
+                    row.status = "cleared";
+                    row.cleared_epoch_ms = Math.round(__origin + __elapsed());
+                }
+            });
+        }
 
         const then = Promise.prototype.then;
         const responsePrototype = window.Response?.prototype;
         const responseUrl = responsePrototype && Object.getOwnPropertyDescriptor(responsePrototype, "url")?.get;
+        const streams = new WeakMap();
+        const readers = new WeakMap();
+        try {
+            const descriptor = Object.getOwnPropertyDescriptor(responsePrototype, "body");
+            Object.defineProperty(responsePrototype, "body", {
+                ...descriptor,
+                get: new Proxy(descriptor.get, {
+                    apply(native, response, args) {
+                        const stream = apply(native, response, args);
+                        try {
+                            if (stream && !streams.has(stream)) {
+                                const url = consumptionUrl(apply(responseUrl, response, []));
+                                if (url) streams.set(stream, {
+                                    kind:"stream_read", url, chunk_count:0, byte_length:0
+                                });
+                            }
+                        } catch {}
+                        return stream;
+                    }
+                })
+            });
+        } catch {}
+        wrap(window.ReadableStream?.prototype, "getReader", (stream, _, reader) => {
+            const row = streams.get(stream);
+            if (row) readers.set(reader, row);
+        });
+        wrap(window.ReadableStreamDefaultReader?.prototype, "read", (reader, _, promise) => {
+            const row = readers.get(reader);
+            if (!row) return;
+            apply(then, promise, [result => {
+                try {
+                    const bytes = result.done === false ? result.value?.byteLength : null;
+                    if (!Number.isSafeInteger(bytes) || bytes < 0) return;
+                    const t = __elapsed();
+                    const epoch = Math.round(__origin + t);
+                    row.first_epoch_ms ??= epoch;
+                    row.last_epoch_ms = epoch;
+                    row.epoch_ms = epoch;
+                    row.t_ms = t;
+                    row.chunk_count++;
+                    row.byte_length += bytes;
+                    const previous = dataConsumptions.indexOf(row);
+                    if (previous >= 0) dataConsumptions.splice(previous, 1);
+                    else if (dataConsumptions.length === 40) dataConsumptions.shift();
+                    dataConsumptions.push(row);
+                } catch {}
+            }, () => {}]);
+        });
         wrap(responsePrototype, "arrayBuffer", (response, _, promise) => {
             const url = apply(responseUrl, response, []);
             apply(then, promise, [buffer => {
@@ -243,26 +355,42 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         let mediaSize = 0;
         let mediaDropped = 0;
         const bufferAppends = [];
-        const byMime = new Map();
-        let totalAppends = 0;
-        let totalBytes = 0;
-        let firstAppend = null;
-        let lastAppend = null;
+        const newAppendSummary = () => ({
+            total_count:0, total_bytes:0, first_append_epoch_ms:null, last_append_epoch_ms:null,
+            by_mime:new Map()
+        });
+        const pageAppends = newAppendSummary();
+        const sessionAppends = new Map();
+        const countAppend = (summary, event) => {
+            const bytes = event.byte_length ?? 0;
+            summary.total_count++;
+            summary.total_bytes += bytes;
+            summary.first_append_epoch_ms ??= event.epoch_ms;
+            summary.last_append_epoch_ms = event.epoch_ms;
+            const byMime = summary.by_mime;
+            let mime = event.mime ?? "unknown";
+            if (!byMime.has(mime) && byMime.size >= 15) mime = "other";
+            const counts = byMime.get(mime) ?? { count:0, bytes:0 };
+            counts.count++;
+            counts.bytes += bytes;
+            byMime.set(mime, counts);
+        };
+        const snapshotAppends = summary => ({
+            ...summary,
+            by_mime:Object.fromEntries(Array.from(summary.by_mime, ([mime, counts]) => [mime, { ...counts }]))
+        });
         const recordMedia = event => {
             event.t_ms = Math.round(__elapsed());
             event.epoch_ms = Math.round(__origin + event.t_ms);
             if (event.op === "appendBuffer") {
-                const bytes = event.byte_length ?? 0;
-                totalAppends++;
-                totalBytes += bytes;
-                firstAppend ??= event.epoch_ms;
-                lastAppend = event.epoch_ms;
-                let mime = event.mime ?? "unknown";
-                if (!byMime.has(mime) && byMime.size >= 15) mime = "other";
-                const counts = byMime.get(mime) ?? { count:0, bytes:0 };
-                counts.count++;
-                counts.bytes += bytes;
-                byMime.set(mime, counts);
+                countAppend(pageAppends, event);
+                if (event.session_id !== null) {
+                    const summary = sessionAppends.get(event.session_id) ?? newAppendSummary();
+                    sessionAppends.delete(event.session_id);
+                    if (sessionAppends.size === 16) sessionAppends.delete(sessionAppends.keys().next().value);
+                    countAppend(summary, event);
+                    sessionAppends.set(event.session_id, summary);
+                }
                 if (bufferAppends.length === 40) bufferAppends.splice(20, 1);
                 bufferAppends.push(Object.freeze(event));
                 return;
@@ -275,11 +403,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         Object.defineProperty(window, "__zeusQaMediaPipeline", {
             value: Object.freeze({
                 get dropped() { return mediaDropped; },
+                get pre_transition_session_id() { checkUrl(); return lastTransition?.pre_transition_session_id ?? null; },
+                get awaiting_new_session() { checkUrl(); return lastTransition?.awaiting_new_session ?? false; },
                 get buffer_appends() { return bufferAppends.slice(); },
                 get append_summary() {
-                    return { total_count:totalAppends, total_bytes:totalBytes,
-                        first_append_epoch_ms:firstAppend, last_append_epoch_ms:lastAppend,
-                        by_mime:Object.fromEntries(Array.from(byMime, ([mime, counts]) => [mime, { ...counts }])) };
+                    return { ...snapshotAppends(pageAppends),
+                        by_session:Array.from(sessionAppends, ([session_id, summary]) => ({
+                            session_id, ...snapshotAppends(summary)
+                        })) };
                 },
                 get events() {
                     const oldest = (mediaNext + mediaRing.length - mediaSize) % mediaRing.length;
@@ -329,10 +460,22 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                             id: "s" + ++nextSession, phase: previous ? "reused" : "initial",
                             navSeq, sourceCloseSeq, currentSrc, src, errorCode: null
                         };
+                        activeMedia = instance;
                     }
-                    if (ev === "playing" && lastTransition &&
-                        lastTransition.first_playing_since_transition_ms === null) {
-                        lastTransition.first_playing_since_transition_ms = t - lastTransition.t_ms;
+                    const session = instance.session;
+                    // First seeing an element on "playing" does not establish when it loaded.
+                    const freshSession = session && session.navSeq === navSeq &&
+                        session.id !== lastTransition?.pre_transition_session_id;
+                    let firstSinceTransition = null;
+                    const stalePlaying = ev === "playing" && !!lastTransition && !freshSession;
+                    if (ev === "playing" && freshSession) {
+                        activeMedia = instance;
+                        if (lastTransition?.awaiting_new_session) {
+                            firstSinceTransition = t - lastTransition.t_ms;
+                            lastTransition.first_playing_since_transition_ms = firstSinceTransition;
+                            lastTransition.first_playing_session_id = session.id;
+                            lastTransition.awaiting_new_session = false;
+                        }
                     }
                     const buffered = v.buffered;
                     const error = v.error;
@@ -347,8 +490,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         lifecycle_phase: instance.session?.phase ?? null,
                         recreation_reason: recreationReason,
                         spa_nav_seq: navSeq,
-                        first_playing_since_transition_ms: ev === "playing"
-                            ? lastTransition?.first_playing_since_transition_ms ?? null : null,
+                        first_playing_since_transition_ms: firstSinceTransition,
+                        ...(stalePlaying ? { stale_pre_transition_session:true } : {}),
                         state_diff: previous && last ? {
                             prev_session_id: previous.id, prev_ready_state: last.ready,
                             prev_network_state: last.network, prev_error_code: previous.errorCode,
@@ -445,6 +588,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 } catch {}
                 try { byteLength = finite(data?.byteLength); } catch {}
                 recordMedia({ kind:"mse", op:"appendBuffer", mime:bufferMimes.get(buffer) ?? null,
+                    session_id:activeMedia?.session?.id ?? null, media_instance_id:activeMedia?.id ?? null,
                     byte_length:byteLength, buffered_end:bufferedEnd });
             });
             wrap(bufferPrototype, "abort", buffer => {
@@ -1081,6 +1225,9 @@ pub(super) fn navigation_transitions(raw: &Value) -> Vec<Value> {
         }
         let from_path = diagnostic_origin_path(item["from_path"].as_str()?)?;
         let to_path = diagnostic_origin_path(item["to_path"].as_str()?)?;
+        let previous_session = telemetry_id(&item["pre_transition_session_id"], "s");
+        let first_playing_session = telemetry_id(&item["first_playing_session_id"], "s")
+            .filter(|session| Some(*session) != previous_session && item["awaiting_new_session"] == false);
         Some(json!({
             "seq": item["seq"].as_u64().filter(|seq| *seq > 0)?,
             "navigation_kind":"spa_transition","trigger":trigger,
@@ -1088,8 +1235,11 @@ pub(super) fn navigation_transitions(raw: &Value) -> Vec<Value> {
             "from_path":from_path, "to_path":to_path,
             "epoch_ms":opt_f64(item,"epoch_ms").filter(|t| *t >= 0.0)?,
             "t_ms":opt_f64(item,"t_ms").filter(|t| *t >= 0.0)?,
+            "pre_transition_session_id":previous_session,
+            "awaiting_new_session":item["awaiting_new_session"].as_bool(),
+            "first_playing_session_id":first_playing_session,
             "first_playing_since_transition_ms":opt_f64(item,"first_playing_since_transition_ms")
-                .filter(|t| *t >= 0.0)
+                .filter(|t| *t >= 0.0 && first_playing_session.is_some())
         }))
     }).collect()
 }
@@ -1147,7 +1297,8 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
                 "playback_session_id":telemetry_id(&item["playback_session_id"], "s"),
                 "lifecycle_phase":item["lifecycle_phase"].as_str().filter(|v| matches!(*v, "initial" | "reused")),
                 "state_diff":state_diff,"spa_nav_seq":opt_u64(item,"spa_nav_seq"),
-                "first_playing_since_transition_ms":opt_f64(item,"first_playing_since_transition_ms").filter(|t| *t >= 0.0),
+                "first_playing_since_transition_ms":opt_f64(item,"first_playing_since_transition_ms")
+                    .filter(|t| *t >= 0.0 && ev == "playing" && item["stale_pre_transition_session"] != true),
                 "ready_state":opt_u64(item,"ready_state").filter(|state| *state <= 4),
                 "network_state":opt_u64(item,"network_state").filter(|state| *state <= 3),
                 "current_time":opt_f64(item,"current_time"),"duration":opt_f64(item,"duration"),
@@ -1155,6 +1306,9 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
                 "error_code":opt_u64(item,"error_code").filter(|code| (1..=4).contains(code)),
                 "error_message":media_error_message(&item["error_message"])
             });
+            if ev == "playing" && item["stale_pre_transition_session"] == true {
+                event["stale_pre_transition_session"] = json!(true);
+            }
             if ev == "loadstart" {
                 event["recreation_reason"] =
                     json!(item["recreation_reason"].as_str().filter(|reason| matches!(
@@ -1192,6 +1346,8 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
                 "ready_state":item["ready_state"].as_str().filter(|state| matches!(*state, "closed" | "open" | "ended"))
             });
             if op == "appendBuffer" {
+                event["session_id"] = json!(telemetry_id(&item["session_id"], "s"));
+                event["media_instance_id"] = json!(telemetry_id(&item["media_instance_id"], "m"));
                 event["byte_length"] =
                     json!(opt_u64(item, "byte_length").filter(|n| *n < (1 << 53)));
                 event["buffered_end"] = json!(opt_f64(item, "buffered_end").filter(|t| *t >= 0.0));
@@ -1274,7 +1430,17 @@ pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Valu
         .filter(|item| item["op"] == "appendBuffer")
         .filter_map(media_pipeline_event)
         .collect();
-    let summary = append_summary(&raw["append_summary"]);
+    let raw_summary = &raw["append_summary"];
+    let mut summary = append_summary(raw_summary);
+    let by_session: Vec<_> = recent_rows(&raw_summary["by_session"], 16, None)
+        .filter_map(|item| {
+            let id = telemetry_id(&item["session_id"], "s")?;
+            let mut session = append_summary(item);
+            session["session_id"] = json!(id);
+            Some(session)
+        })
+        .collect();
+    summary["by_session"] = json!(by_session);
     let overflow = lifecycle
         .as_array()
         .map_or(0, Vec::len)
@@ -1322,7 +1488,7 @@ pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
 
 #[cfg(feature = "zeus-qa-trace")]
 pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
-    let long_timers: Vec<_> = recent_rows(&raw["long_timers"], 40, window_ms)
+    let long_timers: Vec<_> = recent_rows(&raw["long_timers"], 120, window_ms)
         .filter_map(|item| {
             let caller = item["caller"].as_str().and_then(|value| {
                 let (function, coords) = value.split_once(':')?;
@@ -1334,26 +1500,53 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
                     .then(|| scriptlet_preview(&item["caller"]))
                     .flatten()
             }).unwrap_or_else(|| "unknown".to_owned());
+            let scheduled = opt_u64(item, "scheduled_epoch_ms")?;
+            let status = item["status"].as_str()?;
+            let (fired, actual_delay, cleared) = match status {
+                "pending" => (None, None, None),
+                "fired" => (
+                    Some(opt_u64(item, "fired_epoch_ms").filter(|epoch| *epoch >= scheduled)?),
+                    Some(opt_u64(item, "actual_delay_ms")?),
+                    None,
+                ),
+                "cleared" => (
+                    None,
+                    None,
+                    Some(opt_u64(item, "cleared_epoch_ms").filter(|epoch| *epoch >= scheduled)?),
+                ),
+                _ => return None,
+            };
             Some(json!({
-                "epoch_ms":opt_u64(item, "epoch_ms")?,
+                "timer_id":opt_u64(item, "timer_id").filter(|id| (1..=i32::MAX as u64).contains(id))?,
+                "epoch_ms":scheduled, "scheduled_epoch_ms":scheduled,
                 "t_ms":opt_f64(item, "t_ms").filter(|n| *n >= 0.0)?,
-                "delay_ms":opt_u64(item, "delay_ms").filter(|delay| (500..=i32::MAX as u64).contains(delay))?,
-                "caller":caller
+                "delay_ms":opt_u64(item, "delay_ms").filter(|delay| (250..=i32::MAX as u64).contains(delay))?,
+                "caller":caller, "status":status, "fired_epoch_ms":fired,
+                "actual_delay_ms":actual_delay, "cleared_epoch_ms":cleared
             }))
         }).collect();
     let data_consumptions: Vec<_> = recent_rows(&raw["data_consumptions"], 40, window_ms)
         .filter_map(|item| {
             let kind = item["kind"].as_str()?;
-            if !matches!(kind, "fetch_arraybuffer" | "xhr_binary") {
+            if !matches!(kind, "fetch_arraybuffer" | "xhr_binary" | "stream_read") {
                 return None;
             }
-            Some(json!({
+            let mut row = json!({
                 "epoch_ms":opt_u64(item, "epoch_ms")?,
                 "t_ms":opt_f64(item, "t_ms").filter(|n| *n >= 0.0)?,
                 "kind":kind,
                 "url":diagnostic_origin_path(item["url"].as_str()?)?,
                 "byte_length":opt_u64(item, "byte_length").filter(|n| *n < (1 << 53))?
-            }))
+            });
+            if kind == "stream_read" {
+                let first = opt_u64(item, "first_epoch_ms")?;
+                let last = opt_u64(item, "last_epoch_ms").filter(|epoch| *epoch >= first)?;
+                row["first_epoch_ms"] = json!(first);
+                row["last_epoch_ms"] = json!(last);
+                row["chunk_count"] =
+                    json!(opt_u64(item, "chunk_count").filter(|n| *n > 0 && *n < (1 << 53))?);
+            }
+            Some(row)
         })
         .collect();
     json!({
@@ -1620,7 +1813,8 @@ mod tests {
             "seq":1,"trigger":"pushState", "epoch_ms":100.0,"t_ms":5.25,
             "from_path":"https://u:secret@example.test/start?key=secret#secret",
             "to_path":"https://example.test/token/secret",
-            "first_playing_since_transition_ms":2.5
+            "pre_transition_session_id":"s1", "first_playing_session_id":"s2",
+            "awaiting_new_session":false, "first_playing_since_transition_ms":2.5
         });
         let mut events = vec![item; 61];
         events[0]["seq"] = json!(9);
@@ -1634,6 +1828,10 @@ mod tests {
             "https://example.test/token/[redacted]"
         );
         assert_eq!(transitions[0]["first_playing_since_transition_ms"], 2.5);
+        let mut stale = transitions[0].clone();
+        stale["first_playing_session_id"] = json!("s1");
+        let stale = navigation_transitions(&json!({"events":[stale]}));
+        assert!(stale[0]["first_playing_since_transition_ms"].is_null());
         let media = media_pipeline_event(&json!({
             "kind":"media_element","tag":"video","ev":"loadstart","t_ms":7.0,"epoch_ms":102.0,
             "media_instance_id":"m1","playback_session_id":"s2","lifecycle_phase":"reused",
@@ -1660,13 +1858,18 @@ mod tests {
             &json!({
                 "total_long_timers":75,
                 "long_timers":[
-                    {"t_ms":10,"epoch_ms":110,"delay_ms":500,"caller":"tick:12:9"},
-                    {"t_ms":20,"epoch_ms":120,"delay_ms":600,"caller":"https://example.test/?token=secret"},
-                    {"t_ms":21,"epoch_ms":121,"delay_ms":200,"caller":"short:12:9"}
+                    {"timer_id":1,"t_ms":10,"scheduled_epoch_ms":110,"delay_ms":500,"caller":"tick:12:9","status":"pending"},
+                    {"timer_id":2,"t_ms":20,"scheduled_epoch_ms":120,"delay_ms":250,"caller":"https://example.test/?token=secret",
+                        "status":"fired","fired_epoch_ms":380,"actual_delay_ms":260},
+                    {"timer_id":3,"t_ms":21,"scheduled_epoch_ms":121,"delay_ms":200,"caller":"short:12:9","status":"pending"},
+                    {"timer_id":4,"t_ms":22,"scheduled_epoch_ms":122,"delay_ms":600,"caller":"tick:12:9",
+                        "status":"cleared","cleared_epoch_ms":123}
                 ],
                 "data_consumptions":[
                     {"t_ms":21,"epoch_ms":121,"kind":"xhr_binary","url":"https://u:p@example.test/api?token=secret#frag","byte_length":2048},
-                    {"t_ms":22,"epoch_ms":122,"kind":"fetch_text","url":"https://example.test/api","byte_length":10}
+                    {"t_ms":22,"epoch_ms":122,"kind":"fetch_text","url":"https://example.test/api","byte_length":10},
+                    {"t_ms":22,"epoch_ms":122,"kind":"stream_read","url":"https://example.test/stream?secret=key",
+                        "byte_length":10,"chunk_count":2,"first_epoch_ms":120,"last_epoch_ms":122}
                 ]
             }),
             Some((20.0, 22.0)),
@@ -1674,12 +1877,20 @@ mod tests {
         assert_eq!(rows["total_long_timers"], 75);
         assert_eq!(
             rows["long_timers"],
-            json!([{"t_ms":20.0,"epoch_ms":120,"delay_ms":600,"caller":"unknown"}])
+            json!([
+                {"timer_id":2,"t_ms":20.0,"epoch_ms":120,"scheduled_epoch_ms":120,"delay_ms":250,"caller":"unknown",
+                    "status":"fired","fired_epoch_ms":380,"actual_delay_ms":260,"cleared_epoch_ms":null},
+                {"timer_id":4,"t_ms":22.0,"epoch_ms":122,"scheduled_epoch_ms":122,"delay_ms":600,"caller":"tick:12:9",
+                    "status":"cleared","fired_epoch_ms":null,"actual_delay_ms":null,"cleared_epoch_ms":123}
+            ])
         );
         assert_eq!(
             rows["data_consumptions"],
             json!([{
                 "t_ms":21.0,"epoch_ms":121,"kind":"xhr_binary","url":"https://example.test/api","byte_length":2048
+            }, {
+                "t_ms":22.0,"epoch_ms":122,"kind":"stream_read","url":"https://example.test/stream",
+                "byte_length":10,"chunk_count":2,"first_epoch_ms":120,"last_epoch_ms":122
             }])
         );
     }
@@ -1706,12 +1917,15 @@ mod tests {
         let result = media_pipeline(
             &json!({"buffer_appends":[
                 {"kind":"mse","op":"appendBuffer","t_ms":5,"epoch_ms":10,
-                    "byte_length":4096,"buffered_end":6.25,"mime":"audio/mp4"},
+                    "byte_length":4096,"buffered_end":6.25,"mime":"audio/mp4","session_id":"s2","media_instance_id":"m1"},
                 {"kind":"mse","op":"appendBuffer","t_ms":6,"epoch_ms":11,
                     "byte_length":-1,"buffered_end":-2}
             ],"append_summary":{
                 "total_count":100,"total_bytes":4096,"first_append_epoch_ms":10,"last_append_epoch_ms":11,
-                "by_mime":{"audio/mp4":{"count":100,"bytes":4096},"https://example.test/?token=secret":{"count":1,"bytes":4}}
+                "by_mime":{"audio/mp4":{"count":100,"bytes":4096},"https://example.test/?token=secret":{"count":1,"bytes":4}},
+                "by_session":[{"session_id":"s2","total_count":1,"total_bytes":4096,
+                    "first_append_epoch_ms":10,"last_append_epoch_ms":10,"by_mime":{"audio/mp4":{"count":1,"bytes":4096}}},
+                    {"session_id":"secret"}]
             },"events":[
                 {"kind":"mse","op":"sourceended","t_ms":7,"epoch_ms":12,
                     "end_reason":"decode","close_reason":"end_of_stream_decode"},
@@ -1729,6 +1943,15 @@ mod tests {
         assert_eq!(appends.len(), 2);
         assert_eq!(appends[0]["byte_length"], 4096);
         assert_eq!(appends[0]["buffered_end"], 6.25);
+        assert_eq!(appends[0]["session_id"], "s2");
+        assert_eq!(appends[0]["media_instance_id"], "m1");
+        assert_eq!(
+            result["append_summary"]["by_session"],
+            json!([{
+                "session_id":"s2","total_count":1,"total_bytes":4096,
+                "first_append_epoch_ms":10,"last_append_epoch_ms":10,"by_mime":{"audio/mp4":{"count":1,"bytes":4096}}
+            }])
+        );
         assert!(appends[1]["byte_length"].is_null());
         assert!(appends[1]["buffered_end"].is_null());
         assert_eq!(events[0]["close_reason"], "end_of_stream_decode");

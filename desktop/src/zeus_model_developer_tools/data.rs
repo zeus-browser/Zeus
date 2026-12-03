@@ -1237,6 +1237,96 @@ mod tests {
     }
 
     #[test]
+    fn zeus_model_data_trace_chain_preserves_task_045_telemetry() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(9816), None);
+        let network = json!({
+            "epoch_ms":115,"request_id":"99.1","started_epoch_ms":110,
+            "response_epoch_ms":110,"finished_epoch_ms":115,
+            "timestamp_adjustments":[{
+                "field":"response_epoch_ms","raw_epoch_ms":108,
+                "clamped_epoch_ms":110,"reason":"clamped_to_started"
+            }]
+        });
+        let stream = json!({
+            "epoch_ms":125,"kind":"stream_read","chunk_count":3,"byte_length":8192,
+            "first_epoch_ms":116,"last_epoch_ms":125
+        });
+        let append = json!({
+            "epoch_ms":130,"kind":"mse","op":"appendBuffer","byte_length":8192,"session_id":"s2"
+        });
+        let stale_playing = json!({
+            "epoch_ms":105,"kind":"media_element","tag":"video","ev":"playing",
+            "media_instance_id":"m1","playback_session_id":"s1","spa_nav_seq":1,
+            "stale_pre_transition_session":true,"first_playing_since_transition_ms":null
+        });
+        let new_playing = json!({
+            "epoch_ms":140,"kind":"media_element","tag":"video","ev":"playing",
+            "media_instance_id":"m1","playback_session_id":"s2","spa_nav_seq":1,
+            "first_playing_since_transition_ms":40
+        });
+        let fired = json!({
+            "epoch_ms":102,"scheduled_epoch_ms":102,"timer_id":1,"delay_ms":250,
+            "caller":"retry:12:9","status":"fired","fired_epoch_ms":362,
+            "actual_delay_ms":260,"cleared_epoch_ms":null
+        });
+        let cleared = json!({
+            "epoch_ms":103,"scheduled_epoch_ms":103,"timer_id":2,"delay_ms":500,
+            "caller":"retry:12:9","status":"cleared","fired_epoch_ms":null,
+            "actual_delay_ms":null,"cleared_epoch_ms":145
+        });
+        let run_id = runs.record_child(
+            scope,
+            super::super::runs_store::TrialMetadata {
+                parent_run_id: Some("r99".into()),
+                nav_id: Some("nav16".into()),
+                ..Default::default()
+            },
+            &json!({
+                "epoch_ms":400,
+                "navigation_kind":"spa_transition",
+                "spa_transition_to_playing_ms":40,
+                "early_network_events":[network],
+                "media_pipeline":{
+                    "events":[stale_playing,new_playing],
+                    "buffer_appends":[append]
+                },
+                "runtime_diagnostics":{"data_consumptions":[stream],"long_timers":[fired,cleared]}
+            }),
+        );
+
+        let Request::TraceChain(query) =
+            parse(&json!({"op":"trace_chain","nav_id":"nav16"})).unwrap()
+        else {
+            panic!("expected a trace query");
+        };
+        let trace = query.page("trace_chain", |layer| match layer {
+            Layer::Runs => runs.timeline_items(scope),
+            _ => Vec::new(),
+        });
+        let rows = trace["items"].as_array().unwrap();
+        let expected = [
+            ("long_timer", fired),
+            ("long_timer", cleared),
+            ("media_pipeline", stale_playing),
+            ("network_response", network),
+            ("data_consumption", stream),
+            ("buffer_append", append),
+            ("media_pipeline", new_playing),
+        ];
+        assert_eq!(rows.len(), expected.len() + 1);
+        for (row, (sub_kind, mut event)) in rows.iter().zip(expected) {
+            assert_eq!(row["epoch_ms"], event["epoch_ms"]);
+            event["sub_kind"] = json!(sub_kind);
+            event["run_id"] = json!(run_id);
+            event["nav_id"] = json!("nav16");
+            event["parent_run_id"] = json!("r99");
+            assert_eq!(row["data"], event);
+        }
+        assert_eq!(rows.last().unwrap()["data"]["run_id"], run_id);
+    }
+
+    #[test]
     fn zeus_model_data_timeline_reports_runs_and_completeness() {
         let runs = RunsStore::default();
         let scope = (ProfileId::from(1), None);

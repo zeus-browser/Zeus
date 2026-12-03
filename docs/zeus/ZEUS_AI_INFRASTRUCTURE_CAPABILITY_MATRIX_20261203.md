@@ -44,7 +44,8 @@ before output and history limits apply. A network response row preserves
 `started_epoch_ms`, `response_epoch_ms`, `finished_epoch_ms`, and
 `encoded_data_length` when available, alongside its correlation IDs. Available
 phases are monotonic per request, and `completeness.network.timestamp_clamped_count`
-counts timestamp clamps.
+counts timestamp clamps. Only clamped phases add `timestamp_adjustments`
+entries with `field`, `raw_epoch_ms`, `clamped_epoch_ms`, and `reason`.
 `observer_diagnostics` reports
 `nav_id`, signed `clock_skew_ms` when the page clock sample is valid,
 `observer_overhead_ms` and drop counts. The page clock sample can be integer
@@ -72,13 +73,24 @@ unless a transition is observed in the new capture. SPA detection includes
 Navigation API `currententrychange` (`trigger: "navigation_api"`), History
 and URL changes. Same-path query changes set `query_changed: true` with query
 values omitted. `media_pipeline.events` retains `playing`, `buffer_abort`,
-and source closure events with `close_reason` when available.
-`buffer_appends` separately samples `appendBuffer` with `byte_length`, and
-`append_summary` reports append counts, bytes, first and last times, and MIME
-totals. `runtime_diagnostics` exposes `data_consumptions` (`fetch_arraybuffer`
-and `xhr_binary` with `byte_length`), `long_timers` (scheduled timeouts with
-`delay_ms` of at least 500), and `retry_summary` (repeated network attempts
-grouped by method and redacted URL path). Media lifecycle rows can expose `media_instance_id`,
+and source closure events with `close_reason` when available. A `playing`
+event from the pre-transition playback session is marked
+`stale_pre_transition_session: true` and is excluded from
+`first_playing_since_transition_ms` and `spa_transition_to_playing_ms`.
+Both timings require a `playing` event from a new playback session.
+`buffer_appends` separately samples `appendBuffer` with `byte_length` and
+`session_id` when known. `append_summary` reports append counts, bytes, first
+and last times, and MIME totals. `append_summary.by_session` reports those
+metrics per `playback_session_id`, using `session_id` in each summary row.
+`runtime_diagnostics.data_consumptions` includes `fetch_arraybuffer` and
+`xhr_binary` with `byte_length`, and `stream_read` aggregates ReadableStream
+chunks with `chunk_count`, `first_epoch_ms`, `last_epoch_ms`, and `byte_length`.
+`runtime_diagnostics.long_timers` retains up to 120 timeouts with
+`delay_ms >= 250`. Each `timer_id` ties `scheduled_epoch_ms` and `caller` to a
+`status` of `pending`, `fired`, or `cleared`. Fired timers record
+`fired_epoch_ms` and `actual_delay_ms`. Cleared timers record
+`cleared_epoch_ms`. `retry_summary` groups repeated network attempts by method
+and redacted URL path. Media lifecycle rows can expose `media_instance_id`,
 `playback_session_id`, `lifecycle_phase`, `state_diff`, and
 `recreation_reason` to correlate element reuse with the SPA transition.
 See the

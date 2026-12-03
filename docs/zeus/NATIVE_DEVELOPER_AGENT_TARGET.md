@@ -74,7 +74,9 @@
   `response_epoch_ms`, `finished_epoch_ms`, and `encoded_data_length` for the
   same request. Available phases satisfy `started_epoch_ms <= response_epoch_ms
   <= finished_epoch_ms`. `completeness.network.timestamp_clamped_count`
-  counts timestamp clamps. The role `ump_stream` identifies multiplexed
+  counts timestamp clamps. A network row includes `timestamp_adjustments`
+  only when a phase was clamped. Each entry records `field`, `raw_epoch_ms`,
+  `clamped_epoch_ms`, and `reason`. The role `ump_stream` identifies multiplexed
   traffic without explicit ad signals. Observation and reload benchmark
   `completeness` reports dropped network records. Each collection retains up
   to 512 responses and 256 failures before output and run-history limits apply.
@@ -100,12 +102,19 @@
   `media_pipeline.events` retains lifecycle events such as `playing`, MSE
   `buffer_abort` and source closure with `close_reason` when available. Media
   element lifecycle rows can report `recreation_reason`. `buffer_appends`
-  separately samples `appendBuffer` with `byte_length`. `append_summary`
-  reports append counts and bytes, first and last append times, and totals by MIME type.
+  separately samples `appendBuffer` with `byte_length` and `session_id` when
+  known. `append_summary` reports append counts and bytes, first and last append
+  times, and totals by MIME type. `append_summary.by_session` reports those
+  metrics per `playback_session_id`, using `session_id` in each summary row.
   `runtime_diagnostics.data_consumptions` samples `fetch_arraybuffer` and
-  `xhr_binary` with `byte_length`. `long_timers` samples scheduled timeouts
-  with `delay_ms` of at least 500. `retry_summary` groups repeated network
-  attempts by method and redacted URL path when network collection is available.
+  `xhr_binary` with `byte_length`. It also aggregates ReadableStream reads as
+  `stream_read` with `chunk_count`, `first_epoch_ms`, `last_epoch_ms`, and
+  `byte_length`. `runtime_diagnostics.long_timers` retains up to 120 timeouts
+  with `delay_ms >= 250`. Each `timer_id` ties `scheduled_epoch_ms` and `caller`
+  to a `status` of `pending`, `fired`, or `cleared`. Fired timers record
+  `fired_epoch_ms` and `actual_delay_ms`. Cleared timers record
+  `cleared_epoch_ms`. `retry_summary` groups repeated network attempts by
+  method and redacted URL path when network collection is available.
 - **The owner-only localhost bridge exposes API version 2.** Its
   Bearer-authenticated `GET /tools` returns the currently permitted QA
   tool schemas. Both experiment schemas expose `transition_mode` and
@@ -123,7 +132,11 @@
   `reload_benchmark` mode and `zeus_ab_experiment` accept `transition_mode`.
   It defaults to `reload`. Set it to `spa_navigate` with a nonempty guarded
   `transition_script` of at most 8192 bytes to trigger a transition within
-  the witnessed document. SPA preload runs in the current document. In A/B,
+  the witnessed document. SPA preload runs in the current document. A
+  `playing` event from the pre-transition playback session is marked
+  `stale_pre_transition_session: true` and is excluded from
+  `first_playing_since_transition_ms` and `spa_transition_to_playing_ms`.
+  Both timings require a `playing` event from a new playback session. In A/B,
   arms inherit the plan's mode and script, can override either, and discard
   the inherited script when explicitly switching to `reload`.
   `metric_script` collects custom metrics and a truthy

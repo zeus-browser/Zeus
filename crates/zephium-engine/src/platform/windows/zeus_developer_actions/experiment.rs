@@ -1843,6 +1843,12 @@ fn sample_now(
                         }
                     }
                     let spa_to_playing = transitions.iter().find_map(|transition| {
+                        let session = transition["first_playing_session_id"].as_str()?;
+                        if transition["pre_transition_session_id"] == session
+                            || transition["awaiting_new_session"] != false
+                        {
+                            return None;
+                        }
                         let t = transition["t_ms"].as_f64()?;
                         let duration = transition["first_playing_since_transition_ms"].as_f64()?;
                         (t + duration <= cutoff).then_some(duration)

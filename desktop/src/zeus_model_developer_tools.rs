@@ -1250,22 +1250,23 @@ fn capabilities_report(
         "experiment_transitions":{
             "transition_mode":["reload","spa_navigate"],
             "transition_script":{"required_for":"spa_navigate","max_bytes":8192},
-            "metrics":["spa_transition_to_playing_ms"]
+            "metrics":["spa_transition_to_playing_ms"],
+            "spa_playing_guard":"A playing event from the pre-transition playback session is marked stale_pre_transition_session and cannot set first_playing_since_transition_ms or spa_transition_to_playing_ms."
         },
         "failure_fields":["failure_stage","failure_reason"],
         "observer_diagnostics":["clock_skew_ms","observer_overhead_ms","degraded","degraded_reasons"],
         "telemetry":{
             "network_capture_limits":{"responses":max_responses,"failures":max_failures},
-            "network_response_fields":["started_epoch_ms","response_epoch_ms","finished_epoch_ms","encoded_data_length"],
-            "network_timestamps":"For each request, started_epoch_ms <= response_epoch_ms <= finished_epoch_ms when those phases are available. completeness.network.timestamp_clamped_count counts timestamp clamps.",
+            "network_response_fields":["started_epoch_ms","response_epoch_ms","finished_epoch_ms","encoded_data_length","timestamp_adjustments"],
+            "network_timestamps":"For each request, started_epoch_ms <= response_epoch_ms <= finished_epoch_ms when those phases are available. Only clamped timestamps have timestamp_adjustments entries with field, raw_epoch_ms, clamped_epoch_ms and reason. completeness.network.timestamp_clamped_count counts timestamp clamps.",
             "clock_skew_ms":"Accepts integer or floating-point page clock samples. A missing or invalid sample yields null and collection continues.",
             "zero_event_degraded_reason":"zero_events_captured",
             "scriptlet_mutation_fields":["target","op","before_preview","after_preview"],
             "media_pipeline":["media_element","mse"],
             "media_pipeline_fields":{
                 "events":"HTML media and MSE lifecycle events including playing, buffer_abort and sourceclose.",
-                "buffer_appends":"Separate appendBuffer samples with byte_length.",
-                "append_summary":"Append counts and bytes, first and last append times, and totals by MIME type."
+                "buffer_appends":"Separate appendBuffer samples with byte_length and session_id when known.",
+                "append_summary":"Append counts and bytes, first and last append times, and totals by MIME type. append_summary.by_session reports the same metrics per playback_session_id, identified by session_id."
             },
             "media_buffer_operations":["appendBuffer","buffer_abort"],
             "media_buffer_fields":["byte_length","close_reason"],
@@ -1274,8 +1275,8 @@ fn capabilities_report(
             "navigation_kind":"spa_transition when transition events are observed or an existing document has a positive spa_nav_seq. For a fresh reload, only transitions observed in the new capture count. Otherwise full_load.",
             "spa_transitions":"Navigation API currententrychange, history and URL changes. Transitions can report trigger=navigation_api and query_changed=true for a same-path query change.",
             "runtime_diagnostics":{
-                "data_consumptions":"fetch_arraybuffer and xhr_binary samples with byte_length.",
-                "long_timers":"Scheduled timeouts with delay_ms of at least 500.",
+                "data_consumptions":"fetch_arraybuffer and xhr_binary samples with byte_length. stream_read aggregates ReadableStream chunks with chunk_count, first_epoch_ms, last_epoch_ms and byte_length.",
+                "long_timers":"Up to 120 timeouts with delay_ms >= 250. timer_id correlates each row's scheduled_epoch_ms and caller with its status (pending, fired or cleared), fired_epoch_ms and actual_delay_ms when fired, or cleared_epoch_ms when cleared.",
                 "retry_summary":"Repeated network attempts grouped by method and redacted URL path."
             },
             "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition","data_consumption","buffer_append","long_timer"],

@@ -187,18 +187,67 @@ fn event_epoch(
     timestamp_ms: Option<f64>,
     fallback: u64,
     floor: u64,
-) -> (u64, bool) {
+    floor_reason: &'static str,
+) -> (u64, Option<(u64, &'static str)>) {
     let anchored = request.and_then(|entry| {
         let delta = timestamp_ms? - entry.request_timestamp_ms?;
-        Some((
-            entry
-                .started_epoch_ms
-                .saturating_add(delta.max(0.0).round() as u64),
-            delta < 0.0,
-        ))
+        let start = entry.started_epoch_ms;
+        Some(if delta < 0.0 {
+            (start.saturating_sub((-delta).round() as u64), start, true)
+        } else {
+            let epoch = start.saturating_add(delta.round() as u64);
+            (epoch, epoch, false)
+        })
     });
-    let (epoch, delta_clamped) = anchored.unwrap_or((fallback, false));
-    (epoch.max(floor), delta_clamped || epoch < floor)
+    let (raw, epoch, delta_clamped) = anchored.unwrap_or((fallback, fallback, false));
+    let adjustment = if epoch < floor {
+        Some((
+            raw,
+            if anchored.is_some() {
+                floor_reason
+            } else {
+                "fallback_wall_clock_skew"
+            },
+        ))
+    } else if delta_clamped {
+        Some((raw, "clamped_to_started"))
+    } else {
+        None
+    };
+    (epoch.max(floor), adjustment)
+}
+
+fn set_timestamp_adjustment(
+    row: &mut Value,
+    field: &'static str,
+    epoch: u64,
+    adjustment: Option<(u64, &'static str)>,
+) {
+    let Some(object) = row.as_object_mut() else {
+        return;
+    };
+    if let Some(rows) = object
+        .get_mut("timestamp_adjustments")
+        .and_then(Value::as_array_mut)
+    {
+        rows.retain(|item| item["field"] != field);
+        if rows.is_empty() {
+            object.remove("timestamp_adjustments");
+        }
+    }
+    if let Some((raw, reason)) = adjustment {
+        let item = json!({
+            "field":field, "raw_epoch_ms":raw, "clamped_epoch_ms":epoch, "reason":reason
+        });
+        if let Some(rows) = object
+            .get_mut("timestamp_adjustments")
+            .and_then(Value::as_array_mut)
+        {
+            rows.push(item);
+        } else {
+            object.insert("timestamp_adjustments".to_owned(), json!([item]));
+        }
+    }
 }
 
 pub(super) fn request_id(item: &Value) -> Option<&str> {
@@ -267,8 +316,15 @@ impl Trace {
             .clock_origin_epoch_ms
             .get_or_insert_with(|| wall_time(item).unwrap_or(received_epoch_ms));
         let timestamp_ms = monotonic_timestamp_ms(item);
-        let row_epoch =
-            |request, floor| event_epoch(request, timestamp_ms, received_epoch_ms, floor);
+        let row_epoch = |request, floor| {
+            event_epoch(
+                request,
+                timestamp_ms,
+                received_epoch_ms,
+                floor,
+                "clamped_to_started",
+            )
+        };
         if method == FAILED
             || (method == RESPONSE
                 && item["response"]["status"]
@@ -391,8 +447,8 @@ impl Trace {
                 };
                 let started_epoch_ms =
                     request.map_or(received_epoch_ms, |entry| entry.started_epoch_ms);
-                let (epoch, clamped) = row_epoch(request, started_epoch_ms);
-                self.timestamp_clamped_count += usize::from(clamped);
+                let (epoch, adjustment) = row_epoch(request, started_epoch_ms);
+                self.timestamp_clamped_count += usize::from(adjustment.is_some());
                 let response_url = url::Url::parse(raw_url).ok();
                 let matched = if status == Some(403) {
                     request
@@ -445,6 +501,7 @@ impl Trace {
                         "ttfb_ms":phase(timing,"sendEnd","receiveHeadersStart"),
                     }
                 });
+                set_timestamp_adjustment(&mut row, "response_epoch_ms", epoch, adjustment);
                 attach_stack(&mut row, request);
                 if self.responses.len() < MAX_RESPONSES {
                     self.responses.push((priority, elapsed, row));
@@ -469,9 +526,9 @@ impl Trace {
             FAILED if self.failures.len() < MAX_FAILURES => {
                 let request = self.requests.get(id);
                 self.failures_without_request += usize::from(request.is_none());
-                let (epoch, clamped) =
+                let (epoch, adjustment) =
                     row_epoch(request, request.map_or(0, |entry| entry.started_epoch_ms));
-                self.timestamp_clamped_count += usize::from(clamped);
+                self.timestamp_clamped_count += usize::from(adjustment.is_some());
                 let matched = matching_block(request);
                 let query = request.and_then(|entry| entry.query_class.as_ref());
                 let mut row = json!({
@@ -513,9 +570,15 @@ impl Trace {
             return;
         };
         let floor = row["response_epoch_ms"].as_u64().unwrap_or_default();
-        let (epoch, clamped) =
-            event_epoch(request, monotonic_timestamp_ms(item), epoch_ms(), floor);
-        self.timestamp_clamped_count += usize::from(clamped);
+        let (epoch, adjustment) = event_epoch(
+            request,
+            monotonic_timestamp_ms(item),
+            epoch_ms(),
+            floor,
+            "clamped_to_response",
+        );
+        self.timestamp_clamped_count += usize::from(adjustment.is_some());
+        set_timestamp_adjustment(row, "finished_epoch_ms", epoch, adjustment);
         row["finished_epoch_ms"] = json!(epoch);
         row["encoded_data_length"] = json!(item["encodedDataLength"]
             .as_f64()
@@ -646,6 +709,57 @@ mod tests {
         assert_eq!(row["started_epoch_ms"], start);
         assert_eq!(row["response_epoch_ms"], start);
         assert_eq!(row["finished_epoch_ms"], start);
+        let adjustments = row["timestamp_adjustments"].as_array().unwrap();
+        assert_eq!(adjustments.len(), 2);
+        for (adjustment, field) in adjustments
+            .iter()
+            .zip(["response_epoch_ms", "finished_epoch_ms"])
+        {
+            assert_eq!(adjustment["field"], field);
+            assert!(adjustment["raw_epoch_ms"].as_u64().unwrap() < start);
+            assert_eq!(adjustment["clamped_epoch_ms"], start);
+            assert_eq!(adjustment["reason"], "fallback_wall_clock_skew");
+        }
+    }
+
+    #[test]
+    fn timestamp_adjustments_preserve_anchored_cdp_epochs() {
+        let mut trace = Trace::default();
+        let start = 1_700_000_000_000u64;
+        for (id, response_timestamp) in [("response_skew", 9.95), ("finish_skew", 10.2)] {
+            trace.record(
+                REQUEST,
+                &json!({
+                    "requestId":id,"wallTime":start as f64 / 1000.0,"timestamp":10.0,
+                    "request":{"url":"https://example.test/media","method":"GET"}
+                }),
+                false,
+            );
+            trace.record(
+                RESPONSE,
+                &json!({
+                    "requestId":id,"timestamp":response_timestamp,
+                    "response":{"url":"https://example.test/media","status":200}
+                }),
+                false,
+            );
+            trace.finish_request(&json!({"requestId":id,"timestamp":10.1}));
+        }
+        let (rows, _) = trace.take();
+        assert_eq!(
+            rows[0]["timestamp_adjustments"],
+            json!([{
+                "field":"response_epoch_ms","raw_epoch_ms":start - 50,
+                "clamped_epoch_ms":start,"reason":"clamped_to_started"
+            }])
+        );
+        assert_eq!(
+            rows[1]["timestamp_adjustments"],
+            json!([{
+                "field":"finished_epoch_ms","raw_epoch_ms":start + 100,
+                "clamped_epoch_ms":start + 200,"reason":"clamped_to_response"
+            }])
+        );
     }
 
     #[test]
@@ -706,6 +820,9 @@ mod tests {
         assert_eq!(rows[0]["response_epoch_ms"], 1_700_000_000_100u64);
         assert_eq!(rows[0]["finished_epoch_ms"], 1_700_000_000_250u64);
         assert_eq!(rows[0]["encoded_data_length"], 16384);
+        assert!(rows
+            .iter()
+            .all(|row| row.get("timestamp_adjustments").is_none()));
         assert!(rows[1].get("finished_epoch_ms").is_none());
     }
 
