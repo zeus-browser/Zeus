@@ -7,12 +7,13 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2DevToolsProtocolEventReceivedEventArgs,
-    ICoreWebView2DevToolsProtocolEventReceiver,
+    ICoreWebView2DevToolsProtocolEventReceivedEventArgs2,
+    ICoreWebView2DevToolsProtocolEventReceiver, ICoreWebView2_11,
 };
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
 };
-use windows::core::HSTRING;
+use windows::core::{Interface, HSTRING};
 use wry::WebViewExtWindows;
 
 use super::zeus_developer_telemetry::{
@@ -527,29 +528,28 @@ impl Target {
         Self::command_on(&self.core, method, params, done);
     }
 
-    fn command_dyn(&self, method: &str, params: Value, done: impl FnOnce(Option<Value>) + 'static) {
+    fn command_dyn(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        done: impl FnOnce(Option<Value>) + 'static,
+    ) {
         if !self.active() {
             done(None);
             return;
         }
-        let done: Completion = Rc::new(RefCell::new(Some(Box::new(done))));
-        let reply = done.clone();
-        let handler =
-            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, data| {
-                let value = (status.is_ok() && data.len() <= MAX_REPLY_BYTES)
-                    .then(|| serde_json::from_str::<Value>(&data).ok())
-                    .flatten();
-                settle(&reply, value);
-                Ok(())
-            }));
-        let params = HSTRING::from(params.to_string());
-        let result = unsafe {
-            self.core
-                .CallDevToolsProtocolMethod(&HSTRING::from(method), &params, &handler)
+        let method_name = method.to_owned();
+        let session = session_id.map(str::to_owned);
+        let target = self.clone();
+        let complete = move |reply| {
+            done(
+                target
+                    .active()
+                    .then(|| cdp_command_reply(&method_name, session.as_deref(), reply)),
+            );
         };
-        if result.is_err() {
-            settle(&done, None);
-        }
+        Self::command_raw_on(&self.core, method, params, session_id, complete);
     }
 
     fn command_on(
@@ -594,6 +594,16 @@ impl Target {
         params: Value,
         done: impl FnOnce(RawReply) + 'static,
     ) {
+        Self::command_raw_on(core, method, params, None, done);
+    }
+
+    fn command_raw_on(
+        core: &ICoreWebView2,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        done: impl FnOnce(RawReply) + 'static,
+    ) {
         let done = Rc::new(RefCell::new(Some(done)));
         let reply = done.clone();
         let handler =
@@ -604,14 +614,21 @@ impl Target {
                 }
                 Ok(())
             }));
+        let method = HSTRING::from(method);
+        let params = HSTRING::from(params.to_string());
         // SAFETY: the core and all continuation handlers are confined to the WebView2 STA.
-        if let Err(error) = unsafe {
-            core.CallDevToolsProtocolMethod(
-                &HSTRING::from(method),
-                &HSTRING::from(params.to_string()),
-                &handler,
-            )
-        } {
+        let result = match session_id {
+            None => unsafe { core.CallDevToolsProtocolMethod(&method, &params, &handler) },
+            Some(id) => core.cast::<ICoreWebView2_11>().and_then(|core11| unsafe {
+                core11.CallDevToolsProtocolMethodForSession(
+                    &HSTRING::from(id),
+                    &method,
+                    &params,
+                    &handler,
+                )
+            }),
+        };
+        if let Err(error) = result {
             let callback = done.borrow_mut().take();
             if let Some(callback) = callback {
                 callback(Err(error));
@@ -2994,6 +3011,14 @@ pub(crate) fn cdp_method_allowed(method: &str) -> bool {
         "storage.getcookies",
         "network.setcookie",
         "network.setcookies",
+        "network.deletecookies",
+        "network.clearbrowsercookies",
+        "storage.setcookies",
+        "storage.clearcookies",
+        "target.sendmessagetotarget",
+        "target.attachtobrowsertarget",
+        "target.autoattachrelated",
+        "target.exposedevtoolsprotocol",
         "page.getcookies",
         "browser.close",
         "browser.crash",
@@ -3050,15 +3075,99 @@ fn redact_cdp_response(value: &mut Value) {
     redact_sensitive_json(value);
 }
 
+pub(crate) fn cdp_session_id_allowed(session_id: &str) -> bool {
+    !session_id.is_empty()
+        && session_id.len() <= 128
+        && session_id.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
+fn cdp_command_reply(method: &str, session_id: Option<&str>, reply: RawReply) -> Value {
+    let (hresult, data, dispatch_failed) = match reply {
+        Ok((status, data)) => (status, data, false),
+        Err(error) => (Some(error), String::new(), true),
+    };
+    let code = hresult.as_ref().map(|error| i64::from(error.code().0));
+    let no_interface = i64::from(windows::Win32::Foundation::E_NOINTERFACE.0);
+    let unsupported = i64::from(windows::Win32::Foundation::E_NOTIMPL.0);
+    if dispatch_failed && session_id.is_some() && code == Some(no_interface) {
+        return cdp_session_unavailable(method, session_id);
+    }
+    let parsed = (data.len() <= MAX_REPLY_BYTES)
+        .then(|| serde_json::from_str::<Value>(&data).ok())
+        .flatten();
+    let protocol_error = parsed.as_ref().and_then(|reply| {
+        reply.get("error").or_else(|| {
+            (reply.get("code").is_some() && reply.get("message").is_some()).then_some(reply)
+        })
+    });
+    let protocol_present = protocol_error.is_some();
+    let protocol_code = protocol_error.and_then(|error| error["code"].as_i64());
+    let protocol_message = protocol_error
+        .and_then(|error| error["message"].as_str().or(error.as_str()))
+        .or_else(|| parsed.as_ref().and_then(Value::as_str))
+        .or_else(|| {
+            (code.is_some()
+                && data.len() <= MAX_REPLY_BYTES
+                && parsed.is_none()
+                && !data.trim_start().starts_with(['{', '[']))
+            .then_some(data.as_str())
+        });
+    let method_not_found = protocol_message.is_some_and(|message| {
+        let message = message.trim();
+        message.eq_ignore_ascii_case("Method not found")
+            || message == format!("'{method}' wasn't found")
+    });
+    let protocol_message = protocol_message.and_then(sanitize_body_error);
+    if code.is_none() && !protocol_present {
+        if let Some(mut result) = parsed.filter(Value::is_object) {
+            redact_cdp_response(&mut result);
+            return json!({"ok":true,"status":"ok","method":method,
+                "session_id":session_id,"epoch_ms":epoch_ms(),"result":result});
+        }
+    }
+    let status = if protocol_code == Some(-32601)
+        || (protocol_code.is_none()
+            && (method_not_found
+                || matches!(code, Some(c) if c == unsupported || c == no_interface)))
+    {
+        "unsupported_by_webview2"
+    } else {
+        "failed"
+    };
+    let message = protocol_message.unwrap_or_else(|| {
+        if code.is_some() {
+            "WebView2 rejected the CDP command."
+        } else if data.len() > MAX_REPLY_BYTES {
+            "CDP reply exceeded the input limit."
+        } else {
+            "CDP returned an invalid reply."
+        }
+        .to_owned()
+    });
+    json!({"ok":false,"status":status,"method":method,"session_id":session_id,
+        "cdp_error_code":protocol_code.or(code),"cdp_error_message":message,"epoch_ms":epoch_ms()})
+}
+
+fn cdp_session_unavailable(method: &str, session_id: Option<&str>) -> Value {
+    json!({"ok":false,"status":"unsupported_by_webview2","reason":"session_cdp_unavailable",
+        "method":method,"session_id":session_id,"epoch_ms":epoch_ms()})
+}
+
 pub(crate) fn cdp_call(
     view: &wry::WebView,
     method: String,
     params: Value,
+    session_id: Option<String>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
     done: Done,
 ) {
-    if !cdp_method_allowed(&method) || !params.is_object() {
+    if !cdp_method_allowed(&method)
+        || !params.is_object()
+        || session_id
+            .as_deref()
+            .is_some_and(|id| !cdp_session_id_allowed(id))
+    {
         done(None);
         return;
     }
@@ -3067,30 +3176,235 @@ pub(crate) fn cdp_call(
         deadline,
         current: Rc::new(current),
     };
-    let method_name = method.clone();
-    target.command_dyn(&method, params, move |reply| {
-        let Some(mut val) = reply else {
+    target.command_dyn(&method, params, session_id.as_deref(), done);
+}
+
+// An unavailable observation has no value. An observed empty array remains an array.
+fn cdp_observation(
+    reply: &Value,
+    field: &str,
+    valid: impl FnOnce(&Value) -> bool,
+) -> (&'static str, Value) {
+    if reply["status"] == "unsupported_by_webview2" {
+        return ("unsupported_by_webview2", Value::Null);
+    }
+    match reply["result"].get(field).filter(|value| valid(value)) {
+        Some(value) if reply["ok"] == true => ("ok", value.clone()),
+        _ => ("failed", Value::Null),
+    }
+}
+
+pub(crate) fn cdp_discover_domains(
+    view: &wry::WebView,
+    session_id: Option<String>,
+    deadline: Instant,
+    current: impl Fn() -> bool + 'static,
+    done: Done,
+) {
+    if session_id
+        .as_deref()
+        .is_some_and(|id| !cdp_session_id_allowed(id))
+    {
+        done(None);
+        return;
+    }
+    let target = Target {
+        core: view.webview(),
+        deadline,
+        current: Rc::new(current),
+    };
+    let session_routing_supported = target.core.cast::<ICoreWebView2_11>().is_ok();
+    let continuation = target.clone();
+    let session = session_id.clone();
+    target.command_dyn("Schema.getDomains", json!({}), session_id.as_deref(), move |domains| {
+        let Some(domains) = domains else { done(None); return; };
+        let (domains_status, domains) = cdp_observation(&domains, "domains", Value::is_array);
+        continuation.command_dyn("Browser.getVersion", json!({}), None, move |version| {
+            let Some(version) = version else { done(None); return; };
+            let (version_status, _) = cdp_observation(&version, "protocolVersion", Value::is_string);
+            done(Some(json!({
+                "ok":true,"op":"discover_domains","epoch_ms":epoch_ms(),"session_id":session,
+                "session_routing_supported":session_routing_supported,
+                "domains":domains,"domains_status":domains_status,
+                "browser_version":if version_status == "ok" { &version["result"] } else { &Value::Null },
+                "version_status":version_status
+            })));
+        });
+    });
+}
+
+fn context_url(raw: &str) -> Option<String> {
+    // Opaque URLs (data:, javascript:, etc.) can contain arbitrary page data.
+    // Blob URLs contain an inner origin and path, so sanitize those as HTTP(S).
+    let (prefix, raw) = raw
+        .strip_prefix("blob:")
+        .map_or(("", raw), |url| ("blob:", url));
+    let mut url = url::Url::parse(raw).ok()?;
+    match url.scheme() {
+        "http" | "https" | "ws" | "wss" => {
+            url.set_password(None).ok()?;
+            url.set_username("").ok()?;
+            url.set_query(None);
+            url.set_fragment(None);
+            Some(format!("{prefix}{url}"))
+        }
+        "about" if prefix.is_empty() && matches!(url.path(), "blank" | "srcdoc") => {
+            Some(format!("about:{}", url.path()))
+        }
+        _ => None,
+    }
+}
+
+fn context_inventory(frame_tree: &Value, target_infos: &Value) -> Value {
+    use std::collections::{HashMap, HashSet};
+
+    let mut pending = vec![(frame_tree, None)];
+    let mut frames = Vec::new();
+    let mut frame_ids = HashSet::new();
+    while let Some((node, parent)) = pending.pop() {
+        let frame = &node["frame"];
+        let Some(id) = frame["id"].as_str() else {
+            continue;
+        };
+        frame_ids.insert(id);
+        frames.push(json!({
+            "frame_id":id,"parent_frame_id":parent,
+            "url":frame["url"].as_str().and_then(context_url)
+        }));
+        if let Some(children) = node["childFrames"].as_array() {
+            pending.extend(children.iter().rev().map(|node| (node, Some(id))));
+        }
+    }
+
+    // Target.getTargets can report browser-wide entries. Restrict URL and ID
+    // disclosure to the witnessed frame tree and targets with explicit parent links.
+    let mut reachable = frame_ids;
+    let mut pending = reachable.iter().copied().collect::<Vec<_>>();
+    let mut by_parent = HashMap::<&str, Vec<&str>>::new();
+    let infos = target_infos.as_array().map_or(&[][..], Vec::as_slice);
+    for target in infos {
+        let Some(id) = target["targetId"].as_str() else {
+            continue;
+        };
+        if target["type"] == "page" {
+            continue;
+        }
+        for field in ["parentFrameId", "parentId"] {
+            if let Some(parent) = target[field].as_str() {
+                by_parent.entry(parent).or_default().push(id);
+            }
+        }
+    }
+    while let Some(parent) = pending.pop() {
+        if let Some(children) = by_parent.get(parent) {
+            for &child in children {
+                if reachable.insert(child) {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+
+    let (mut oopifs, mut workers, mut service_workers, mut other) = (0, 0, 0, 0);
+    let mut targets = Vec::new();
+    for target in infos {
+        let (Some(id), Some(kind)) = (target["targetId"].as_str(), target["type"].as_str()) else {
+            continue;
+        };
+        if !reachable.contains(id) {
+            continue;
+        }
+        match kind {
+            "iframe" => oopifs += 1,
+            "worker" | "shared_worker" => workers += 1,
+            "service_worker" => service_workers += 1,
+            _ => other += 1,
+        }
+        targets.push(json!({
+            "target_id":id,"type":kind,"parent_frame_id":target["parentFrameId"].as_str(),
+            "parent_target_id":target["parentId"].as_str(),"attached":target["attached"].as_bool(),
+            "url":target["url"].as_str().and_then(context_url)
+        }));
+    }
+    json!({
+        "summary":{"frame_count":frame_tree.is_object().then_some(frames.len()),
+            "oopif_count":target_infos.is_array().then_some(oopifs),
+            "worker_count":target_infos.is_array().then_some(workers),
+            "service_worker_count":target_infos.is_array().then_some(service_workers),
+            "other_target_count":target_infos.is_array().then_some(other)},
+        "frames":frame_tree.is_object().then_some(frames),
+        "targets":target_infos.is_array().then_some(targets)
+    })
+}
+
+pub(crate) fn cdp_list_contexts(
+    view: &wry::WebView,
+    deadline: Instant,
+    current: impl Fn() -> bool + 'static,
+    done: Done,
+) {
+    let target = Target {
+        core: view.webview(),
+        deadline,
+        current: Rc::new(current),
+    };
+    let session_routing_supported = target.core.cast::<ICoreWebView2_11>().is_ok();
+    let continuation = target.clone();
+    target.command_dyn("Page.getFrameTree", json!({}), None, move |frames| {
+        let Some(frames) = frames else {
             done(None);
             return;
         };
-        redact_cdp_response(&mut val);
-        // The QA desktop caller persists large redacted results before projecting
-        // the reply. command_dyn still bounds the input from WebView2.
-        let out = json!({
-            "ok": true,
-            "method": method_name,
-            "epoch_ms": epoch_ms(),
-            "result": val
+        let (frame_status, frames) = cdp_observation(&frames, "frameTree", |tree| {
+            tree.pointer("/frame/id").and_then(Value::as_str).is_some()
         });
-        done(Some(out));
+        continuation.command_dyn("Target.getTargets", json!({}), None, move |targets| {
+            let Some(targets) = targets else {
+                done(None);
+                return;
+            };
+            let (target_status, targets) =
+                cdp_observation(&targets, "targetInfos", Value::is_array);
+            let mut out = context_inventory(&frames, &targets);
+            if frame_status != "ok" {
+                // Without a frame witness, no returned target can be attributed to this tab.
+                out["targets"] = Value::Null;
+                for field in [
+                    "oopif_count",
+                    "worker_count",
+                    "service_worker_count",
+                    "other_target_count",
+                ] {
+                    out["summary"][field] = Value::Null;
+                }
+            }
+            out["ok"] = json!(true);
+            out["op"] = json!("list_contexts");
+            out["epoch_ms"] = json!(epoch_ms());
+            out["session_routing_supported"] = json!(session_routing_supported);
+            out["sub_statuses"] = json!({"frame_tree":frame_status,"targets":target_status});
+            done(Some(out));
+        });
     });
+}
+
+fn cdp_event_session(args: &ICoreWebView2DevToolsProtocolEventReceivedEventArgs) -> Option<String> {
+    let args2 = args
+        .cast::<ICoreWebView2DevToolsProtocolEventReceivedEventArgs2>()
+        .ok()?;
+    let mut session = windows_core::PWSTR::null();
+    unsafe {
+        args2.SessionId(&mut session).ok()?;
+    }
+    let session = super::take_pwstr_bounded(session, 128, 128)?;
+    (session.is_empty() || cdp_session_id_allowed(&session)).then_some(session)
 }
 
 pub(crate) fn cdp_subscribe(
     view: &wry::WebView,
-    enable_domains: Vec<String>,
-    event_names: Vec<String>,
+    (enable_domains, event_names): (Vec<String>, Vec<String>),
     duration_ms: u64,
+    session_id: Option<String>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
     done: Done,
@@ -3098,6 +3412,9 @@ pub(crate) fn cdp_subscribe(
     if event_names.is_empty()
         || event_names.len() > 16
         || enable_domains.len() > 8
+        || session_id
+            .as_deref()
+            .is_some_and(|id| !cdp_session_id_allowed(id))
         || !event_names.iter().all(|e| cdp_method_allowed(e))
         || !enable_domains.iter().all(|d| cdp_domain_allowed(d))
     {
@@ -3110,12 +3427,24 @@ pub(crate) fn cdp_subscribe(
         deadline,
         current: Rc::new(current),
     };
+    if !target.active() {
+        done(None);
+        return;
+    }
+    if session_id.is_some() && target.core.cast::<ICoreWebView2_11>().is_err() {
+        done(Some(cdp_session_unavailable(
+            "subscribe",
+            session_id.as_deref(),
+        )));
+        return;
+    }
     let done: Completion = Rc::new(RefCell::new(Some(done)));
     let events: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
     let truncated: Rc<Cell<bool>> = Rc::new(Cell::new(false));
     let receivers: Rc<RefCell<Vec<Receiver>>> = Rc::new(RefCell::new(Vec::new()));
     let timer_slot: Rc<RefCell<Option<super::ContentPolicyTimeout>>> = Rc::new(RefCell::new(None));
 
+    let mut registered = Vec::new();
     for ev_name in &event_names {
         let Ok(receiver) = (unsafe {
             target
@@ -3128,14 +3457,21 @@ pub(crate) fn cdp_subscribe(
         let events_ref = events.clone();
         let truncated_ref = truncated.clone();
         let target_ref = target.clone();
-        let handler =
-            DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+        let subscribed_session = session_id.clone();
+        let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
+            move |_, args| {
                 if !target_ref.active() {
                     return Ok(());
                 }
                 let Some(args) = args else {
                     return Ok(());
                 };
+                let event_session = cdp_event_session(&args);
+                if subscribed_session.is_some() && event_session != subscribed_session {
+                    // WebView2 event receivers listen across sessions. Never attribute
+                    // an event to the requested session without Args2 evidence.
+                    return Ok(());
+                }
                 let mut buf = events_ref.borrow_mut();
                 if buf.len() >= MAX_CDP_SUBSCRIBED_EVENTS {
                     truncated_ref.set(true);
@@ -3143,42 +3479,74 @@ pub(crate) fn cdp_subscribe(
                 }
                 let mut params = windows_core::PWSTR::null();
                 if unsafe { args.ParameterObjectAsJson(&mut params) }.is_ok() {
-                    let raw = webview2_com::take_pwstr(params);
-                    let mut parsed = serde_json::from_str::<Value>(&raw)
-                        .unwrap_or_else(|_| Value::String(raw.chars().take(4096).collect()));
+                    let Some(raw) =
+                        super::take_pwstr_bounded(params, MAX_REPLY_BYTES, MAX_REPLY_BYTES)
+                    else {
+                        truncated_ref.set(true);
+                        return Ok(());
+                    };
+                    let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) else {
+                        return Ok(());
+                    };
                     redact_sensitive_json(&mut parsed);
                     buf.push(json!({
                         "method": ev_name_owned,
                         "epoch_ms": epoch_ms(),
+                        "session_id": event_session.as_deref().filter(|session| !session.is_empty()),
+                        "session_attributed": event_session.is_some(),
                         "params": parsed
                     }));
                 }
                 Ok(())
-            }));
+            },
+        ));
         let mut token = 0;
         if unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.is_ok() {
+            registered.push(ev_name.clone());
             receivers.borrow_mut().push(Receiver { receiver, token });
         }
     }
 
-    let network = enable_domains.iter().any(|domain| domain == "Network")
-        || event_names.iter().any(|name| name.starts_with("Network."));
-    let network = network.then(|| {
+    let domain_statuses = Rc::new(RefCell::new(serde_json::Map::new()));
+    let network_requested = enable_domains
+        .iter()
+        .any(|domain| domain.eq_ignore_ascii_case("Network"));
+    let root_network = session_id.is_none()
+        && (network_requested || event_names.iter().any(|name| name.starts_with("Network.")));
+    let network = root_network.then(|| {
         let lease = NetworkLease::acquire(&target.core, Buffers::default());
-        lease.enable(|_| {});
+        let statuses = domain_statuses.clone();
+        statuses
+            .borrow_mut()
+            .insert("Network".into(), json!("pending"));
+        lease.enable(move |ok| {
+            statuses
+                .borrow_mut()
+                .insert("Network".into(), json!(if ok { "ok" } else { "failed" }));
+        });
         lease
     });
-    for domain in enable_domains.iter().filter(|domain| *domain != "Network") {
+    if session_id.is_some() && network_requested {
+        domain_statuses
+            .borrow_mut()
+            .insert("Network".into(), json!("reserved_by_engine"));
+    }
+    for domain in enable_domains
+        .into_iter()
+        .filter(|domain| !domain.eq_ignore_ascii_case("Network"))
+    {
         let method = format!("{domain}.enable");
-        let completion =
-            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
-        let _ = unsafe {
-            target.core.CallDevToolsProtocolMethod(
-                &HSTRING::from(method.as_str()),
-                &HSTRING::from("{}"),
-                &completion,
-            )
-        };
+        let statuses = domain_statuses.clone();
+        statuses
+            .borrow_mut()
+            .insert(domain.clone(), json!("pending"));
+        target.command_dyn(&method, json!({}), session_id.as_deref(), move |response| {
+            if let Some(response) = response {
+                statuses
+                    .borrow_mut()
+                    .insert(domain, response["status"].clone());
+            }
+        });
     }
 
     let finish_done = done.clone();
@@ -3198,7 +3566,11 @@ pub(crate) fn cdp_subscribe(
         let list = finish_events.take();
         let was_truncated = finish_truncated.get();
         let mut out = json!({
-            "ok": true,
+            "ok": !registered.is_empty(),
+            "session_id": session_id,
+            "registered_events": registered,
+            "event_registration_complete": registered.len() == event_names.len(),
+            "domain_statuses": &*domain_statuses.borrow(),
             "duration_ms": duration_ms,
             "epoch_ms": epoch_ms(),
             "count": list.len(),
@@ -3224,6 +3596,138 @@ pub(crate) fn cdp_subscribe(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zeus_developer_cdp_session_ids_require_bounded_graphic_ascii() {
+        assert!(cdp_session_id_allowed("A1-._:"));
+        assert!(cdp_session_id_allowed(&"a".repeat(128)));
+        for invalid in [
+            "",
+            "a b",
+            "\t",
+            "x\n",
+            "x\0",
+            "\u{7f}",
+            "\u{2603}",
+            &"a".repeat(129),
+        ] {
+            assert!(!cdp_session_id_allowed(invalid));
+        }
+        assert!(!cdp_method_allowed("Target.sendMessageToTarget"));
+        assert!(!cdp_method_allowed("NeTwOrK.EnAbLe"));
+    }
+
+    #[test]
+    fn zeus_developer_cdp_distinguishes_protocol_failures_and_runtime_support() {
+        let hresult = windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG);
+        let unsupported = cdp_command_reply(
+            "Schema.getDomains",
+            Some("session"),
+            Ok((
+                Some(hresult.clone()),
+                json!({"error":{"code":-32601,"message":"Method wasn't found"}}).to_string(),
+            )),
+        );
+        assert_eq!(unsupported["status"], "unsupported_by_webview2");
+        assert_eq!(unsupported["cdp_error_code"], -32601);
+        assert_eq!(unsupported["session_id"], "session");
+
+        let failed = cdp_command_reply("Runtime.evaluate", None, Ok((
+            Some(hresult.clone()),
+            json!({"code":-32602,"message":"Invalid parameter: https://user:secret@example.test/"}).to_string(),
+        )));
+        assert_eq!(failed["status"], "failed");
+        assert_eq!(failed["cdp_error_message"], "[redacted]");
+        assert!(failed["session_id"].is_null());
+
+        let plain = cdp_command_reply(
+            "Schema.getDomains",
+            None,
+            Ok((
+                Some(hresult.clone()),
+                "'Schema.getDomains' wasn't found".into(),
+            )),
+        );
+        assert_eq!(plain["status"], "unsupported_by_webview2");
+
+        let ambiguous = cdp_command_reply("Runtime.evaluate", Some("session"), Err(hresult));
+        assert_eq!(ambiguous["status"], "failed");
+        let missing = cdp_command_reply(
+            "Runtime.evaluate",
+            Some("session"),
+            Err(windows::core::Error::from_hresult(
+                windows::Win32::Foundation::E_NOINTERFACE,
+            )),
+        );
+        assert_eq!(missing["reason"], "session_cdp_unavailable");
+
+        let long = cdp_command_reply(
+            "Runtime.evaluate",
+            None,
+            Ok((
+                None,
+                json!({"error":{"code":-32000,"message":"x".repeat(400)}}).to_string(),
+            )),
+        );
+        assert_eq!(long["cdp_error_message"].as_str().unwrap().len(), 256);
+        let success = cdp_command_reply(
+            "Schema.getDomains",
+            None,
+            Ok((None, r#"{"domains":[]}"#.into())),
+        );
+        assert_eq!(
+            cdp_observation(&success, "domains", Value::is_array),
+            ("ok", json!([]))
+        );
+        assert_eq!(
+            cdp_observation(&unsupported, "domains", Value::is_array),
+            ("unsupported_by_webview2", Value::Null)
+        );
+        assert_eq!(
+            cdp_observation(&failed, "domains", Value::is_array),
+            ("failed", Value::Null)
+        );
+    }
+
+    #[test]
+    fn zeus_developer_cdp_context_inventory_keeps_linked_targets_and_redacts_urls() {
+        let frames = json!({"frame":{"id":"root","url":"https://user:pass@example.test/root?secret=1#fragment"},
+            "childFrames":[{"frame":{"id":"child","url":"about:srcdoc#private"}}]
+        });
+        let targets = json!([
+            {"targetId":"root","type":"page","url":"https://example.test/root"},
+            {"targetId":"child","type":"iframe","url":"https://other.test/frame?secret=2"},
+            {"targetId":"dedicated","type":"worker","parentFrameId":"root","attached":true},
+            {"targetId":"shared","type":"shared_worker","parentId":"dedicated","url":"blob:https://user:pass@example.test/shared?secret=3"},
+            {"targetId":"service","type":"service_worker","parentFrameId":"child","url":"https://other.test/sw.js?secret=4"},
+            {"targetId":"worklet","type":"worklet","parentId":"service","url":"data:text/plain,secret"},
+            {"targetId":"foreign","type":"page","url":"https://foreign.test/"},
+            {"targetId":"foreign-worker","type":"worker","parentFrameId":"foreign"}
+        ]);
+        let inventory = context_inventory(&frames, &targets);
+        assert_eq!(
+            inventory["summary"],
+            json!({"frame_count":2,"oopif_count":1,
+            "worker_count":2,"service_worker_count":1,"other_target_count":2})
+        );
+        assert_eq!(inventory["frames"][0]["url"], "https://example.test/root");
+        assert_eq!(inventory["frames"][1]["url"], "about:srcdoc");
+        assert_eq!(inventory["frames"][1]["parent_frame_id"], "root");
+        assert_eq!(inventory["targets"][1]["url"], "https://other.test/frame");
+        assert_eq!(
+            inventory["targets"][3]["url"],
+            "blob:https://example.test/shared"
+        );
+        assert_eq!(inventory["targets"][4]["url"], "https://other.test/sw.js");
+        assert!(inventory["targets"][5]["url"].is_null());
+        let evidence = inventory.to_string();
+        for sensitive in ["user:pass", "secret", "fragment", "foreign"] {
+            assert!(!evidence.contains(sensitive));
+        }
+        let unavailable = context_inventory(&Value::Null, &Value::Null);
+        assert!(unavailable["summary"]["frame_count"].is_null());
+        assert!(unavailable["summary"]["worker_count"].is_null());
+    }
+
     #[test]
     fn cdp_research_redacts_embedded_response_body_credentials() {
         let body = r#"{"password":"private","metric":0}"#;

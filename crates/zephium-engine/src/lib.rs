@@ -2328,13 +2328,19 @@ impl WebviewEngine {
         platform::windows::zeus_developer_actions::cdp_domain_allowed(domain)
     }
 
+    /// Validate a non-root WebView2 CDP session identifier.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_cdp_session_id_allowed(session_id: &str) -> bool {
+        platform::windows::zeus_developer_actions::cdp_session_id_allowed(session_id)
+    }
+
     /// Dispatch a single redacted CDP method call on the witnessed document.
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
     pub fn zeus_developer_cdp_call(
         &self,
         document: ZeusNativeDocumentWitness,
-        method: String,
-        params: serde_json::Value,
+        (method, params): (String, serde_json::Value),
+        session_id: Option<String>,
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
@@ -2352,6 +2358,7 @@ impl WebviewEngine {
                     view,
                     method,
                     params,
+                    session_id,
                     deadline,
                     current,
                     Box::new(done),
@@ -2365,9 +2372,9 @@ impl WebviewEngine {
     pub fn zeus_developer_cdp_subscribe(
         &self,
         document: ZeusNativeDocumentWitness,
-        enable_domains: Vec<String>,
-        events: Vec<String>,
+        subscription: (Vec<String>, Vec<String>),
         duration_ms: u64,
+        session_id: Option<String>,
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
@@ -2383,9 +2390,9 @@ impl WebviewEngine {
                 };
                 platform::windows::zeus_developer_actions::cdp_subscribe(
                     view,
-                    enable_domains,
-                    events,
+                    subscription,
                     duration_ms,
+                    session_id,
                     deadline,
                     current,
                     Box::new(done),
@@ -2399,6 +2406,64 @@ impl WebviewEngine {
         platform::windows::zeus_developer_actions::network::MAX_RESPONSES,
         platform::windows::zeus_developer_actions::network::MAX_FAILURES,
     );
+
+    /// Discover domains on the witnessed WebView2 target.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_developer_cdp_discover_domains(
+        &self,
+        document: ZeusNativeDocumentWitness,
+        session_id: Option<String>,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                let Some((view, current)) = host.zeus_live_developer_target(document, revoked)
+                else {
+                    done(None);
+                    return;
+                };
+                platform::windows::zeus_developer_actions::cdp_discover_domains(
+                    view,
+                    session_id,
+                    deadline,
+                    current,
+                    Box::new(done),
+                );
+            },
+        );
+    }
+
+    /// List frames and linked targets for the witnessed WebView2 document.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_developer_cdp_list_contexts(
+        &self,
+        document: ZeusNativeDocumentWitness,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
+    ) {
+        self.answer_on_host(
+            done,
+            |done| done(None),
+            move |host, done| {
+                let Some((view, current)) = host.zeus_live_developer_target(document, revoked)
+                else {
+                    done(None);
+                    return;
+                };
+                platform::windows::zeus_developer_actions::cdp_list_contexts(
+                    view,
+                    deadline,
+                    current,
+                    Box::new(done),
+                );
+            },
+        );
+    }
 
     /// Fixed synthetic response for the desktop correlation test, without a WebView.
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace", debug_assertions))]

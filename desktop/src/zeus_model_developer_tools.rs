@@ -77,14 +77,15 @@ fn cdp_blob_reply(
         Some("utf-8"),
         None,
         None,
-        &json!({"method":response["method"],"tab_id":tab_id}),
+        &json!({"method":response["method"],"op":response["op"],"session_id":response["session_id"],"tab_id":tab_id}),
         bytes,
     )?;
     let blob_id = row["blob_id"]
         .as_str()
         .ok_or("Missing stored CDP blob ID.")?;
     Ok(
-        json!({"ok":true,"method":response["method"],"epoch_ms":response["epoch_ms"],
+        json!({"ok":response["ok"],"method":response["method"],"epoch_ms":response["epoch_ms"],
+        "op":response["op"],"status":response["status"],"session_id":response["session_id"],
         "blob_id":blob_id,"total_bytes":bytes.len(),"truncated":true,
         "retrieve_hint":format!("zeus_data(op='get_blob', blob_id='{blob_id}')")}),
     )
@@ -138,10 +139,12 @@ const NATIVE_CONTROL: &str = "zeus_native_control";
 const CDP: &str = "zeus_cdp";
 const CDP_OPS: &[&str] = &[
     "call",
-    "subscribe",
     "batch",
+    "subscribe",
     "inspect_targets",
     "runtime_metrics",
+    "discover_domains",
+    "list_contexts",
 ];
 const CAPABILITIES: &str = "zeus_capabilities";
 const MAX_CAPTURE_REPLY_BYTES: usize = 96 * 1024;
@@ -185,6 +188,14 @@ const BLOCKED_CDP_METHODS: &[&str] = &[
     "Storage.getCookies",
     "Network.setCookie",
     "Network.setCookies",
+    "Network.deleteCookies",
+    "Network.clearBrowserCookies",
+    "Storage.setCookies",
+    "Storage.clearCookies",
+    "Target.sendMessageToTarget",
+    "Target.attachToBrowserTarget",
+    "Target.autoAttachRelated",
+    "Target.exposeDevToolsProtocol",
     "Page.getCookies",
     "Browser.close",
     "Browser.crash",
@@ -212,25 +223,43 @@ impl Drop for LiveLease<'_> {
     }
 }
 
+struct CdpCommand {
+    method: String,
+    params: Value,
+    session_id: Option<String>,
+}
+
 enum CdpRequest {
-    Call {
-        method: String,
-        params: Value,
-    },
+    Call(CdpCommand),
     Subscribe {
         enable_domains: Vec<String>,
         events: Vec<String>,
         duration_ms: u64,
+        session_id: Option<String>,
     },
     Batch {
-        commands: Vec<(String, Value)>,
+        commands: Vec<CdpCommand>,
         stop_on_error: bool,
     },
     InspectTargets,
     RuntimeMetrics,
+    DiscoverDomains {
+        session_id: Option<String>,
+    },
+    ListContexts,
 }
 
-fn parse_cdp_command(args: &Value) -> Option<(String, Value)> {
+fn parse_cdp_session_id(value: Option<&Value>) -> Option<Option<String>> {
+    match value {
+        None => Some(None),
+        Some(value) => {
+            let id = value.as_str()?;
+            WebviewEngine::zeus_cdp_session_id_allowed(id).then(|| Some(id.to_owned()))
+        }
+    }
+}
+
+fn parse_cdp_command(args: &Value, session_id: Option<String>) -> Option<CdpCommand> {
     let method = args.get("method")?.as_str()?;
     if !WebviewEngine::zeus_cdp_method_allowed(method) {
         return None;
@@ -240,27 +269,33 @@ fn parse_cdp_command(args: &Value) -> Option<(String, Value)> {
         Some(value) if value.is_object() => value.clone(),
         Some(_) => return None,
     };
-    Some((method.to_owned(), params))
+    Some(CdpCommand {
+        method: method.to_owned(),
+        params,
+        session_id,
+    })
 }
 
 fn parse_cdp(args: &Value) -> Option<CdpRequest> {
     let fields = args.as_object()?;
+    let session_id = parse_cdp_session_id(args.get("session_id"))?;
     match args.get("op")?.as_str()? {
         "call" => {
             if fields
                 .keys()
-                .any(|k| !matches!(k.as_str(), "op" | "method" | "params"))
+                .any(|k| !matches!(k.as_str(), "op" | "method" | "params" | "session_id"))
             {
                 return None;
             }
-            let (method, params) = parse_cdp_command(args)?;
-            Some(CdpRequest::Call { method, params })
+            parse_cdp_command(args, session_id).map(CdpRequest::Call)
         }
         "batch" => {
-            if fields
-                .keys()
-                .any(|key| !matches!(key.as_str(), "op" | "commands" | "stop_on_error"))
-            {
+            if fields.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "op" | "commands" | "stop_on_error" | "session_id"
+                )
+            }) {
                 return None;
             }
             let commands = args.get("commands")?.as_array()?;
@@ -273,12 +308,12 @@ fn parse_cdp(args: &Value) -> Option<CdpRequest> {
                     if command
                         .as_object()?
                         .keys()
-                        .any(|key| !matches!(key.as_str(), "method" | "params"))
+                        .any(|key| !matches!(key.as_str(), "method" | "params" | "session_id"))
                     {
                         return None;
                     }
-                    let (method, params) = parse_cdp_command(command)?;
-                    Some((method, params))
+                    let item_session = parse_cdp_session_id(command.get("session_id"))?;
+                    parse_cdp_command(command, item_session.or_else(|| session_id.clone()))
                 })
                 .collect::<Option<Vec<_>>>()?;
             let stop_on_error = match args.get("stop_on_error") {
@@ -292,11 +327,19 @@ fn parse_cdp(args: &Value) -> Option<CdpRequest> {
         }
         "inspect_targets" if fields.len() == 1 => Some(CdpRequest::InspectTargets),
         "runtime_metrics" if fields.len() == 1 => Some(CdpRequest::RuntimeMetrics),
+        "discover_domains"
+            if fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "op" | "session_id")) =>
+        {
+            Some(CdpRequest::DiscoverDomains { session_id })
+        }
+        "list_contexts" if fields.len() == 1 => Some(CdpRequest::ListContexts),
         "subscribe" => {
             if fields.keys().any(|k| {
                 !matches!(
                     k.as_str(),
-                    "op" | "events" | "enable_domains" | "duration_ms"
+                    "op" | "events" | "enable_domains" | "duration_ms" | "session_id"
                 )
             }) {
                 return None;
@@ -335,6 +378,7 @@ fn parse_cdp(args: &Value) -> Option<CdpRequest> {
                 enable_domains,
                 events,
                 duration_ms,
+                session_id,
             })
         }
         _ => None,
@@ -829,7 +873,7 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
         });
         tools.push(WorkModelTool {
             name: CDP.into(),
-            description: "Chrome DevTools Protocol (CDP) diagnostics for ordinary Zeus QA Browse tabs. Use inspect_targets for a redacted document-scoped target summary, runtime_metrics for performance and heap metrics, or batch for up to 12 allowlisted diagnostics. Single call and temporary event subscription remain available. Requires Developer full permission and browser control.".into(),
+            description: "Chrome DevTools Protocol (CDP) diagnostics for ordinary Zeus QA Browse tabs. Use discover_domains to query the live runtime and list_contexts to find frames and linked targets. Use call, batch, or subscribe with an attached session ID for child targets. inspect_targets and runtime_metrics provide diagnostic summaries. Requires Developer full permission and browser control.".into(),
             schema: json!({
                 "type":"object",
                 "properties":{
@@ -837,14 +881,16 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
                     "tab_id":{"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION},
                     "method":{"type":"string","maxLength":128,"description":"CDP method name (e.g. CSS.getComputedStyleForNode, Media.enable, DOM.getDocument)."},
                     "params":{"type":"object","description":"Optional CDP method parameters object."},
+                    "session_id":{"type":"string","minLength":1,"maxLength":128,"description":"Attached CDP session for call, batch, subscribe or discover_domains. Omit for the root."},
                     "commands":{"type":"array","minItems":1,"maxItems":MAX_BATCH_ITEMS,
                         "items":{"type":"object","properties":{
                             "method":{"type":"string","maxLength":128},
-                            "params":{"type":"object"}
+                            "params":{"type":"object"},
+                            "session_id":{"type":"string","minLength":1,"maxLength":128,"description":"Overrides the batch session for this command."}
                         },"required":["method"],"additionalProperties":false}},
                     "stop_on_error":{"type":"boolean","default":true,"description":"Batch only. Stop after the first failed command."},
                     "events":{"type":"array","maxItems":16,"items":{"type":"string","minLength":3,"maxLength":128},"description":"CDP event names to subscribe to (op='subscribe')."},
-                    "enable_domains":{"type":"array","maxItems":8,"items":{"type":"string","minLength":2,"maxLength":64},"description":"Optional CDP domains to enable (e.g. Media, Debugger, Profiler, DOM, CSS). Subscribing to Network events automatically acquires a shared Network lease."},
+                    "enable_domains":{"type":"array","maxItems":8,"items":{"type":"string","minLength":2,"maxLength":64},"description":"Optional CDP domains to enable (e.g. Media, Debugger, Profiler, DOM, CSS). Root Network subscriptions acquire a shared Network lease. Network enable is reserved on child sessions."},
                     "duration_ms":{"type":"integer","minimum":500,"maximum":ZEUS_MAX_OBSERVE_MS,"default":3000,"description":"Subscription duration in ms (op='subscribe')."}
                 },
                 "required":["op"],"additionalProperties":false
@@ -1616,7 +1662,7 @@ fn capabilities_report(
             "truncation_fields":["reply_truncated","full_detail_in_runs_store"]
         },
         "self_discovery_hints":{
-            "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*","batch","inspect_targets","runtime_metrics"],
+            "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*","batch","inspect_targets","runtime_metrics","discover_domains","list_contexts"],
             "zeus_probes":["save","list","get","delete","probe_name"],
             "zeus_ab_experiment":[
                 "metric_script","stop_condition_script","target_ok_script","clear_cache","disable_cache",
@@ -1676,13 +1722,16 @@ fn capabilities_report(
             "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition","data_consumption","buffer_append","long_timer"],
             "trace_chain":"Use zeus_data trace_chain with nav_id to view retained network responses, data consumption, buffer appends, media lifecycle and long timers chronologically. Expanded long_timer rows retain triggered_requests. query_timeline expands the same run rows."
         },
+        "cdp_ops":CDP_OPS,
         "cdp":{
             "ops":CDP_OPS,
+            "session_routing":true,
+            "dynamic_domain_discovery":true,
             "batch_policy":"Any CDP method permitted by zeus_cdp call (all non-blocked domains/methods).",
             "generic_call_available":browser_control,
             "generic_subscribe_available":browser_control,
             "blocked_methods":BLOCKED_CDP_METHODS,
-            "network_domain":"Subscribe to Network events for a scoped lease. The engine owns Network buffer configuration.",
+            "network_domain":"Root Network subscriptions use a scoped lease. The engine reserves Network enable, disable and buffer configuration on all sessions.",
             "recommended_domains":[
                 "Network","DOM","CSS","Accessibility","Runtime","Debugger","Profiler",
                 "HeapProfiler","Performance","Media","Emulation","Page","Target","Log"
@@ -1794,16 +1843,22 @@ async fn dispatch_cdp_command(
     document: ZeusNativeDocumentWitness,
     revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     deadline: Instant,
-    method: String,
-    params: Value,
+    command: CdpCommand,
 ) -> Option<Value> {
     if revoked.load(Ordering::Acquire) || Instant::now() >= deadline {
         return None;
     }
     let (send, receive) = tokio::sync::oneshot::channel();
-    engine.zeus_developer_cdp_call(document, method, params, revoked, deadline, move |value| {
-        let _ = send.send(value);
-    });
+    engine.zeus_developer_cdp_call(
+        document,
+        (command.method, command.params),
+        command.session_id,
+        revoked,
+        deadline,
+        move |value| {
+            let _ = send.send(value);
+        },
+    );
     tokio::time::timeout_at(deadline.into(), receive)
         .await
         .ok()?
@@ -1813,7 +1868,7 @@ async fn dispatch_cdp_command(
 async fn cdp_sequence<F>(
     request: CdpRequest,
     persistence: Option<(runs_store::Scope, ZeusNativeDocumentWitness)>,
-    mut dispatch: impl FnMut(String, Value) -> F,
+    mut dispatch: impl FnMut(CdpCommand) -> F,
 ) -> Result<Value, &'static str>
 where
     F: std::future::Future<Output = Result<Option<Value>, &'static str>>,
@@ -1824,37 +1879,32 @@ where
     } = request
     {
         let mut reply = BatchReply::new(commands.len());
-        for (index, (method, params)) in commands.into_iter().enumerate() {
-            let output = dispatch(method.clone(), params).await?;
-            let mut row = output.as_ref().and_then(|output| output.get("result"))
-                .map_or_else(
-                    || json!({"index":index,"method":method,"ok":false,"error":"CDP command failed or timed out."}),
-                    |result| json!({"index":index,"method":method,"ok":true,"result":result}),
-                );
-            if let Some(((scope, identity), output)) = persistence.zip(output.as_ref()) {
-                let bytes = output.to_string();
+        for (index, command) in commands.into_iter().enumerate() {
+            let method = command.method.clone();
+            let session_id = command.session_id.clone();
+            let mut row = dispatch(command).await?.unwrap_or_else(|| {
+                json!({"method":method,"session_id":session_id,"ok":false,"status":"failed",
+                    "error":"CDP command failed or timed out."})
+            });
+            if let Some((scope, identity)) = persistence {
+                let bytes = row.to_string();
                 // Also spill smaller rows that would overflow the cumulative reply budget.
                 let current = reply.0.to_string().len();
                 if bytes.len() > CDP_INLINE_BYTES
-                    || current
-                        .saturating_add(row.to_string().len())
-                        .saturating_add(128)
+                    || current.saturating_add(bytes.len()).saturating_add(128)
                         > MAX_BATCH_REPLY_BYTES
                 {
-                    row = spill_cdp_reply(scope, identity, output, bytes.as_bytes())
+                    row = spill_cdp_reply(scope, identity, &row, bytes.as_bytes())
                         .unwrap_or_else(|_| {
-                            json!({"ok":false,"method":method,"total_bytes":bytes.len(),
+                            json!({"ok":false,"method":method,"session_id":session_id,"total_bytes":bytes.len(),
                             "error":"CDP response could not be stored."})
                         });
-                    row["index"] = json!(index);
                 }
-            } else if output
-                .as_ref()
-                .is_some_and(|output| output["truncated"] == true)
-            {
+            } else if row["truncated"] == true {
                 reply.truncate();
                 break;
             }
+            row["index"] = json!(index);
             let failed = row["ok"] != true;
             if !reply.push(row) || (failed && stop_on_error) {
                 break;
@@ -1864,7 +1914,11 @@ where
     }
 
     let mut call = |method: &str| {
-        let reply = dispatch(method.to_owned(), json!({}));
+        let reply = dispatch(CdpCommand {
+            method: method.to_owned(),
+            params: json!({}),
+            session_id: None,
+        });
         async move {
             reply.await.map(|output| {
                 output.and_then(|mut output| output.as_object_mut()?.remove("result"))
@@ -2040,7 +2094,7 @@ async fn observe(
     ) = request
     {
         let cdp_scope = (scope.profile, Some(context.work()));
-        let sequence = cdp_sequence(request, Some((cdp_scope, identity)), |method, params| {
+        let sequence = cdp_sequence(request, Some((cdp_scope, identity)), |command| {
             let revoked = revoked.clone();
             let allowed = &allowed;
             async move {
@@ -2051,15 +2105,9 @@ async fn observe(
                 {
                     return Err(CANCELLED);
                 }
-                let response = dispatch_cdp_command(
-                    engine,
-                    identity,
-                    revoked.clone(),
-                    deadline,
-                    method,
-                    params,
-                )
-                .await;
+                let response =
+                    dispatch_cdp_command(engine, identity, revoked.clone(), deadline, command)
+                        .await;
                 if !allowed()
                     || revoked.load(Ordering::Acquire)
                     || !work.developer_observe_status(shell).await
@@ -2087,16 +2135,21 @@ async fn observe(
             |error| json!({"ok":false,"failure_stage":"cdp","failure_reason":error}),
         ));
     }
-    let single_cdp = matches!(&request, Request::Cdp(CdpRequest::Call { .. }));
+    let spill_cdp = matches!(
+        &request,
+        Request::Cdp(
+            CdpRequest::Call(_) | CdpRequest::DiscoverDomains { .. } | CdpRequest::ListContexts
+        )
+    );
     let (send, receive) = tokio::sync::oneshot::channel();
     let done = move |value| {
         let _ = send.send(value);
     };
     match request {
-        Request::Cdp(CdpRequest::Call { method, params }) => engine.zeus_developer_cdp_call(
+        Request::Cdp(CdpRequest::Call(command)) => engine.zeus_developer_cdp_call(
             identity,
-            method,
-            params,
+            (command.method, command.params),
+            command.session_id,
             revoked.clone(),
             deadline,
             done,
@@ -2105,15 +2158,27 @@ async fn observe(
             enable_domains,
             events,
             duration_ms,
+            session_id,
         }) => engine.zeus_developer_cdp_subscribe(
             identity,
-            enable_domains,
-            events,
+            (enable_domains, events),
             duration_ms,
+            session_id,
             revoked.clone(),
             deadline,
             done,
         ),
+        Request::Cdp(CdpRequest::DiscoverDomains { session_id }) => engine
+            .zeus_developer_cdp_discover_domains(
+                identity,
+                session_id,
+                revoked.clone(),
+                deadline,
+                done,
+            ),
+        Request::Cdp(CdpRequest::ListContexts) => {
+            engine.zeus_developer_cdp_list_contexts(identity, revoked.clone(), deadline, done)
+        }
         Request::Observe {
             duration_ms,
             capture_body_patterns,
@@ -2170,7 +2235,7 @@ async fn observe(
             kind,
             payload,
         ),
-        None if single_cdp => {
+        None if spill_cdp => {
             inline_or_spill_cdp_reply((scope.profile, Some(context.work())), identity, payload)
         }
         None => payload,
@@ -2511,7 +2576,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                     .ok_or("A page action is unavailable or already running.")?;
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let cdp_scope = (scope.profile, None);
-                let reply = cdp_sequence(cdp_req, Some((cdp_scope, identity)), |method, params| {
+                let reply = cdp_sequence(cdp_req, Some((cdp_scope, identity)), |command| {
                     let permit = &permit;
                     let current = &current;
                     async move {
@@ -2526,8 +2591,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                             identity,
                             permit.revocation(),
                             deadline,
-                            method,
-                            params,
+                            command,
                         )
                         .await;
                         if !current(identity).await
@@ -2552,37 +2616,54 @@ pub(crate) async fn execute_owner_bridge_tool(
                 }
                 _ => Instant::now() + Duration::from_secs(10),
             };
-            let single_cdp = matches!(&cdp_req, CdpRequest::Call { .. });
+            let spill_cdp = matches!(
+                &cdp_req,
+                CdpRequest::Call(_) | CdpRequest::DiscoverDomains { .. } | CdpRequest::ListContexts
+            );
+            let done = move |value| {
+                let _ = send.send(value);
+            };
             match cdp_req {
-                CdpRequest::Call { method, params } => {
+                CdpRequest::Call(command) => {
                     engine.zeus_developer_cdp_call(
                         identity,
-                        method,
-                        params,
+                        (command.method, command.params),
+                        command.session_id,
                         revoked.clone(),
                         deadline,
-                        move |v| {
-                            let _ = send.send(v);
-                        },
+                        done,
                     );
                 }
                 CdpRequest::Subscribe {
                     enable_domains,
                     events,
                     duration_ms,
+                    session_id,
                 } => {
                     engine.zeus_developer_cdp_subscribe(
                         identity,
-                        enable_domains,
-                        events,
+                        (enable_domains, events),
                         duration_ms,
+                        session_id,
                         revoked.clone(),
                         deadline,
-                        move |v| {
-                            let _ = send.send(v);
-                        },
+                        done,
                     );
                 }
+                CdpRequest::DiscoverDomains { session_id } => engine
+                    .zeus_developer_cdp_discover_domains(
+                        identity,
+                        session_id,
+                        revoked.clone(),
+                        deadline,
+                        done,
+                    ),
+                CdpRequest::ListContexts => engine.zeus_developer_cdp_list_contexts(
+                    identity,
+                    revoked.clone(),
+                    deadline,
+                    done,
+                ),
                 _ => unreachable!("CDP sequences were dispatched above"),
             }
             let out = tokio::time::timeout_at(deadline.into(), receive)
@@ -2597,7 +2678,7 @@ pub(crate) async fn execute_owner_bridge_tool(
             {
                 return Err(CANCELLED.to_owned());
             }
-            let out = if single_cdp {
+            let out = if spill_cdp {
                 inline_or_spill_cdp_reply((scope.profile, None), identity, out)
             } else {
                 out
@@ -3001,11 +3082,15 @@ mod tests {
         let call = inline_or_spill_cdp_reply(scope, identity, response.clone());
         let batch = cdp_sequence(
             CdpRequest::Batch {
-                commands: vec![("DOM.getDocument".into(), json!({}))],
+                commands: vec![CdpCommand {
+                    method: "DOM.getDocument".into(),
+                    params: json!({}),
+                    session_id: None,
+                }],
                 stop_on_error: true,
             },
             Some((scope, identity)),
-            |_, _| std::future::ready(Ok(Some(response.clone()))),
+            |_| std::future::ready(Ok(Some(response.clone()))),
         )
         .await
         .unwrap();
@@ -3070,6 +3155,89 @@ mod tests {
         assert!(parse_cdp(&json!({"op":"inspect_targets","params":{}})).is_none());
     }
 
+    #[test]
+    fn zeus_model_cdp_parses_sessions_and_discovery_ops() {
+        assert!(
+            matches!(parse_cdp(&json!({"op":"call","method":"Runtime.evaluate","session_id":"child"})),
+            Some(CdpRequest::Call(CdpCommand { session_id: Some(id), .. })) if id == "child")
+        );
+        assert!(matches!(
+            parse_cdp(&json!({"op":"call","method":"Runtime.evaluate"})),
+            Some(CdpRequest::Call(CdpCommand {
+                session_id: None,
+                ..
+            }))
+        ));
+        assert!(
+            matches!(parse_cdp(&json!({"op":"subscribe","events":["Runtime.consoleAPICalled"],"session_id":"worker"})),
+            Some(CdpRequest::Subscribe { session_id: Some(id), .. }) if id == "worker")
+        );
+        assert!(
+            matches!(parse_cdp(&json!({"op":"batch","session_id":"default","commands":[
+            {"method":"Runtime.evaluate"}, {"method":"Runtime.evaluate","session_id":"override"}]})),
+            Some(CdpRequest::Batch { commands, .. })
+                if commands[0].session_id.as_deref() == Some("default")
+                && commands[1].session_id.as_deref() == Some("override"))
+        );
+        assert!(matches!(
+            parse_cdp(&json!({"op":"discover_domains"})),
+            Some(CdpRequest::DiscoverDomains { session_id: None })
+        ));
+        assert!(
+            matches!(parse_cdp(&json!({"op":"discover_domains","session_id":"worker"})),
+            Some(CdpRequest::DiscoverDomains { session_id: Some(id) }) if id == "worker")
+        );
+        assert!(matches!(
+            parse_cdp(&json!({"op":"list_contexts"})),
+            Some(CdpRequest::ListContexts)
+        ));
+        for invalid in [
+            json!(""),
+            json!("a b"),
+            json!("a".repeat(129)),
+            Value::Null,
+            json!(12),
+        ] {
+            assert!(parse_cdp(
+                &json!({"op":"call","method":"Runtime.evaluate","session_id":invalid})
+            )
+            .is_none());
+            assert!(parse_cdp(&json!({"op":"batch","commands":[
+                {"method":"Runtime.evaluate","session_id":invalid}]}))
+            .is_none());
+            assert!(parse_cdp(&json!({"op":"subscribe","events":["Runtime.consoleAPICalled"],"session_id":invalid})).is_none());
+        }
+        for method in BLOCKED_CDP_METHODS {
+            for args in [
+                json!({"op":"call","method":method}),
+                json!({"op":"call","method":method,"session_id":"child"}),
+                json!({"op":"batch","commands":[{"method":method,"session_id":"child"}]}),
+            ] {
+                assert!(parse_cdp(&args).is_none(), "{args}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn zeus_model_cdp_batch_preserves_structured_session_error() {
+        let request = parse_cdp(&json!({"op":"batch","session_id":"child","commands":[
+            {"method":"Schema.getDomains"}, {"method":"Runtime.evaluate"}]}))
+        .unwrap();
+        let mut calls = 0;
+        let reply = cdp_sequence(request, None, |command| {
+            calls += 1;
+            std::future::ready(Ok(Some(json!({"ok":false,"method":command.method,
+                "session_id":command.session_id,"status":"unsupported_by_webview2",
+                "cdp_error_code":-32601,"cdp_error_message":"Method wasn't found"}))))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(reply["results"][0]["session_id"], "child");
+        assert_eq!(reply["results"][0]["status"], "unsupported_by_webview2");
+        assert_eq!(reply["results"][0]["cdp_error_code"], -32601);
+    }
+
     #[tokio::test]
     async fn zeus_model_cdp_batch_respects_error_policy_and_reply_budget() {
         for stop_on_error in [true, false] {
@@ -3077,12 +3245,12 @@ mod tests {
                 {"method":"Page.getLayoutMetrics"},{"method":"DOM.getBoxModel"},{"method":"Performance.getMetrics"}
             ]})).unwrap();
             let mut calls = Vec::new();
-            let reply = cdp_sequence(req, None, |method, _| {
+            let reply = cdp_sequence(req, None, |CdpCommand { method, .. }| {
                 calls.push(method.clone());
                 std::future::ready(Ok(match method.as_str() {
-                    "Page.getLayoutMetrics" => Some(json!({"result":{"small":true}})),
+                    "Page.getLayoutMetrics" => Some(json!({"ok":true,"method":method,"result":{"small":true}})),
                     "DOM.getBoxModel" => None,
-                    _ => Some(json!({"result":"é".repeat(MAX_BATCH_REPLY_BYTES / 2)})),
+                    _ => Some(json!({"ok":true,"method":method,"result":"é".repeat(MAX_BATCH_REPLY_BYTES / 2)})),
                 }))
             })
             .await
@@ -3098,22 +3266,26 @@ mod tests {
     #[tokio::test]
     async fn zeus_model_cdp_shortcuts_project_only_scoped_diagnostics() {
         let mut methods = Vec::new();
-        let report = cdp_sequence(CdpRequest::InspectTargets, None, |method, _| {
-            methods.push(method.clone());
-            let result = match method.as_str() {
-                "Target.getTargets" => json!({"targetInfos":[
-                    {"type":"page","targetId":"current","url":"https://private.example"},
-                    {"type":"page","targetId":"foreign"},
-                    {"type":"worker","parentFrameId":"child"},
-                    {"type":"worker","parentFrameId":"other"},
-                ]}),
-                "Target.getTargetInfo" => json!({"targetInfo":{"targetId":"current"}}),
-                "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root"},
+        let report = cdp_sequence(
+            CdpRequest::InspectTargets,
+            None,
+            |CdpCommand { method, .. }| {
+                methods.push(method.clone());
+                let result = match method.as_str() {
+                    "Target.getTargets" => json!({"targetInfos":[
+                        {"type":"page","targetId":"current","url":"https://private.example"},
+                        {"type":"page","targetId":"foreign"},
+                        {"type":"worker","parentFrameId":"child"},
+                        {"type":"worker","parentFrameId":"other"},
+                    ]}),
+                    "Target.getTargetInfo" => json!({"targetInfo":{"targetId":"current"}}),
+                    "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root"},
                     "childFrames":[{"frame":{"id":"child"}}]}}),
-                _ => panic!("unexpected command"),
-            };
-            std::future::ready(Ok(Some(json!({"result":result}))))
-        })
+                    _ => panic!("unexpected command"),
+                };
+                std::future::ready(Ok(Some(json!({"result":result}))))
+            },
+        )
         .await
         .unwrap();
         assert_eq!(
@@ -3129,17 +3301,21 @@ mod tests {
         assert!(!report.to_string().contains("private.example"));
 
         let mut methods = Vec::new();
-        let report = cdp_sequence(CdpRequest::RuntimeMetrics, None, |method, _| {
-            methods.push(method.clone());
-            std::future::ready(Ok(match method.as_str() {
-                "Performance.enable" => Some(json!({"result":{}})),
-                "Performance.getMetrics" => {
-                    Some(json!({"result":{"metrics":[{"name":"TaskDuration","value":0.25}]}}))
-                }
-                "Runtime.getHeapUsage" => None,
-                _ => panic!("unexpected command"),
-            }))
-        })
+        let report = cdp_sequence(
+            CdpRequest::RuntimeMetrics,
+            None,
+            |CdpCommand { method, .. }| {
+                methods.push(method.clone());
+                std::future::ready(Ok(match method.as_str() {
+                    "Performance.enable" => Some(json!({"result":{}})),
+                    "Performance.getMetrics" => {
+                        Some(json!({"result":{"metrics":[{"name":"TaskDuration","value":0.25}]}}))
+                    }
+                    "Runtime.getHeapUsage" => None,
+                    _ => panic!("unexpected command"),
+                }))
+            },
+        )
         .await
         .unwrap();
         assert_eq!(
@@ -3794,7 +3970,7 @@ mod tests {
         ] {
             assert!(matches!(
                 parse(CDP, json!({"op":"call","method":allowed})),
-                Some(Request::Cdp(CdpRequest::Call { .. }))
+                Some(Request::Cdp(CdpRequest::Call(_)))
             ));
         }
         for blocked in [
@@ -3947,6 +4123,9 @@ mod tests {
             "Target.getTargets"
         );
         assert_eq!(report["cdp"]["ops"], json!(CDP_OPS));
+        assert_eq!(report["cdp_ops"], json!(CDP_OPS));
+        assert_eq!(report["cdp"]["session_routing"], true);
+        assert_eq!(report["cdp"]["dynamic_domain_discovery"], true);
         let unavailable = capabilities_report("full", true, false, None);
         assert_eq!(
             unavailable["observability_health"]["scope_available"],

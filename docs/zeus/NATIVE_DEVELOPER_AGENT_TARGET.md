@@ -404,8 +404,8 @@ and the `zeus_ab_experiment` plan. A/B trials inherit the plan's limits.
 Network leases share one domain per WebView. With body capture enabled, the
 lease requests the CDP buffer sizes above. Buffer settings only increase
 while leases overlap, and the final release disables the domain.
-`zeus_cdp.subscribe` acquires a lease when subscribing to Network events or
-explicitly enabling the Network domain. Direct `Network.enable`,
+A root `zeus_cdp.subscribe` acquires a lease when subscribing to Network
+events or requesting the Network domain. Direct `Network.enable`,
 `Network.disable` and `Network.configureDurableMessages` calls are reserved
 for engine ownership.
 Network collection retains up to 512 responses per capture.
@@ -475,7 +475,49 @@ distinction between missing, null, and zero. `export_bundle` and
 `import_bundle` transfer a versioned JSON bundle. Import is atomic
 and assigns the caller's scope.
 
-A redacted `zeus_cdp call` or `batch` response above 48 KiB is stored as
+### Native QA CDP sessions and discovery
+
+`zeus_cdp` retains the Windows Native QA, developer full permission,
+browser control, and live document witness requirements. `call`,
+`batch`, `subscribe`, and `discover_domains` accept an optional
+`session_id` of 1 to 128 printable ASCII characters with no whitespace.
+A batch item can override the batch session. Omit the session for the
+root WebView2 target. Use the session ID returned by an attached target
+with flattened CDP routing. Same-process frames use the root session with
+the CDP frame or execution-context ID where the method accepts one.
+
+Calls and batch rows report `ok`, `failed`, or
+`unsupported_by_webview2` in `status`. Failures carry a protocol code
+or HRESULT when available, and a redacted error message up to 256
+characters. A missing WebView2 session interface reports
+`session_cdp_unavailable`. An ambiguous HRESULT such as
+`E_INVALIDARG` is reported as a failure. Direct cookie, Network
+lifecycle and browser shutdown methods stay blocked across routes.
+Nested CDP command forwarding and browser-wide attachment methods are
+blocked.
+
+`discover_domains` runs `Schema.getDomains` on the requested session and
+`Browser.getVersion` on the root. `list_contexts` reads the root
+`Page.getFrameTree` and `Target.getTargets`, returns frame hierarchy
+and explicitly linked targets, and strips URL user info, query strings
+and fragments. Opaque URLs are omitted. The discovery reports include
+`session_routing_supported` from the live WebView2 interface and
+independent query statuses. An unobserved value or count is null.
+An observed empty collection is an empty array. The inventory counts
+targets linked to the admitted frame tree. Some workers and worklets
+lack links or require attachment to become visible in CDP.
+
+Child subscriptions enable requested non-Network domains on that
+session and filter all received events by WebView2 session attribution.
+The root subscription keeps the shared Network lease. Child Network
+enable remains reserved. Subscription responses include event receiver
+registration and domain enable statuses. Event attribution is explicit
+when the callback provides a session ID. A child subscription drops
+events with unavailable attribution. Windows source and unit tests
+cover the contracts. Live WebView2 target coverage remains to be verified.
+
+A redacted `zeus_cdp call`, `batch`, `discover_domains`, or
+`list_contexts` response above 48 KiB is stored as
 a `cdp_response` blob. A batch also pages records that would overflow
 its reply budget. The tool returns `blob_id`, `total_bytes`, and
 `retrieve_hint`. Use `list_blobs` for discovery and `get_blob` with
@@ -561,7 +603,8 @@ store stats.
 `data_ops`, `data_layers`, and `self_discovery_hints` expose stored-data
 queries (including `batch` for up to 12 read-only `zeus_data` queries in one
 96 KiB-bounded call), CDP methods (including `batch` accepting any non-blocked
-CDP method allowed by `call`, `inspect_targets`, and `runtime_metrics`), tab
+CDP method allowed by `call`, plus `inspect_targets`, `runtime_metrics`,
+`discover_domains`, and `list_contexts`), tab
 management, `zeus_probes` (`save`/`list`/`get`/`delete` for up to 32 scoped
 reusable probe presets persisted locally to `%LOCALAPPDATA%\Zeus\qa-probes.json`
 across restarts with profile-level fallback and referenced via `probe_name`),
