@@ -211,6 +211,15 @@ silently authorized by the word "complete".
 
 ## Owner roadmap & future publication notes (2026-12-03)
 
+- **Zeus Work AI-First & Anti-Over-Harness Philosophy (2026-12-04):** Zeus Work is
+  designed on the premise that AI is the primary actor and consumer. Prioritize
+  maximizing the completeness, accuracy, and structural richness of information
+  given to AI—explicitly distinguishing zero, missing, and unobserved—over human
+  readability. Provide general, composable primitives rather than heavy
+  harnesses, rigid workflows, or non-security guardrails that will become
+  obsolete and constrain stronger future models. Keep hard restrictions strictly
+  scoped to security, privacy, and consent (cookies, passwords, auth tokens,
+  payments, OS/host safety).
 - **Future OSS release intent:** The owner intends to eventually publish Zeus as
   Open Source Software (OSS). Keep commit history free of secrets, personal
   profile data, and non-redistributable binaries; preserve upstream Zephium and
