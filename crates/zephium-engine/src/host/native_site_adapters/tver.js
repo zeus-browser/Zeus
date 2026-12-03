@@ -9,6 +9,26 @@ function zeusSite(){try {
 }catch{return false;}}
 function zeusPlaybackRoute(){return zeusSite()&&!/^\/live(?:\/|$)/.test(location.pathname);}
 if(!zeusSite())return;
+const ANTI_FLICKER_STYLE="zeus-tver-antiflicker";
+function ensureAntiFlickerStyle(){
+ if(!zeusPlaybackRoute())return;
+ const root=document.documentElement;
+ if(!root||document.getElementById(ANTI_FLICKER_STYLE))return;
+ const style=document.createElement("style");
+ style.id=ANTI_FLICKER_STYLE;
+ style.textContent='html[data-liminal-tver-gate="main"] :is(iframe[src*="imasdk.googleapis.com"],.ima-ad-container,[class*="ima-ad"])'+
+  '{visibility:hidden!important;opacity:0!important;pointer-events:none!important}';
+ root.append(style);
+}
+if(!document.documentElement&&typeof MutationObserver==="function"){
+ const rootObserver=new MutationObserver(()=>{
+  if(!document.documentElement)return;
+  rootObserver.disconnect();
+  ensureAntiFlickerStyle();
+ });
+ rootObserver.observe(document,{childList:true});
+}
+ensureAntiFlickerStyle();
 const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
 // TVer v0.7.12 MAIN-world Google IMA lifecycle adapter.
 // IMA ownership remains unchanged; the isolated adapter now also handles the
@@ -68,8 +88,11 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
  }
  function gateOn(){
   try{
-   if(document.documentElement?.getAttribute("data-liminal-tver-gate")==="main")return;
-   document.documentElement?.setAttribute("data-liminal-tver-gate","main");
+   ensureAntiFlickerStyle();
+   const root=document.documentElement;
+   if(!root||root.getAttribute("data-liminal-tver-gate")==="main")return;
+   root.setAttribute("data-liminal-tver-gate","main");
+   if(typeof __ztMutation==="function")__ztMutation("tver","data-liminal-tver-gate","gate_on","off","main");
    emit("tver_gate_on");
    trace("tver_gate_state",{breakId:breakToken?.traceId,state:{...traceState(),gateOwner:"main"}});
   }catch{}
@@ -78,6 +101,7 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
   try{
    if(document.documentElement?.getAttribute("data-liminal-tver-gate")!=="main")return;
    document.documentElement?.removeAttribute("data-liminal-tver-gate");
+   if(typeof __ztMutation==="function")__ztMutation("tver","data-liminal-tver-gate","gate_off","main","off");
    emit("tver_gate_off");
    trace("tver_gate_state",{breakId:breakToken?.traceId,state:{...traceState(),gateOwner:"none"}});
   }catch{}
@@ -94,12 +118,14 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
  function acquireBreak(manager){
   if(!active||!zeusPlaybackRoute()||!manager)return null;
   if(!breakToken?.open){
-   breakToken={
+   const token=breakToken={
     id:++breakSeq,traceId:"b"+breakSeq.toString(36),open:true,completed:false,owner:manager,
     managers:new Set(),resumeTimer:null,fallbackTimer:null
    };
-   breakToken.deadlineTimer=setTimeout(()=>closeBreak("fallback"),BREAK_MAX_MS);
-   gateOn();emit("tver_break_owned");emit("tver_break_guard_created");
+   gateOn();
+   if(token!==breakToken)return null;
+   token.deadlineTimer=setTimeout(()=>closeBreak("fallback"),BREAK_MAX_MS);
+   emit("tver_break_owned");emit("tver_break_guard_created");
    traceManager("tver_break_guard_acquire",manager);
   }
   cancelRelease(breakToken);
@@ -107,8 +133,8 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
   silence(manager);
   return breakToken;
  }
- function syntheticComplete(manager){
-  const token=acquireBreak(manager);if(!token)return false;
+ function syntheticComplete(manager,token=acquireBreak(manager)){
+  if(!token?.open||token!==breakToken)return false;
   if(token.completed){
    emit("tver_reentry_suppressed");
    return false;
@@ -116,7 +142,11 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
   token.completed=true;token.owner=manager;
   let touched=false;
   try{
-   if(typeof manager.skip==="function"){nativeCounts.skip++;traceManager("tver_native_skip",manager);manager.skip();touched=true;emit("tver_ima_skip");}
+   if(typeof manager.skip==="function"){
+    nativeCounts.skip++;traceManager("tver_native_skip",manager);manager.skip();touched=true;
+    if(typeof __ztMutation==="function")__ztMutation("tver","ima.AdsManager","ima_skip","active","skipped");
+    emit("tver_ima_skip");
+   }
   }catch{}
   try{
    if(typeof manager.stop==="function"){nativeCounts.stop++;traceManager("tver_native_stop",manager);manager.stop();touched=true;emit("tver_ima_stop");}
@@ -148,7 +178,7 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
  function onAdSignal(manager){
   const token=acquireBreak(manager);if(!token)return;
   if(token.completed){emit("tver_reentry_suppressed");traceManager("tver_reentry_suppressed",manager);return;}
-  syntheticComplete(manager);
+  syntheticComplete(manager,token);
  }
  function instrument(manager){
   if(!manager||typeof manager!=="object"&&typeof manager!=="function")return manager;
@@ -182,7 +212,7 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
     nativeCounts.start++;traceManager("tver_native_start",this,{phase:"start"});
     const out=Reflect.apply(nativeStart,this,args);
     emit("tver_ima_start");
-    syntheticComplete(this);
+    syntheticComplete(this,token);
     return out;
    };
    return true;
@@ -697,7 +727,7 @@ window.addEventListener("pagehide",()=>{if(timer)clearInterval(timer);if(recover
 })();
 
 // Route transitions must also disable the MAIN-world IMA hook on TVer Live.
-function onRoute(){try {window.dispatchEvent(new CustomEvent("liminal-tver-config",
+function onRoute(){ensureAntiFlickerStyle();try {window.dispatchEvent(new CustomEvent("liminal-tver-config",
  {detail:JSON.stringify({enabled:zeusPlaybackRoute()})}));}catch{}}
 try{const push=history.pushState,replace=history.replaceState;
  if(typeof push==="function")history.pushState=function(){

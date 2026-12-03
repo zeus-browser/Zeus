@@ -8,9 +8,11 @@ const tver = readFileSync(new URL('./tver.js', import.meta.url), 'utf8');
 
 function host(h, path) {
   const intervals = [], listeners = new Map(), timers = new Map(), events = [];
+  const documentListeners = new Map(), observers = [], microtasks = [];
   let nextTimer = 0;
+  let now = 10_000;
   const documentElement = {
-    attrs: new Map(), children: [],
+    tagName: 'HTML', attrs: new Map(), children: [],
     getAttribute(name) { return this.attrs.get(name) || null; },
     setAttribute(name, value) { this.attrs.set(name, String(value)); },
     removeAttribute(name) { this.attrs.delete(name); },
@@ -22,10 +24,26 @@ function host(h, path) {
     querySelector: () => null,
     getElementById: id => documentElement.children.find(n => n.id === id) || null,
     createElement: tag => ({ tagName: tag.toUpperCase(), style: {}, id: '', textContent: '' }),
+    addEventListener: (type, fn, capture) => {
+      if (!documentListeners.has(type)) documentListeners.set(type, []);
+      documentListeners.get(type).push({ fn, capture });
+    },
   };
   const ctx = vm.createContext({
     document, location: { hostname: h, pathname: path, protocol: 'https:' },
     innerWidth: 1280, innerHeight: 720,
+    Date: class extends Date { static now() { return now; } },
+    MutationObserver: class {
+      constructor(fn) { this.fn = fn; observers.push(this); }
+      observe() { this.active = true; }
+      disconnect() { this.active = false; }
+    },
+    queueMicrotask: fn => microtasks.push(fn),
+    __ztMutation: (scriptlet, target, op, before_preview, after_preview) => {
+      try {
+        ctx.__zeusQaScriptletTrace?.record({ scriptlet, target, op, before_preview, after_preview });
+      } catch {}
+    },
     CustomEvent: class {
       constructor(type, options = {}) { this.type = type; this.detail = options.detail; }
     },
@@ -54,7 +72,17 @@ function host(h, path) {
     replaceState(_state, _title, url) { if (typeof url === 'string') ctx.location.pathname = url; },
   };
   return {
-    ctx, document, documentElement, intervals, listeners, timers, events,
+    ctx, document, documentElement, intervals, listeners, timers, events, microtasks,
+    advance(ms) { now += ms; },
+    mediaEvent(type, target) {
+      for (const { fn, capture } of documentListeners.get(type) || []) {
+        assert.equal(capture, true);
+        fn({ target });
+      }
+    },
+    notifyMutation(record) {
+      for (const observer of observers) if (observer.active) observer.fn([record]);
+    },
     emit(type, detail) { return ctx.dispatchEvent(new ctx.CustomEvent(type, { detail })); },
     fireTimer(delay) {
       for (const [id, row] of [...timers]) if (row.delay === delay) {
@@ -75,6 +103,101 @@ function video(parentElement, duration) {
   };
   return row;
 }
+
+test('ABEMA capture events suppress a newly loaded ad and restore a reused content video synchronously', () => {
+  for (const phase of ['loadstart', 'play', 'durationchange']) {
+    const h = host('abema.tv', '/video/episode/abc');
+    const ops = [];
+    h.ctx.__zeusQaScriptletTrace = { record: entry => ops.push([entry.scriptlet, entry.op]) };
+    const parent = {
+      id: 'videoAdContainer',
+      append(node) { node.parentElement = this; this.mask = node; },
+    };
+    const media = video(parent, Number.NaN);
+    media.playbackRate = 1.25;
+    let videos = [];
+    h.document.querySelectorAll = selector => selector === 'video' ? videos : [];
+    vm.runInContext(abema, h.ctx, { timeout: 1000 });
+    const style = h.document.getElementById('zeus-abema-antiflicker');
+    assert.match(style.textContent, /html\[data-zeus-abema-ad="1"\].*#videoAdContainer/);
+
+    videos = [media];
+    h.mediaEvent(phase, media);
+    assert.equal(h.documentElement.getAttribute('data-zeus-abema-ad'), '1', phase);
+    assert.equal(media.muted, true);
+    assert.equal(media.playbackRate, 16);
+    assert.equal(parent.mask.style.display, 'block');
+
+    parent.id = 'fluffy-video-view';
+    media.duration = 1500;
+    media.readyState = 3;
+    h.mediaEvent('durationchange', media);
+    assert.equal(h.documentElement.getAttribute('data-zeus-abema-ad'), null);
+    assert.equal(media.muted, false);
+    assert.equal(media.playbackRate, 1.25);
+    assert.equal(media.style.visibility, '');
+    assert.equal(parent.mask.style.display, 'none');
+    assert.deepEqual(ops, [['abema', 'ad_suppress'], ['abema', 'ad_restore']]);
+    h.ctx.history.replaceState({}, '', '/video/episode/abc');
+    assert.equal(h.documentElement.children.filter(n => n.id === style.id).length, 1);
+  }
+});
+
+test('ABEMA coalesces DOM changes before polling and releases persistent CM evidence at the deadline', () => {
+  const h = host('abema.tv', '/video/title/abc');
+  const content = video({ id: 'fluffy-video-view' }, 1300);
+  const overlay = {
+    textContent: '2本中1本目のCM', getBoundingClientRect: () => bounds(130, 560, 150, 30),
+  };
+  let nodes = [];
+  h.document.querySelectorAll = selector => selector === 'video' ? [content] : selector === '*' ? nodes : [];
+  vm.runInContext(abema, h.ctx, { timeout: 1000 });
+  nodes = [overlay];
+  const mutation = { type: 'childList', addedNodes: [overlay], removedNodes: [] };
+  h.notifyMutation(mutation);
+  h.notifyMutation(mutation);
+  assert.equal(h.microtasks.length, 1);
+  assert.equal(h.documentElement.getAttribute('data-zeus-abema-ad'), null);
+  h.microtasks.shift()();
+  assert.equal(h.documentElement.getAttribute('data-zeus-abema-ad'), '1');
+  h.advance(9000);
+  h.intervals[0]();
+  h.intervals[0]();
+  assert.equal(h.documentElement.getAttribute('data-zeus-abema-ad'), null);
+  assert.equal(content.muted, false);
+});
+
+test('ABEMA intercepts a replacement short video at the DOM boundary after long content', () => {
+  const h = host('abema.tv', '/video/episode/abc');
+  const content = video({ id: 'fluffy-video-view' }, 1300);
+  const ad = video({ id: 'replacement-player' }, 15);
+  const videos = [content];
+  h.document.querySelectorAll = selector => selector === 'video' ? videos : [];
+  vm.runInContext(abema, h.ctx, { timeout: 1000 });
+  videos.push(ad);
+  h.mediaEvent('loadstart', ad);
+  assert.equal(h.documentElement.getAttribute('data-zeus-abema-ad'), '1');
+  assert.ok(ad.currentTime >= 14.9);
+  assert.equal(content.currentTime, 2);
+  assert.equal(content.muted, false);
+});
+
+test('ABEMA stays inactive off VOD, including media events after an SPA exit', () => {
+  const h = host('abema.tv', '/now-on-air');
+  const ad = video({ id: 'videoAdContainer' }, 15);
+  h.document.querySelectorAll = selector => selector === 'video' ? [ad] : [];
+  vm.runInContext(abema, h.ctx, { timeout: 1000 });
+  h.mediaEvent('play', ad);
+  assert.equal(h.intervals.length, 0);
+  assert.equal(h.document.getElementById('zeus-abema-antiflicker'), null);
+  assert.equal(ad.muted, false);
+  h.ctx.history.pushState({}, '', '/video/episode/abc');
+  assert.equal(h.documentElement.getAttribute('data-zeus-abema-ad'), '1');
+  h.ctx.history.pushState({}, '', '/now-on-air');
+  h.mediaEvent('durationchange', ad);
+  assert.equal(h.documentElement.getAttribute('data-zeus-abema-ad'), null);
+  assert.equal(ad.muted, false);
+});
 
 test('ABEMA explicit ad-container video is skipped; main content audio/video never changes', () => {
   const h = host('abema.tv', '/video/episode/abc');
@@ -178,8 +301,16 @@ function imaHarness(path = '/episodes/show', hostname = 'tver.jp') {
   const h = host(hostname, path);
   class AdsManager {
     constructor() { this.starts = 0; this.skips = 0; this.stops = 0; this.handlers = new Map(); }
-    start() { this.starts++; return 'started'; }
-    skip() { this.skips++; }
+    start() {
+      this.gateAtStart = h.documentElement.getAttribute('data-liminal-tver-gate');
+      this.timersAtStart = [...h.timers.values()].map(row => row.delay);
+      this.starts++;
+      return 'started';
+    }
+    skip() {
+      this.gateAtSkip = h.documentElement.getAttribute('data-liminal-tver-gate');
+      this.skips++;
+    }
     stop() { this.stops++; }
     addEventListener(name, fn) { this.handlers.set(name, fn); }
     fire(name) { this.handlers.get(name)?.(); }
@@ -201,15 +332,35 @@ function imaHarness(path = '/episodes/show', hostname = 'tver.jp') {
 
 test('TVer uses native IMA start/skip/stop exactly once, never alters content media', () => {
   const h = imaHarness();
+  const ops = [];
+  let stateAtGateOn;
+  h.ctx.__zeusQaScriptletTrace = { record: entry => ops.push([entry.scriptlet, entry.op]) };
+  h.ctx.addEventListener('liminal-tver-main', event => {
+    if (JSON.parse(event.detail).event === 'tver_gate_on') {
+      stateAtGateOn = {
+        gate: h.documentElement.getAttribute('data-liminal-tver-gate'),
+        deadlineScheduled: [...h.timers.values()].some(row => row.delay === 1700),
+      };
+    }
+  });
   const content = video({ id: 'content' }, 1800);
   h.document.querySelectorAll = selector => selector === 'video' ? [content] : [];
   vm.runInContext(tver, h.ctx, { timeout: 1000 });
+  const style = h.document.getElementById('zeus-tver-antiflicker');
+  assert.match(style.textContent, /html\[data-liminal-tver-gate="main"\]/);
+  assert.ok(style.textContent.includes('iframe[src*="imasdk.googleapis.com"]'));
+  assert.ok(style.textContent.includes('.ima-ad-container'));
+  assert.ok(style.textContent.includes('[class*="ima-ad"]'));
   const manager = new h.AdsManager();
   assert.equal(new h.AdsManagerLoadedEvent(manager).getAdsManager(), manager);
   assert.equal(manager.start(), 'started');
   assert.equal(manager.starts, 1);
   assert.equal(manager.skips, 1);
   assert.equal(manager.stops, 1);
+  assert.equal(manager.gateAtStart, 'main');
+  assert.equal(manager.gateAtSkip, 'main');
+  assert.deepEqual(stateAtGateOn, { gate: 'main', deadlineScheduled: false });
+  assert.ok(manager.timersAtStart.includes(1700));
   assert.equal(h.documentElement.getAttribute('data-liminal-tver-gate'), 'main');
   assert.ok(h.documentElement.children.some(n => n.id === 'liminal-tver-v077-gate-style'));
   manager.fire('started');
@@ -226,9 +377,46 @@ test('TVer uses native IMA start/skip/stop exactly once, never alters content me
   manager.fire('resume');
   h.fireTimer(180);
   assert.equal(h.documentElement.getAttribute('data-liminal-tver-gate'), null);
+  assert.deepEqual(ops, [['tver', 'gate_on'], ['tver', 'ima_skip'], ['tver', 'gate_off']]);
   const next = new h.AdsManager();
   assert.equal(next.start(), 'started');
   assert.equal(next.skips, 1);
+  assert.equal(h.documentElement.children.filter(n => n.id === style.id).length, 1);
+});
+
+test('TVer releases on synchronous IMA completion and stays inactive on initial Live routes', () => {
+  const h = imaHarness();
+  vm.runInContext(tver, h.ctx, { timeout: 1000 });
+  const manager = new h.AdsManager();
+  manager.skip = () => manager.fire('completed');
+  manager.start();
+  assert.equal(h.documentElement.getAttribute('data-liminal-tver-gate'), 'main');
+  h.fireTimer(720);
+  assert.equal(h.documentElement.getAttribute('data-liminal-tver-gate'), null);
+
+  const live = imaHarness('/live/channel');
+  vm.runInContext(tver, live.ctx, { timeout: 1000 });
+  assert.equal(live.document.getElementById('zeus-tver-antiflicker'), null);
+  const liveManager = new live.AdsManager();
+  assert.equal(liveManager.start(), 'started');
+  assert.equal(liveManager.gateAtStart, null);
+  assert.equal(liveManager.skips, 0);
+});
+
+test('ABEMA and TVer inject their styles when the document root arrives after document start', () => {
+  for (const [h, source, service] of [
+    [host('abema.tv', '/video/episode/abc'), abema, 'abema'],
+    [imaHarness(), tver, 'tver'],
+  ]) {
+    const id = `zeus-${service}-antiflicker`;
+    h.document.documentElement = null;
+    vm.runInContext(source, h.ctx, { timeout: 1000 });
+    assert.equal(h.document.getElementById(id), null);
+    h.document.documentElement = h.documentElement;
+    h.notifyMutation({ type: 'childList', addedNodes: [h.documentElement], removedNodes: [] });
+    for (const task of h.microtasks.splice(0)) task();
+    assert.equal(h.document.getElementById(id)?.tagName, 'STYLE');
+  }
 });
 
 test('TVer can finish a manager signaled before start, with a bounded fallback release', () => {

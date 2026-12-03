@@ -33,6 +33,9 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
 // and CSS pseudo-content. A short-media fallback is only armed after long-form
 // content media has been observed, so ordinary short clips are not guessed ads.
 const FAST_RATE=16,TICK_MS=50,MASK_ID="liminal-abema-vod-mask";
+const STYLE_ID="zeus-abema-antiflicker",AD_GATE="data-zeus-abema-ad";
+const AD_CLASS=/c-video_ad-|c-vod-EpisodePlayerContainer-ad-container/;
+const AD_CHROME='#videoAdContainer,[class*="c-video_ad-"],[class*="c-vod-EpisodePlayerContainer-ad-container"]';
 const MAX_ROOTS=24,MAX_ELEMENTS=1800,MAX_TEXT=180,MAX_PAIR_DISTANCE=240;
 const POD_HOLD_MS=1400,POD_LONG_STABLE_MS=220,POD_READY_RELEASE_MS=80,POD_STALE_EVIDENCE_RELEASE_MS=400,POD_MAX_MS=9000;
 const AD_TEXT=/(広告(?:終了まで|再生中|をスキップ)?|CM(?:中|再生中)?|スポンサー|advertisement)/i;
@@ -42,8 +45,9 @@ const TIMER_AD=/(?:CM|広告).{0,32}(?:\d{1,2}:\d{2}|\d+\s*秒)|(?:\d{1,2}:\d{2}
 const COUNTDOWN_ONLY=/^\s*(?:\d{1,2}:\d{2}|\d+\s*秒)\s*$/;
 const SKIP_TEXT=/(広告をスキップ|スキップ|skip(?:\s+ad)?)/i;
 const CANDIDATES="[data-testid*='ad' i],[aria-label*='広告'],[aria-label*='CM' i],[class*='advert' i],[class*='commercial' i],[class~='ad'],[id^='ad-'],[id*='-ad-']";
+const BOUNDARY_NODES="video,source,iframe,"+AD_CHROME+","+CANDIDATES;
 let latest=null,timer=null,owned=null,mask=null,maskLogged=false,skipState=null,sessionLogged=false;
-let longContentSeen=false,pod=null,contentBaseline=null,boundaryObserver=null,boundaryQueued=false;
+let longContentSeen=false,pod=null,podExpired=false,contentBaseline=null,boundaryObserver=null,boundaryQueued=false;
 let traceRoute=null,lastTraceMediaId=null,lastContentReadyAt=0,tracePodId=null;
 let activeVodPath=null;
 const liminalMediaState=new WeakMap();
@@ -79,6 +83,26 @@ function traceSurface(path){
  return "dom";
 }
 function isVod(){return /^\/video\/(?:episode|title)\//.test(location.pathname);}
+function ensureAntiFlickerStyle(){
+ const root=document.documentElement;
+ if(!root||document.getElementById(STYLE_ID))return;
+ const style=document.createElement("style");
+ style.id=STYLE_ID;
+ // Clipping preserves detection geometry and keeps the stage mask visible.
+ const chrome=`html[${AD_GATE}="1"] :is(${AD_CHROME})`;
+ style.textContent=`${chrome}:not(:has(#${MASK_ID})),`+
+  `${chrome} :is(button,[role="button"],[aria-label*="広告"],[aria-label*="CM" i],[class*="countdown" i]):not(:has(#${MASK_ID}))`+
+  "{clip-path:inset(100%)!important}";
+ root.append(style);
+}
+function setAdGate(active){
+ const root=document.documentElement;
+ if(!root||(root.getAttribute(AD_GATE)==="1")===active)return;
+ if(active)root.setAttribute(AD_GATE,"1");
+ else root.removeAttribute(AD_GATE);
+ if(typeof __ztMutation==="function")
+  __ztMutation("abema",AD_GATE,active?"ad_suppress":"ad_restore",active?"off":"on",active?"on":"off");
+}
 function rawRect(el){
  try{
   const r=el?.getBoundingClientRect?.();
@@ -132,7 +156,7 @@ function collectRoots(){
 function mediaSlot(video){
  for(let p=video,i=0;p&&i<10;p=p.parentElement,i++){
   const id=String(p.id||""),cls=String(p.className||"");
-  if(id==="videoAdContainer"||/c-video_ad-|c-vod-EpisodePlayerContainer-ad-container/.test(cls))return "ad";
+  if(id==="videoAdContainer"||AD_CLASS.test(cls))return "ad";
   if(id==="fluffy-video-view")return "content";
  }
  return "unknown";
@@ -323,11 +347,12 @@ function ensureMask(media){
  }catch{return null;}
 }
 function showMask(media){
+ setAdGate(true);
  const m=ensureMask(media);if(!m)return;
  try{m.style.display="block";}catch{}
  if(!maskLogged){maskLogged=true;diag("abema_vod_mask_shown");}
 }
-function hideMask(){try{if(mask)mask.style.display="none";}catch{}maskLogged=false;}
+function hideMask(){setAdGate(false);try{if(mask)mask.style.display="none";}catch{}maskLogged=false;}
 function mediaToken(media){
  try{return String(media?.video?.currentSrc||media?.video?.src||"");}catch{return "";}
 }
@@ -485,11 +510,12 @@ function replacementCandidate(media){
  if(slot==="content")return false;
  const d=Number(media.video.duration);
  if(slot==="ad")return !Number.isFinite(d)||(d>0&&d<=180);
- if(!contentBaseline||sameAsBaseline(media))return false;
+ if(!longContentSeen||!contentBaseline||sameAsBaseline(media))return false;
  return !Number.isFinite(d)||(d>0&&d<=180);
 }
 function interceptReplacement(media){
  if(!replacementCandidate(media))return false;
+ setAdGate(true);
  if(globalThis.LiminalTrace){
   const id=LiminalTrace.mediaId(media.video);
   const prev=contentBaseline?.video?LiminalTrace.mediaId(contentBaseline.video):undefined;
@@ -513,21 +539,36 @@ function interceptReplacement(media){
 }
 function boundaryProbe(){
  boundaryQueued=false;
- if(!latest||!LiminalShared.enabled(latest,"abemaVod")||!isVod()||!contentBaseline)return;
- const roots=collectRoots(),media=activeMedia(roots);
- if(interceptReplacement(media))return;
- const candidate=shortReplacementCandidate(roots,media);
- if(candidate)interceptReplacement(candidate);
+ if(isVod())ensureAntiFlickerStyle();
+ tick(true);
 }
-function queueBoundaryProbe(){
- if(boundaryQueued)return;boundaryQueued=true;
- try{queueMicrotask(boundaryProbe);}catch{boundaryProbe();}
+function queueBoundaryProbe(records){
+ if(boundaryQueued)return;
+ const relevantText=text=>AD_TEXT.test(text)||COUNTDOWN_ONLY.test(text||"");
+ if(!records.some(row=>{
+  if(row.type==="characterData")return relevantText(row.target.data)||relevantText(row.oldValue);
+  if(row.type==="attributes"){
+   if(row.attributeName==="class")return AD_CLASS.test(row.target.className)||AD_CLASS.test(row.oldValue);
+   if(row.attributeName==="aria-label")return relevantText(row.target.getAttribute("aria-label"))||relevantText(row.oldValue);
+   return /^(VIDEO|SOURCE|IFRAME)$/.test(row.target.tagName);
+  }
+  return [...row.addedNodes,...row.removedNodes].some(node=>
+   node!==mask&&node.id!==STYLE_ID&&
+   (node.tagName==="HTML"||node.shadowRoot||node.matches?.(BOUNDARY_NODES)||
+    node.querySelector?.(BOUNDARY_NODES)||relevantText(node.textContent))
+  );
+ }))return;
+ boundaryQueued=true;
+ queueMicrotask(boundaryProbe);
 }
 function startBoundaryObserver(){
  if(boundaryObserver||typeof MutationObserver!=="function")return;
  try{
   boundaryObserver=new MutationObserver(queueBoundaryProbe);
-  boundaryObserver.observe(document.documentElement||document,{subtree:true,childList:true,attributes:true,attributeFilter:["src"]});
+  boundaryObserver.observe(document,{
+   subtree:true,childList:true,attributes:true,attributeOldValue:true,attributeFilter:["src","aria-label","class"],
+   characterData:true,characterDataOldValue:true
+  });
  }catch{boundaryObserver=null;}
 }
 function notePodMedia(media){
@@ -593,12 +634,18 @@ function suppress(media){
  try{video.play?.()?.catch?.(()=>{});}catch{}
  return true;
 }
-function tick(){
+function tick(boundary=false){
  if(!latest||!LiminalShared.enabled(latest,"abemaVod")||!isVod())return;
  traceStart(false);
+ const now=Date.now();
+ if(pod&&now-pod.startedAt>=POD_MAX_MS){
+  endPod();podExpired=true;return;
+ }
+ // A player can reuse the short ad's element for long-form content.
+ if(owned&&mediaSlot(owned.video)!=="ad"&&isLongMedia(owned))restoreOwned(true,true);
  let roots=collectRoots();
  if(restoreStructuralContentSlot(roots))roots=collectRoots();
- let media=activeMedia(roots);const now=Date.now();
+ let media=activeMedia(roots);
  if(globalThis.LiminalTrace&&media?.video){
   const id=LiminalTrace.mediaId(media.video);
   if(id!==lastTraceMediaId){
@@ -610,9 +657,16 @@ function tick(){
  const contentSlot=slotMedia(roots,"content");
  if(!pod&&contentSlot&&!contentSlot.hidden)rememberContentBaseline(contentSlot);
  else if(!pod&&isLongMedia(media))rememberContentBaseline(media);
- if(!pod&&interceptReplacement(media))return;
  const structuralAd=adSlotCandidate(roots,media);
  const evidence=structuralAd?{kind:"slot_ad",path:"abema_vod_detect_ad_slot"}:adEvidence(roots,media);
+ const replacement=!evidence&&(boundary||podExpired)&&longContentSeen&&contentBaseline
+  ?shortReplacementCandidate(roots,media):null;
+ if(podExpired){
+  if(!evidence&&!replacement&&!replacementCandidate(media))podExpired=false;
+  return;
+ }
+ if((!pod||boundary&&media?.video!==owned?.video)&&interceptReplacement(media))return;
+ if(replacement&&replacement.video!==owned?.video&&interceptReplacement(replacement))return;
  if(evidence){
   if(structuralAd)media=structuralAd;
   if(isLongMedia(media)){
@@ -623,6 +677,7 @@ function tick(){
     traceMediaEvent("abema_semantic_retarget_short",media,{surface:traceSurface(evidence.path),phase:"candidate",state:traceState(media,{contentReady:false})});
    }
   }
+  setAdGate(true);
   if(!pod)startPod(media,"evidence");
   pod.lastEvidenceAt=now;pod.stableLongSince=0;
   notePodMedia(media);
@@ -666,7 +721,6 @@ function tick(){
  if(!pod){restoreOwned(true);return;}
 
  notePodMedia(media);
- const age=now-pod.startedAt;
  const sinceEvidence=now-pod.lastEvidenceAt;
  const duration=Number(media?.video?.duration);
  const longForm=Number.isFinite(duration)&&duration>=300;
@@ -685,7 +739,6 @@ function tick(){
  }
  pod.stableLongSince=0;
  const shortOrUnknown=!Number.isFinite(duration)||(duration>0&&duration<=180);
- if(age>POD_MAX_MS||(!shortOrUnknown&&sinceEvidence>POD_HOLD_MS)){endPod();return;}
  if(sinceEvidence>POD_HOLD_MS&&!shortOrUnknown){endPod();return;}
  if(!pod.holdLogged){pod.holdLogged=true;diag("abema_vod_pod_hold");if(globalThis.LiminalTrace)LiminalTrace.event("abema_pod_hold",{podId:tracePodId||undefined,mediaId:media?.video?LiminalTrace.mediaId(media.video):undefined,phase:"hold",state:traceState(media,{contentReady:false})});}
  if(media&&shortOrUnknown)suppress(media);
@@ -693,7 +746,7 @@ function tick(){
 function syncRouteState(forceTrace=false){
  const nextPath=isVod()?String(location.pathname||""):null;
  if(nextPath!==activeVodPath){
-  restoreOwned(true);pod=null;contentBaseline=null;longContentSeen=false;skipState=null;lastContentReadyAt=0;tracePodId=null;lastTraceMediaId=null;sessionLogged=false;boundaryQueued=false;
+  restoreOwned(true);pod=null;podExpired=false;contentBaseline=null;longContentSeen=false;skipState=null;lastContentReadyAt=0;tracePodId=null;lastTraceMediaId=null;sessionLogged=false;boundaryQueued=false;
   activeVodPath=nextPath;
   forceTrace=true;
  }
@@ -706,6 +759,7 @@ function syncRouteState(forceTrace=false){
  }
  if(!sessionLogged){diag("abema_vod_session");sessionLogged=true;}
  traceStart(false);
+ ensureAntiFlickerStyle();
  startBoundaryObserver();
  if(!timer)timer=setInterval(tick,TICK_MS);
  tick();
@@ -717,6 +771,11 @@ LiminalShared.subscribe(s=>{
 window.addEventListener("popstate",()=>{traceStart(true);tick();});
 window.addEventListener("liminal-route-change",()=>syncRouteState(true));
 try{
+ for(const phase of ["loadstart","play","durationchange","canplay"]){
+  document.addEventListener?.(phase,event=>{
+   if(event.target?.tagName==="VIDEO")tick(true);
+  },true);
+ }
  for(const phase of ["playing","waiting","canplay","loadedmetadata","pause"]){
   document.addEventListener?.(phase,event=>{
    const video=event?.target;

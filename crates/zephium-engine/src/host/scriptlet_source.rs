@@ -88,6 +88,7 @@ fn bundled_scriptlet_source<'a>(
         const TWITCH: &str = include_str!("native_site_adapters/twitch.js");
         const ABEMA: &str = include_str!("native_site_adapters/abema.js");
         const TVER: &str = include_str!("native_site_adapters/tver.js");
+        const SPOTIFY: &str = include_str!("native_site_adapters/spotify.js");
         const YOUTUBE_MIDROLL: &str = include_str!("native_site_adapters/youtube-midroll.js");
         // WebView2 installs this on every document, including frames. Run the
         // adapters only in top-level HTTPS documents on the exact reviewed
@@ -152,6 +153,8 @@ __zt('filter_scriptlets','applied');
     {abema}
   }} else if (host === 'tver.jp') {{
     {tver}
+  }} else if (host === 'open.spotify.com') {{
+    {spotify}
   }} else if (host === 'www.youtube.com') {{
     {youtube_midroll}
   }}
@@ -162,6 +165,7 @@ __zt('filter_scriptlets','applied');
             twitch = adapter("twitch", TWITCH),
             abema = adapter("abema", ABEMA),
             tver = adapter("tver", TVER),
+            spotify = adapter("spotify", SPOTIFY),
             youtube_midroll = adapter("youtube-midroll", YOUTUBE_MIDROLL),
         )
     };
@@ -188,6 +192,27 @@ mod tests {
         assert!(source.contains("path.startsWith('/gp/video/')"));
         assert!(!source.contains("chrome.runtime"));
         assert!(!source.contains("chrome.storage"));
+    }
+
+    #[test]
+    fn spotify_adapter_shares_the_site_pause_gate() {
+        let site = BlockerSite::try_from("open.spotify.com".to_owned()).unwrap();
+        let source = bundled_scriptlet_source(Some(""), [&site], &[]).unwrap();
+        let pause = source.find(r#"new Set(["open.spotify.com"])"#).unwrap();
+        let route = source.find("host === 'open.spotify.com'").unwrap();
+        let adapter = source.find("__run('spotify',").unwrap();
+        assert!(pause < route && route < adapter);
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn spotify_adapter_is_omitted_by_the_named_qa_override() {
+        let source = bundled_scriptlet_source(Some(""), [], &["spotify".into()]).unwrap();
+        assert!(source.contains("host === 'open.spotify.com'"));
+        assert!(!source.contains("__run('spotify',"));
+        assert!(!source.contains("now-playing-widget"));
+        assert!(source.contains("__zt('spotify','skipped','qa_override_disabled')"));
+        assert!(source.contains("__run('prime',"));
     }
 
     #[cfg(feature = "zeus-qa-trace")]
