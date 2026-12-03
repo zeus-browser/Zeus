@@ -13,7 +13,9 @@ use super::runs_store::{Kind, RunFilters, RunsStore, Scope};
 pub(super) const NAME: &str = "zeus_data";
 pub(super) const MISSING: &str =
     "Body, run, JSON path, or matching text is unavailable in this scope.";
-pub(super) const OPS: [&str; 9] = [
+use super::{BatchReply, MAX_BATCH_ITEMS};
+
+pub(super) const OPS: [&str; 10] = [
     "list",
     "get",
     "diff",
@@ -23,6 +25,7 @@ pub(super) const OPS: [&str; 9] = [
     "query_timeline",
     "trace_chain",
     "aggregate",
+    "batch",
 ];
 pub(super) const MAX_PAGE_BYTES: usize = 64 * 1024;
 const MAX_ITEM_LIMIT: usize = 200;
@@ -78,6 +81,8 @@ pub(super) enum Request {
     QueryTimeline(TimelineQuery),
     TraceChain(TimelineQuery),
     Aggregate(AggregateQuery),
+    #[serde(skip)]
+    Batch(Vec<(String, Request)>),
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
@@ -310,6 +315,9 @@ pub(super) fn definition() -> WorkModelTool {
             "type":"object",
             "properties":{
                 "op":{"type":"string","enum":OPS},
+                "queries":{"type":"array","minItems":1,"maxItems":MAX_BATCH_ITEMS,
+                    "items":{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":&OPS[..OPS.len()-1]}}},
+                    "description":"Batch only. Read-only zeus_data requests executed in order in the same scope. Nested batch is forbidden."},
                 "body_id":id,"left_id":id,"right_id":id,
                 "run_id":{"type":"string","maxLength":21,"pattern":"^r[1-9][0-9]*$","description":"Required for get_run."},
                 "left_run_id":{"type":"string","maxLength":21,"pattern":"^r[1-9][0-9]*$","description":"Required for diff_runs."},
@@ -371,6 +379,37 @@ pub(super) fn parse(args: &Value) -> Result<Request, String> {
         .as_str()
         .filter(|op| OPS.contains(op))
         .ok_or_else(|| format!("Invalid op: expected one of {}.", OPS.join(", ")))?;
+    if op == "batch" {
+        if let Some(field) = fields
+            .keys()
+            .find(|key| !matches!(key.as_str(), "op" | "queries"))
+        {
+            return Err(format!(
+                "Invalid zeus_data batch arguments: unknown field `{field}`."
+            ));
+        }
+        let queries = args["queries"]
+            .as_array()
+            .filter(|queries| (1..=MAX_BATCH_ITEMS).contains(&queries.len()))
+            .ok_or_else(|| {
+                format!("Invalid queries: expected an array of 1 to {MAX_BATCH_ITEMS} requests.")
+            })?;
+        let queries = queries
+            .iter()
+            .enumerate()
+            .map(|(index, query)| {
+                if query["op"] == "batch" {
+                    return Err(format!(
+                        "Invalid queries[{index}]: nested batch is forbidden."
+                    ));
+                }
+                let request =
+                    parse(query).map_err(|error| format!("Invalid queries[{index}]: {error}"))?;
+                Ok((query["op"].as_str().unwrap().to_owned(), request))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        return Ok(Request::Batch(queries));
+    }
     for (field, value) in fields {
         if op == "trace_chain"
             && !matches!(
@@ -755,17 +794,7 @@ pub(super) fn execute(
         Layer::Jobs => jobs.timeline_events(owner),
         Layer::Runs => runs.timeline_items(scope),
     };
-    match request {
-        Request::List {
-            query,
-            offset,
-            limit,
-        } => Some(body_page(
-            rows(Layer::Bodies),
-            query.as_deref(),
-            offset,
-            limit,
-        )),
+    let read_body = |request| match request {
         Request::Get {
             body_id,
             json_path,
@@ -785,6 +814,30 @@ pub(super) fn execute(
             right_id,
             json_path,
         } => engine.zeus_body_store_diff(scope, &left_id, &right_id, json_path.as_deref()),
+        _ => unreachable!("only body reads use the engine here"),
+    };
+    execute_scoped(runs, scope, request, &rows, &read_body)
+}
+
+fn execute_scoped(
+    runs: &RunsStore,
+    scope: Scope,
+    request: Request,
+    rows: &impl Fn(Layer) -> Vec<Value>,
+    read_body: &impl Fn(Request) -> Option<Value>,
+) -> Option<Value> {
+    match request {
+        Request::List {
+            query,
+            offset,
+            limit,
+        } => Some(body_page(
+            rows(Layer::Bodies),
+            query.as_deref(),
+            offset,
+            limit,
+        )),
+        Request::Get { .. } | Request::Diff { .. } => read_body(request),
         Request::ListRuns {
             kind,
             parent_run_id,
@@ -831,6 +884,19 @@ pub(super) fn execute(
             };
             Some(filter.summarize(items))
         }
+        Request::Batch(queries) => {
+            let mut reply = BatchReply::new(queries.len());
+            for (index, (op, request)) in queries.into_iter().enumerate() {
+                let row = match execute_scoped(runs, scope, request, rows, read_body) {
+                    Some(data) => json!({"index":index,"op":op,"ok":true,"data":data}),
+                    None => json!({"index":index,"op":op,"ok":false,"error":MISSING}),
+                };
+                if !reply.push(row) {
+                    break;
+                }
+            }
+            Some(reply.0)
+        }
     }
 }
 
@@ -838,6 +904,105 @@ pub(super) fn execute(
 mod tests {
     use super::*;
     use zephium_core::ids::{ProfileId, WorkId};
+
+    #[test]
+    fn zeus_model_data_batch_executes_mixed_queries_in_scope() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(11), Some(WorkId::from(2)));
+        let left = runs.record(scope, Kind::Observe, &json!({"nav_id":"nav1","value":1}));
+        let right = runs.record(scope, Kind::Observe, &json!({"nav_id":"nav1","value":2}));
+        let foreign = runs.record(
+            (scope.0, Some(WorkId::from(3))),
+            Kind::Observe,
+            &json!({"nav_id":"nav1","value":3}),
+        );
+        let request = parse(&json!({"op":"batch","queries":[
+            {"op":"list_runs"},
+            {"op":"aggregate","layer":"runs"},
+            {"op":"diff_runs","left_run_id":left,"right_run_id":right,"json_path":"value"},
+            {"op":"diff_runs","left_run_id":left,"right_run_id":foreign,"json_path":"value"},
+            {"op":"trace_chain","nav_id":"nav1"},
+        ]}))
+        .unwrap();
+        let result = execute_scoped(
+            &runs,
+            scope,
+            request,
+            &|layer| match layer {
+                Layer::Runs => runs.timeline_items(scope),
+                _ => vec![],
+            },
+            &|_| panic!("unexpected body query"),
+        )
+        .unwrap();
+        assert_eq!(result["total"], 5);
+        assert_eq!(result["completed"], 5);
+        assert_eq!(result["truncated_by_byte_budget"], false);
+        let rows = result["results"].as_array().unwrap();
+        for (index, op) in [
+            "list_runs",
+            "aggregate",
+            "diff_runs",
+            "diff_runs",
+            "trace_chain",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(rows[index]["index"], index);
+            assert_eq!(rows[index]["op"], op);
+            assert_eq!(rows[index]["ok"], index != 3);
+        }
+        assert_eq!(rows[1]["data"]["total_matched"], 2);
+        assert_eq!(rows[3]["error"], MISSING);
+        assert_eq!(rows[4]["data"]["completeness"]["total_matched"], 2);
+    }
+
+    #[test]
+    fn zeus_model_data_batch_validates_all_queries_with_indexed_errors() {
+        for (query, message) in [
+            (json!({"op":"batch","queries":[]}), "nested batch"),
+            (json!({"op":"get","body_id":"invalid"}), "Invalid body_id"),
+            (json!(false), "must be a JSON object"),
+        ] {
+            let error = parse(&json!({"op":"batch","queries":[{"op":"list_runs"}, query]}))
+                .err()
+                .unwrap();
+            assert!(
+                error.contains("queries[1]") && error.contains(message),
+                "{error}"
+            );
+        }
+        for count in [0, MAX_BATCH_ITEMS + 1] {
+            let queries = vec![json!({"op":"list_runs"}); count];
+            assert!(parse(&json!({"op":"batch","queries":queries}))
+                .err()
+                .unwrap()
+                .contains("1 to 12"));
+        }
+    }
+
+    #[test]
+    fn zeus_model_data_batch_stops_at_serialized_byte_budget() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(11), None);
+        let run = runs.record(scope, Kind::Observe, &json!({"value":"é\"".repeat(25_000)}));
+        let query =
+            json!({"op":"get_run","run_id":run,"json_path":"summary.value","limit":MAX_PAGE_BYTES});
+        let request = parse(&json!({"op":"batch","queries":[{"op":"list_runs"},query,{"op":"aggregate","layer":"runs"}]})).unwrap();
+        let result = execute_scoped(
+            &runs,
+            scope,
+            request,
+            &|_| panic!("unexpected layer query"),
+            &|_| panic!("unexpected body query"),
+        )
+        .unwrap();
+        assert_eq!(result["completed"], 1);
+        assert_eq!(result["total"], 3);
+        assert_eq!(result["truncated_by_byte_budget"], true);
+        assert!(result.to_string().len() <= super::super::MAX_BATCH_REPLY_BYTES);
+    }
 
     #[test]
     fn zeus_model_data_diff_runs_preserves_observation_absence_and_scope() {

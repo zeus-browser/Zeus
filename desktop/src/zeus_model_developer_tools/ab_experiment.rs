@@ -57,8 +57,12 @@ pub(super) fn definition() -> WorkModelTool {
                         "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256}},
                         "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"description":"Override the plan mode. reload discards an inherited transition_script."},
                         "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Override the plan script. Required after inheritance for spa_navigate only."},
+                        "probe_name":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[a-z0-9][a-z0-9_-]{0,47}$","description":"Optional saved zeus_probes preset name for this arm."},
+                        "steps":super::probes::steps_schema(),
                         "ignore_cache":{"type":"boolean","default":false}
                     }}},
+                "probe_name":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[a-z0-9][a-z0-9_-]{0,47}$","description":"Optional saved zeus_probes preset name shared by all arms."},
+                "steps":super::probes::steps_schema(),
                 "clear_cache":{"type":"boolean","default":false,"description":"Default for all arms."},
                 "disable_cache":{"type":"boolean","default":false,"description":"Default for all arms."},
                 "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Default for all arms. An empty array on an arm disables capture for that arm."},
@@ -100,6 +104,7 @@ struct Arm {
     name: String,
     blocker: ZeusBlockerOverride,
     reload: ZeusPageExperiment,
+    steps: Vec<super::probes::ScenarioStep>,
 }
 
 pub(super) fn parse(args: &Value) -> Option<Request> {
@@ -116,12 +121,22 @@ pub(super) fn parse(args: &Value) -> Option<Request> {
     };
     match args["op"].as_str()? {
         "start" => {
-            let mut allowed = vec!["arms", "trials_per_arm", "observe_ms", "interleave"];
+            let mut allowed = vec![
+                "arms",
+                "trials_per_arm",
+                "observe_ms",
+                "interleave",
+                "steps",
+            ];
             allowed.extend_from_slice(ARM_OVERRIDES);
             allowed.extend_from_slice(PLAN_SCRIPTS);
             if !keys(&allowed) {
                 return None;
             }
+            let plan_steps = match args.get("steps") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(raw) => super::probes::parse_steps_value(raw).ok()?,
+            };
             let arms = args["arms"].as_array()?;
             if !(2..=6).contains(&arms.len()) {
                 return None;
@@ -137,7 +152,7 @@ pub(super) fn parse(args: &Value) -> Option<Request> {
             ZeusPageExperiment::parse(&defaults)?;
             let arms = arms
                 .iter()
-                .map(|arm| parse_arm(arm, defaults.clone()))
+                .map(|arm| parse_arm(arm, defaults.clone(), &plan_steps))
                 .collect::<Option<Vec<_>>>()?;
             if arms
                 .iter()
@@ -178,15 +193,27 @@ fn bounded_number(
     range.contains(&number).then_some(number)
 }
 
-fn parse_arm(value: &Value, mut reload: Value) -> Option<Arm> {
+fn parse_arm(
+    value: &Value,
+    mut reload: Value,
+    plan_steps: &[super::probes::ScenarioStep],
+) -> Option<Arm> {
     let fields = value.as_object()?;
     if value["transition_mode"] == "reload" {
         reload.as_object_mut()?.remove("transition_script");
     }
+    let mut arm_steps = plan_steps.to_vec();
     let mut blocker = json!({"op":"blocker_override"});
     for (key, value) in fields {
         match key.as_str() {
             "name" => {}
+            "steps" => {
+                arm_steps = if value.is_null() {
+                    Vec::new()
+                } else {
+                    super::probes::parse_steps_value(value).ok()?
+                };
+            }
             "ignore_cache"
             | "block_url_patterns"
             | "preload_script"
@@ -251,6 +278,7 @@ fn parse_arm(value: &Value, mut reload: Value) -> Option<Arm> {
         },
         // Uses the native developer_script_allowed and URL pattern validation.
         reload: ZeusPageExperiment::parse(&reload)?,
+        steps: arm_steps,
     })
 }
 
@@ -1137,7 +1165,45 @@ async fn run(
                         return Err(SCOPE_CHANGED);
                     }
                     trial_dispatched = true;
-                    sample_trial(&shell, target, scope, current, &cleanup, (&arm.reload, experiment.owner), &permitted).await
+                    let mut current = current;
+                    let step_results = if !arm.steps.is_empty() {
+                        match super::probes::run_scenario_steps(
+                            &shell,
+                            engine,
+                            target,
+                            scope,
+                            current,
+                            &arm.steps,
+                            cleanup.attempt.clone(),
+                        )
+                        .await
+                        {
+                            Ok((fresh, results)) => {
+                                current = fresh;
+                                Some(results)
+                            }
+                            Err((failed_index, results, reason)) => {
+                                return Ok((
+                                    None,
+                                    json!({
+                                        "ok": false,
+                                        "runner_ok": false,
+                                        "failure_stage": "scenario_step",
+                                        "failed_step_index": failed_index,
+                                        "failure_reason": reason,
+                                        "step_results": results
+                                    }),
+                                ));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let (fresh, mut payload) = sample_trial(&shell, target, scope, current, &cleanup, (&arm.reload, experiment.owner), &permitted).await?;
+                    if let Some(results) = step_results {
+                        payload["step_results"] = json!(results);
+                    }
+                    Ok((fresh, payload))
                 } => Some(result),
             };
             if result.is_none() {

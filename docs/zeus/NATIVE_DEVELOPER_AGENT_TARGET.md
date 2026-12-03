@@ -487,7 +487,12 @@ boundaries. `observability_health` reports scope availability and stats for
 `detail_capacity_bytes` and `scope_capacity_bytes`. An unavailable scope has
 null store stats.
 `data_ops`, `data_layers`, and `self_discovery_hints` expose stored-data
-queries, CDP methods, tab management and A/B options. The capability response
+queries (including `batch` for up to 12 read-only `zeus_data` queries in one
+96 KiB-bounded call), CDP methods (including `batch`, `inspect_targets`, and
+`runtime_metrics`), tab management, `zeus_probes` (`save`/`list`/`get`/`delete`
+for up to 32 scoped reusable probe presets referenced via `probe_name`), and
+experiment `steps` (1 to 8 sequential setup/scenario actions per trial in
+`zeus_page_experiment` and `zeus_ab_experiment`). The capability response
 also describes A/B outcomes, correlation IDs and observer metrics.
 
 ## Sequenced roadmap and stop conditions

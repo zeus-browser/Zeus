@@ -10,7 +10,9 @@ use zephium_app::work_lead::tools::{
 use zephium_core::ids::{ItemId, ProfileId};
 use zephium_core::preferences::native_diagnostics_full_mode;
 use zephium_core::work::model::{WorkModelTool, WorkModelToolCall};
-use zephium_engine::{WebviewEngine, ZeusBlockerOverride, ZeusPageExperiment};
+use zephium_engine::{
+    WebviewEngine, ZeusBlockerOverride, ZeusNativeDocumentWitness, ZeusPageExperiment,
+};
 
 use super::work_product::WorkProductState;
 use super::zeus_model_control::{dispatch_focus_tab, live_page_action, witness, LivePageOperation};
@@ -21,6 +23,8 @@ mod data;
 pub(crate) use ab_experiment::Experiments;
 mod jobs;
 pub(crate) use jobs::Jobs;
+mod probes;
+pub(crate) use probes::ProbeStore;
 mod runs_store;
 pub(crate) use runs_store::RunsStore;
 
@@ -31,8 +35,58 @@ const SPA_MODE: &str = "spa_navigate";
 const SPA_SAMPLE_BUDGET: Duration = Duration::from_secs(25);
 const NATIVE_CONTROL: &str = "zeus_native_control";
 const CDP: &str = "zeus_cdp";
+const CDP_OPS: &[&str] = &[
+    "call",
+    "subscribe",
+    "batch",
+    "inspect_targets",
+    "runtime_metrics",
+];
+const CDP_BATCH_METHODS: &[&str] = &[
+    "DOM.getBoxModel",
+    "DOM.getNodeForLocation",
+    "DOM.querySelector",
+    "DOM.querySelectorAll",
+    "DOM.getFrameOwner",
+    "Memory.getDOMCounters",
+    "Page.getLayoutMetrics",
+    "Performance.enable",
+    "Performance.getMetrics",
+    "Runtime.getHeapUsage",
+];
 const CAPABILITIES: &str = "zeus_capabilities";
 const MAX_CAPTURE_REPLY_BYTES: usize = 96 * 1024;
+const MAX_BATCH_ITEMS: usize = 12;
+const MAX_BATCH_REPLY_BYTES: usize = 96 * 1024;
+
+struct BatchReply(Value);
+
+impl BatchReply {
+    fn new(total: usize) -> Self {
+        Self(json!({
+            "ok":true,"op":"batch","total":total,"completed":0,
+            "truncated_by_byte_budget":false,"results":[]
+        }))
+    }
+
+    fn push(&mut self, result: Value) -> bool {
+        let results = self.0["results"].as_array_mut().unwrap();
+        results.push(result);
+        let completed = results.len();
+        self.0["completed"] = json!(completed);
+        if self.0.to_string().len() <= MAX_BATCH_REPLY_BYTES {
+            return true;
+        }
+        self.0["results"].as_array_mut().unwrap().pop();
+        self.0["completed"] = json!(completed - 1);
+        self.truncate();
+        false
+    }
+
+    fn truncate(&mut self) {
+        self.0["truncated_by_byte_budget"] = json!(true);
+    }
+}
 const BLOCKED_CDP_METHODS: &[&str] = &[
     "Network.getCookies",
     "Network.getAllCookies",
@@ -76,6 +130,25 @@ enum CdpRequest {
         events: Vec<String>,
         duration_ms: u64,
     },
+    Batch {
+        commands: Vec<(String, Value)>,
+        stop_on_error: bool,
+    },
+    InspectTargets,
+    RuntimeMetrics,
+}
+
+fn parse_cdp_command(args: &Value) -> Option<(String, Value)> {
+    let method = args.get("method")?.as_str()?;
+    if !WebviewEngine::zeus_cdp_method_allowed(method) {
+        return None;
+    }
+    let params = match args.get("params") {
+        None => json!({}),
+        Some(value) if value.is_object() => value.clone(),
+        Some(_) => return None,
+    };
+    Some((method.to_owned(), params))
 }
 
 fn parse_cdp(args: &Value) -> Option<CdpRequest> {
@@ -88,20 +161,47 @@ fn parse_cdp(args: &Value) -> Option<CdpRequest> {
             {
                 return None;
             }
-            let method = args.get("method")?.as_str()?;
-            if !WebviewEngine::zeus_cdp_method_allowed(method) {
+            let (method, params) = parse_cdp_command(args)?;
+            Some(CdpRequest::Call { method, params })
+        }
+        "batch" => {
+            if fields
+                .keys()
+                .any(|key| !matches!(key.as_str(), "op" | "commands" | "stop_on_error"))
+            {
                 return None;
             }
-            let params = match args.get("params") {
-                None => json!({}),
-                Some(v) if v.is_object() => v.clone(),
-                Some(_) => return None,
+            let commands = args.get("commands")?.as_array()?;
+            if !(1..=MAX_BATCH_ITEMS).contains(&commands.len()) {
+                return None;
+            }
+            let commands = commands
+                .iter()
+                .map(|command| {
+                    if command
+                        .as_object()?
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "method" | "params"))
+                    {
+                        return None;
+                    }
+                    let (method, params) = parse_cdp_command(command)?;
+                    CDP_BATCH_METHODS
+                        .contains(&method.as_str())
+                        .then_some((method, params))
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let stop_on_error = match args.get("stop_on_error") {
+                Some(value) => value.as_bool()?,
+                None => true,
             };
-            Some(CdpRequest::Call {
-                method: method.to_owned(),
-                params,
+            Some(CdpRequest::Batch {
+                commands,
+                stop_on_error,
             })
         }
+        "inspect_targets" if fields.len() == 1 => Some(CdpRequest::InspectTargets),
+        "runtime_metrics" if fields.len() == 1 => Some(CdpRequest::RuntimeMetrics),
         "subscribe" => {
             if fields.keys().any(|k| {
                 !matches!(
@@ -172,6 +272,7 @@ enum Request {
     Job(jobs::Request),
     NativeControl(NativeControl),
     Data(data::Request),
+    Probes(probes::Request),
     Cdp(CdpRequest),
 }
 
@@ -254,9 +355,38 @@ fn optional_duration(args: &Value, default: u64, min: u64, max: u64) -> Option<u
     })
 }
 
+fn prepare_experiment_args(
+    probes: &ProbeStore,
+    scope: probes::Scope,
+    name: &str,
+    args: &mut Value,
+) -> Result<Vec<probes::ScenarioStep>, String> {
+    let Some(map) = args.as_object_mut() else {
+        return Ok(Vec::new());
+    };
+    if name == EXPERIMENT {
+        probes.expand_probe_into_object(scope, map)?;
+        return probes::take_and_parse_steps(map);
+    }
+    if name == ab_experiment::NAME && map.get("op").and_then(Value::as_str) == Some("start") {
+        probes.expand_probe_into_object(scope, map)?;
+        if let Some(arms) = map.get_mut("arms").and_then(Value::as_array_mut) {
+            for arm in arms.iter_mut() {
+                if let Some(arm_obj) = arm.as_object_mut() {
+                    probes.expand_probe_into_object(scope, arm_obj)?;
+                }
+            }
+        }
+    }
+    Ok(Vec::new())
+}
+
 fn request(call: &WorkModelToolCall, tab_id: Option<ItemId>) -> Result<Request, String> {
     if call.name == data::NAME {
         return data::parse(&call.arguments).map(Request::Data);
+    }
+    if call.name == probes::NAME {
+        return probes::parse(&call.arguments).map(Request::Probes);
     }
     if call.name == ACTION
         && call.arguments["action"] == "focus_tab"
@@ -551,6 +681,8 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
                         "observe_ms":{"type":"integer","minimum":1500,"maximum":20000,"description":"Benchmark observation window."},
                         "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Benchmark only. Temporarily block matching resource URLs for this trial."},
                         "preload_script":{"type":"string","maxLength":16384,"description":"Benchmark only. Register temporary document-start JS for a reload, or evaluate the setup script in the current document before an SPA transition."},
+                        "probe_name":{"type":"string","minLength":1,"maxLength":48,"pattern":"^[a-z0-9][a-z0-9_-]{0,47}$","description":"Optional saved zeus_probes preset name. Fills unset scripts and capture patterns."},
+                        "steps":probes::steps_schema(),
                         "script":{"type":"string","maxLength":16384,"description":"Optional diagnostic JS expression/block evaluated at sample time (cookies/storage/passwords forbidden)."}
                     },
                     "required":["mode"],"additionalProperties":false
@@ -566,6 +698,7 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
         ];
     if browser_control {
         tools.push(data::definition());
+        tools.push(probes::definition());
         tools.push(ab_experiment::definition());
         tools.push(WorkModelTool {
             name: NATIVE_CONTROL.into(),
@@ -588,14 +721,20 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
         });
         tools.push(WorkModelTool {
             name: CDP.into(),
-            description: "Low-level Chrome DevTools Protocol (CDP) primitive for ordinary Zeus QA Browse tabs. Supports op='call' (any diagnostic/DOM/CSS/JS/Media/Debugger/Profiler/Emulation CDP method, with cookie exfiltration and browser-kill methods blocked and sensitive keys redacted) and op='subscribe' (temporarily subscribe to up to 16 CDP events for 500-20000 ms with optional enable_domains). Requires Developer full permission and browser control.".into(),
+            description: "Chrome DevTools Protocol (CDP) diagnostics for ordinary Zeus QA Browse tabs. Use inspect_targets for a redacted document-scoped target summary, runtime_metrics for performance and heap metrics, or batch for up to 12 allowlisted diagnostics. Single call and temporary event subscription remain available. Requires Developer full permission and browser control.".into(),
             schema: json!({
                 "type":"object",
                 "properties":{
-                    "op":{"type":"string","enum":["call","subscribe"]},
+                    "op":{"type":"string","enum":CDP_OPS},
                     "tab_id":{"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION},
                     "method":{"type":"string","maxLength":128,"description":"CDP method name (e.g. CSS.getComputedStyleForNode, Media.enable, DOM.getDocument)."},
                     "params":{"type":"object","description":"Optional CDP method parameters object."},
+                    "commands":{"type":"array","minItems":1,"maxItems":MAX_BATCH_ITEMS,
+                        "items":{"type":"object","properties":{
+                            "method":{"type":"string","enum":CDP_BATCH_METHODS},
+                            "params":{"type":"object"}
+                        },"required":["method"],"additionalProperties":false}},
+                    "stop_on_error":{"type":"boolean","default":true,"description":"Batch only. Stop after the first failed command."},
                     "events":{"type":"array","maxItems":16,"items":{"type":"string","minLength":3,"maxLength":128},"description":"CDP event names to subscribe to (op='subscribe')."},
                     "enable_domains":{"type":"array","maxItems":8,"items":{"type":"string","minLength":2,"maxLength":64},"description":"Optional CDP domains to enable before subscribing (e.g. Network, Media, Debugger, Profiler, DOM, CSS)."},
                     "duration_ms":{"type":"integer","minimum":500,"maximum":20000,"default":3000,"description":"Subscription duration in ms (op='subscribe')."}
@@ -693,14 +832,14 @@ fn bridge_catalog(tools: Vec<WorkModelTool>) -> Vec<Value> {
                 let reload = tool.schema["properties"].get("observe_ms").is_some();
                 (!reload, reload)
             }
-            jobs::NAME => (false, false),
+            jobs::NAME | probes::NAME => (false, false),
             NATIVE_CONTROL | ab_experiment::NAME => (false, true),
             CDP => (false, true),
             _ => return None,
         };
         Some(json!({
             "name":tool.name,"description":tool.description,"inputSchema":tool.schema,
-            "annotations":{"readOnlyHint":read_only,"destructiveHint":destructive,"openWorldHint":!matches!(tool.name.as_str(), data::NAME | CAPABILITIES)}
+            "annotations":{"readOnlyHint":read_only,"destructiveHint":destructive,"openWorldHint":!matches!(tool.name.as_str(), data::NAME | probes::NAME | CAPABILITIES)}
         }))
     }).collect()
 }
@@ -740,7 +879,7 @@ impl LeadToolSet for NativeDeveloperTools {
             };
             if matches!(
                 call.name.as_str(),
-                NATIVE_CONTROL | data::NAME | CAPABILITIES
+                NATIVE_CONTROL | data::NAME | probes::NAME | CAPABILITIES
             ) && tab_id.is_some()
             {
                 return LeadToolOutcome::error("Profile tools do not accept a tab ID.");
@@ -753,6 +892,15 @@ impl LeadToolSet for NativeDeveloperTools {
                 None => BrowseTarget::Selected {
                     require_foreground: false,
                 },
+            };
+            let scenario_steps = match prepare_experiment_args(
+                &work.developer_probes,
+                (context.profile(), Some(context.work())),
+                &call.name,
+                &mut call.arguments,
+            ) {
+                Ok(steps) => steps,
+                Err(message) => return LeadToolOutcome::error(message),
             };
             let request = match request(&call, tab_id) {
                 Ok(request) => request,
@@ -774,9 +922,15 @@ impl LeadToolSet for NativeDeveloperTools {
             }
             if matches!(
                 request,
-                Request::NativeControl(_) | Request::Data(_) | Request::AbExperiment(_)
+                Request::NativeControl(_)
+                    | Request::Data(_)
+                    | Request::Probes(_)
+                    | Request::AbExperiment(_)
             ) && !work.developer_control.enabled()
             {
+                return LeadToolOutcome::error(NATIVE_CONTROL_REQUIRED);
+            }
+            if !scenario_steps.is_empty() && !work.developer_control.enabled() {
                 return LeadToolOutcome::error(NATIVE_CONTROL_REQUIRED);
             }
             if (target.explicit_tab() || matches!(request, Request::ListTabs))
@@ -945,6 +1099,29 @@ impl LeadToolSet for NativeDeveloperTools {
                         LeadToolOutcome::ok,
                     );
                 }
+                Request::Probes(probe_req) => {
+                    let browse = receive_shell(shell.zeus_browse_profile()).await;
+                    let Some((profile, _)) =
+                        browse.filter(|(profile, _)| *profile == context.profile())
+                    else {
+                        return LeadToolOutcome::error(
+                            "The regular Browse profile is unavailable.",
+                        );
+                    };
+                    if context.cancelled().await
+                        || !live_tools_allowed(&work, true)
+                        || super::shutdown_started(&self.0)
+                    {
+                        return LeadToolOutcome::error(CANCELLED);
+                    }
+                    return match work
+                        .developer_probes
+                        .execute((profile, Some(context.work())), probe_req)
+                    {
+                        Ok(value) => LeadToolOutcome::ok(value.to_string()),
+                        Err(error) => LeadToolOutcome::error(error),
+                    };
+                }
                 Request::NativeControl(request) => {
                     let Some(generation) = work.native_control_generation() else {
                         return LeadToolOutcome::error(OPERATIONS_UNAVAILABLE);
@@ -974,9 +1151,95 @@ impl LeadToolSet for NativeDeveloperTools {
                     LivePageOperation::OpenTab { url, background }
                 }
                 Request::Experiment(experiment) if experiment.reload_options().is_some() => {
+                    if !scenario_steps.is_empty() {
+                        let Some(scope) = target
+                            .query(&shell)
+                            .await
+                            .filter(|s| s.profile == context.profile())
+                        else {
+                            return LeadToolOutcome::error(
+                                "Target browser tab could not be resolved.",
+                            );
+                        };
+                        let Some(identity) = witness(work.developer_engine(), scope).await else {
+                            return LeadToolOutcome::error(
+                                "Target browser document is unavailable.",
+                            );
+                        };
+                        let revoked =
+                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        if let Err((failed_index, results, reason)) = probes::run_scenario_steps(
+                            &shell,
+                            work.developer_engine(),
+                            target,
+                            scope,
+                            identity,
+                            &scenario_steps,
+                            revoked,
+                        )
+                        .await
+                        {
+                            let failure = json!({
+                                "ok": false,
+                                "runner_ok": false,
+                                "failure_stage": "scenario_step",
+                                "failed_step_index": failed_index,
+                                "failure_reason": reason,
+                                "step_results": results
+                            });
+                            return diagnostic_outcome(record_page_experiment(
+                                &work,
+                                (context.profile(), Some(context.work())),
+                                failure,
+                            ));
+                        }
+                    }
                     LivePageOperation::Benchmark(experiment)
                 }
                 request => {
+                    if !scenario_steps.is_empty() {
+                        let Some(scope) = target
+                            .query(&shell)
+                            .await
+                            .filter(|s| s.profile == context.profile())
+                        else {
+                            return LeadToolOutcome::error(
+                                "Target browser tab could not be resolved.",
+                            );
+                        };
+                        let Some(identity) = witness(work.developer_engine(), scope).await else {
+                            return LeadToolOutcome::error(
+                                "Target browser document is unavailable.",
+                            );
+                        };
+                        let revoked =
+                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        if let Err((failed_index, results, reason)) = probes::run_scenario_steps(
+                            &shell,
+                            work.developer_engine(),
+                            target,
+                            scope,
+                            identity,
+                            &scenario_steps,
+                            revoked,
+                        )
+                        .await
+                        {
+                            let failure = json!({
+                                "ok": false,
+                                "runner_ok": false,
+                                "failure_stage": "scenario_step",
+                                "failed_step_index": failed_index,
+                                "failure_reason": reason,
+                                "step_results": results
+                            });
+                            return diagnostic_outcome(record_page_experiment(
+                                &work,
+                                (context.profile(), Some(context.work())),
+                                failure,
+                            ));
+                        }
+                    }
                     return match observe(&work, &shell, context, target, request, call.arguments)
                         .await
                     {
@@ -1227,12 +1490,14 @@ fn capabilities_report(
             "truncation_fields":["reply_truncated","full_detail_in_runs_store"]
         },
         "self_discovery_hints":{
-            "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*"],
+            "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*","batch","inspect_targets","runtime_metrics"],
+            "zeus_probes":["save","list","get","delete","probe_name"],
             "zeus_ab_experiment":[
                 "metric_script","stop_condition_script","target_ok_script","clear_cache","disable_cache",
-                "capture_body_url_patterns","transition_mode","transition_script","spa_transition_to_playing_ms"
+                "capture_body_url_patterns","transition_mode","transition_script","spa_transition_to_playing_ms",
+                "probe_name","steps"
             ],
-            "zeus_page_experiment":["transition_mode","transition_script","spa_transition_to_playing_ms"],
+            "zeus_page_experiment":["transition_mode","transition_script","spa_transition_to_playing_ms","probe_name","steps"],
             "zeus_page_action":["list_tabs","focus_tab","webview_ready","committed"]
         },
         "ab_experiment_outcomes":{
@@ -1286,6 +1551,8 @@ fn capabilities_report(
             "trace_chain":"Use zeus_data trace_chain with nav_id to view retained network responses, data consumption, buffer appends, media lifecycle and long timers chronologically. Expanded long_timer rows retain triggered_requests. query_timeline expands the same run rows."
         },
         "cdp":{
+            "ops":CDP_OPS,
+            "batch_methods":CDP_BATCH_METHODS,
             "generic_call_available":browser_control,
             "generic_subscribe_available":browser_control,
             "blocked_methods":BLOCKED_CDP_METHODS,
@@ -1395,6 +1662,173 @@ async fn unready_tab_error(
         .then_some("Target tab has webview_ready: false. Use focus_tab to activate a lazy tab or navigate from the browser address bar to load a new tab.")
 }
 
+async fn dispatch_cdp_command(
+    engine: &WebviewEngine,
+    document: ZeusNativeDocumentWitness,
+    revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deadline: Instant,
+    method: String,
+    params: Value,
+) -> Option<Value> {
+    if revoked.load(Ordering::Acquire) || Instant::now() >= deadline {
+        return None;
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    engine.zeus_developer_cdp_call(document, method, params, revoked, deadline, move |value| {
+        let _ = send.send(value);
+    });
+    tokio::time::timeout_at(deadline.into(), receive)
+        .await
+        .ok()?
+        .ok()?
+}
+
+async fn cdp_sequence<F>(
+    request: CdpRequest,
+    mut dispatch: impl FnMut(String, Value) -> F,
+) -> Result<Value, &'static str>
+where
+    F: std::future::Future<Output = Result<Option<Value>, &'static str>>,
+{
+    if let CdpRequest::Batch {
+        commands,
+        stop_on_error,
+    } = request
+    {
+        let mut reply = BatchReply::new(commands.len());
+        for (index, (method, params)) in commands.into_iter().enumerate() {
+            let output = dispatch(method.clone(), params).await?;
+            if output
+                .as_ref()
+                .is_some_and(|output| output["truncated"] == true)
+            {
+                reply.truncate();
+                break;
+            }
+            let result = output.and_then(|mut output| output.as_object_mut()?.remove("result"));
+            let failed = result.is_none();
+            let row = match result {
+                Some(result) => json!({"index":index,"method":method,"ok":true,"result":result}),
+                None => {
+                    json!({"index":index,"method":method,"ok":false,"error":"CDP command failed or timed out."})
+                }
+            };
+            if !reply.push(row) || (failed && stop_on_error) {
+                break;
+            }
+        }
+        return Ok(reply.0);
+    }
+
+    let mut call = |method: &str| {
+        let reply = dispatch(method.to_owned(), json!({}));
+        async move {
+            reply.await.map(|output| {
+                output.and_then(|mut output| output.as_object_mut()?.remove("result"))
+            })
+        }
+    };
+    match request {
+        CdpRequest::InspectTargets => {
+            let targets = call("Target.getTargets")
+                .await?
+                .ok_or("Target discovery failed or exceeded the CDP output limit.")?;
+            let current = call("Target.getTargetInfo").await?;
+            let frames = call("Page.getFrameTree").await?;
+            Ok(inspect_target_summary(
+                &targets,
+                current.as_ref(),
+                frames.as_ref(),
+            ))
+        }
+        CdpRequest::RuntimeMetrics => {
+            call("Performance.enable")
+                .await?
+                .ok_or("Performance metrics could not be enabled.")?;
+            let metrics = call("Performance.getMetrics")
+                .await?
+                .ok_or("Performance metrics are unavailable.")?;
+            let heap = call("Runtime.getHeapUsage").await?;
+            Ok(runtime_metrics_summary(&metrics, heap.as_ref()))
+        }
+        _ => unreachable!("single calls and subscriptions use their existing dispatch"),
+    }
+}
+
+fn inspect_target_summary(
+    targets: &Value,
+    current: Option<&Value>,
+    frames: Option<&Value>,
+) -> Value {
+    // Target.getTargets can include browser-wide entries. Use only the current
+    // target or subtargets explicitly linked to a frame of this document.
+    let current_id = current.and_then(|value| value["targetInfo"]["targetId"].as_str());
+    let mut pending = frames
+        .into_iter()
+        .filter_map(|value| value.get("frameTree"))
+        .map(|frame| (frame, 0))
+        .collect::<Vec<_>>();
+    let mut frame_ids = std::collections::HashSet::new();
+    let mut max_depth = None;
+    while let Some((frame, depth)) = pending.pop() {
+        if let Some(id) = frame["frame"]["id"].as_str() {
+            frame_ids.insert(id);
+            max_depth = Some(max_depth.unwrap_or(0).max(depth));
+        }
+        if let Some(children) = frame["childFrames"].as_array() {
+            pending.extend(children.iter().map(|child| (child, depth + 1)));
+        }
+    }
+
+    let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+    for target in targets["targetInfos"].as_array().into_iter().flatten() {
+        let Some(kind) = target["type"].as_str() else {
+            continue;
+        };
+        let linked = match kind {
+            "page" => current_id.is_some_and(|id| target["targetId"] == id),
+            "iframe" | "worker" | "shared_worker" | "service_worker" => target["parentFrameId"]
+                .as_str()
+                .is_some_and(|id| frame_ids.contains(id)),
+            _ => false,
+        };
+        if linked {
+            *counts.entry(kind).or_default() += 1;
+        }
+    }
+    json!({
+        "ok":true,"op":"inspect_targets",
+        "targets":counts,
+        "current_target_available":current_id.is_some(),
+        "frames":max_depth.map(|depth| json!({"count":frame_ids.len(),"max_depth":depth})),
+    })
+}
+
+fn runtime_metrics_summary(metrics: &Value, heap: Option<&Value>) -> Value {
+    let metrics: serde_json::Map<String, Value> = metrics["metrics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let name = row["name"].as_str()?;
+            let value = row["value"].as_number()?;
+            Some((name.to_owned(), json!(value)))
+        })
+        .collect();
+    let heap = heap.map(|heap| {
+        [
+            "usedSize",
+            "totalSize",
+            "embedderHeapUsedSize",
+            "backingStorageSize",
+        ]
+        .into_iter()
+        .filter_map(|key| Some((key.to_owned(), json!(heap[key].as_number()?))))
+        .collect::<serde_json::Map<String, Value>>()
+    });
+    json!({"ok":true,"op":"runtime_metrics","metrics":metrics,"heap":heap})
+}
+
 async fn observe(
     work: &WorkProductState,
     shell: &zephium_app::Handle,
@@ -1447,13 +1881,50 @@ async fn observe(
         Request::ReadDom => page_action_budget(&args),
         Request::Experiment(experiment) => experiment_sample_budget(experiment),
         Request::Wait(duration) => *duration + Duration::from_secs(1),
-        Request::Cdp(CdpRequest::Call { .. }) => Duration::from_secs(10),
         Request::Cdp(CdpRequest::Subscribe { duration_ms, .. }) => {
             Duration::from_millis(duration_ms + 5000)
         }
+        Request::Cdp(_) => Duration::from_secs(10),
         _ => return None,
     };
     let deadline = expiry.deadline().min(Instant::now() + budget);
+    if let Request::Cdp(
+        request @ (CdpRequest::Batch { .. }
+        | CdpRequest::InspectTargets
+        | CdpRequest::RuntimeMetrics),
+    ) = request
+    {
+        let sequence = cdp_sequence(request, |method, params| {
+            let revoked = revoked.clone();
+            let allowed = &allowed;
+            async move {
+                if !allowed()
+                    || revoked.load(Ordering::Acquire)
+                    || !work.developer_observe_status(shell).await
+                    || !allowed()
+                {
+                    return Err(CANCELLED);
+                }
+                Ok(dispatch_cdp_command(engine, identity, revoked, deadline, method, params).await)
+            }
+        });
+        let reply = tokio::select! {
+            biased;
+            _ = context.probe().wait_cancelled() => return None,
+            reply = sequence => reply,
+        };
+        if !allowed()
+            || !work.developer_observe_status(shell).await
+            || context.cancelled().await
+            || revoked.load(Ordering::Acquire)
+            || !allowed()
+        {
+            return None;
+        }
+        return Some(reply.unwrap_or_else(
+            |error| json!({"ok":false,"failure_stage":"cdp","failure_reason":error}),
+        ));
+    }
     let (send, receive) = tokio::sync::oneshot::channel();
     let done = move |value| {
         let _ = send.send(value);
@@ -1576,9 +2047,39 @@ pub(crate) async fn execute_owner_bridge_tool(
     let Some(tab_id) = take_tab_id(&mut arguments) else {
         return Err("Invalid tab ID".to_owned());
     };
-    if matches!(name, NATIVE_CONTROL | data::NAME | CAPABILITIES) && tab_id.is_some() {
+    if matches!(
+        name,
+        NATIVE_CONTROL | data::NAME | probes::NAME | CAPABILITIES
+    ) && tab_id.is_some()
+    {
         return Err("Profile tools do not accept a tab ID.".to_owned());
     }
+    let browse_profile_early = if matches!(name, EXPERIMENT | ab_experiment::NAME) {
+        receive_shell(shell.zeus_browse_profile()).await
+    } else {
+        None
+    };
+    let scenario_steps = if let Some((profile, _)) = browse_profile_early {
+        prepare_experiment_args(
+            &work.developer_probes,
+            (profile, None),
+            name,
+            &mut arguments,
+        )?
+    } else if name == EXPERIMENT {
+        if let Some(map) = arguments.as_object_mut() {
+            if map.get("probe_name").is_some_and(|v| !v.is_null()) {
+                return Err(
+                    "No regular Browse profile is available to resolve probe_name.".to_owned(),
+                );
+            }
+            probes::take_and_parse_steps(map)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
     let call = WorkModelToolCall {
         id: "owner-mcp-bridge".into(),
         name: name.to_owned(),
@@ -1606,8 +2107,10 @@ pub(crate) async fn execute_owner_bridge_tool(
                 | Request::NativeControl(_)
                 | Request::AbExperiment(_)
                 | Request::Data(_)
+                | Request::Probes(_)
                 | Request::Cdp(_)
         )
+        || !scenario_steps.is_empty()
         || matches!(&req, Request::Experiment(exp) if exp.reload_options().is_some() || exp.has_script());
     if needs_control && !work.developer_control.enabled() {
         return Err(
@@ -1678,6 +2181,15 @@ pub(crate) async fn execute_owner_bridge_tool(
             return Err(CANCELLED.to_owned());
         }
         return value.ok_or_else(|| data::MISSING.to_owned());
+    }
+    if let Request::Probes(probe_req) = req {
+        if !live_tools_allowed(&work, true) || super::shutdown_started(app) {
+            return Err(CANCELLED.to_owned());
+        }
+        return work
+            .developer_probes
+            .execute((profile, None), probe_req)
+            .map(|value| value.to_string());
     }
     let target = match tab_id {
         Some(tab) => BrowseTarget::Tab { profile, tab },
@@ -1821,12 +2333,48 @@ pub(crate) async fn execute_owner_bridge_tool(
             if !work.developer_control.enabled() {
                 return Err(NATIVE_CONTROL_REQUIRED.to_owned());
             }
+            if matches!(
+                cdp_req,
+                CdpRequest::Batch { .. } | CdpRequest::InspectTargets | CdpRequest::RuntimeMetrics
+            ) {
+                let permit = work
+                    .developer_control
+                    .begin_owner_batch(scope, target.explicit_tab())
+                    .ok_or("A page action is unavailable or already running.")?;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let reply = cdp_sequence(cdp_req, |method, params| {
+                    let permit = &permit;
+                    let current = &current;
+                    async move {
+                        if !current(identity).await
+                            || !permit.current()
+                            || super::shutdown_started(app)
+                        {
+                            return Err(CANCELLED);
+                        }
+                        Ok(dispatch_cdp_command(
+                            engine,
+                            identity,
+                            permit.revocation(),
+                            deadline,
+                            method,
+                            params,
+                        )
+                        .await)
+                    }
+                })
+                .await;
+                if !current(identity).await || !permit.current() || super::shutdown_started(app) {
+                    return Err(CANCELLED.to_owned());
+                }
+                return reply.map(|value| value.to_string()).map_err(str::to_owned);
+            }
             let (send, receive) = tokio::sync::oneshot::channel();
             let deadline = match &cdp_req {
-                CdpRequest::Call { .. } => Instant::now() + Duration::from_secs(10),
                 CdpRequest::Subscribe { duration_ms, .. } => {
                     Instant::now() + Duration::from_millis(duration_ms + 5000)
                 }
+                _ => Instant::now() + Duration::from_secs(10),
             };
             match cdp_req {
                 CdpRequest::Call { method, params } => {
@@ -1858,6 +2406,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                         },
                     );
                 }
+                _ => unreachable!("CDP sequences were dispatched above"),
             }
             let out = tokio::time::timeout_at(deadline.into(), receive)
                 .await
@@ -1959,6 +2508,42 @@ pub(crate) async fn execute_owner_bridge_tool(
             ))
         }
         Request::Experiment(experiment) => {
+            let mut identity = identity;
+            let step_results = if !scenario_steps.is_empty() {
+                match probes::run_scenario_steps(
+                    &shell,
+                    engine,
+                    target,
+                    scope,
+                    identity,
+                    &scenario_steps,
+                    revoked.clone(),
+                )
+                .await
+                {
+                    Ok((fresh_id, results)) => {
+                        identity = fresh_id;
+                        Some(results)
+                    }
+                    Err((failed_index, results, reason)) => {
+                        let failure = json!({
+                            "ok": false,
+                            "runner_ok": false,
+                            "failure_stage": "scenario_step",
+                            "failed_step_index": failed_index,
+                            "failure_reason": reason,
+                            "step_results": results
+                        });
+                        return diagnostic_reply(&record_page_experiment(
+                            &work,
+                            (scope.profile, None),
+                            failure,
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
             if let Some((_, window)) = experiment.reload_options() {
                 struct BridgeCleanup<'a> {
                     engine: &'a WebviewEngine,
@@ -2033,7 +2618,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                         let _ = send.send(result);
                     },
                 );
-                let out = tokio::time::timeout_at(sample_deadline.into(), receive)
+                let mut out = tokio::time::timeout_at(sample_deadline.into(), receive)
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -2041,6 +2626,9 @@ pub(crate) async fn execute_owner_bridge_tool(
                     .ok_or_else(|| "Reload benchmark sampling failed or timed out.".to_owned())?;
                 if !current(fresh).await {
                     return Err("Experiment scope or permission changed.".to_owned());
+                }
+                if let Some(results) = step_results {
+                    out["step_results"] = json!(results);
                 }
                 diagnostic_reply(&record_page_experiment(&work, (scope.profile, None), out))
             } else {
@@ -2056,7 +2644,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                         let _ = send.send(result);
                     },
                 );
-                let out = tokio::time::timeout_at(deadline.into(), receive)
+                let mut out = tokio::time::timeout_at(deadline.into(), receive)
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -2064,6 +2652,9 @@ pub(crate) async fn execute_owner_bridge_tool(
                     .ok_or_else(|| "Experiment measurement failed or timed out.".to_owned())?;
                 if !current(identity).await {
                     return Err("Experiment scope or permission changed.".to_owned());
+                }
+                if let Some(results) = step_results {
+                    out["step_results"] = json!(results);
                 }
                 diagnostic_reply(&record_page_experiment(&work, (scope.profile, None), out))
             }
@@ -2075,6 +2666,7 @@ pub(crate) async fn execute_owner_bridge_tool(
         | Request::OpenTab { .. }
         | Request::Job(_)
         | Request::AbExperiment(_)
+        | Request::Probes(_)
         | Request::NativeControl(_)
         | Request::Data(_) => {
             unreachable!()
@@ -2159,6 +2751,9 @@ mod tests {
         for control in [false, true] {
             let catalog = owner_bridge_tool_catalog_for_permissions(Some("full"), true, control);
             assert!(catalog.iter().any(|tool| tool["name"] == EXPERIMENT));
+            for name in [data::NAME, CDP] {
+                assert_eq!(catalog.iter().any(|tool| tool["name"] == name), control);
+            }
             assert_eq!(
                 catalog
                     .iter()
@@ -2172,6 +2767,118 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn zeus_model_cdp_parses_batches_and_shortcuts() {
+        let command = json!({"method":"Page.getLayoutMetrics"});
+        let batch = |commands| json!({"op":"batch","commands":commands});
+        assert!(matches!(
+            parse_cdp(&batch(vec![command.clone(); MAX_BATCH_ITEMS])),
+            Some(CdpRequest::Batch { commands, stop_on_error: true }) if commands.len() == MAX_BATCH_ITEMS
+        ));
+        assert!(parse_cdp(&batch(vec![command.clone(); MAX_BATCH_ITEMS + 1])).is_none());
+        for method in [
+            "Network.getCookies",
+            "Storage.getCookies",
+            "Page.setBypassCSP",
+            "Runtime.evaluate",
+        ] {
+            assert!(parse_cdp(&batch(vec![command.clone(), json!({"method":method})])).is_none());
+        }
+        assert!(matches!(
+            parse_cdp(&json!({"op":"inspect_targets"})),
+            Some(CdpRequest::InspectTargets)
+        ));
+        assert!(matches!(
+            parse_cdp(&json!({"op":"runtime_metrics"})),
+            Some(CdpRequest::RuntimeMetrics)
+        ));
+        assert!(parse_cdp(&json!({"op":"inspect_targets","params":{}})).is_none());
+    }
+
+    #[tokio::test]
+    async fn zeus_model_cdp_batch_respects_error_policy_and_reply_budget() {
+        for stop_on_error in [true, false] {
+            let req = parse_cdp(&json!({"op":"batch","stop_on_error":stop_on_error,"commands":[
+                {"method":"Page.getLayoutMetrics"},{"method":"DOM.getBoxModel"},{"method":"Performance.getMetrics"}
+            ]})).unwrap();
+            let mut calls = Vec::new();
+            let reply = cdp_sequence(req, |method, _| {
+                calls.push(method.clone());
+                std::future::ready(Ok(match method.as_str() {
+                    "Page.getLayoutMetrics" => Some(json!({"result":{"small":true}})),
+                    "DOM.getBoxModel" => None,
+                    _ => Some(json!({"result":"é".repeat(MAX_BATCH_REPLY_BYTES / 2)})),
+                }))
+            })
+            .await
+            .unwrap();
+            assert_eq!(calls.len(), if stop_on_error { 2 } else { 3 });
+            assert_eq!(reply["completed"], 2);
+            assert_eq!(reply["results"][1]["ok"], false);
+            assert_eq!(reply["truncated_by_byte_budget"], !stop_on_error);
+            assert!(reply.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn zeus_model_cdp_shortcuts_project_only_scoped_diagnostics() {
+        let mut methods = Vec::new();
+        let report = cdp_sequence(CdpRequest::InspectTargets, |method, _| {
+            methods.push(method.clone());
+            let result = match method.as_str() {
+                "Target.getTargets" => json!({"targetInfos":[
+                    {"type":"page","targetId":"current","url":"https://private.example"},
+                    {"type":"page","targetId":"foreign"},
+                    {"type":"worker","parentFrameId":"child"},
+                    {"type":"worker","parentFrameId":"other"},
+                ]}),
+                "Target.getTargetInfo" => json!({"targetInfo":{"targetId":"current"}}),
+                "Page.getFrameTree" => json!({"frameTree":{"frame":{"id":"root"},
+                    "childFrames":[{"frame":{"id":"child"}}]}}),
+                _ => panic!("unexpected command"),
+            };
+            std::future::ready(Ok(Some(json!({"result":result}))))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            methods,
+            [
+                "Target.getTargets",
+                "Target.getTargetInfo",
+                "Page.getFrameTree"
+            ]
+        );
+        assert_eq!(report["targets"], json!({"page":1,"worker":1}));
+        assert_eq!(report["frames"], json!({"count":2,"max_depth":1}));
+        assert!(!report.to_string().contains("private.example"));
+
+        let mut methods = Vec::new();
+        let report = cdp_sequence(CdpRequest::RuntimeMetrics, |method, _| {
+            methods.push(method.clone());
+            std::future::ready(Ok(match method.as_str() {
+                "Performance.enable" => Some(json!({"result":{}})),
+                "Performance.getMetrics" => {
+                    Some(json!({"result":{"metrics":[{"name":"TaskDuration","value":0.25}]}}))
+                }
+                "Runtime.getHeapUsage" => None,
+                _ => panic!("unexpected command"),
+            }))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            methods,
+            [
+                "Performance.enable",
+                "Performance.getMetrics",
+                "Runtime.getHeapUsage"
+            ]
+        );
+        assert_eq!(report["metrics"], json!({"TaskDuration":0.25}));
+        assert_eq!(report["heap"], Value::Null);
     }
 
     #[test]
@@ -2885,7 +3592,8 @@ mod tests {
                 "diff_runs",
                 "query_timeline",
                 "trace_chain",
-                "aggregate"
+                "aggregate",
+                "batch"
             ])
         );
         assert_eq!(
@@ -2896,6 +3604,7 @@ mod tests {
             report["self_discovery_hints"]["zeus_cdp"][0],
             "Target.getTargets"
         );
+        assert_eq!(report["cdp"]["ops"], json!(CDP_OPS));
         let unavailable = capabilities_report("full", true, false, None);
         assert_eq!(
             unavailable["observability_health"]["scope_available"],
