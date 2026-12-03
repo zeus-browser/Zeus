@@ -209,4 +209,12 @@ require a different, high-cost Chromium/browser-services project.
 Changing this boundary requires an explicit owner decision; it is not
 silently authorized by the word "complete".
 
+## Future owner-only developer tooling note (2026-12-03)
+
+- **Owner-only native debugger & OS-level MCP architecture (future goal, not shipped to end users):**
+  Build a dedicated native debugger and OS-level MCP structure strictly for the
+  developer/owner's own local workflow to make browser/system lightweighting and
+  performance optimization dramatically faster and easier. Keep it strictly
+  separated from any public/distributed Zeus release build.
+
 This is a design contract, not proof of a working or shippable Zeus build.

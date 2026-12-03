@@ -5,9 +5,8 @@ use super::super::zeus_developer_telemetry::{
 };
 use super::{
     add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
-    http_url, mark_zero_events, matching_body_response, network, redact_sensitive_json,
-    response_body_text, sample_failure, scriptlet_trace_event, unavailable, youtube_timeline_event,
-    Receiver, ResponseBody, Target, TrackedResponse, MAX_CAPTURED_BODIES,
+    http_url, mark_zero_events, network, redact_sensitive_json, sample_failure,
+    scriptlet_trace_event, unavailable, youtube_timeline_event, BodyCaptures, Receiver, Target,
 };
 use crate::navigation_epoch::NavigationEpochTracker;
 use crate::ZeusPageExperiment;
@@ -132,9 +131,6 @@ impl ZeusPageExperiment {
             return None;
         }
         let capture_body_url_patterns = patterns("capture_body_url_patterns", 8)?;
-        if spa && !capture_body_url_patterns.is_empty() {
-            return None;
-        }
         Some(Self {
             reload,
             script,
@@ -449,7 +445,7 @@ pub struct ZeusReloadWitness {
     started: Instant,
     network: Arc<Mutex<network::Trace>>,
     finished: Arc<AtomicBool>,
-    bodies: Arc<Mutex<TrialBodies>>,
+    bodies: Arc<Mutex<BodyCaptures>>,
     body_scope: body_store::Scope,
 }
 
@@ -463,71 +459,34 @@ impl ZeusReloadWitness {
     pub fn started_at(&self) -> Instant {
         self.started
     }
-}
 
-type TrialBody = (u64, String, TrackedResponse, String);
-
-fn store_trial_bodies(
-    scope: body_store::Scope,
-    nav_id: &str,
-    captured: Vec<TrialBody>,
-) -> Vec<Value> {
-    captured
-        .into_iter()
-        .filter_map(|(epoch, id, response, text)| {
-            let Value::Object(mut metadata) =
-                body_store::capture(scope, epoch, Some(nav_id), response, id, &text, 0)?
-            else {
-                return None;
-            };
-            metadata.remove("body");
-            metadata.remove("truncated");
-            Some(Value::Object(metadata))
-        })
-        .collect()
-}
-
-#[derive(Default)]
-struct TrialBodies {
-    tracked: std::collections::HashMap<String, TrackedResponse>,
-    captured: Vec<TrialBody>,
-    pending: usize,
-    oversized: usize,
-}
-
-impl TrialBodies {
-    fn record(&mut self, patterns: &[String], old_loader: &str, item: &Value) {
-        // The collector is armed before Page.reload, so traffic can still
-        // arrive from the document that the command is about to replace.
-        if item["loaderId"]
-            .as_str()
-            .is_none_or(|loader| loader.is_empty() || loader == old_loader)
-        {
-            return;
-        }
-        if self.tracked.len() < 32 {
-            if let Some((id, response)) = matching_body_response(patterns, item) {
-                let mime = response.mime_type.to_ascii_lowercase();
-                if mime.contains("json") || mime.contains("javascript") {
-                    self.tracked.insert(id, response);
-                }
-            }
-        }
+    pub(crate) fn body_scope(&self) -> body_store::Scope {
+        self.body_scope
     }
+}
 
-    fn begin(&mut self, id: &str) -> Option<TrackedResponse> {
-        let response = self.tracked.remove(id)?;
-        if self.captured.len() + self.pending >= MAX_CAPTURED_BODIES {
-            return None;
-        }
-        self.pending += 1;
-        Some(response)
+enum NetworkDocument {
+    Reload(String),
+    Spa { loader: String, target: Target },
+}
+
+impl NetworkDocument {
+    fn accepts_response(&self, item: &Value) -> bool {
+        item["loaderId"].as_str().is_some_and(|loader| {
+            !loader.is_empty()
+                && match self {
+                    Self::Reload(old_loader) => loader != old_loader,
+                    Self::Spa {
+                        loader: expected, ..
+                    } => loader == expected,
+                }
+        })
     }
 }
 
 struct ReloadNetwork {
     trace: Arc<Mutex<network::Trace>>,
-    bodies: Arc<Mutex<TrialBodies>>,
+    bodies: Arc<Mutex<BodyCaptures>>,
     finished: Arc<AtomicBool>,
     started: Rc<Cell<Option<Instant>>>,
     window: Duration,
@@ -542,23 +501,32 @@ impl ReloadNetwork {
         scope: super::super::content_filter::AdblockViewScope,
         window: Duration,
         revoked: Arc<AtomicBool>,
-        (patterns, old_loader): (Vec<String>, String),
+        (patterns, document): (Vec<String>, NetworkDocument),
     ) -> Option<Rc<Self>> {
         let trace = Arc::new(Mutex::new(network::Trace::for_scope(scope)));
         let finished = Arc::new(AtomicBool::new(false));
         let started = Rc::new(Cell::new(None::<Instant>));
         let mut receivers = Vec::new();
-        let bodies = Arc::new(Mutex::new(TrialBodies::default()));
-        let capture = Rc::new((patterns, old_loader));
-        let active = {
+        let bodies = Arc::new(Mutex::new(BodyCaptures::default()));
+        let capture = Rc::new((patterns, Rc::new(document)));
+        let live = {
             let revoked = revoked.clone();
             let finished = finished.clone();
-            let started = started.clone();
+            let document = capture.1.clone();
             move || {
                 !revoked.load(Ordering::Acquire)
                     && !finished.load(Ordering::Acquire)
-                    && started.get().is_some_and(|start| start.elapsed() <= window)
+                    && match document.as_ref() {
+                        NetworkDocument::Reload(_) => true,
+                        NetworkDocument::Spa { target, .. } => target.active(),
+                    }
             }
+        };
+        let active = {
+            let live = live.clone();
+            let started = started.clone();
+            let spa = matches!(capture.1.as_ref(), NetworkDocument::Spa { .. });
+            move || live() && started.get().map_or(spa, |start| start.elapsed() <= window)
         };
         for method in [network::REQUEST, network::RESPONSE, network::FAILED] {
             let trace = trace.clone();
@@ -571,12 +539,17 @@ impl ReloadNetwork {
                 }
                 let started = Instant::now();
                 if let Some(item) = network::event(args) {
-                    if let Ok(mut trace) = trace.lock() {
+                    let request_start = trace.lock().ok().and_then(|mut trace| {
                         trace.record(method, &item, true);
-                    }
-                    if method == network::RESPONSE && !capture.0.is_empty() {
-                        if let Ok(mut bodies) = bodies.lock() {
-                            bodies.record(&capture.0, &capture.1, &item);
+                        trace.request_start(&item)
+                    });
+                    if let Ok(mut bodies) = bodies.lock() {
+                        if method == network::RESPONSE && capture.1.accepts_response(&item) {
+                            bodies.record(&capture.0, &item, request_start);
+                        } else if method == network::FAILED {
+                            if let Some(id) = network::request_id(&item) {
+                                bodies.fail_waiting(id);
+                            }
                         }
                     }
                 }
@@ -589,8 +562,6 @@ impl ReloadNetwork {
             let core_for_body = core.clone();
             let all_bodies = bodies.clone();
             let finish_trace = trace.clone();
-            let revoked = revoked.clone();
-            let finished = finished.clone();
             receivers.push(network::listen(core, network::FINISHED, move |args| {
                 if !active() {
                     return;
@@ -606,37 +577,20 @@ impl ReloadNetwork {
                 let Some(id) = network::request_id(&item).map(str::to_owned) else {
                     return;
                 };
-                let Some(response) = all_bodies
-                    .lock()
-                    .ok()
-                    .and_then(|mut bodies| bodies.begin(&id))
-                else {
+                if !all_bodies.lock().is_ok_and(|mut bodies| bodies.begin(&id)) {
                     return;
-                };
+                }
                 let bodies = all_bodies.clone();
-                let revoked = revoked.clone();
-                let finished = finished.clone();
+                let live = live.clone();
                 let epoch = super::epoch_ms();
                 Target::command_on(
                     &core_for_body,
                     "Network.getResponseBody",
                     json!({"requestId":id}),
                     move |reply| {
-                        let Ok(mut bodies) = bodies.lock() else {
-                            return;
-                        };
-                        bodies.pending -= 1;
-                        if !revoked.load(Ordering::Acquire) && !finished.load(Ordering::Acquire) {
-                            match reply.map(response_body_text) {
-                                Some(ResponseBody::Text(text))
-                                    if text.len() <= body_store::MAX_SINGLE_BODY_BYTES =>
-                                {
-                                    bodies.captured.push((epoch, id, response, text));
-                                }
-                                Some(ResponseBody::Text(_) | ResponseBody::Oversized) => {
-                                    bodies.oversized += 1;
-                                }
-                                Some(ResponseBody::Unavailable) | None => {}
+                        if live() {
+                            if let Ok(mut bodies) = bodies.lock() {
+                                bodies.complete(id, epoch, reply);
                             }
                         }
                     },
@@ -1008,6 +962,7 @@ fn payload(
         "sampled_at_ms":sampled_at_ms,"script_result":script_result,
         "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),"epoch_ms":raw["epoch_ms"].as_u64(),
         "navigation":navigation,"media":media,"youtube_timeline":timeline,
+        "page_state":{"source":"page_observed","media":media},
         "media_pipeline":pipeline,
         "runtime_diagnostics":runtime_diagnostics(&qa["runtime_diagnostics"], Some((since, cutoff))),
         "youtube_timeline_available":events.is_some(),
@@ -1243,10 +1198,42 @@ fn custom_metrics(value: Value) -> Option<Value> {
     Some(bounded)
 }
 
+pub(super) struct TransitionClock {
+    time_origin: f64,
+    t0: f64,
+    baseline_seq: u64,
+    transitions: Vec<(f64, u64)>,
+}
+
+impl TransitionClock {
+    pub(super) fn phase(&self, request_epoch: Option<f64>) -> &'static str {
+        if request_epoch.is_some_and(|epoch| epoch >= self.time_origin + self.t0) {
+            "post_transition"
+        } else {
+            "pre_transition"
+        }
+    }
+
+    pub(super) fn seq(&self, request_epoch: Option<f64>) -> u64 {
+        self.transitions
+            .iter()
+            .filter(|(time, _)| request_epoch.is_some_and(|epoch| epoch >= self.time_origin + time))
+            .map(|(_, seq)| *seq)
+            .max()
+            .unwrap_or(self.baseline_seq)
+    }
+
+    pub(super) fn tag(&self, row: &mut Value, request_epoch: Option<f64>) {
+        row["transition_phase"] = json!(self.phase(request_epoch));
+        row["spa_nav_seq"] = json!(self.seq(request_epoch));
+        row["request_start_observed"] = json!(request_epoch.is_some());
+    }
+}
+
 struct SpaTrial {
     started: Instant,
-    t0: f64,
-    seq: u64,
+    clock: TransitionClock,
+    body_scope: body_store::Scope,
     page_id: String,
     network: Rc<ReloadNetwork>,
 }
@@ -1269,7 +1256,7 @@ impl Trial {
 
 pub(crate) fn sample(
     view: &wry::WebView,
-    experiment: ZeusPageExperiment,
+    (experiment, body_scope): (ZeusPageExperiment, body_store::Scope),
     reload: Option<ZeusReloadWitness>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
@@ -1304,7 +1291,24 @@ pub(crate) fn sample(
     let adblock = super::super::content_filter::AdblockViewScope::new(view);
     let is_youtube = matches!(url.host_str(), Some("www.youtube.com" | "m.youtube.com"));
     if experiment.is_spa() {
-        start_spa((target, adblock), experiment, is_youtube, done);
+        let pending = target.clone();
+        target.reload_loader(&url, move |loader| {
+            if let Some(loader) = loader.filter(|_| pending.active()) {
+                start_spa(
+                    (pending, adblock),
+                    (experiment, body_scope),
+                    loader,
+                    is_youtube,
+                    done,
+                );
+            } else {
+                done(sample_failure(
+                    &pending,
+                    "cdp_enable",
+                    "spa_loader_unavailable",
+                ));
+            }
+        });
         return;
     }
     let trial = reload.map_or(Trial::Measure, Trial::Reload);
@@ -1404,7 +1408,8 @@ fn sample_window(
 
 fn start_spa(
     (target, adblock): (Target, super::super::content_filter::AdblockViewScope),
-    mut experiment: ZeusPageExperiment,
+    (mut experiment, body_scope): (ZeusPageExperiment, body_store::Scope),
+    loader: String,
     is_youtube: bool,
     done: super::Done,
 ) {
@@ -1418,10 +1423,6 @@ fn start_spa(
         done(failure("validation", "invalid_transition_script"));
         return;
     };
-    if !experiment.capture_body_url_patterns.is_empty() {
-        done(failure("validation", "spa_body_capture_unavailable"));
-        return;
-    }
     let expression = format!(
         r#"(async () => {{
             const nav = window.__zeusQaNavTransitions;
@@ -1430,7 +1431,7 @@ fn start_spa(
             const seq = nav.spa_nav_seq;
             const page_id = nav.page_session_id;
             const result = await ({});
-            return {{ t0, seq, page_id, ok: result.ok }};
+            return {{ t0, time_origin: performance.timeOrigin, seq, page_id, ok: result.ok }};
         }})()"#,
         eval_js_expression(source)
     );
@@ -1474,13 +1475,20 @@ fn start_spa(
             adblock.clone(),
             window,
             capture_attempt,
-            (Vec::new(), String::new()),
+            (
+                experiment.capture_body_url_patterns.clone(),
+                NetworkDocument::Spa {
+                    loader,
+                    target: target.clone(),
+                },
+            ),
         ) else {
             done(failure("cdp_enable", "network_receivers_unavailable"));
             return;
         };
         let ready = target.clone();
-        target.command("Network.enable", json!({}), move |reply| {
+        let params = super::network_enable_params(!experiment.capture_body_url_patterns.is_empty());
+        target.command("Network.enable", params, move |reply| {
             if reply.is_none() || !ready.active() {
                 done(sample_failure(
                     &ready,
@@ -1512,8 +1520,9 @@ fn start_spa(
                             ));
                             return;
                         }
-                        let (Some(t0), Some(seq), Some(page_id)) = (
+                        let (Some(t0), Some(time_origin), Some(seq), Some(page_id)) = (
                             nonnegative(&value["t0"]),
+                            nonnegative(&value["time_origin"]),
                             value["seq"].as_u64(),
                             page_session_id(&value["page_id"]),
                         ) else {
@@ -1530,8 +1539,13 @@ fn start_spa(
                         }
                         let trial = Trial::Spa(SpaTrial {
                             started,
-                            t0,
-                            seq,
+                            clock: TransitionClock {
+                                time_origin,
+                                t0,
+                                baseline_seq: seq,
+                                transitions: Vec::new(),
+                            },
+                            body_scope,
                             page_id: page_id.to_owned(),
                             network,
                         });
@@ -1623,7 +1637,7 @@ fn sample_now(
         .as_ref()
         .map_or_else(next_nav_id, |(id, ..)| id.clone());
     let since = match &trial {
-        Trial::Spa(spa) => spa.t0,
+        Trial::Spa(spa) => spa.clock.t0,
         _ => 0.0,
     };
     let elapsed = matched.map_or_else(
@@ -1642,7 +1656,7 @@ fn sample_now(
     let window = (since, since + elapsed as f64);
     let had_trial = !matches!(trial, Trial::Measure);
     let spa_baseline = match &trial {
-        Trial::Spa(spa) => Some((spa.page_id.clone(), spa.seq)),
+        Trial::Spa(spa) => Some((spa.page_id.clone(), spa.clock.baseline_seq)),
         _ => None,
     };
     let spa_baseline_seen = spa_baseline.is_some();
@@ -1670,41 +1684,48 @@ fn sample_now(
         payload["adblock_decisions"] = json!(adblock.recent());
         let mut network_completeness = Value::Null;
         let mut overhead = poll_overhead;
-        if let Some((_, network_overhead, completeness, events, failures, retries)) = network {
+        let mut trial = trial;
+        if let Trial::Spa(spa) = &mut trial {
+            spa.clock.transitions = payload["spa_transitions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|event| Some((event["t_ms"].as_f64()?, event["seq"].as_u64()?)))
+                .collect();
+        }
+        let spa = match &trial {
+            Trial::Spa(spa) => Some(&spa.clock),
+            _ => None,
+        };
+        if let Some((_, network_overhead, completeness, mut events, mut failures, retries)) =
+            network
+        {
             overhead += network_overhead;
             if completeness["truncated"] == true {
                 payload["completeness"]["truncated"] = json!(true);
             }
             network_completeness = completeness;
             payload["runtime_diagnostics"]["retry_summary"] = retries;
+            if let Some(spa) = spa {
+                for row in events.iter_mut().chain(&mut failures) {
+                    let epoch = row["request_started_epoch_ms"].as_f64();
+                    spa.tag(row, epoch);
+                }
+            }
             payload["early_network_events"] = json!(events);
             payload["network_failures"] = json!(failures);
         }
-        let mut truncated_bodies = 0;
-        if let Trial::Reload(witness) = trial {
-            let (bodies, pending, oversized) = witness
-                .bodies
-                .lock()
-                .map(|mut bodies| {
-                    let captured = std::mem::take(&mut bodies.captured);
-                    (captured, bodies.pending, bodies.oversized)
-                })
-                .map(|(captured, pending, oversized)| {
-                    (
-                        store_trial_bodies(witness.body_scope, &nav_id, captured),
-                        pending,
-                        oversized,
-                    )
-                })
-                .unwrap_or_default();
-            truncated_bodies = oversized
-                + bodies
-                    .iter()
-                    .filter(|body| body["stored_full"] == false)
-                    .count();
-            payload["captured_bodies"] = json!(bodies);
-            payload["completeness"]["body_reads_pending_at_stop"] = json!(pending);
-        }
+        let bodies = match &trial {
+            Trial::Reload(witness) => Some((witness.body_scope, &witness.bodies)),
+            Trial::Spa(spa) => Some((spa.body_scope, &spa.network.bodies)),
+            Trial::Measure => None,
+        };
+        let truncated_bodies = bodies
+            .and_then(|(scope, bodies)| {
+                let captures = std::mem::take(&mut *bodies.lock().ok()?);
+                Some(captures.store(scope, &nav_id, spa, 0).write(&mut payload))
+            })
+            .unwrap_or_default();
         payload["nav_id"] = json!(nav_id);
         payload["observer_diagnostics"] = network::observer_diagnostics(
             &nav_id,
@@ -2052,7 +2073,7 @@ fn reload_document(
                 scope,
                 window,
                 revoked.clone(),
-                (patterns, loader.clone()),
+                (patterns, NetworkDocument::Reload(loader.clone())),
             ) else {
                 done(Err(super::failure_payload(
                     "cdp_enable",
@@ -2073,12 +2094,7 @@ fn reload_document(
                 revoked,
             };
             let ready = reload.clone();
-            let params = if capture {
-                json!({"maxTotalBufferSize":16 * 1024 * 1024,
-                    "maxResourceBufferSize":body_store::MAX_SINGLE_BODY_BYTES})
-            } else {
-                json!({})
-            };
+            let params = super::network_enable_params(capture);
             reload.command("Network.enable", params, move |reply| {
                 if reply.is_none()
                     || !ready.active()
@@ -2248,54 +2264,125 @@ mod tests {
     }
 
     #[test]
-    fn captures_matching_json_into_the_exact_work_scope() {
+    fn spa_captures_use_request_start_and_report_each_failure() {
         use zephium_core::ids::{ProfileId, WorkId};
 
         let profile = ProfileId::from(9812);
         let scope = (profile, Some(WorkId::from(43_u128)));
-        let patterns = ["/data.json".to_owned()];
-        let mut bodies = TrialBodies::default();
-        let response = |id, mime, loader| {
+        let args = json!({
+            "mode":"reload_benchmark","transition_mode":"spa_navigate",
+            "transition_script":"history.pushState({}, '', '/next')",
+            "capture_body_url_patterns":["/player"]
+        });
+        let options = ZeusPageExperiment::parse(&args).unwrap();
+        let patterns = &options.capture_body_url_patterns;
+        let mut trace = network::Trace::default();
+        let mut bodies = BodyCaptures::default();
+        let clock = TransitionClock {
+            time_origin: 1000.0,
+            t0: 10.5,
+            baseline_seq: 4,
+            transitions: vec![(12.0, 5)],
+        };
+        let response = |id: &str, mime: &str, loader: &str| {
             json!({
-                "requestId": id, "loaderId": loader,
-                "response": {"url":"https://example.test/data.json?token=hidden",
-                             "status":200,"mimeType":mime}
+                "requestId":id, "loaderId":loader, "timestamp":1.020,
+                "response":{"url":"https://example.test/player?token=hidden","status":200,"mimeType":mime}
             })
         };
-        bodies.record(&patterns, "previous", &response("1", "text/html", "new"));
-        assert!(bodies.begin("1").is_none());
-        bodies.record(
-            &patterns,
-            "previous",
-            &response("2", "application/json", "previous"),
-        );
-        assert!(bodies.begin("2").is_none());
-        bodies.record(
-            &patterns,
-            "previous",
-            &response("2", "application/json", "new"),
-        );
-        let tracked = bodies.begin("2").unwrap();
-        assert!(bodies.begin("2").is_none());
-        let captured = store_trial_bodies(
-            scope,
-            "nav_trial",
-            vec![(
-                1,
-                "2".into(),
-                tracked,
-                r#"{"ok":true,"password":"secret"}"#.into(),
-            )],
-        );
+        let mut record = |id: &str, started: f64, mime| {
+            trace.record(
+                network::REQUEST,
+                &json!({
+                    "requestId":id, "loaderId":"same", "timestamp":started, "wallTime":started,
+                    "request":{"url":"https://example.test/player","method":"GET"}
+                }),
+                true,
+            );
+            let item = response(id, mime, "same");
+            trace.record(network::RESPONSE, &item, true);
+            bodies.record(patterns, &item, trace.request_start(&item));
+        };
+        record("pre", 1.0104, "application/json");
+        record("post", 1.0125, "application/vnd.yt-ump");
+        record("late", 1.011, "application/json");
+        record("bad64", 1.013, "application/vnd.yt-ump");
+        record("cdp", 1.013, "application/json");
+        record("large", 1.013, "application/json");
+        record("private", 1.013, "text/plain");
+        record("aborted", 1.013, "application/json");
+        record("pending", 1.013, "application/json");
+        for (id, reply) in [
+            (
+                "pre",
+                Some(json!({"body":r#"{"ok":true,"password":"secret"}"#})),
+            ),
+            ("post", Some(json!({"body":"FQH/","base64Encoded":true}))),
+            ("bad64", Some(json!({"body":"!!!!","base64Encoded":true}))),
+            ("cdp", None),
+            ("large", Some(json!({"oversized":true}))),
+            ("private", Some(json!({"body":"Cookie: SID=private"}))),
+        ] {
+            assert!(bodies.begin(id));
+            bodies.complete(id.to_owned(), 1020, reply);
+        }
+        bodies.fail_waiting("aborted");
+        assert!(bodies.begin("pending"));
+        let output = bodies.store(scope, "nav_trial", Some(&clock), 0);
+        let mut payload = json!({});
+        assert_eq!(output.write(&mut payload), 1);
+        assert_eq!(payload["completeness"]["body_reads_pending_at_stop"], 1);
+        let captured = payload["captured_bodies"].as_array().unwrap();
+        assert_eq!(captured.len(), 2);
         assert_eq!(captured[0]["nav_id"], "nav_trial");
-        assert_eq!(captured[0]["url"], "https://example.test/data.json");
+        assert_eq!(captured[0]["url"], "https://example.test/player");
+        assert_eq!(captured[0]["source"], "server_raw");
+        assert_eq!(captured[0]["transition_phase"], "pre_transition");
+        assert_eq!(captured[0]["spa_nav_seq"], 4);
+        assert_eq!(captured[1]["transition_phase"], "post_transition");
+        assert_eq!(captured[1]["spa_nav_seq"], 5);
+        assert_eq!(captured[1]["detected_format"], "ump");
+        assert_eq!(captured[1]["binary_summary"]["media_bytes"], 1);
         assert!(captured[0].get("body").is_none());
         let id = captured[0]["body_id"].as_str().unwrap();
         assert!(body_store::get((profile, None), id, None, None, 0, 128).is_none());
         let stored = body_store::get(scope, id, None, None, 0, 128).unwrap();
-        assert_eq!(stored["nav_id"], "nav_trial");
         assert!(stored.to_string().contains("[redacted]"));
         assert!(!stored.to_string().contains("secret"));
+        let failures = payload["body_capture_failures"].as_array().unwrap();
+        assert_eq!(failures.len(), 7);
+        for (id, reason) in [
+            ("late", "timeout_before_loading_finished"),
+            ("bad64", "base64_decode_failed"),
+            ("cdp", "cdp_get_body_failed"),
+            ("large", "size_exceeded"),
+            ("private", "credential_redacted"),
+            ("aborted", "cdp_get_body_failed"),
+            ("pending", "cdp_get_body_failed"),
+        ] {
+            let row = failures.iter().find(|row| row["request_id"] == id).unwrap();
+            assert_eq!(row["reason"], reason);
+            assert_eq!(row["url"], "https://example.test/player");
+            assert_eq!(row["status"], 200);
+            assert_eq!(row["transition_phase"], "post_transition");
+            assert_eq!(row["spa_nav_seq"], if id == "late" { 4 } else { 5 });
+        }
+        let (rows, _) = trace.take();
+        let mut pre = rows
+            .into_iter()
+            .find(|row| row["request_id"] == "pre")
+            .unwrap();
+        let request_epoch = pre["request_started_epoch_ms"].as_f64();
+        clock.tag(&mut pre, request_epoch);
+        assert_eq!(pre["transition_phase"], "pre_transition");
+        assert!(pre["response_epoch_ms"].as_u64().unwrap() > 1011);
+        assert!(
+            !NetworkDocument::Reload("same".into()).accepts_response(&response(
+                "pre",
+                "application/json",
+                "same"
+            ))
+        );
     }
 
     #[test]

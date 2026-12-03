@@ -849,7 +849,7 @@ async fn reload_benchmark(
                     return None;
                 }
                 let (send, receive) = tokio::sync::oneshot::channel();
-                engine.zeus_experiment_sample(fresh, experiment, Some(reload), call.revoked.clone(), deadline, move |result| {
+                engine.zeus_experiment_sample(fresh, (experiment, Some(context.work())), Some(reload), call.revoked.clone(), deadline, move |result| {
                     let _ = send.send(result);
                 });
                 let value = receive.await.ok()??;

@@ -146,12 +146,19 @@
   `zeus_ab_experiment` on one witnessed Browse tab. Arms can set different
   cache and blocker conditions. Use `clear_cache` before reload,
   `disable_cache` during the trial, and `capture_body_url_patterns` for
-  matching responses on full reloads. Both `zeus_page_experiment` in
+  matching responses on reload and SPA trials. Both `zeus_page_experiment` in
   `reload_benchmark` mode and `zeus_ab_experiment` accept `transition_mode`.
   It defaults to `reload`. Set it to `spa_navigate` with a nonempty guarded
   `transition_script` of at most 8192 bytes to trigger a transition within
-  the witnessed document. SPA preload runs in the current document. A
-  `playing` event from the pre-transition playback session is marked
+  the witnessed document. SPA preload runs in the current document.
+  Network evidence is armed before the transition script. Response and body
+  phases use request start relative to script invocation. Missing start
+  evidence is classified as pre-transition. The sequence reflects SPA
+  transitions observed by the page probe. Captures report the scoped
+  `server_raw` body metadata and `body_capture_failures` separately from
+  `page_state` and `media_pipeline`. Binary body IDs expose paged summaries
+  with UMP framing counts and numeric server timing fields where available.
+  A `playing` event from the pre-transition playback session is marked
   `stale_pre_transition_session: true` and is excluded from
   `first_playing_since_transition_ms` and `spa_transition_to_playing_ms`.
   Both timings require a `playing` event from a new playback session. In A/B,

@@ -1311,7 +1311,7 @@ async fn sample_trial(
     let (send, receive) = oneshot::channel();
     engine.zeus_experiment_sample(
         fresh,
-        options.clone(),
+        (options.clone(), owner.work),
         reload,
         attempt.clone(),
         deadline,

@@ -101,6 +101,7 @@ struct Request {
     initiator_url: Option<String>,
     initiator_stack: Vec<Value>,
     request_timestamp_ms: Option<f64>,
+    request_started_epoch_ms: Option<f64>,
     retry_attempt: Option<usize>,
 }
 
@@ -190,10 +191,14 @@ fn response_origin(synthetic: bool, response: &Value) -> &'static str {
 }
 
 fn wall_time(item: &Value) -> Option<u64> {
+    wall_time_precise(item).map(|epoch| epoch.round() as u64)
+}
+
+fn wall_time_precise(item: &Value) -> Option<f64> {
     let epoch = item["wallTime"].as_f64()? * 1000.0;
     (1.0..=(1u64 << 53) as f64)
         .contains(&epoch)
-        .then(|| epoch.round() as u64)
+        .then_some(epoch)
 }
 
 fn monotonic_timestamp_ms(item: &Value) -> Option<f64> {
@@ -324,6 +329,12 @@ impl Trace {
         &self.nav_id
     }
 
+    pub(super) fn request_start(&self, item: &Value) -> Option<f64> {
+        self.requests
+            .get(request_id(item)?)?
+            .request_started_epoch_ms
+    }
+
     pub(super) fn record(&mut self, method: &str, item: &Value, reload: bool) {
         let Some(id) = request_id(item) else {
             return;
@@ -447,6 +458,7 @@ impl Trace {
                         initiator_url: source.and_then(Value::as_str).and_then(origin_path),
                         initiator_stack: initiator_stack(item),
                         request_timestamp_ms: timestamp_ms,
+                        request_started_epoch_ms: wall_time_precise(item),
                         retry_attempt,
                     },
                 );
@@ -530,6 +542,7 @@ impl Trace {
                     "redirect_from":request.and_then(|entry| entry.redirect_from.as_deref()),
                     "epoch_ms":epoch,"t_ms":epoch.saturating_sub(clock_origin),
                     "started_epoch_ms":started_epoch_ms,
+                    "request_started_epoch_ms":self.request_start(item),
                     "response_epoch_ms":epoch,
                     "clock_origin_epoch_ms":clock_origin,
                     "query_class":query,"media_role":classification_field(query, "media_role", "unknown"),
@@ -613,6 +626,7 @@ impl Trace {
                     "classification_status":classification_field(query, "classification_status", "undetermined"),
                     "confidence":classification_field(query, "confidence", "low"),
                     "failure_source":failure_source(matched.is_some(), item),
+                    "request_started_epoch_ms":self.request_start(item),
                     "matched_adblock_seq_id":matched.as_ref().map(|entry| entry.0),
                     "matched_adblock_rule":matched.as_ref().and_then(|entry| entry.1.as_deref()),
                     "matched_adblock_source":matched.as_ref().and_then(|entry| entry.2.as_deref()),

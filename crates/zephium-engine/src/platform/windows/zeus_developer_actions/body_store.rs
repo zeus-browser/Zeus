@@ -34,6 +34,12 @@ struct StoredBody {
     parsed_json: Option<Value>,
     stored_full: bool,
     is_json: bool,
+    raw_binary: Option<Box<[u8]>>,
+    detected_format: &'static str,
+    binary_summary: Option<Value>,
+    response_summary: Option<Value>,
+    transition_phase: Option<&'static str>,
+    spa_nav_seq: Option<u64>,
     charge: usize,
 }
 
@@ -98,16 +104,30 @@ impl StoredBody {
     }
 
     fn metadata(&self) -> Value {
-        json!({
+        let mut metadata = json!({
             "body_id":self.body_id, "nav_id":self.nav_id, "epoch_ms":self.epoch_ms, "url":self.response.url,
             "status":self.response.status, "mime_type":self.response.mime_type,
-            "request_id":self.request_id, "total_bytes":self.raw_text.len(),
-            "is_json":self.is_json, "stored_full":self.stored_full
-        })
+            "request_id":self.request_id,
+            "total_bytes":self.raw_binary.as_deref().map_or(self.raw_text.len(), <[u8]>::len),
+            "is_json":self.is_json, "stored_full":self.stored_full,
+            "is_binary":self.raw_binary.is_some(), "detected_format":self.detected_format,
+            "source":"server_raw", "transition_phase":self.transition_phase,
+            "spa_nav_seq":self.spa_nav_seq
+        });
+        if let Some(summary) = &self.response_summary {
+            metadata["response_summary"] = summary.clone();
+        }
+        if let Some(summary) = &self.binary_summary {
+            metadata["binary_summary"] = summary.clone();
+        }
+        metadata
     }
 
     fn inline(&self, limit: usize) -> Value {
         let mut item = self.metadata();
+        if self.raw_binary.is_some() {
+            return item;
+        }
         let truncated = self.raw_text.len() > limit || !self.stored_full;
         item["truncated"] = json!(truncated);
         item["body"] = if !truncated {
@@ -143,7 +163,8 @@ impl Store {
     }
 }
 
-pub(super) fn capture(
+#[cfg(debug_assertions)]
+fn capture(
     scope: Scope,
     epoch_ms: u64,
     nav_id: Option<&str>,
@@ -153,7 +174,17 @@ pub(super) fn capture(
     preview_limit: usize,
 ) -> Option<Value> {
     let body = prepare(scope, epoch_ms, nav_id, response, request_id, text)?;
-    STORE.lock().ok()?.insert(body, preview_limit)
+    save(body, (None, None), preview_limit)
+}
+
+fn save(
+    mut body: StoredBody,
+    (phase, seq): (Option<&'static str>, Option<u64>),
+    limit: usize,
+) -> Option<Value> {
+    body.transition_phase = phase;
+    body.spa_nav_seq = seq;
+    STORE.lock().ok()?.insert(body, limit)
 }
 
 #[cfg(debug_assertions)]
@@ -162,6 +193,7 @@ pub(crate) fn capture_timeline_fixture(scope: Scope) -> Vec<Value> {
         url: "https://example.test/data.json".into(),
         status: 200,
         mime_type: "application/json".into(),
+        ump_query: false,
     };
     capture(
         scope,
@@ -203,6 +235,7 @@ fn prepare(
         parsed_json = None;
     }
     let is_json = parsed_json.is_some();
+    let response_summary = parsed_json.as_ref().and_then(response_summary);
     raw_text.shrink_to_fit();
     let nav_id = nav_id.map(str::to_owned);
     let mut charge = size_of::<StoredBody>()
@@ -211,6 +244,7 @@ fn prepare(
         + response.mime_type.capacity()
         + request_id.capacity()
         + nav_id.as_ref().map_or(0, String::capacity)
+        + response_summary.as_ref().map_or(0, json_heap_bytes)
         + 24;
     let cache_charge = parsed_json.as_ref().map_or(0, json_heap_bytes);
     if charge + cache_charge <= MAX_TOTAL_STORE_BYTES {
@@ -234,7 +268,238 @@ fn prepare(
         parsed_json,
         stored_full,
         is_json,
+        raw_binary: None,
+        detected_format: if is_json { "json" } else { "text" },
+        binary_summary: None,
+        response_summary,
+        transition_phase: None,
+        spa_nav_seq: None,
         charge,
+    })
+}
+
+fn response_summary(value: &Value) -> Option<Value> {
+    let fields = value.as_object()?;
+    let mut summary = serde_json::Map::new();
+    if let Some(status) = value
+        .pointer("/playabilityStatus/status")
+        .and_then(Value::as_str)
+    {
+        if status.len() <= 64 && status.bytes().all(|b| b.is_ascii_uppercase() || b == b'_') {
+            summary.insert("playability_status".into(), json!(status));
+        }
+    }
+    for (key, count) in [
+        ("adPlacements", "ad_placements_count"),
+        ("adSlots", "ad_slots_count"),
+        ("playerAds", "player_ads_count"),
+    ] {
+        if let Some(items) = value[key].as_array() {
+            summary.insert(count.into(), json!(items.len()));
+        }
+    }
+    if !summary.is_empty()
+        || fields.contains_key("playabilityStatus")
+        || fields.contains_key("streamingData")
+    {
+        summary.insert(
+            "has_streaming_data".into(),
+            json!(value["streamingData"].is_object()),
+        );
+    }
+    (!summary.is_empty()).then_some(Value::Object(summary))
+}
+
+pub(super) enum ResponseBody {
+    Text(String),
+    Binary(Vec<u8>),
+}
+
+pub(super) fn capture_response(
+    (scope, epoch_ms, nav_id): (Scope, u64, &str),
+    response: TrackedResponse,
+    request_id: String,
+    data: ResponseBody,
+    transition: (Option<&'static str>, Option<u64>),
+    limit: usize,
+) -> Option<Value> {
+    let body = match data {
+        ResponseBody::Text(text) => {
+            prepare(scope, epoch_ms, Some(nav_id), response, request_id, &text)?
+        }
+        ResponseBody::Binary(bytes) => {
+            capture_binary(scope, epoch_ms, nav_id, response, request_id, bytes)?
+        }
+    };
+    save(body, transition, limit)
+}
+
+fn capture_binary(
+    scope: Scope,
+    epoch_ms: u64,
+    nav_id: &str,
+    response: TrackedResponse,
+    request_id: String,
+    bytes: Vec<u8>,
+) -> Option<StoredBody> {
+    if bytes.len() > MAX_SINGLE_BODY_BYTES {
+        return None;
+    }
+    let declared_ump = response.mime_type.to_ascii_lowercase().contains("ump");
+    let ump = (declared_ump || response.ump_query).then(|| parse_ump_summary(&bytes));
+    let ump = ump.filter(|summary| declared_ump || summary["parse_ok"] == true);
+    let detected_format = if ump.is_some() {
+        "ump"
+    } else {
+        "binary_unknown"
+    };
+    // Keep binary bytes private and charge them to the same ring budget.
+    // The public read paths only project metadata and scalar framing evidence.
+    let summary = ump.unwrap_or_else(|| {
+        json!({
+            "byte_length":bytes.len(), "parse_ok":false, "reason":"unknown_binary_format"
+        })
+    });
+    let mut body = prepare(scope, epoch_ms, Some(nav_id), response, request_id, "")?;
+    body.charge += bytes.len() + json_heap_bytes(&summary);
+    body.raw_binary = Some(bytes.into_boxed_slice());
+    body.detected_format = detected_format;
+    body.binary_summary = Some(summary);
+    Some(body)
+}
+
+fn ump_varint(input: &mut &[u8]) -> Option<u32> {
+    let first = *input.first()?;
+    let (count, first_bits) = match first {
+        0..=0x7f => (1, 7),
+        0x80..=0xbf => (2, 6),
+        0xc0..=0xdf => (3, 5),
+        0xe0..=0xef => (4, 4),
+        _ => (5, 0),
+    };
+    let (head, rest) = input.split_at_checked(count)?;
+    let mut value = u32::from(first) & ((1 << first_bits) - 1);
+    for (index, byte) in head[1..].iter().enumerate() {
+        value |= u32::from(*byte) << (first_bits + 8 * index);
+    }
+    *input = rest;
+    Some(value)
+}
+
+fn protobuf_varint(input: &mut &[u8]) -> Option<u64> {
+    let mut value = 0;
+    for shift in (0..64).step_by(7) {
+        let (&byte, rest) = input.split_first()?;
+        *input = rest;
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn next_request_policy(mut input: &[u8]) -> Option<Value> {
+    let names = [
+        "target_audio_readahead_ms",
+        "target_video_readahead_ms",
+        "max_time_since_last_request_ms",
+        "backoff_time_ms",
+        "min_audio_readahead_ms",
+        "min_video_readahead_ms",
+    ];
+    let mut timings = serde_json::Map::new();
+    while !input.is_empty() {
+        let tag = protobuf_varint(&mut input)?;
+        let field = tag >> 3;
+        if !(1..=0x1fff_ffff).contains(&field) {
+            return None;
+        }
+        let skip = match tag & 7 {
+            0 => {
+                let value = protobuf_varint(&mut input)?;
+                if field <= names.len() as u64 {
+                    timings.insert(names[field as usize - 1].into(), json!(value));
+                }
+                continue;
+            }
+            1 => 8,
+            2 => usize::try_from(protobuf_varint(&mut input)?).ok()?,
+            5 => 4,
+            _ => return None,
+        };
+        input = input.get(skip..)?;
+    }
+    Some(Value::Object(timings))
+}
+
+fn parse_ump_summary(bytes: &[u8]) -> Value {
+    let mut input = bytes;
+    let mut media_count = 0;
+    let mut media_bytes = 0;
+    let mut controls = std::collections::BTreeMap::new();
+    let mut unknown = std::collections::BTreeSet::new();
+    let mut unknown_truncated = false;
+    let mut policy = None;
+    let mut invalid_policies = 0;
+    let mut offset = 0;
+    let mut error = bytes.is_empty().then_some("empty_stream");
+    while !input.is_empty() {
+        let Some(part_type) = ump_varint(&mut input) else {
+            error = Some("truncated_part_type");
+            break;
+        };
+        let Some(length) = ump_varint(&mut input) else {
+            error = Some("truncated_part_length");
+            break;
+        };
+        let Some((part, rest)) = input.split_at_checked(length as usize) else {
+            error = Some("truncated_part_payload");
+            break;
+        };
+        input = rest;
+        offset = bytes.len() - input.len();
+        let control = match part_type {
+            20 => "MEDIA_HEADER",
+            21 => {
+                media_count += 1;
+                media_bytes += part.len();
+                continue;
+            }
+            22 => "MEDIA_END",
+            35 => {
+                if let Some(timings) = next_request_policy(part) {
+                    policy = Some(timings);
+                } else {
+                    invalid_policies += 1;
+                }
+                "NEXT_REQUEST_POLICY"
+            }
+            43 => "SABR_REDIRECT",
+            44 => "SABR_ERROR",
+            57 => "SABR_CONTEXT_UPDATE",
+            58 => "STREAM_PROTECTION_STATUS",
+            59 => "SABR_CONTEXT_SENDING_POLICY",
+            _ => {
+                if unknown.len() < 64 {
+                    unknown.insert(part_type);
+                } else if !unknown.contains(&part_type) {
+                    unknown_truncated = true;
+                }
+                continue;
+            }
+        };
+        *controls.entry(control).or_insert(0) += 1;
+    }
+    json!({
+        "byte_length":bytes.len(), "parse_ok":error.is_none(), "parse_error":error,
+        "parsed_bytes":offset, "media_part_count":media_count, "media_bytes":media_bytes,
+        "control_parts":controls, "unknown_part_types":unknown,
+        "unknown_part_types_truncated":unknown_truncated,
+        "next_request_policy":policy, "invalid_next_request_policies":invalid_policies
     })
 }
 
@@ -259,7 +524,11 @@ fn page(
     limit: usize,
 ) -> Option<Value> {
     let projected;
-    let text = if let Some(path) = path {
+    let text = if body.raw_binary.is_some() {
+        let metadata = body.metadata();
+        projected = project(&metadata, path)?.to_string();
+        projected.as_str()
+    } else if let Some(path) = path {
         projected = project(body.json()?.as_ref(), Some(path))?.to_string();
         projected.as_str()
     } else {
@@ -375,12 +644,157 @@ mod tests {
                 url: "https://example.test/player".into(),
                 status: 200,
                 mime_type: "application/json".into(),
+                ump_query: false,
             },
             "1".into(),
             text,
         )
         .unwrap();
         store.insert(body, 20 * 1024).unwrap()
+    }
+
+    fn binary(mime: &str, ump_query: bool, bytes: &[u8]) -> StoredBody {
+        capture_binary(
+            (ProfileId::from(1), None),
+            1,
+            "nav1",
+            TrackedResponse {
+                url: "https://example.test/media".into(),
+                status: 200,
+                mime_type: mime.into(),
+                ump_query,
+            },
+            "1".into(),
+            bytes.to_vec(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ump_binary_captures_counts_and_policy_and_pages_summary() {
+        let bytes = [
+            20, 1, 0, 21, 3, 0xff, 0, 0xfe, 35, 8, 0x20, 0xe8, 0x20, 0x3a, 3, b'S', b'I', b'D', 99,
+            0,
+        ];
+        for (mime, hint) in [
+            ("application/vnd.yt-ump", false),
+            ("application/octet-stream", true),
+        ] {
+            let body = binary(mime, hint, &bytes);
+            let metadata = body.metadata();
+            assert_eq!(metadata["total_bytes"], bytes.len());
+            assert_eq!(metadata["is_binary"], true);
+            assert_eq!(metadata["is_json"], false);
+            assert_eq!(metadata["detected_format"], "ump");
+            let summary = &metadata["binary_summary"];
+            assert_eq!(summary["parse_ok"], true);
+            assert_eq!(summary["media_part_count"], 1);
+            assert_eq!(summary["media_bytes"], 3);
+            assert_eq!(
+                summary["control_parts"],
+                json!({"MEDIA_HEADER":1,"NEXT_REQUEST_POLICY":1})
+            );
+            assert_eq!(summary["unknown_part_types"], json!([99]));
+            assert_eq!(
+                summary["next_request_policy"],
+                json!({"backoff_time_ms":4200})
+            );
+            assert!(!metadata.to_string().contains("SID"));
+            assert_eq!(
+                page(
+                    &body,
+                    Some("binary_summary.next_request_policy.backoff_time_ms"),
+                    None,
+                    0,
+                    4
+                )
+                .unwrap()["text"],
+                "4200"
+            );
+            let one = page(&body, None, None, 0, 12).unwrap();
+            let offset = one["next_offset"].as_u64().unwrap() as usize;
+            let two = page(&body, None, None, offset, MAX_PAGE_BYTES).unwrap();
+            let full = format!(
+                "{}{}",
+                one["text"].as_str().unwrap(),
+                two["text"].as_str().unwrap()
+            );
+            assert_eq!(serde_json::from_str::<Value>(&full).unwrap(), metadata);
+        }
+    }
+
+    #[test]
+    fn ump_truncation_keeps_partial_counts_and_opaque_binary_exposes_only_length() {
+        for (suffix, error) in [
+            (&[0x80][..], "truncated_part_type"),
+            (&[20, 0xc0, 0][..], "truncated_part_length"),
+            (&[20, 3, 1, 2][..], "truncated_part_payload"),
+        ] {
+            let bytes = [&[21, 1, 0][..], suffix].concat();
+            let metadata = binary("application/vnd.yt-ump", false, &bytes).metadata();
+            assert_eq!(metadata["detected_format"], "ump");
+            let summary = &metadata["binary_summary"];
+            assert_eq!(summary["parse_ok"], false);
+            assert_eq!(summary["parse_error"], error);
+            assert_eq!(summary["parsed_bytes"], 3);
+            assert_eq!(summary["media_bytes"], 1);
+            let unknown = binary("application/octet-stream", true, &bytes).metadata();
+            assert_eq!(unknown["detected_format"], "binary_unknown");
+            assert_eq!(
+                unknown["binary_summary"],
+                json!({
+                    "byte_length":bytes.len(),"parse_ok":false,"reason":"unknown_binary_format"
+                })
+            );
+        }
+        let unknown = binary("application/octet-stream", false, &[0xff]).metadata();
+        assert_eq!(unknown["detected_format"], "binary_unknown");
+        assert_eq!(unknown["binary_summary"]["parse_ok"], false);
+        let invalid_policy = parse_ump_summary(&[35, 2, 0x20, 0x80, 22, 0]);
+        assert_eq!(invalid_policy["parse_ok"], true);
+        assert_eq!(invalid_policy["invalid_next_request_policies"], 1);
+        assert_eq!(invalid_policy["control_parts"]["MEDIA_END"], 1);
+    }
+
+    #[test]
+    fn ump_varint_decodes_all_widths() {
+        for (encoded, expected) in [
+            (&[0x7f][..], 127),
+            (&[0x81, 2], 1 + (2 << 6)),
+            (&[0xc1, 2, 3], 1 + (2 << 5) + (3 << 13)),
+            (&[0xe1, 2, 3, 4], 1 + (2 << 4) + (3 << 12) + (4 << 20)),
+            (&[0xff, 1, 2, 3, 4], u32::from_le_bytes([1, 2, 3, 4])),
+        ] {
+            let mut input = encoded;
+            assert_eq!(ump_varint(&mut input), Some(expected));
+            assert!(input.is_empty());
+        }
+    }
+
+    #[test]
+    fn player_summary_does_not_change_json_or_generic_text() {
+        let mut store = Store::default();
+        let player = json!({
+            "playabilityStatus":{"status":"OK"},"streamingData":{},
+            "adPlacements":[{}, {}],"adSlots":[],"playerAds":[{}],"other":23
+        });
+        let preview = store_body(&mut store, &player.to_string());
+        assert_eq!(preview["body"], player);
+        assert_eq!(preview["is_json"], true);
+        assert_eq!(preview["is_binary"], false);
+        assert_eq!(preview["detected_format"], "json");
+        assert_eq!(
+            preview["response_summary"],
+            json!({
+                "playability_status":"OK","has_streaming_data":true,"ad_placements_count":2,
+                "ad_slots_count":0,"player_ads_count":1
+            })
+        );
+        let generic = store_body(&mut store, r#"{"id":1}"#);
+        assert!(generic.get("response_summary").is_none());
+        let text = store_body(&mut store, "plain text");
+        assert_eq!(text["body"], "plain text");
+        assert_eq!(text["detected_format"], "text");
     }
 
     #[test]

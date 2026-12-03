@@ -2158,7 +2158,7 @@ impl WebviewEngine {
     pub fn zeus_experiment_sample(
         &self,
         document: ZeusNativeDocumentWitness,
-        experiment: ZeusPageExperiment,
+        (experiment, work): (ZeusPageExperiment, Option<zephium_core::ids::WorkId>),
         reload: Option<ZeusReloadWitness>,
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
@@ -2169,11 +2169,13 @@ impl WebviewEngine {
             done,
             |done| done(failure("host_dispatch", "engine_host_unavailable")),
             move |host, done| {
+                let body_scope = (document.profile, work);
                 let valid = match (experiment.reload_options(), reload.as_ref()) {
                     (None, None) => true,
                     (Some((_, window)), Some(reload)) => {
                         (experiment.stop_condition_script.is_some()
                             || reload.started_at().elapsed() >= window)
+                            && reload.body_scope() == body_scope
                             && host.zeus_experiment_reload_committed(document, reload)
                     }
                     _ => false,
@@ -2187,7 +2189,14 @@ impl WebviewEngine {
                     done(failure("scope_changed", "document_or_permission_changed"));
                     return;
                 };
-                benchmark::sample(view, experiment, reload, deadline, current, Box::new(done));
+                benchmark::sample(
+                    view,
+                    (experiment, body_scope),
+                    reload,
+                    deadline,
+                    current,
+                    Box::new(done),
+                );
             },
         );
     }
