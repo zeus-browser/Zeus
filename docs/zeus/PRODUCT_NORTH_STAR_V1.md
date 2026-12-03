@@ -209,8 +209,14 @@ require a different, high-cost Chromium/browser-services project.
 Changing this boundary requires an explicit owner decision; it is not
 silently authorized by the word "complete".
 
-## Future owner-only developer tooling note (2026-12-03)
+## Owner roadmap & future publication notes (2026-12-03)
 
+- **Future OSS release intent:** The owner intends to eventually publish Zeus as
+  Open Source Software (OSS). Keep commit history free of secrets, personal
+  profile data, and non-redistributable binaries; preserve upstream Zephium and
+  third-party license/notice attribution; and keep owner-only QA/developer
+  tooling (`zeus-native-qa` and the localhost Owner MCP bridge) cleanly isolated
+  from public builds.
 - **Owner-only native debugger & OS-level MCP architecture (future goal, not shipped to end users):**
   Build a dedicated native debugger and OS-level MCP structure strictly for the
   developer/owner's own local workflow to make browser/system lightweighting and
