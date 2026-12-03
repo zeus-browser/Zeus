@@ -2882,6 +2882,7 @@ mod tests {
                 "diff",
                 "list_runs",
                 "get_run",
+                "diff_runs",
                 "query_timeline",
                 "trace_chain",
                 "aggregate"

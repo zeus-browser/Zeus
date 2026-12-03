@@ -158,6 +158,17 @@
   `server_raw` body metadata and `body_capture_failures` separately from
   `page_state` and `media_pipeline`. Binary body IDs expose paged summaries
   with UMP framing counts and numeric server timing fields where available.
+  Observations and experiments stop admitting new body candidates at the
+  collection cutoff. Matched responses still awaiting `Network.loadingFinished`
+  and outstanding `Network.getResponseBody` calls can settle during a grace
+  window of up to 1500 ms within the overall deadline. The drain ends early
+  when both queues are empty. `observer_diagnostics` reports
+  `body_drain_waited_ms` and `body_in_flight_at_end` (outstanding CDP body calls).
+  An unresolved candidate reports `capture_deadline_exceeded` with
+  `drain_waited_ms` and `loading_finished`. The fixed failure reasons are
+  `webview2_internal_error`, `cdp_error`, `capture_deadline_exceeded`,
+  `evicted_from_buffer`, `parse_failed`, `size_or_count_limit_exceeded`,
+  `target_lost_on_navigation`, `credential_redacted`, and `unknown`.
   A `playing` event from the pre-transition playback session is marked
   `stale_pre_transition_session: true` and is excluded from
   `first_playing_since_transition_ms` and `spa_transition_to_playing_ms`.
@@ -392,6 +403,19 @@ and numeric array indices. The default page is 4096 bytes and the maximum
 is 64 KiB. Read `total_bytes`, `returned_bytes`, and `has_more` and follow
 `next_offset` to reconstruct the full retained detail. Invalid arguments
 identify the field, operation, ID, limit or reversed time bounds.
+
+`diff_runs` compares two retained runs in the caller's scope via
+`left_run_id` and `right_run_id`. An optional `json_path` accepts a dot path
+with numeric array indices and up to 512 characters. Without a path, the
+comparison covers outcome, navigation, media, observer and retry diagnostics,
+custom metrics, captured-body summaries including UMP `backoff_time_ms`,
+body-capture failures, and the network-failure count. Results include up to
+96 differences and per-run completeness with degradation, dropped counters,
+and body-capture failure counts. A numeric zero is an observation. A null or
+absent value gives `missing_left` or `missing_right` if the other side has a
+value. If an explicit path is unobserved on both sides, it gives
+`both_missing`. A `changed` numeric row includes the finite right-minus-left
+`delta`. The capabilities report includes `diff_runs` in `data_ops`.
 
 `zeus_page_action` with `list_tabs` lists logical Browse tabs throughout
 the admitted regular profile. Native `webview_ready` and `committed` flags

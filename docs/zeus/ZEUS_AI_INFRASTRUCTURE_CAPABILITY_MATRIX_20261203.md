@@ -15,8 +15,8 @@
 | `zeus_cdp` | `full` + `confirm` | Generic low-level CDP primitive: `op: "call"` (any diagnostic/DOM/CSS/JS/Media/Debugger/Profiler/HeapProfiler/Emulation/Performance/Target method) and `op: "subscribe"` (up to 16 arbitrary CDP events for 500–20,000 ms with auto domain enable & receiver cleanup). Blocks only 9 direct cookie/browser-kill methods and redacts sensitive keys. |
 | `zeus_native_control` | `full` + `confirm` | Profile-scoped temporary QA overrides with TTL auto-expiry & WebView2 scriptlet refresh ACK: `raw_mode` (disables network blocking + scriptlets + cosmetics for pure WebView2 comparison), `disable_network_blocking`, `disable_scriptlets`, `disabled_scriptlets` (named scriptlets), `disable_cosmetics`, `bypass_hosts`, immediate `reset`, and internal `diagnostics` |
 | `zeus_ab_experiment` | `full` + `confirm` | Async 2–6 arm runner with 1–10 interleaved or sequential trials per arm. Transition mode and script can be set on the plan and overridden per arm. An explicit `reload` arm discards an inherited SPA script. Supports native and CDP overrides, diagnostic metrics and stop predicates. Reports linked `trial_run_ids`, restoration, missing samples and baseline deltas, including `spa_transition_to_playing_ms`. Optional raw trial summaries retain navigation, failure and observer diagnostics. `runner_ok_rate` uses all recorded trials. `target_ok_rate` uses boolean script results and is null when none are available. |
-| `zeus_data` | `full` + `confirm` | `list` / `get` / `diff` read captured bodies. `list_runs` filters metadata by kind (including `trial`), `parent_run_id`, `nav_id` and substring. `get_run` projects retained detail by dot path and pages UTF-8 JSON text in up to 64 KiB, reporting `total_bytes`, `returned_bytes`, `has_more` and `next_offset`. `query_timeline` and `trace_chain` expose causal rows. `aggregate` counts one layer with optional substring and time filters and returns up to 50 dot-path groups. |
-| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds up to 256 runs and 16 MiB of summaries per scope across at most 48 scopes, with a 1 MiB detail cap per run. `data_ops` includes `trace_chain`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
+| `zeus_data` | `full` + `confirm` | `list` / `get` / `diff` read captured bodies. `list_runs` filters metadata by kind (including `trial`), `parent_run_id`, `nav_id` and substring. `get_run` projects retained detail by dot path and pages UTF-8 JSON text in up to 64 KiB, reporting `total_bytes`, `returned_bytes`, `has_more` and `next_offset`. `diff_runs` compares two scoped run IDs and reports changed and missing observations with per-run completeness. `query_timeline` and `trace_chain` expose causal rows. `aggregate` counts one layer with optional substring and time filters and returns up to 50 dot-path groups. |
+| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds up to 256 runs and 16 MiB of summaries per scope across at most 48 scopes, with a 1 MiB detail cap per run. `data_ops` includes `trace_chain` and `diff_runs`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
 
 Both experiment MCP schemas expose flat `transition_mode` and
 `transition_script` properties. Rust enforces their permitted combinations.
@@ -28,6 +28,22 @@ drop data consumption, long timer and buffer append rows. A shortened reply mark
 `op: "get_run"` and that ID to retrieve the retained detail in up to 64 KiB
 UTF-8 pages. Captured body text
 is available separately through its scoped body ID.
+
+`diff_runs` accepts `left_run_id`, `right_run_id` and an optional
+`json_path` of up to 512 characters. Its 96-row cap covers changed values
+and missing observations separately, including a distinct status for an
+explicit path missing on both sides. Numeric changes report right-minus-left
+`delta`. Default fields include UMP `backoff_time_ms`, retry diagnostics and
+the network-failure count. Per-run completeness exposes observation degradation,
+dropped counts and body-capture failure counts.
+
+Observe and experiment body capture can drain outstanding matched responses
+and CDP body reads for up to 1500 ms within the operation deadline.
+`observer_diagnostics` reports `body_drain_waited_ms` and
+`body_in_flight_at_end`. A timed-out body reports
+`capture_deadline_exceeded` with the actual `drain_waited_ms` and a
+`loading_finished` flag. Other body-capture failures use the evidence-based
+[reason codes](NATIVE_DEVELOPER_AGENT_TARGET.md#current-source-status).
 
 Timeline and trace read retained `adblock`, `bodies`, `jobs` and `runs`
 rows. Adblock is scoped to the regular profile. Other layers are scoped to

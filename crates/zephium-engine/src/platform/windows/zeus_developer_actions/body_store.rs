@@ -310,6 +310,35 @@ fn response_summary(value: &Value) -> Option<Value> {
     (!summary.is_empty()).then_some(Value::Object(summary))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BodyFailure {
+    Webview2InternalError,
+    CdpError,
+    CaptureDeadlineExceeded,
+    EvictedFromBuffer,
+    ParseFailed,
+    SizeOrCountLimitExceeded,
+    TargetLostOnNavigation,
+    CredentialRedacted,
+    Unknown,
+}
+
+impl BodyFailure {
+    pub(super) const fn code(self) -> &'static str {
+        match self {
+            Self::Webview2InternalError => "webview2_internal_error",
+            Self::CdpError => "cdp_error",
+            Self::CaptureDeadlineExceeded => "capture_deadline_exceeded",
+            Self::EvictedFromBuffer => "evicted_from_buffer",
+            Self::ParseFailed => "parse_failed",
+            Self::SizeOrCountLimitExceeded => "size_or_count_limit_exceeded",
+            Self::TargetLostOnNavigation => "target_lost_on_navigation",
+            Self::CredentialRedacted => "credential_redacted",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 pub(super) enum ResponseBody {
     Text(String),
     Binary(Vec<u8>),
@@ -322,16 +351,32 @@ pub(super) fn capture_response(
     data: ResponseBody,
     transition: (Option<&'static str>, Option<u64>),
     limit: usize,
-) -> Option<Value> {
+) -> Result<Value, BodyFailure> {
     let body = match data {
         ResponseBody::Text(text) => {
-            prepare(scope, epoch_ms, Some(nav_id), response, request_id, &text)?
+            if response.mime_type.to_ascii_lowercase().contains("json")
+                && serde_json::from_str::<Value>(&text).is_err()
+            {
+                return Err(BodyFailure::ParseFailed);
+            }
+            prepare(scope, epoch_ms, Some(nav_id), response, request_id, &text)
         }
         ResponseBody::Binary(bytes) => {
-            capture_binary(scope, epoch_ms, nav_id, response, request_id, bytes)?
+            capture_binary(scope, epoch_ms, nav_id, response, request_id, bytes)
         }
-    };
-    save(body, transition, limit)
+    }
+    .ok_or(BodyFailure::Unknown)?;
+    if body.detected_format == "ump"
+        && body.binary_summary.as_ref().is_some_and(|summary| {
+            summary["parse_ok"] == false
+                || summary["invalid_next_request_policies"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+        })
+    {
+        return Err(BodyFailure::ParseFailed);
+    }
+    save(body, transition, limit).ok_or(BodyFailure::Unknown)
 }
 
 fn capture_binary(
@@ -668,6 +713,34 @@ mod tests {
             bytes.to_vec(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn capture_response_reports_malformed_declared_json_and_ump() {
+        let scope = (ProfileId::from(929), None);
+        for (mime_type, data) in [
+            ("application/json", ResponseBody::Text("{".into())),
+            (
+                "application/vnd.yt-ump",
+                ResponseBody::Binary(vec![21, 8, 1]),
+            ),
+        ] {
+            let result = capture_response(
+                (scope, 1, "nav929"),
+                TrackedResponse {
+                    url: "https://example.test/body".into(),
+                    status: 200,
+                    mime_type: mime_type.into(),
+                    ump_query: false,
+                },
+                "1".into(),
+                data,
+                (None, None),
+                0,
+            );
+            assert_eq!(result.unwrap_err(), BodyFailure::ParseFailed);
+        }
+        assert!(list(scope).is_empty());
     }
 
     #[test]

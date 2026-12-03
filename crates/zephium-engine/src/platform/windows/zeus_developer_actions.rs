@@ -22,6 +22,7 @@ use super::zeus_developer_telemetry::{
 };
 
 pub(crate) mod body_store;
+use body_store::BodyFailure;
 pub(crate) mod experiment;
 pub(crate) mod network;
 
@@ -458,10 +459,7 @@ impl Target {
         params: Value,
         done: impl FnOnce(Option<Value>) + 'static,
     ) {
-        let done: Completion = Rc::new(RefCell::new(Some(Box::new(done))));
-        let reply = done.clone();
         let limit = match method {
-            "Network.getResponseBody" => MAX_BODY_REPLY_BYTES,
             "Runtime.evaluate"
                 if matches!(
                     params["expression"].as_str(),
@@ -472,22 +470,39 @@ impl Target {
             }
             _ => MAX_REPLY_BYTES,
         };
+        Self::command_raw(core, method, params, move |result| {
+            let value = result
+                .ok()
+                .filter(|(succeeded, _)| *succeeded)
+                .and_then(|(_, data)| {
+                    if method == "Page.captureScreenshot" && data.len() > limit {
+                        Some(json!({"oversized":true}))
+                    } else if data.len() <= limit {
+                        serde_json::from_str::<Value>(&data)
+                            .ok()
+                            .filter(|value| value.is_object() && value.get("error").is_none())
+                    } else {
+                        None
+                    }
+                });
+            done(value);
+        });
+    }
+
+    fn command_raw(
+        core: &ICoreWebView2,
+        method: &'static str,
+        params: Value,
+        done: impl FnOnce(Result<(bool, String), BodyFailure>) + 'static,
+    ) {
+        let done = Rc::new(RefCell::new(Some(done)));
+        let reply = done.clone();
         let handler =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, data| {
-                // Screenshot replies can exceed the normal JSON parsing cap. A
-                // successful oversized native reply maps straight to the size error.
-                if status.is_ok()
-                    && matches!(method, "Page.captureScreenshot" | "Network.getResponseBody")
-                    && data.len() > limit
-                {
-                    settle(&reply, Some(json!({"oversized":true})));
-                    return Ok(());
+                let callback = reply.borrow_mut().take();
+                if let Some(callback) = callback {
+                    callback(Ok((status.is_ok(), data)));
                 }
-                let value = (status.is_ok() && data.len() <= limit)
-                    .then(|| serde_json::from_str::<Value>(&data).ok())
-                    .flatten()
-                    .filter(|value| value.is_object() && value.get("error").is_none());
-                settle(&reply, value);
                 Ok(())
             }));
         // SAFETY: the core and all continuation handlers are confined to the WebView2 STA.
@@ -500,7 +515,10 @@ impl Target {
         }
         .is_err()
         {
-            settle(&done, None);
+            let callback = done.borrow_mut().take();
+            if let Some(callback) = callback {
+                callback(Err(BodyFailure::Webview2InternalError));
+            }
         }
     }
 
@@ -1719,6 +1737,7 @@ impl Observation {
     fn settle(&self, result: Option<Value>) {
         self.timer.borrow_mut().take();
         self.receivers.borrow_mut().clear();
+        self.bodies.take();
         let domains = self.domains.take();
         drop(domains);
         settle(&self.done, result);
@@ -1797,8 +1816,8 @@ impl Observation {
             format!("({LIVE_SAMPLE})({duration_ms})"),
             true,
             move |reply| {
-                sample.window_start.take();
-                let finish_started = Instant::now();
+                let drain = BodyDrainWindow::new(sample.target.deadline);
+                sample.bodies.borrow_mut().close_admission(drain);
                 let Some(reply) = reply else {
                     sample.fail("snapshot_eval", "evaluation_failed");
                     return;
@@ -1813,7 +1832,16 @@ impl Observation {
                     return;
                 };
                 sample.overhead.set(sample.overhead.get() + page_overhead);
-                sample.finish(payload, is_youtube, finish_started);
+                let pending = sample.clone();
+                drain_bodies(
+                    drain,
+                    sample.target.clone(),
+                    move || pending.bodies.borrow().pending(),
+                    move |drain| {
+                        sample.window_start.take();
+                        sample.finish(payload, is_youtube, drain);
+                    },
+                );
             },
         );
     }
@@ -1843,7 +1871,8 @@ impl Observation {
         });
     }
 
-    fn finish(self: &Rc<Self>, mut payload: Value, is_youtube: bool, started: Instant) {
+    fn finish(self: &Rc<Self>, mut payload: Value, is_youtube: bool, drain: BodyDrain) {
+        let started = Instant::now();
         let sample = self.clone();
         self.target.command("Performance.getMetrics", json!({}), move |reply| {
             payload["metrics"] = json!(reply.and_then(metrics));
@@ -1851,7 +1880,7 @@ impl Observation {
             sample.target.command("Runtime.evaluate", json!({
                 "expression":TIMELINE,"returnByValue":true,"silent":true,
                 "timeout":sample.target.deadline.saturating_duration_since(Instant::now()).as_millis() as u64
-            }), move |reply| last.deliver(payload, reply, is_youtube, started));
+            }), move |reply| last.deliver(payload, reply, is_youtube, started, drain));
         });
     }
 
@@ -1861,6 +1890,7 @@ impl Observation {
         timeline: Option<Value>,
         is_youtube: bool,
         started: Instant,
+        drain: BodyDrain,
     ) {
         if !self.target.active() {
             self.fail("timeline_eval", "observation_deadline_elapsed");
@@ -1972,8 +2002,9 @@ impl Observation {
                         &nav_id,
                         None,
                         MAX_BODY_PREVIEW_BYTES,
+                        drain,
                     );
-                    let oversized = bodies.write(&mut payload);
+                    let (oversized, drain_diagnostics) = bodies.write(&mut payload);
                     if payload.to_string().len() > MAX_CAPTURE_BYTES {
                         if let Some(bodies) = payload["captured_bodies"].as_array_mut() {
                             for item in bodies.iter_mut().rev() {
@@ -2000,6 +2031,10 @@ impl Observation {
                         truncated_bodies + oversized,
                     );
                     let diagnostics = &mut payload["observer_diagnostics"];
+                    diagnostics["body_drain_waited_ms"] =
+                        drain_diagnostics["body_drain_waited_ms"].clone();
+                    diagnostics["body_in_flight_at_end"] =
+                        drain_diagnostics["body_in_flight_at_end"].clone();
                     if page_session_id(&navigation["page_session_id"]).is_none() {
                         unavailable(diagnostics, "page_session_unavailable");
                     }
@@ -2077,6 +2112,9 @@ fn capture_console(
     start: f64,
     args: Option<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>,
 ) {
+    if sample.bodies.borrow().drain_window.is_some() {
+        return;
+    }
     let mut entries = sample.console.borrow_mut();
     let Some(args) = args.filter(|_| entries.len() < 25) else {
         return;
@@ -2151,34 +2189,67 @@ fn matching_body_response(patterns: &[String], item: &Value) -> Option<(String, 
 
 const MAX_BODY_FAILURES: usize = 128;
 
-type BodyFailure = &'static str;
+fn body_reply(
+    result: Result<(bool, String), BodyFailure>,
+    current: bool,
+) -> Result<Value, BodyFailure> {
+    if !current {
+        return Err(BodyFailure::TargetLostOnNavigation);
+    }
+    let (succeeded, data) = result?;
+    if data.len() > MAX_BODY_REPLY_BYTES {
+        // The reply length alone cannot establish the size of the decoded body.
+        return Err(BodyFailure::Unknown);
+    }
+    let reply: Value = serde_json::from_str(&data).map_err(|_| {
+        if succeeded && data.trim_start().starts_with('{') {
+            BodyFailure::ParseFailed
+        } else {
+            BodyFailure::Unknown
+        }
+    })?;
+    if let Some(error) = reply["error"].as_object() {
+        return Err(match error.get("message").and_then(Value::as_str) {
+            Some(
+                "Request content was evicted from inspector cache"
+                | "No data found for resource with given identifier"
+                | "No resource with given identifier found",
+            ) => BodyFailure::EvictedFromBuffer,
+            _ => BodyFailure::CdpError,
+        });
+    }
+    if !succeeded {
+        return Err(BodyFailure::Unknown);
+    }
+    Ok(reply)
+}
 
 fn decode_response_body(
-    reply: Option<Value>,
+    reply: Result<Value, BodyFailure>,
     response: &TrackedResponse,
 ) -> Result<body_store::ResponseBody, BodyFailure> {
     use body_store::{ResponseBody, MAX_SINGLE_BODY_BYTES};
-    let mut reply = reply.ok_or("cdp_get_body_failed")?;
-    if reply["oversized"] == true {
-        return Err("size_exceeded");
-    }
-    let Value::String(text) = reply["body"].take() else {
-        return Err("cdp_get_body_failed");
+    let mut reply = reply?;
+    let Some(Value::String(text)) = reply.get_mut("body").map(Value::take) else {
+        return Err(BodyFailure::Unknown);
     };
     let declared_ump = response.mime_type.to_ascii_lowercase().contains("ump");
     let data = if reply["base64Encoded"] == true {
         if text.len() > MAX_SINGLE_BODY_BYTES.div_ceil(3) * 4 {
-            return Err("size_exceeded");
+            return Err(BodyFailure::SizeOrCountLimitExceeded);
         }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(text)
-            .map_err(|_| "base64_decode_failed")?;
+            .map_err(|_| BodyFailure::ParseFailed)?;
         if bytes.len() > MAX_SINGLE_BODY_BYTES {
-            return Err("size_exceeded");
+            return Err(BodyFailure::SizeOrCountLimitExceeded);
         }
         if is_text_or_json_mime(&response.mime_type) && !response.ump_query && !declared_ump {
             match String::from_utf8(bytes) {
                 Ok(text) => ResponseBody::Text(text),
+                Err(_) if response.mime_type.to_ascii_lowercase().contains("json") => {
+                    return Err(BodyFailure::ParseFailed);
+                }
                 Err(error) => ResponseBody::Binary(error.into_bytes()),
             }
         } else {
@@ -2186,7 +2257,7 @@ fn decode_response_body(
         }
     } else if declared_ump {
         if text.len() > MAX_SINGLE_BODY_BYTES {
-            return Err("size_exceeded");
+            return Err(BodyFailure::SizeOrCountLimitExceeded);
         }
         ResponseBody::Binary(text.into_bytes())
     } else {
@@ -2194,10 +2265,10 @@ fn decode_response_body(
     };
     if let ResponseBody::Text(text) = &data {
         if text.len() > MAX_SINGLE_BODY_BYTES {
-            return Err("size_exceeded");
+            return Err(BodyFailure::SizeOrCountLimitExceeded);
         }
         if body_store::text_has_credentials(text) && serde_json::from_str::<Value>(text).is_err() {
-            return Err("credential_redacted");
+            return Err(BodyFailure::CredentialRedacted);
         }
     }
     Ok(data)
@@ -2211,11 +2282,14 @@ struct BodyCandidate {
 #[derive(Default)]
 struct BodyCaptures {
     waiting: std::collections::BTreeMap<String, BodyCandidate>,
-    reading: std::collections::BTreeMap<String, BodyCandidate>,
+    in_flight_body_fetches: std::collections::BTreeMap<String, BodyCandidate>,
+    drain_window: Option<BodyDrainWindow>,
+    background_drain_waited: Option<Duration>,
     captured: Vec<(u64, String, BodyCandidate, body_store::ResponseBody)>,
-    failures: Vec<(String, BodyCandidate, BodyFailure)>,
+    failures: Vec<(String, BodyCandidate, BodyFailure, Option<(u64, bool)>)>,
     dropped_failures: usize,
     oversized: usize,
+    drain_timer_failed: bool,
 }
 
 struct BodyOutput {
@@ -2223,11 +2297,12 @@ struct BodyOutput {
     failures: Vec<Value>,
     dropped_failures: usize,
     pending: usize,
+    drain_waited_ms: u64,
     oversized: usize,
 }
 
 impl BodyOutput {
-    fn write(self, payload: &mut Value) -> usize {
+    fn write(self, payload: &mut Value) -> (usize, Value) {
         payload["captured_bodies"] = json!(self.captured);
         payload["body_capture_failures"] = json!(self.failures);
         payload["completeness"]["body_reads_pending_at_stop"] = json!(self.pending);
@@ -2235,21 +2310,36 @@ impl BodyOutput {
         if self.dropped_failures > 0 {
             payload["completeness"]["truncated"] = json!(true);
         }
-        self.oversized
+        (
+            self.oversized,
+            json!({
+                "body_drain_waited_ms": self.drain_waited_ms,
+                "body_in_flight_at_end": self.pending
+            }),
+        )
     }
 }
 
 impl BodyCaptures {
-    fn failed(&mut self, id: String, candidate: BodyCandidate, reason: BodyFailure) {
-        self.oversized += usize::from(reason == "size_exceeded");
+    fn failed(
+        &mut self,
+        id: String,
+        candidate: BodyCandidate,
+        reason: BodyFailure,
+        drain: Option<(u64, bool)>,
+    ) {
+        self.oversized += usize::from(reason == BodyFailure::SizeOrCountLimitExceeded);
         if self.failures.len() < MAX_BODY_FAILURES {
-            self.failures.push((id, candidate, reason));
+            self.failures.push((id, candidate, reason, drain));
         } else {
             self.dropped_failures += 1;
         }
     }
 
     fn record(&mut self, patterns: &[String], item: &Value, started_epoch_ms: Option<f64>) {
+        if self.drain_window.is_some() {
+            return;
+        }
         if let Some((id, response)) = matching_body_response(patterns, item) {
             let candidate = BodyCandidate {
                 response,
@@ -2258,37 +2348,71 @@ impl BodyCaptures {
             if self.waiting.len() < 32 {
                 self.waiting.insert(id, candidate);
             } else {
-                self.failed(id, candidate, "size_exceeded");
+                // The waiting queue is full. The total number of successful
+                // captures and the response size are still unobserved.
+                self.failed(id, candidate, BodyFailure::Unknown, None);
             }
         }
     }
 
     fn fail_waiting(&mut self, id: &str) {
+        if self.drain_expired() {
+            return;
+        }
         if let Some(candidate) = self.waiting.remove(id) {
-            self.failed(id.to_owned(), candidate, "cdp_get_body_failed");
+            self.failed(id.to_owned(), candidate, BodyFailure::Unknown, None);
         }
     }
 
     fn begin(&mut self, id: &str) -> bool {
+        if self.drain_expired() {
+            return false;
+        }
         let Some(candidate) = self.waiting.remove(id) else {
             return false;
         };
-        if self.captured.len() + self.reading.len() >= MAX_CAPTURED_BODIES {
-            self.failed(id.to_owned(), candidate, "size_exceeded");
+        if self.captured.len() + self.in_flight_body_fetches.len() >= MAX_CAPTURED_BODIES {
+            self.failed(
+                id.to_owned(),
+                candidate,
+                BodyFailure::SizeOrCountLimitExceeded,
+                None,
+            );
             return false;
         }
-        self.reading.insert(id.to_owned(), candidate);
+        self.in_flight_body_fetches.insert(id.to_owned(), candidate);
         true
     }
 
-    fn complete(&mut self, id: String, epoch: u64, reply: Option<Value>) {
-        let Some(candidate) = self.reading.remove(&id) else {
+    fn complete(&mut self, id: String, epoch: u64, reply: Result<Value, BodyFailure>) {
+        if self.drain_expired() {
+            return;
+        }
+        let Some(candidate) = self.in_flight_body_fetches.remove(&id) else {
             return;
         };
         match decode_response_body(reply, &candidate.response) {
             Ok(data) => self.captured.push((epoch, id, candidate, data)),
-            Err(reason) => self.failed(id, candidate, reason),
+            Err(reason) => self.failed(id, candidate, reason, None),
         }
+    }
+
+    fn close_admission(&mut self, mut window: BodyDrainWindow) -> BodyDrainWindow {
+        if let Some(prior) = self.drain_window {
+            window.started = window.started.min(prior.started);
+            window.cutoff = window.cutoff.min(prior.cutoff);
+        }
+        self.drain_window = Some(window);
+        window
+    }
+
+    fn drain_expired(&self) -> bool {
+        self.drain_window
+            .is_some_and(|window| Instant::now() >= window.cutoff)
+    }
+
+    fn pending(&self) -> bool {
+        !self.waiting.is_empty() || !self.in_flight_body_fetches.is_empty()
     }
 
     fn store(
@@ -2297,19 +2421,36 @@ impl BodyCaptures {
         nav_id: &str,
         spa: Option<&experiment::TransitionClock>,
         preview_limit: usize,
+        drain: BodyDrain,
     ) -> BodyOutput {
-        let pending = self.reading.len();
-        for (id, candidate) in std::mem::take(&mut self.waiting) {
-            self.failed(id, candidate, "timeout_before_loading_finished");
-        }
-        for (id, candidate) in std::mem::take(&mut self.reading) {
-            self.failed(id, candidate, "cdp_get_body_failed");
+        let pending = self.in_flight_body_fetches.len();
+        let reason = if self.drain_timer_failed {
+            BodyFailure::Unknown
+        } else {
+            drain.reason
+        };
+        let drain_waited_ms = self
+            .background_drain_waited
+            .unwrap_or(drain.waited)
+            .as_millis() as u64;
+        for (loading_finished, entries) in [
+            (false, std::mem::take(&mut self.waiting)),
+            (true, std::mem::take(&mut self.in_flight_body_fetches)),
+        ] {
+            for (id, candidate) in entries {
+                self.failed(
+                    id,
+                    candidate,
+                    reason,
+                    Some((drain_waited_ms, loading_finished)),
+                );
+            }
         }
         let mut captured = Vec::new();
         for (epoch, id, candidate, data) in std::mem::take(&mut self.captured) {
             let phase = spa.map(|spa| spa.phase(candidate.started_epoch_ms));
             let seq = spa.map(|spa| spa.seq(candidate.started_epoch_ms));
-            if let Some(mut body) = body_store::capture_response(
+            match body_store::capture_response(
                 (scope, epoch, nav_id),
                 candidate.response.clone(),
                 id.clone(),
@@ -2317,26 +2458,31 @@ impl BodyCaptures {
                 (phase, seq),
                 preview_limit,
             ) {
-                if preview_limit == 0 {
-                    if let Some(fields) = body.as_object_mut() {
-                        fields.remove("body");
-                        fields.remove("truncated");
+                Ok(mut body) => {
+                    if preview_limit == 0 {
+                        if let Some(fields) = body.as_object_mut() {
+                            fields.remove("body");
+                            fields.remove("truncated");
+                        }
                     }
+                    captured.push(body);
                 }
-                captured.push(body);
-            } else {
-                self.failed(id, candidate, "size_exceeded");
+                Err(reason) => self.failed(id, candidate, reason, None),
             }
         }
         let failures = self
             .failures
             .into_iter()
-            .map(|(id, candidate, reason)| {
+            .map(|(id, candidate, reason, drain)| {
                 let response = candidate.response;
                 let mut row = json!({
                     "request_id":id, "url":response.url, "status":response.status,
-                    "mime_type":response.mime_type, "reason":reason
+                    "mime_type":response.mime_type, "reason":reason.code()
                 });
+                if let Some((waited, loading_finished)) = drain {
+                    row["drain_waited_ms"] = json!(waited);
+                    row["loading_finished"] = json!(loading_finished);
+                }
                 if let Some(spa) = spa {
                     spa.tag(&mut row, candidate.started_epoch_ms);
                 }
@@ -2348,24 +2494,116 @@ impl BodyCaptures {
             failures,
             dropped_failures: self.dropped_failures,
             pending,
+            drain_waited_ms,
             oversized: self.oversized,
         }
     }
 }
 
+const BODY_DRAIN_GRACE: Duration = Duration::from_millis(1500);
+const BODY_DRAIN_POLL: Duration = Duration::from_millis(15);
+// Keep time for the already required snapshot and final scope check.
+const BODY_DRAIN_SNAPSHOT_RESERVE: Duration = Duration::from_millis(250);
+
+struct BodyDrain {
+    waited: Duration,
+    reason: BodyFailure,
+}
+
+#[derive(Clone, Copy)]
+struct BodyDrainWindow {
+    started: Instant,
+    cutoff: Instant,
+}
+
+impl BodyDrainWindow {
+    fn new(deadline: Instant) -> Self {
+        let started = Instant::now();
+        let cutoff = (started + BODY_DRAIN_GRACE).min(
+            deadline
+                .checked_sub(BODY_DRAIN_SNAPSHOT_RESERVE)
+                .unwrap_or(started),
+        );
+        Self { started, cutoff }
+    }
+}
+
+fn drain_bodies(
+    window: BodyDrainWindow,
+    target: Target,
+    pending: impl Fn() -> bool + 'static,
+    done: impl FnOnce(BodyDrain) + 'static,
+) {
+    if !pending() {
+        done(BodyDrain {
+            waited: Duration::ZERO,
+            reason: BodyFailure::CaptureDeadlineExceeded,
+        });
+        return;
+    }
+    let pending = move || pending() && (target.current)();
+    poll_body_drain(window.started, window.cutoff, pending, done);
+}
+
+fn poll_body_drain(
+    started: Instant,
+    deadline: Instant,
+    pending: impl Fn() -> bool + 'static,
+    done: impl FnOnce(BodyDrain) + 'static,
+) {
+    let now = Instant::now();
+    let remaining = deadline.saturating_duration_since(now);
+    if !pending() || remaining.is_zero() {
+        done(BodyDrain {
+            waited: now.duration_since(started),
+            reason: BodyFailure::CaptureDeadlineExceeded,
+        });
+        return;
+    }
+    let done = Rc::new(RefCell::new(Some(done)));
+    let reply = done.clone();
+    let timer = Rc::new(Cell::new(None));
+    let fired = timer.clone();
+    let handle = super::schedule_browser_timeout(remaining.min(BODY_DRAIN_POLL), move || {
+        fired.take();
+        if let Some(done) = reply.borrow_mut().take() {
+            poll_body_drain(started, deadline, pending, done);
+        }
+    });
+    if handle.is_none() {
+        if let Some(done) = done.borrow_mut().take() {
+            done(BodyDrain {
+                waited: started.elapsed(),
+                reason: BodyFailure::Unknown,
+            });
+        }
+    }
+    timer.set(handle);
+}
+
 fn capture_loading_finished(sample: &Rc<Observation>, item: &Value) {
-    sample.network_trace.borrow_mut().finish_request(item);
+    if sample.bodies.borrow().drain_window.is_none()
+        || network::request_id(item)
+            .is_some_and(|id| sample.bodies.borrow().waiting.contains_key(id))
+    {
+        sample.network_trace.borrow_mut().finish_request(item);
+    }
     let Some(id) = network::request_id(item).filter(|id| sample.bodies.borrow_mut().begin(id))
     else {
         return;
     };
     let id = id.to_owned();
-    let obs = sample.clone();
-    sample.target.command(
+    let obs = Rc::downgrade(sample);
+    Target::command_raw(
+        &sample.target.core,
         "Network.getResponseBody",
         json!({"requestId":id}),
         move |reply| {
-            if obs.target.active() && obs.done.borrow().is_some() {
+            if let Some(obs) = obs
+                .upgrade()
+                .filter(|obs| Instant::now() < obs.target.deadline && obs.done.borrow().is_some())
+            {
+                let reply = body_reply(reply, (obs.target.current)());
                 obs.bodies.borrow_mut().complete(id, epoch_ms(), reply);
             }
         },
@@ -2438,6 +2676,16 @@ pub(crate) fn observe(
         let mut network = false;
         for method in [network::REQUEST, network::RESPONSE, network::FAILED] {
             network |= pending.listen(method, move |sample, _, args| {
+                if sample.bodies.borrow().drain_window.is_some() {
+                    if method == network::FAILED {
+                        if let Some(id) =
+                            network::event(args).as_ref().and_then(network::request_id)
+                        {
+                            sample.bodies.borrow_mut().fail_waiting(id);
+                        }
+                    }
+                    return;
+                }
                 if method == network::FAILED {
                     sample
                         .loading_failed
@@ -2705,6 +2953,92 @@ pub(crate) fn cdp_subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeus_developer_body_reply_classifies_only_observed_evidence() {
+        assert_eq!(
+            body_reply(Err(BodyFailure::Webview2InternalError), true).unwrap_err(),
+            BodyFailure::Webview2InternalError
+        );
+        for message in [
+            "Request content was evicted from inspector cache",
+            "No data found for resource with given identifier",
+            "No resource with given identifier found",
+        ] {
+            let reply = json!({"error":{"code":-32000,"message":message}}).to_string();
+            assert_eq!(
+                body_reply(Ok((false, reply.clone())), true).unwrap_err(),
+                BodyFailure::EvictedFromBuffer
+            );
+            assert_eq!(
+                body_reply(Ok((true, reply)), false).unwrap_err(),
+                BodyFailure::TargetLostOnNavigation
+            );
+        }
+        assert_eq!(
+            body_reply(
+                Ok((
+                    true,
+                    json!({"error":{"code":-32602,"message":"Unexpected parameter"}}).to_string()
+                )),
+                true
+            )
+            .unwrap_err(),
+            BodyFailure::CdpError
+        );
+        assert_eq!(
+            body_reply(Ok((false, "unrecognized error string".into())), true).unwrap_err(),
+            BodyFailure::Unknown
+        );
+        assert_eq!(
+            body_reply(
+                Ok((true, json!("unrecognized error string").to_string())),
+                true
+            )
+            .and_then(|reply| {
+                let response = TrackedResponse {
+                    url: String::new(),
+                    status: 200,
+                    mime_type: "application/json".into(),
+                    ump_query: false,
+                };
+                decode_response_body(Ok(reply), &response).map(|_| Value::Null)
+            })
+            .unwrap_err(),
+            BodyFailure::Unknown
+        );
+    }
+
+    #[test]
+    fn zeus_developer_body_drain_closes_admission_and_tracks_both_queues() {
+        let mut bodies = BodyCaptures::default();
+        let patterns = ["example.test".to_owned()];
+        let event = |id: &str| {
+            json!({
+                "requestId":id,"response":{"url":"https://example.test/data","mimeType":"text/plain","status":200}
+            })
+        };
+        bodies.record(&patterns, &event("1"), None);
+        bodies.close_admission(BodyDrainWindow::new(
+            Instant::now() + Duration::from_secs(3),
+        ));
+        bodies.record(&patterns, &event("2"), None);
+        assert!(bodies.pending());
+        assert!(!bodies.begin("2"));
+        assert!(bodies.begin("1"));
+        assert!(bodies.waiting.is_empty());
+        assert!(bodies.pending());
+        bodies.complete("1".into(), 0, Ok(json!({"body":"ok"})));
+        assert!(!bodies.pending());
+
+        let mut bodies = BodyCaptures::default();
+        for index in 0..=MAX_CAPTURED_BODIES {
+            let id = (index + 1).to_string();
+            bodies.record(&patterns, &event(id.as_str()), None);
+            assert_eq!(bodies.begin(&id), index < MAX_CAPTURED_BODIES);
+        }
+        assert_eq!(bodies.failures[0].2, BodyFailure::SizeOrCountLimitExceeded);
+    }
 
     #[test]
     fn navigation_reports_spa_after_the_initial_full_load() {
