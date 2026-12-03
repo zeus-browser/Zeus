@@ -420,7 +420,13 @@ summary has a 1 MiB (1024 KiB) limit and can mark `history_truncated`. The
 16 MiB per-scope summary budget evicts the oldest runs first. Run metadata
 and run timeline rows carry the witnessed tab's string `tab_id`, which can
 be searched with the existing substring filter. Evicting a
-scope also discards its drop counter.
+scope also discards its drop counter. Completed run records and their expanded
+events are written through to the QA SQLite research database at
+`%LOCALAPPDATA%\Zeus\qa-research.db`. The live cache retains runs when a
+database write fails and reports `persistence_write_failures`. Archived
+`list_runs`, `get_run`, and `diff_runs` use the same profile and Work/owner
+scope across restarts. Live body IDs and live timeline layers are still
+process-local. Archived events are available through SQL.
 
 Work and the owner MCP bridge store each completed `zeus_page_cdp_observe`
 or `zeus_page_experiment` capture before applying the 96 KiB tool reply
@@ -433,7 +439,7 @@ and the returned `run_id` to page the retained detail. Captured body text
 remains available through its scoped body ID.
 
 With both developer permissions, the Work lead and owner bridge can use
-read-only `zeus_data` within their respective scopes. `list` filters body
+scoped `zeus_data`. `list` filters body
 metadata by URL, MIME type or body ID. `get` and `diff` read or compare
 captured bodies. `list_runs` filters lightweight run metadata by kind,
 `parent_run_id`, `nav_id`, and substring. The kinds are `observe`,
@@ -456,6 +462,26 @@ absent value gives `missing_left` or `missing_right` if the other side has a
 value. If an explicit path is unobserved on both sides, it gives
 `both_missing`. A `changed` numeric row includes the finite right-minus-left
 `delta`. The capabilities report includes `diff_runs` in `data_ops`.
+
+`zeus_data sql` runs one read-only SQLite statement over scoped
+`runs`, `events`, `blobs`, `snapshots`, and `saved_queries`. The
+`v_` views expose the same scoped rows. Results return ordered column
+and row arrays with a 500-row and 64 KiB ceiling. `save_query`,
+`list_queries`, and `delete_query` manage up to 64 saved statements per
+scope. `save_snapshot` stores supplied JSON or a retained run.
+`list_snapshots`, `get_snapshot`, and `diff_snapshots` read them.
+Snapshot diffs accept JSON Pointer or dot paths and preserve the
+distinction between missing, null, and zero. `export_bundle` and
+`import_bundle` transfer a versioned JSON bundle. Import is atomic
+and assigns the caller's scope.
+
+A redacted `zeus_cdp call` or `batch` response above 48 KiB is stored as
+a `cdp_response` blob. A batch also pages records that would overflow
+its reply budget. The tool returns `blob_id`, `total_bytes`, and
+`retrieve_hint`. Use `list_blobs` for discovery and `get_blob` with
+`next_offset` to reconstruct the stored bytes. Pages use UTF-8 where
+the requested bytes form valid text and base64 for binary pages. The
+WebView2 input limit still applies before redaction and storage.
 
 `zeus_page_action` with `list_tabs` lists logical Browse tabs throughout
 the admitted regular profile. Native `webview_ready` and `committed` flags
@@ -528,8 +554,10 @@ permission state, CDP availability, supported native controls, and known
 boundaries. `observability_health` reports scope availability and stats for
 `body_store`, `adblock_trace` and `runs_store`. Run stats include
 `stored_runs`, `dropped_runs` from the retained scope's ring, `capacity`,
-`detail_capacity_bytes` and `scope_capacity_bytes`. An unavailable scope has
-null store stats.
+`detail_capacity_bytes`, `scope_capacity_bytes`, and
+`persistence_write_failures`. `research_db` reports persistence mode,
+scoped table counts and database bytes. An unavailable scope has null
+store stats.
 `data_ops`, `data_layers`, and `self_discovery_hints` expose stored-data
 queries (including `batch` for up to 12 read-only `zeus_data` queries in one
 96 KiB-bounded call), CDP methods (including `batch` accepting any non-blocked

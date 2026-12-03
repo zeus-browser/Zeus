@@ -3007,6 +3007,49 @@ pub(crate) fn cdp_domain_allowed(domain: &str) -> bool {
     !domain.is_empty() && domain.len() <= 64 && domain.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+fn redact_cdp_response(value: &mut Value) {
+    // CDP can wrap a serialized response body in text or base64. Inspect its
+    // contents before it becomes standalone, durable research evidence.
+    let encoded = value["base64Encoded"] == true;
+    for key in ["body", "data"] {
+        if key == "data" && !encoded {
+            continue;
+        }
+        let Some(Value::String(body)) = value.get_mut(key) else {
+            continue;
+        };
+        let codec = base64::engine::general_purpose::STANDARD;
+        let decoded;
+        let text = if encoded {
+            let Ok(bytes) = codec.decode(&*body) else {
+                continue;
+            };
+            decoded = bytes;
+            String::from_utf8_lossy(&decoded)
+        } else {
+            std::borrow::Cow::Borrowed(body.as_str())
+        };
+        let sanitized = if let Ok(mut json) = serde_json::from_str::<Value>(&text) {
+            let original = json.to_string();
+            redact_sensitive_json(&mut json);
+            let redacted = json.to_string();
+            (redacted != original).then_some(redacted)
+        } else if body_store::text_has_credentials(&text) {
+            Some("[redacted]".into())
+        } else {
+            None
+        };
+        if let Some(sanitized) = sanitized {
+            *body = if encoded {
+                codec.encode(sanitized)
+            } else {
+                sanitized
+            };
+        }
+    }
+    redact_sensitive_json(value);
+}
+
 pub(crate) fn cdp_call(
     view: &wry::WebView,
     method: String,
@@ -3030,28 +3073,15 @@ pub(crate) fn cdp_call(
             done(None);
             return;
         };
-        redact_sensitive_json(&mut val);
-        let mut out = json!({
+        redact_cdp_response(&mut val);
+        // The QA desktop caller persists large redacted results before projecting
+        // the reply. command_dyn still bounds the input from WebView2.
+        let out = json!({
             "ok": true,
             "method": method_name,
             "epoch_ms": epoch_ms(),
             "result": val
         });
-        let serialized = out.to_string();
-        if serialized.len() > MAX_CDP_OUTPUT_BYTES {
-            let preview: String = out["result"]
-                .to_string()
-                .chars()
-                .take(MAX_CDP_OUTPUT_BYTES.saturating_sub(256))
-                .collect();
-            out = json!({
-                "ok": true,
-                "method": method_name,
-                "epoch_ms": epoch_ms(),
-                "result_truncated": preview,
-                "truncated": true
-            });
-        }
         done(Some(out));
     });
 }
@@ -3194,6 +3224,25 @@ pub(crate) fn cdp_subscribe(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cdp_research_redacts_embedded_response_body_credentials() {
+        let body = r#"{"password":"private","metric":0}"#;
+        let codec = base64::engine::general_purpose::STANDARD;
+        for encoded in [false, true] {
+            let mut response = json!({"body":if encoded { codec.encode(body) } else { body.into() },
+                "base64Encoded":encoded});
+            redact_cdp_response(&mut response);
+            let body = response["body"].as_str().unwrap();
+            let bytes = if encoded {
+                codec.decode(body).unwrap()
+            } else {
+                body.as_bytes().to_vec()
+            };
+            let decoded: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(decoded, json!({"password":"[redacted]","metric":0}));
+        }
+    }
+
     use super::*;
 
     #[test]

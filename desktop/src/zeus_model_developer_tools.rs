@@ -29,6 +29,106 @@ pub(crate) use probes::ProbeStore;
 mod runs_store;
 pub(crate) use runs_store::RunsStore;
 
+fn research_db() -> Result<&'static zephium_store::zeus_research_db::ZeusResearchDb, String> {
+    use std::sync::{Mutex, OnceLock};
+    use zephium_store::zeus_research_db::ZeusResearchDb;
+
+    static DATABASE: OnceLock<ZeusResearchDb> = OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+    if let Some(db) = DATABASE.get() {
+        return Ok(db);
+    }
+    let _init = INIT
+        .lock()
+        .map_err(|_| "Research SQLite initialization unavailable.")?;
+    if let Some(db) = DATABASE.get() {
+        return Ok(db);
+    }
+    let dir = if cfg!(test) {
+        None
+    } else {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|root| !root.is_empty())
+            .map(|root| std::path::PathBuf::from(root).join("Zeus"))
+            .filter(|dir| std::fs::create_dir_all(dir).is_ok())
+    };
+    let db = match dir {
+        Some(dir) => ZeusResearchDb::open(dir.join("qa-research.db"))?,
+        None => ZeusResearchDb::open_in_memory()?,
+    };
+    Ok(DATABASE.get_or_init(|| db))
+}
+
+const CDP_INLINE_BYTES: usize = 48 * 1024;
+
+// A storage failure is explicit. The redacted response stays available inline
+// when the caller's transport has room for it.
+fn cdp_blob_reply(
+    db: &zephium_store::zeus_research_db::ZeusResearchDb,
+    scope_key: &str,
+    response: &Value,
+    bytes: &[u8],
+    tab_id: &str,
+) -> Result<Value, String> {
+    let row = db.put_blob(
+        scope_key,
+        "cdp_response",
+        Some("application/json"),
+        Some("utf-8"),
+        None,
+        None,
+        &json!({"method":response["method"],"tab_id":tab_id}),
+        bytes,
+    )?;
+    let blob_id = row["blob_id"]
+        .as_str()
+        .ok_or("Missing stored CDP blob ID.")?;
+    Ok(
+        json!({"ok":true,"method":response["method"],"epoch_ms":response["epoch_ms"],
+        "blob_id":blob_id,"total_bytes":bytes.len(),"truncated":true,
+        "retrieve_hint":format!("zeus_data(op='get_blob', blob_id='{blob_id}')")}),
+    )
+}
+
+fn spill_cdp_reply(
+    scope: runs_store::Scope,
+    identity: ZeusNativeDocumentWitness,
+    response: &Value,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    research_db().and_then(|db| {
+        cdp_blob_reply(
+            db,
+            &runs_store::research_scope_key(scope),
+            response,
+            bytes,
+            &identity.tab.to_string(),
+        )
+    })
+}
+
+fn inline_or_spill_cdp_reply(
+    scope: runs_store::Scope,
+    identity: ZeusNativeDocumentWitness,
+    mut response: Value,
+) -> Value {
+    let bytes = response.to_string();
+    if bytes.len() > CDP_INLINE_BYTES {
+        match spill_cdp_reply(scope, identity, &response, bytes.as_bytes()) {
+            Ok(reference) => return reference,
+            Err(_) => {
+                // Owner MCP has a 512 KiB envelope. Keep failures bounded too.
+                if bytes.len() > MAX_BATCH_REPLY_BYTES {
+                    return json!({"ok":false,"method":response["method"],"total_bytes":bytes.len(),
+                        "error":"Large redacted CDP response could not be stored."});
+                }
+                response["blob_storage_failed"] = json!(true);
+            }
+        }
+    }
+    response
+}
+
 const ACTION: &str = "zeus_page_action";
 const OBSERVE: &str = "zeus_page_cdp_observe";
 const EXPERIMENT: &str = "zeus_page_experiment";
@@ -835,7 +935,8 @@ fn bridge_catalog(tools: Vec<WorkModelTool>) -> Vec<Value> {
                 let control = tool.schema["properties"].get("format").is_some();
                 (!control, control)
             }
-            OBSERVE | data::NAME | CAPABILITIES => (true, false),
+            OBSERVE | CAPABILITIES => (true, false),
+            data::NAME => (false, true),
             EXPERIMENT => {
                 let reload = tool.schema["properties"].get("observe_ms").is_some();
                 (!reload, reload)
@@ -1451,12 +1552,19 @@ fn capabilities_snapshot(
             work.developer_runs.stats((profile, work_id)),
         )
     });
-    capabilities_report(
+    let mut report = capabilities_report(
         native_diagnostics,
         operations_available,
         browser_control,
         health,
-    )
+    );
+    report["research_db"] = scope.map_or(Value::Null, |scope| {
+        research_db().map_or_else(
+            |error| json!({"ok":false,"error":error}),
+            |db| db.stats(&runs_store::research_scope_key(scope)),
+        )
+    });
+    report
 }
 
 fn capabilities_report(
@@ -1704,6 +1812,7 @@ async fn dispatch_cdp_command(
 
 async fn cdp_sequence<F>(
     request: CdpRequest,
+    persistence: Option<(runs_store::Scope, ZeusNativeDocumentWitness)>,
     mut dispatch: impl FnMut(String, Value) -> F,
 ) -> Result<Value, &'static str>
 where
@@ -1717,21 +1826,36 @@ where
         let mut reply = BatchReply::new(commands.len());
         for (index, (method, params)) in commands.into_iter().enumerate() {
             let output = dispatch(method.clone(), params).await?;
-            if output
+            let mut row = output.as_ref().and_then(|output| output.get("result"))
+                .map_or_else(
+                    || json!({"index":index,"method":method,"ok":false,"error":"CDP command failed or timed out."}),
+                    |result| json!({"index":index,"method":method,"ok":true,"result":result}),
+                );
+            if let Some(((scope, identity), output)) = persistence.zip(output.as_ref()) {
+                let bytes = output.to_string();
+                // Also spill smaller rows that would overflow the cumulative reply budget.
+                let current = reply.0.to_string().len();
+                if bytes.len() > CDP_INLINE_BYTES
+                    || current
+                        .saturating_add(row.to_string().len())
+                        .saturating_add(128)
+                        > MAX_BATCH_REPLY_BYTES
+                {
+                    row = spill_cdp_reply(scope, identity, output, bytes.as_bytes())
+                        .unwrap_or_else(|_| {
+                            json!({"ok":false,"method":method,"total_bytes":bytes.len(),
+                            "error":"CDP response could not be stored."})
+                        });
+                    row["index"] = json!(index);
+                }
+            } else if output
                 .as_ref()
                 .is_some_and(|output| output["truncated"] == true)
             {
                 reply.truncate();
                 break;
             }
-            let result = output.and_then(|mut output| output.as_object_mut()?.remove("result"));
-            let failed = result.is_none();
-            let row = match result {
-                Some(result) => json!({"index":index,"method":method,"ok":true,"result":result}),
-                None => {
-                    json!({"index":index,"method":method,"ok":false,"error":"CDP command failed or timed out."})
-                }
-            };
+            let failed = row["ok"] != true;
             if !reply.push(row) || (failed && stop_on_error) {
                 break;
             }
@@ -1915,7 +2039,8 @@ async fn observe(
         | CdpRequest::RuntimeMetrics),
     ) = request
     {
-        let sequence = cdp_sequence(request, |method, params| {
+        let cdp_scope = (scope.profile, Some(context.work()));
+        let sequence = cdp_sequence(request, Some((cdp_scope, identity)), |method, params| {
             let revoked = revoked.clone();
             let allowed = &allowed;
             async move {
@@ -1926,7 +2051,23 @@ async fn observe(
                 {
                     return Err(CANCELLED);
                 }
-                Ok(dispatch_cdp_command(engine, identity, revoked, deadline, method, params).await)
+                let response = dispatch_cdp_command(
+                    engine,
+                    identity,
+                    revoked.clone(),
+                    deadline,
+                    method,
+                    params,
+                )
+                .await;
+                if !allowed()
+                    || revoked.load(Ordering::Acquire)
+                    || !work.developer_observe_status(shell).await
+                    || !allowed()
+                {
+                    return Err(CANCELLED);
+                }
+                Ok(response)
             }
         });
         let reply = tokio::select! {
@@ -1946,6 +2087,7 @@ async fn observe(
             |error| json!({"ok":false,"failure_stage":"cdp","failure_reason":error}),
         ));
     }
+    let single_cdp = matches!(&request, Request::Cdp(CdpRequest::Call { .. }));
     let (send, receive) = tokio::sync::oneshot::channel();
     let done = move |value| {
         let _ = send.send(value);
@@ -2028,6 +2170,9 @@ async fn observe(
             kind,
             payload,
         ),
+        None if single_cdp => {
+            inline_or_spill_cdp_reply((scope.profile, Some(context.work())), identity, payload)
+        }
         None => payload,
     })
 }
@@ -2365,7 +2510,8 @@ pub(crate) async fn execute_owner_bridge_tool(
                     .begin_owner_batch(scope, target.explicit_tab())
                     .ok_or("A page action is unavailable or already running.")?;
                 let deadline = Instant::now() + Duration::from_secs(10);
-                let reply = cdp_sequence(cdp_req, |method, params| {
+                let cdp_scope = (scope.profile, None);
+                let reply = cdp_sequence(cdp_req, Some((cdp_scope, identity)), |method, params| {
                     let permit = &permit;
                     let current = &current;
                     async move {
@@ -2375,7 +2521,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                         {
                             return Err(CANCELLED);
                         }
-                        Ok(dispatch_cdp_command(
+                        let response = dispatch_cdp_command(
                             engine,
                             identity,
                             permit.revocation(),
@@ -2383,7 +2529,14 @@ pub(crate) async fn execute_owner_bridge_tool(
                             method,
                             params,
                         )
-                        .await)
+                        .await;
+                        if !current(identity).await
+                            || !permit.current()
+                            || super::shutdown_started(app)
+                        {
+                            return Err(CANCELLED);
+                        }
+                        Ok(response)
                     }
                 })
                 .await;
@@ -2399,13 +2552,14 @@ pub(crate) async fn execute_owner_bridge_tool(
                 }
                 _ => Instant::now() + Duration::from_secs(10),
             };
+            let single_cdp = matches!(&cdp_req, CdpRequest::Call { .. });
             match cdp_req {
                 CdpRequest::Call { method, params } => {
                     engine.zeus_developer_cdp_call(
                         identity,
                         method,
                         params,
-                        revoked,
+                        revoked.clone(),
                         deadline,
                         move |v| {
                             let _ = send.send(v);
@@ -2422,7 +2576,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                         enable_domains,
                         events,
                         duration_ms,
-                        revoked,
+                        revoked.clone(),
                         deadline,
                         move |v| {
                             let _ = send.send(v);
@@ -2437,6 +2591,23 @@ pub(crate) async fn execute_owner_bridge_tool(
                 .and_then(Result::ok)
                 .flatten()
                 .ok_or_else(|| "CDP call/subscribe failed or timed out.".to_owned())?;
+            if !current(identity).await
+                || revoked.load(Ordering::Acquire)
+                || super::shutdown_started(app)
+            {
+                return Err(CANCELLED.to_owned());
+            }
+            let out = if single_cdp {
+                inline_or_spill_cdp_reply((scope.profile, None), identity, out)
+            } else {
+                out
+            };
+            if !current(identity).await
+                || revoked.load(Ordering::Acquire)
+                || super::shutdown_started(app)
+            {
+                return Err(CANCELLED.to_owned());
+            }
             Ok(out.to_string())
         }
         Request::ReadDom | Request::Control => {
@@ -2814,6 +2985,56 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn zeus_model_cdp_spills_full_redacted_responses_in_call_and_batch() {
+        let profile = ProfileId::generate();
+        let scope = (profile, None);
+        let identity = ZeusNativeDocumentWitness {
+            profile,
+            tab: ItemId::generate(),
+            committed_epoch: 1,
+            committed_generation: 1,
+        };
+        let response = json!({"ok":true,"method":"DOM.getDocument","epoch_ms":1,
+            "result":{"test":"x".repeat(270 * 1024),"password":"[redacted]"}});
+        let serialized = response.to_string();
+        let call = inline_or_spill_cdp_reply(scope, identity, response.clone());
+        let batch = cdp_sequence(
+            CdpRequest::Batch {
+                commands: vec![("DOM.getDocument".into(), json!({}))],
+                stop_on_error: true,
+            },
+            Some((scope, identity)),
+            |_, _| std::future::ready(Ok(Some(response.clone()))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch["completed"], 1);
+        let db = research_db().unwrap();
+        let key = runs_store::research_scope_key(scope);
+        for reference in [&call, &batch["results"][0]] {
+            assert_eq!(reference["truncated"], true);
+            assert_eq!(reference["total_bytes"], serialized.len());
+            let blob_id = reference["blob_id"].as_str().unwrap();
+            assert!(reference["retrieve_hint"]
+                .as_str()
+                .unwrap()
+                .contains(blob_id));
+            let mut offset = 0;
+            let mut restored = String::new();
+            loop {
+                let page = db.get_blob_page(&key, blob_id, offset, 0).unwrap().unwrap();
+                restored.push_str(page["content"].as_str().unwrap());
+                let Some(next) = page["next_offset"].as_u64() else {
+                    break;
+                };
+                offset = next as usize;
+            }
+            assert_eq!(restored, serialized);
+            assert!(db.get_blob_page("other", blob_id, 0, 0).unwrap().is_none());
+        }
+    }
+
     #[test]
     fn zeus_model_cdp_parses_batches_and_shortcuts() {
         let command = json!({"method":"Page.getLayoutMetrics"});
@@ -2856,7 +3077,7 @@ mod tests {
                 {"method":"Page.getLayoutMetrics"},{"method":"DOM.getBoxModel"},{"method":"Performance.getMetrics"}
             ]})).unwrap();
             let mut calls = Vec::new();
-            let reply = cdp_sequence(req, |method, _| {
+            let reply = cdp_sequence(req, None, |method, _| {
                 calls.push(method.clone());
                 std::future::ready(Ok(match method.as_str() {
                     "Page.getLayoutMetrics" => Some(json!({"result":{"small":true}})),
@@ -2877,7 +3098,7 @@ mod tests {
     #[tokio::test]
     async fn zeus_model_cdp_shortcuts_project_only_scoped_diagnostics() {
         let mut methods = Vec::new();
-        let report = cdp_sequence(CdpRequest::InspectTargets, |method, _| {
+        let report = cdp_sequence(CdpRequest::InspectTargets, None, |method, _| {
             methods.push(method.clone());
             let result = match method.as_str() {
                 "Target.getTargets" => json!({"targetInfos":[
@@ -2908,7 +3129,7 @@ mod tests {
         assert!(!report.to_string().contains("private.example"));
 
         let mut methods = Vec::new();
-        let report = cdp_sequence(CdpRequest::RuntimeMetrics, |method, _| {
+        let report = cdp_sequence(CdpRequest::RuntimeMetrics, None, |method, _| {
             methods.push(method.clone());
             std::future::ready(Ok(match method.as_str() {
                 "Performance.enable" => Some(json!({"result":{}})),
@@ -3104,7 +3325,7 @@ mod tests {
             let data = catalog.iter().find(|tool| tool["name"] == data::NAME);
             assert_eq!(data.is_some(), expected);
             if let Some(data) = data {
-                assert_eq!(data["annotations"]["readOnlyHint"], true);
+                assert_eq!(data["annotations"]["readOnlyHint"], false);
                 assert_eq!(data["annotations"]["openWorldHint"], false);
             }
             assert_eq!(
@@ -3611,7 +3832,7 @@ mod tests {
             report["observability_health"]["runs_store"],
             json!({
                 "stored_runs":1,"dropped_runs":0,"capacity":256,"detail_capacity_bytes":1048576,
-                "scope_capacity_bytes":16777216,
+                "scope_capacity_bytes":16777216,"persistence_write_failures":0,
                 "observe":1,"experiment":0,"ab_experiment":0,"trial":0
             })
         );
@@ -3702,6 +3923,18 @@ mod tests {
                 "query_timeline",
                 "trace_chain",
                 "aggregate",
+                "sql",
+                "save_query",
+                "list_queries",
+                "delete_query",
+                "list_blobs",
+                "get_blob",
+                "save_snapshot",
+                "list_snapshots",
+                "get_snapshot",
+                "diff_snapshots",
+                "export_bundle",
+                "import_bundle",
                 "batch"
             ])
         );

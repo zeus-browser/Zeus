@@ -1,4 +1,4 @@
-//! Process-local history for completed, scoped Native QA tool results.
+//! Scoped Native QA run history with a bounded in-memory cache.
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,9 +6,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zephium_core::{ids::ProfileId, work::WorkId};
+use zephium_store::zeus_research_db::ZeusResearchDb;
 
 /// The owner bridge uses its own profile scope, separate from every Work.
 pub(super) type Scope = (ProfileId, Option<WorkId>);
+
+/// Profile and Work identities are durable, including across desktop restarts.
+pub(super) fn research_scope_key((profile, work): Scope) -> String {
+    match work {
+        Some(work) => format!("{profile}/work/{work}"),
+        None => format!("{profile}/owner"),
+    }
+}
 const MAX_RUNS: usize = 256;
 const MAX_SCOPES: usize = 48;
 pub(super) const MAX_SUMMARY_BYTES: usize = 1024 * 1024;
@@ -23,6 +32,17 @@ pub(super) enum Kind {
     Trial,
 }
 
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Observe => "observe",
+            Self::Experiment => "experiment",
+            Self::AbExperiment => "ab_experiment",
+            Self::Trial => "trial",
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RunFilters<'a> {
     pub(super) kind: Option<Kind>,
@@ -31,7 +51,7 @@ pub(super) struct RunFilters<'a> {
     pub(super) query: Option<&'a str>,
 }
 
-#[derive(Clone, Default, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct TrialMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) parent_run_id: Option<String>,
@@ -43,7 +63,7 @@ pub(super) struct TrialMetadata {
     pub(super) nav_id: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct RunMetadata {
     run_id: String,
     pub(super) kind: Kind,
@@ -56,13 +76,15 @@ pub(super) struct RunMetadata {
     trial: TrialMetadata,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Run {
     #[serde(flatten)]
     metadata: RunMetadata,
     summary: Value,
     #[serde(skip)]
     summary_bytes: usize,
+    #[serde(skip)]
+    persisted: bool,
 }
 
 #[derive(Default)]
@@ -70,22 +92,39 @@ struct ScopeHistory {
     runs: VecDeque<Run>,
     dropped_runs: u64,
     summary_bytes: usize,
+    persistence_write_failures: u64,
 }
 
 #[derive(Default)]
 struct Store {
+    #[cfg(test)]
     next_id: u64,
     scopes: VecDeque<(Scope, ScopeHistory)>,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct RunsStore(Arc<Mutex<Store>>);
+pub(crate) struct RunsStore {
+    cache: Arc<Mutex<Store>>,
+    #[cfg(test)]
+    test_database: Option<Arc<ZeusResearchDb>>,
+}
 
 impl RunsStore {
     fn lock(&self) -> MutexGuard<'_, Store> {
-        self.0
+        self.cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn database(&self) -> Result<Option<&ZeusResearchDb>, String> {
+        #[cfg(test)]
+        {
+            Ok(self.test_database.as_deref())
+        }
+        #[cfg(not(test))]
+        {
+            super::research_db().map(Some)
+        }
     }
 
     pub(super) fn record(&self, scope: Scope, kind: Kind, result: &Value) -> String {
@@ -95,9 +134,15 @@ impl RunsStore {
     }
 
     pub(super) fn reserve_id(&self) -> String {
-        let mut store = self.lock();
-        store.next_id += 1;
-        format!("r{}", store.next_id)
+        #[cfg(test)]
+        if self.test_database.is_none() {
+            let mut store = self.lock();
+            store.next_id += 1;
+            return format!("r{}", store.next_id);
+        }
+        // Retain the numeric run ID format while avoiding reuse across restarts.
+        let id = u128::from_be_bytes(ProfileId::generate().bytes());
+        format!("r{id}")
     }
 
     pub(super) fn record_reserved(&self, scope: Scope, run_id: String, kind: Kind, result: &Value) {
@@ -137,8 +182,7 @@ impl RunsStore {
         let captured_body_ids = body_ids(result);
         let summary = bounded_summary(result, url.as_deref());
         let summary_bytes = summary.to_string().len();
-        let mut store = self.lock();
-        let run = Run {
+        let mut run = Run {
             metadata: RunMetadata {
                 run_id,
                 kind,
@@ -150,7 +194,38 @@ impl RunsStore {
             },
             summary,
             summary_bytes,
+            persisted: false,
         };
+        let persisted = self.database().and_then(|database| {
+            let Some(database) = database else {
+                return Ok(false);
+            };
+            let mut events = Vec::new();
+            run.append_timeline_events(result, &mut events);
+            for event in &mut events {
+                event["layer"] = json!("runs");
+            }
+            let metadata = &run.metadata;
+            database.upsert_run(
+                &research_scope_key(scope),
+                &metadata.run_id,
+                kind.as_str(),
+                i64::try_from(time).unwrap_or(i64::MAX),
+                metadata.trial.nav_id.as_deref(),
+                metadata.trial.parent_run_id.as_deref(),
+                metadata.tab_id.as_deref(),
+                &json!(run).to_string(),
+                &events,
+            )?;
+            Ok(true)
+        });
+        run.persisted = matches!(persisted, Ok(true));
+        if persisted.is_err() {
+            crate::write_diagnostic(format_args!(
+                "Zeus QA run persistence unavailable; retained in the run cache"
+            ));
+        }
+        let mut store = self.lock();
         let mut history = store
             .scopes
             .iter()
@@ -158,6 +233,10 @@ impl RunsStore {
             .and_then(|index| store.scopes.remove(index))
             .map(|(_, history)| history)
             .unwrap_or_default();
+        if persisted.is_err() {
+            history.persistence_write_failures =
+                history.persistence_write_failures.saturating_add(1);
+        }
         while history.runs.len() >= MAX_RUNS
             || history.summary_bytes + summary_bytes > MAX_SCOPE_BYTES
         {
@@ -203,43 +282,102 @@ impl RunsStore {
         offset: usize,
         limit: usize,
     ) -> (Vec<Value>, usize) {
-        let mut total = 0;
-        let page = self
-            .list(scope)
+        let cached = self
+            .read(scope, |history| {
+                history
+                    .runs
+                    .iter()
+                    .filter_map(|run| {
+                        let metadata = &run.metadata;
+                        if filters.kind.is_some_and(|kind| metadata.kind != kind)
+                            || filters.parent_run_id.is_some_and(|id| {
+                                metadata.trial.parent_run_id.as_deref() != Some(id)
+                            })
+                            || filters
+                                .nav_id
+                                .is_some_and(|id| metadata.trial.nav_id.as_deref() != Some(id))
+                        {
+                            return None;
+                        }
+                        let row = json!(metadata);
+                        filters
+                            .query
+                            .is_none_or(|query| row.to_string().contains(query))
+                            .then_some((row, run.persisted))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let unsaved_count = cached.iter().filter(|(_, persisted)| !persisted).count();
+        let db_offset = offset.saturating_sub(unsaved_count);
+        let db_page = self.database().ok().flatten().and_then(|database| {
+            database
+                .list_runs(
+                    &research_scope_key(scope),
+                    filters.kind.map(Kind::as_str),
+                    filters.parent_run_id,
+                    filters.nav_id,
+                    filters.query,
+                    limit.saturating_add(unsaved_count),
+                    db_offset,
+                )
+                .ok()
+        });
+        if let Some(mut db_page) = db_page {
+            let db_count = db_page["total_matched"].as_u64();
+            let rows = db_page["runs"].take();
+            if let (Some(db_count), Value::Array(mut rows)) = (db_count, rows) {
+                let db_count = usize::try_from(db_count).unwrap_or(usize::MAX);
+                let omitted = db_offset.min(db_count);
+                rows.extend(
+                    cached
+                        .into_iter()
+                        .filter_map(|(row, persisted)| (!persisted).then_some(row)),
+                );
+                // Offset needs at most one extra row from the database for
+                // each cache-only entry that could sort before the page.
+                rows.sort_by(|left, right| run_order(left).cmp(&run_order(right)));
+                let page = rows
+                    .into_iter()
+                    .skip(offset - omitted)
+                    .take(limit)
+                    .collect();
+                return (page, db_count.saturating_add(unsaved_count));
+            }
+        }
+        let total = cached.len();
+        let page = cached
             .into_iter()
-            .filter(|run| filters.kind.is_none_or(|kind| run.kind == kind))
-            .filter(|run| {
-                filters
-                    .parent_run_id
-                    .is_none_or(|id| run.trial.parent_run_id.as_deref() == Some(id))
-                    && filters
-                        .nav_id
-                        .is_none_or(|id| run.trial.nav_id.as_deref() == Some(id))
-            })
-            .map(|run| json!(run))
-            .filter(|run| {
-                filters
-                    .query
-                    .is_none_or(|query| run.to_string().contains(query))
-            })
-            .filter_map(|run| {
-                let index = total;
-                total += 1;
-                (index >= offset && index - offset < limit).then_some(run)
-            })
+            .skip(offset)
+            .take(limit)
+            .map(|(row, _)| row)
             .collect();
         (page, total)
     }
 
     pub(super) fn get(&self, scope: Scope, run_id: &str) -> Option<Run> {
-        self.read(scope, |history| {
-            history
-                .runs
-                .iter()
-                .find(|run| run.metadata.run_id == run_id)
-                .cloned()
-        })
-        .flatten()
+        let cached = self
+            .read(scope, |history| {
+                history
+                    .runs
+                    .iter()
+                    .find(|run| run.metadata.run_id == run_id)
+                    .cloned()
+            })
+            .flatten();
+        if cached.as_ref().is_some_and(|run| !run.persisted) {
+            return cached;
+        }
+        let persisted = || {
+            let database = self.database().ok().flatten()?;
+            let json = database
+                .get_run_json(&research_scope_key(scope), run_id)
+                .ok()
+                .flatten()?;
+            serde_json::from_str(&json).ok()
+        };
+        // A scoped import may replace the SQLite copy of a cached run.
+        persisted().or(cached)
     }
 
     /// Project run metadata and retained events without putting the full summary on the timeline.
@@ -254,7 +392,7 @@ impl RunsStore {
                     }
                 }
                 rows.push(row);
-                run.append_timeline_events(&mut rows);
+                run.append_timeline_events(&run.summary, &mut rows);
             }
             rows
         })
@@ -262,8 +400,8 @@ impl RunsStore {
     }
 
     pub(super) fn stats(&self, scope: Scope) -> Value {
-        let ([observe, experiment, ab_experiment, trial], dropped_runs) = self
-            .read(scope, |history| {
+        let ([observe, experiment, ab_experiment, trial], dropped_runs, persistence_write_failures) =
+            self.read(scope, |history| {
                 let mut counts = [0; 4];
                 for run in &history.runs {
                     counts[match run.metadata.kind {
@@ -273,12 +411,17 @@ impl RunsStore {
                         Kind::Trial => 3,
                     }] += 1;
                 }
-                (counts, history.dropped_runs)
+                (
+                    counts,
+                    history.dropped_runs,
+                    history.persistence_write_failures,
+                )
             })
             .unwrap_or_default();
         json!({
             "stored_runs":observe + experiment + ab_experiment + trial,
             "dropped_runs":dropped_runs,
+            "persistence_write_failures":persistence_write_failures,
             "observe":observe,"experiment":experiment,"ab_experiment":ab_experiment,
             "trial":trial,
             "capacity":MAX_RUNS,"detail_capacity_bytes":MAX_SUMMARY_BYTES,
@@ -287,9 +430,13 @@ impl RunsStore {
     }
 }
 
+fn run_order(row: &Value) -> (u64, usize, &str) {
+    let id = row["run_id"].as_str().unwrap_or_default();
+    (row["epoch_ms"].as_u64().unwrap_or_default(), id.len(), id)
+}
+
 impl Run {
-    fn append_timeline_events(&self, rows: &mut Vec<Value>) {
-        let summary = &self.summary;
+    fn append_timeline_events(&self, summary: &Value, rows: &mut Vec<Value>) {
         for (events, sub_kind) in [
             (&summary["network_responses"], "network_response"),
             (&summary["network"]["responses"], "network_response"),
@@ -459,6 +606,63 @@ mod tests {
             rows[0]["url"]
         );
         assert_eq!(runs.stats(scope)["observe"], 1);
+    }
+
+    #[test]
+    fn zeus_model_runs_store_reads_prior_runs_and_keeps_cache_only_rows() {
+        let database = Arc::new(ZeusResearchDb::open_in_memory().unwrap());
+        let scope = (ProfileId::from(1), Some(WorkId::from(2)));
+        let owner_scope = (scope.0, None);
+        let prior_run = {
+            let store = RunsStore {
+                test_database: Some(Arc::clone(&database)),
+                ..RunsStore::default()
+            };
+            store.record(
+                scope,
+                Kind::Experiment,
+                &json!({
+                    "epoch_ms":10,
+                    "nav_id":"nav7",
+                    "network_responses":[{"request_id":"42"}]
+                }),
+            )
+        };
+        assert_eq!(
+            database.stats(&research_scope_key(scope))["events_count"],
+            1
+        );
+
+        let mut store = RunsStore::default();
+        let cache_only_run = store.record(scope, Kind::Experiment, &json!({"epoch_ms":20}));
+        store.test_database = Some(database);
+        assert_eq!(
+            store.get(scope, &prior_run).unwrap().summary["nav_id"],
+            "nav7"
+        );
+        assert!(store.get(owner_scope, &prior_run).is_none());
+
+        let (first_page, total) = store.list_filtered(scope, RunFilters::default(), 0, 1);
+        assert_eq!(total, 2);
+        assert_eq!(first_page[0]["run_id"], prior_run);
+        assert!(first_page[0].get("summary").is_none());
+        let (second_page, total) = store.list_filtered(scope, RunFilters::default(), 1, 1);
+        assert_eq!(total, 2);
+        assert_eq!(second_page[0]["run_id"], cache_only_run);
+        let (empty_page, total) = store.list_filtered(scope, RunFilters::default(), 99, 1);
+        assert!(empty_page.is_empty());
+        assert_eq!(total, 2);
+        let (page, total) = store.list_filtered(
+            scope,
+            RunFilters {
+                nav_id: Some("nav7"),
+                ..RunFilters::default()
+            },
+            0,
+            10,
+        );
+        assert_eq!(total, 1);
+        assert_eq!(page[0]["run_id"], prior_run);
     }
 
     #[test]

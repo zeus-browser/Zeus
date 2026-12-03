@@ -1,0 +1,1007 @@
+//! Scoped research evidence for the desktop Native QA tools.
+
+mod bundle;
+mod sql;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde_json::{json, Value};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT NOT NULL, scope_key TEXT NOT NULL, kind TEXT NOT NULL,
+    epoch_ms INTEGER NOT NULL, nav_id TEXT, parent_run_id TEXT, tab_id TEXT,
+    navigation_kind TEXT, page_session_id TEXT, degraded INTEGER NOT NULL DEFAULT 0,
+    summary_json TEXT NOT NULL CHECK(json_valid(summary_json)), detail_bytes INTEGER NOT NULL,
+    PRIMARY KEY(scope_key, run_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, scope_key TEXT NOT NULL, run_id TEXT,
+    event_id TEXT, parent_event_id TEXT, layer TEXT NOT NULL, sub_kind TEXT,
+    epoch_ms INTEGER NOT NULL, nav_id TEXT, request_id TEXT, tab_id TEXT,
+    context_id TEXT, media_session_id TEXT, evidence_kind TEXT,
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json))
+) STRICT;
+CREATE TABLE IF NOT EXISTS blobs (
+    blob_id TEXT NOT NULL, scope_key TEXT NOT NULL, kind TEXT NOT NULL, mime TEXT,
+    encoding TEXT, byte_len INTEGER NOT NULL CHECK(byte_len = length(content)),
+    epoch_ms INTEGER NOT NULL, nav_id TEXT, request_id TEXT,
+    meta_json TEXT NOT NULL CHECK(json_valid(meta_json)), content BLOB NOT NULL,
+    PRIMARY KEY(scope_key, blob_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS snapshots (
+    snapshot_id TEXT NOT NULL, scope_key TEXT NOT NULL, label TEXT,
+    epoch_ms INTEGER NOT NULL, nav_id TEXT, tab_id TEXT,
+    state_json TEXT NOT NULL CHECK(json_valid(state_json)),
+    PRIMARY KEY(scope_key, snapshot_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS saved_queries (
+    name TEXT NOT NULL, scope_key TEXT NOT NULL, sql_text TEXT NOT NULL,
+    description TEXT, updated_epoch_ms INTEGER NOT NULL, PRIMARY KEY(scope_key, name)
+) STRICT;
+CREATE INDEX IF NOT EXISTS runs_epoch ON runs(scope_key, epoch_ms);
+CREATE INDEX IF NOT EXISTS runs_nav ON runs(scope_key, nav_id);
+CREATE INDEX IF NOT EXISTS events_epoch ON events(scope_key, epoch_ms);
+CREATE INDEX IF NOT EXISTS events_nav ON events(scope_key, nav_id);
+CREATE INDEX IF NOT EXISTS events_request ON events(scope_key, request_id);
+CREATE INDEX IF NOT EXISTS events_run ON events(scope_key, run_id);
+CREATE INDEX IF NOT EXISTS events_event ON events(scope_key, event_id);
+CREATE INDEX IF NOT EXISTS blobs_epoch ON blobs(scope_key, epoch_ms);
+CREATE INDEX IF NOT EXISTS blobs_nav ON blobs(scope_key, nav_id);
+CREATE INDEX IF NOT EXISTS blobs_request ON blobs(scope_key, request_id);
+CREATE INDEX IF NOT EXISTS snapshots_epoch ON snapshots(scope_key, epoch_ms);
+CREATE INDEX IF NOT EXISTS snapshots_nav ON snapshots(scope_key, nav_id);
+CREATE INDEX IF NOT EXISTS queries_epoch ON saved_queries(scope_key, updated_epoch_ms);
+";
+
+pub struct ZeusResearchDb {
+    conn: Mutex<Connection>,
+    path: Option<PathBuf>,
+}
+
+fn db_error(error: rusqlite::Error) -> String {
+    // Avoid returning SQL or database values embedded in driver errors.
+    match error {
+        rusqlite::Error::SqliteFailure(code, _) => format!("Research SQLite error: {code}"),
+        _ => "Research SQLite operation failed.".into(),
+    }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+fn read_text_json(row: &Row<'_>, index: usize) -> rusqlite::Result<Value> {
+    let raw: String = row.get(index)?;
+    serde_json::from_str(&raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+fn page_limit(limit: usize) -> usize {
+    if limit == 0 {
+        100
+    } else {
+        limit.min(500)
+    }
+}
+
+fn offset_i64(offset: usize) -> i64 {
+    i64::try_from(offset).unwrap_or(i64::MAX)
+}
+
+fn page(rows: &mut Vec<Value>, key: &str, limit: usize, offset: usize) -> Value {
+    let has_more = rows.len() > limit;
+    rows.truncate(limit);
+    json!({"ok":true, (key):rows, "returned": rows.len(), "offset":offset, "has_more":has_more})
+}
+
+fn select_rows<P, F>(conn: &Connection, sql: &str, params: P, row: F) -> Result<Vec<Value>, String>
+where
+    P: rusqlite::Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<Value>,
+{
+    let mut stmt = conn.prepare(sql).map_err(db_error)?;
+    let rows = stmt.query_map(params, row).map_err(db_error)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
+}
+
+impl ZeusResearchDb {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let conn = Connection::open(path).map_err(db_error)?;
+        Self::initialize(conn, Some(path.to_path_buf()))
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::initialize(Connection::open_in_memory().map_err(db_error)?, None)
+    }
+
+    fn initialize(mut conn: Connection, path: Option<PathBuf>) -> Result<Self, String> {
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(db_error)?;
+        if path.is_some() {
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+                .map_err(db_error)?;
+            if !mode.eq_ignore_ascii_case("wal") {
+                return Err("Research SQLite could not enable WAL.".into());
+            }
+        }
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        let version: i64 = tx
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(db_error)?;
+        match version {
+            0 => {
+                tx.execute_batch(SCHEMA).map_err(db_error)?;
+                tx.pragma_update(None, "user_version", 1)
+                    .map_err(db_error)?;
+            }
+            1 => {}
+            _ => return Err("Unsupported research SQLite schema version.".into()),
+        }
+        tx.commit().map_err(db_error)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            path,
+        })
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.path.is_some()
+    }
+
+    fn connection(&self) -> Result<MutexGuard<'_, Connection>, String> {
+        self.conn
+            .lock()
+            .map_err(|_| "Research SQLite connection unavailable.".into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_run(
+        &self,
+        scope_key: &str,
+        run_id: &str,
+        kind: &str,
+        epoch_ms: i64,
+        nav_id: Option<&str>,
+        parent_run_id: Option<&str>,
+        tab_id: Option<&str>,
+        summary_json: &str,
+        expanded_events: &[Value],
+    ) -> Result<(), String> {
+        let summary: Value = serde_json::from_str(summary_json)
+            .map_err(|_| "Invalid research run JSON.".to_owned())?;
+        let details = summary.get("summary").unwrap_or(&summary);
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO runs
+            (scope_key, run_id, kind, epoch_ms, nav_id, parent_run_id, tab_id, navigation_kind,
+             page_session_id, degraded, summary_json, detail_bytes)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+            params![
+                scope_key,
+                run_id,
+                kind,
+                epoch_ms,
+                nav_id,
+                parent_run_id,
+                tab_id,
+                details["navigation_kind"].as_str(),
+                details["page_session_id"].as_str(),
+                details["degraded"].as_bool().unwrap_or(false),
+                summary_json,
+                summary["summary_bytes"]
+                    .as_u64()
+                    .unwrap_or(summary_json.len() as u64)
+            ],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "DELETE FROM events WHERE scope_key=?1 AND run_id=?2",
+            params![scope_key, run_id],
+        )
+        .map_err(db_error)?;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO events
+                (scope_key, run_id, event_id, parent_event_id, layer, sub_kind, epoch_ms, nav_id,
+                 request_id, tab_id, context_id, media_session_id, evidence_kind, payload_json)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                )
+                .map_err(db_error)?;
+            for event in expanded_events {
+                let string = |key: &str| event.get(key).and_then(Value::as_str);
+                let id = |key: &str| {
+                    event.get(key).and_then(|value| match value {
+                        Value::String(s) => Some(s.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    })
+                };
+                insert
+                    .execute(params![
+                        scope_key,
+                        run_id,
+                        id("event_id"),
+                        id("parent_event_id"),
+                        string("layer").unwrap_or("unknown"),
+                        string("sub_kind").or_else(|| string("kind")),
+                        event["epoch_ms"].as_i64().unwrap_or(epoch_ms),
+                        string("nav_id").or(nav_id),
+                        string("request_id"),
+                        string("tab_id").or(tab_id),
+                        string("context_id"),
+                        string("media_session_id"),
+                        string("evidence_kind"),
+                        event.to_string()
+                    ])
+                    .map_err(db_error)?;
+            }
+        }
+        tx.commit().map_err(db_error)
+    }
+
+    pub fn get_run_json(&self, scope_key: &str, run_id: &str) -> Result<Option<String>, String> {
+        self.connection()?
+            .query_row(
+                "SELECT summary_json FROM runs WHERE scope_key=?1 AND run_id=?2",
+                params![scope_key, run_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_runs(
+        &self,
+        scope_key: &str,
+        kind: Option<&str>,
+        parent_run_id: Option<&str>,
+        nav_id: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value, String> {
+        let limit = page_limit(limit);
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        // The desktop wire format puts details under "summary". Even a bare
+        // summary supplied by a store caller must list the authoritative identity.
+        const METADATA: &str = "json_set(
+            CASE json_type(summary_json)
+                WHEN 'object' THEN json_remove(summary_json, '$.summary')
+                ELSE '{}' END,
+            '$.run_id',run_id,'$.kind',kind,'$.epoch_ms',epoch_ms)";
+        let filter = format!(
+            "FROM runs WHERE scope_key=?1
+            AND (?2 IS NULL OR kind=?2) AND (?3 IS NULL OR parent_run_id=?3)
+            AND (?4 IS NULL OR nav_id=?4)
+            AND (?5 IS NULL OR instr({METADATA},?5)>0)"
+        );
+        let total: u64 = tx
+            .query_row(
+                &format!("SELECT count(*) {filter}"),
+                params![scope_key, kind, parent_run_id, nav_id, query],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        let mut rows = select_rows(
+            &tx,
+            &format!(
+                "SELECT {METADATA} {filter}
+                ORDER BY epoch_ms, length(run_id), run_id LIMIT ?6 OFFSET ?7"
+            ),
+            params![
+                scope_key,
+                kind,
+                parent_run_id,
+                nav_id,
+                query,
+                limit + 1,
+                offset_i64(offset)
+            ],
+            |r| read_text_json(r, 0),
+        )?;
+        let mut result = page(&mut rows, "runs", limit, offset);
+        result["total_matched"] = json!(total);
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_blob(
+        &self,
+        scope_key: &str,
+        kind: &str,
+        mime: Option<&str>,
+        encoding: Option<&str>,
+        nav_id: Option<&str>,
+        request_id: Option<&str>,
+        meta: &Value,
+        bytes: &[u8],
+    ) -> Result<Value, String> {
+        let blob_id = format!("blob_{}", u128::from(ulid::Ulid::new()));
+        let epoch_ms = now_ms();
+        self.connection()?
+            .execute(
+                "INSERT INTO blobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    blob_id,
+                    scope_key,
+                    kind,
+                    mime,
+                    encoding,
+                    bytes.len(),
+                    epoch_ms,
+                    nav_id,
+                    request_id,
+                    meta.to_string(),
+                    bytes
+                ],
+            )
+            .map_err(db_error)?;
+        Ok(
+            json!({"blob_id":blob_id,"kind":kind,"mime":mime,"encoding":encoding,
+            "byte_len":bytes.len(),"epoch_ms":epoch_ms}),
+        )
+    }
+
+    pub fn list_blobs(
+        &self,
+        scope_key: &str,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value, String> {
+        let limit = page_limit(limit);
+        let conn = self.connection()?;
+        let mut rows = select_rows(
+            &conn,
+            "SELECT blob_id,kind,mime,encoding,byte_len,epoch_ms,
+            nav_id,request_id FROM blobs WHERE scope_key=?1 AND (?2 IS NULL OR kind=?2)
+            ORDER BY epoch_ms DESC, blob_id DESC LIMIT ?3 OFFSET ?4",
+            params![scope_key, kind, limit + 1, offset_i64(offset)],
+            |r| {
+                Ok(json!({
+                    "blob_id":r.get::<_,String>(0)?, "kind":r.get::<_,String>(1)?,
+                    "mime":r.get::<_,Option<String>>(2)?, "encoding":r.get::<_,Option<String>>(3)?,
+                    "byte_len":r.get::<_,u64>(4)?, "epoch_ms":r.get::<_,i64>(5)?,
+                    "nav_id":r.get::<_,Option<String>>(6)?, "request_id":r.get::<_,Option<String>>(7)?
+                }))
+            },
+        )?;
+        Ok(page(&mut rows, "blobs", limit, offset))
+    }
+
+    pub fn get_blob_page(
+        &self,
+        scope_key: &str,
+        blob_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Option<Value>, String> {
+        let limit = if limit == 0 { 16384 } else { limit.min(65536) };
+        self.connection()?
+            .query_row(
+                "SELECT byte_len,encoding,mime,meta_json,substr(content,?3,?4)
+             FROM blobs WHERE scope_key=?1 AND blob_id=?2",
+                params![
+                    scope_key,
+                    blob_id,
+                    offset_i64(offset).saturating_add(1),
+                    limit
+                ],
+                |r| {
+                    let total: usize = r.get(0)?;
+                    let stored_encoding: Option<String> = r.get(1)?;
+                    let mime: Option<String> = r.get(2)?;
+                    let meta = read_text_json(r, 3)?;
+                    let bytes: Vec<u8> = r.get(4)?;
+                    let (encoding, content) =
+                        page_content(&bytes, stored_encoding.as_deref(), mime.as_deref());
+                    let next = offset.saturating_add(bytes.len());
+                    Ok(json!({"ok":true, "blob_id":blob_id, "offset":offset,
+                    "total_bytes":total, "returned_bytes":bytes.len(), "has_more":next < total,
+                    "next_offset":(next < total).then_some(next), "encoding":encoding,
+                    "source_encoding":stored_encoding, "mime":mime,"meta":meta,"content":content}))
+                },
+            )
+            .optional()
+            .map_err(db_error)
+    }
+
+    pub fn save_snapshot(
+        &self,
+        scope_key: &str,
+        label: Option<&str>,
+        nav_id: Option<&str>,
+        tab_id: Option<&str>,
+        state: &Value,
+    ) -> Result<Value, String> {
+        let snapshot_id = format!("snapshot_{}", u128::from(ulid::Ulid::new()));
+        let epoch_ms = now_ms();
+        let state = state.to_string();
+        self.connection()?
+            .execute(
+                "INSERT INTO snapshots VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    snapshot_id,
+                    scope_key,
+                    label,
+                    epoch_ms,
+                    nav_id,
+                    tab_id,
+                    state
+                ],
+            )
+            .map_err(db_error)?;
+        Ok(
+            json!({"snapshot_id":snapshot_id,"label":label,"epoch_ms":epoch_ms,
+            "nav_id":nav_id,"tab_id":tab_id,"byte_len":state.len()}),
+        )
+    }
+
+    pub fn list_snapshots(
+        &self,
+        scope_key: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value, String> {
+        let limit = page_limit(limit);
+        let conn = self.connection()?;
+        let mut rows = select_rows(&conn,
+            "SELECT snapshot_id,label,epoch_ms,nav_id,tab_id,length(CAST(state_json AS BLOB))
+             FROM snapshots WHERE scope_key=?1 ORDER BY epoch_ms DESC,snapshot_id DESC LIMIT ?2 OFFSET ?3",
+            params![scope_key,limit+1,offset_i64(offset)], snapshot_meta)?;
+        Ok(page(&mut rows, "snapshots", limit, offset))
+    }
+
+    pub fn get_snapshot(
+        &self,
+        scope_key: &str,
+        snapshot_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let conn = self.connection()?;
+        read_snapshot(&conn, scope_key, snapshot_id)
+    }
+
+    pub fn diff_snapshots(
+        &self,
+        scope_key: &str,
+        left_id: &str,
+        right_id: &str,
+        json_path: Option<&str>,
+    ) -> Result<Option<Value>, String> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let Some(left) = read_snapshot(&tx, scope_key, left_id)? else {
+            return Ok(None);
+        };
+        let Some(right) = read_snapshot(&tx, scope_key, right_id)? else {
+            return Ok(None);
+        };
+        drop(tx);
+        drop(conn);
+        let pointer = json_path.unwrap_or("");
+        if !pointer.is_empty() && !pointer.starts_with('/') {
+            return Err("json_path must be an RFC 6901 JSON pointer.".into());
+        }
+        let mut rows = Vec::new();
+        snapshot_diff(
+            pointer,
+            left["state"].pointer(pointer),
+            right["state"].pointer(pointer),
+            &mut rows,
+        );
+        let truncated = rows.len() > 96;
+        rows.truncate(96);
+        Ok(Some(
+            json!({"ok":true,"left_snapshot_id":left_id,"right_snapshot_id":right_id,
+            "rows":rows,"returned":rows.len(),"truncated":truncated}),
+        ))
+    }
+
+    pub fn save_query(
+        &self,
+        scope_key: &str,
+        name: &str,
+        sql: &str,
+        description: Option<&str>,
+    ) -> Result<Value, String> {
+        sql::validate_sql(sql)?;
+        if name.trim().is_empty() || name.len() > 128 {
+            return Err("Invalid saved research query name.".into());
+        }
+        let updated = now_ms();
+        let changed = self
+            .connection()?
+            .execute(
+                "INSERT OR REPLACE INTO saved_queries SELECT ?1,?2,?3,?4,?5 WHERE
+             EXISTS(SELECT 1 FROM saved_queries WHERE name=?1 AND scope_key=?2)
+             OR (SELECT count(*) FROM saved_queries WHERE scope_key=?2) < 64",
+                params![name, scope_key, sql, description, updated],
+            )
+            .map_err(db_error)?;
+        if changed == 0 {
+            return Err("Saved research query limit reached.".into());
+        }
+        Ok(json!({"ok":true,"name":name,"updated_epoch_ms":updated}))
+    }
+
+    pub fn list_queries(&self, scope_key: &str) -> Result<Value, String> {
+        let conn = self.connection()?;
+        let rows = select_rows(
+            &conn,
+            "SELECT name,sql_text,description,updated_epoch_ms FROM saved_queries
+             WHERE scope_key=?1 ORDER BY name",
+            [scope_key],
+            |r| {
+                Ok(json!({"name":r.get::<_,String>(0)?,
+                "sql_text":r.get::<_,String>(1)?, "description":r.get::<_,Option<String>>(2)?,
+                "updated_epoch_ms":r.get::<_,i64>(3)?}))
+            },
+        )?;
+        Ok(json!({"ok":true,"queries":rows}))
+    }
+
+    pub fn delete_query(&self, scope_key: &str, name: &str) -> Result<Value, String> {
+        let count = self
+            .connection()?
+            .execute(
+                "DELETE FROM saved_queries WHERE scope_key=?1 AND name=?2",
+                params![scope_key, name],
+            )
+            .map_err(db_error)?;
+        Ok(json!({"ok":true,"deleted":count != 0,"name":name}))
+    }
+
+    pub fn stats(&self, scope_key: &str) -> Value {
+        let stats = || -> Result<Value, String> {
+            let conn = self.connection()?;
+            let mut result = json!({"ok":true,"persistent":self.is_persistent()});
+            for table in ["runs", "events", "blobs", "snapshots", "saved_queries"] {
+                let count: i64 = conn
+                    .query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE scope_key=?1"),
+                        [scope_key],
+                        |r| r.get(0),
+                    )
+                    .map_err(db_error)?;
+                result[format!("{table}_count")] = json!(count);
+            }
+            let bytes: i64 = conn
+                .query_row(
+                    "SELECT page_count*page_size FROM pragma_page_count(),pragma_page_size()",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
+            result["db_bytes"] = json!(bytes);
+            Ok(result)
+        };
+        stats().unwrap_or_else(|error| json!({"ok":false,"error":error}))
+    }
+}
+
+fn read_snapshot(
+    conn: &Connection,
+    scope_key: &str,
+    snapshot_id: &str,
+) -> Result<Option<Value>, String> {
+    conn.query_row(
+            "SELECT snapshot_id,label,epoch_ms,nav_id,tab_id,length(CAST(state_json AS BLOB)),state_json
+             FROM snapshots WHERE scope_key=?1 AND snapshot_id=?2",
+            params![scope_key,snapshot_id], |r| {
+                let mut value = snapshot_meta(r)?;
+                value["state"] = read_text_json(r, 6)?;
+                Ok(value)
+            }).optional().map_err(db_error)
+}
+
+fn snapshot_meta(r: &Row<'_>) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"snapshot_id":r.get::<_,String>(0)?, "label":r.get::<_,Option<String>>(1)?,
+        "epoch_ms":r.get::<_,i64>(2)?, "nav_id":r.get::<_,Option<String>>(3)?,
+        "tab_id":r.get::<_,Option<String>>(4)?, "byte_len":r.get::<_,u64>(5)?}),
+    )
+}
+
+fn snapshot_diff(path: &str, left: Option<&Value>, right: Option<&Value>, rows: &mut Vec<Value>) {
+    if rows.len() > 96 || (left.is_some() && left == right) {
+        return;
+    }
+    match (left, right) {
+        (Some(Value::Object(a)), Some(Value::Object(b))) => {
+            for key in a.keys().chain(b.keys().filter(|key| !a.contains_key(*key))) {
+                let key_path = key.replace('~', "~0").replace('/', "~1");
+                snapshot_diff(&format!("{path}/{key_path}"), a.get(key), b.get(key), rows);
+                if rows.len() > 96 {
+                    break;
+                }
+            }
+        }
+        (Some(Value::Array(a)), Some(Value::Array(b))) => {
+            for index in 0..a.len().max(b.len()) {
+                snapshot_diff(&format!("{path}/{index}"), a.get(index), b.get(index), rows);
+                if rows.len() > 96 {
+                    break;
+                }
+            }
+        }
+        (a, b) => {
+            let status = match (a, b) {
+                (None, None) => "both_missing",
+                (None, Some(_)) => "missing_left",
+                (Some(_), None) => "missing_right",
+                (Some(_), Some(_)) => "changed",
+            };
+            let mut entry = json!({"path":path,"status":status});
+            if let Some(a) = a {
+                entry["left"] = a.clone();
+            }
+            if let Some(b) = b {
+                entry["right"] = b.clone();
+            }
+            if let Some((a, b)) = a.zip(b).and_then(|(a, b)| a.as_number().zip(b.as_number())) {
+                let delta = |n: &serde_json::Number| {
+                    n.as_i64()
+                        .map(i128::from)
+                        .or_else(|| n.as_u64().map(i128::from))
+                };
+                entry["delta"] = if let Some((a, b)) = delta(a).zip(delta(b)) {
+                    let difference = b - a;
+                    if let Ok(signed) = i64::try_from(difference) {
+                        json!(signed)
+                    } else if let Ok(unsigned) = u64::try_from(difference) {
+                        json!(unsigned)
+                    } else {
+                        json!(difference as f64)
+                    }
+                } else {
+                    json!(b.as_f64().unwrap_or_default() - a.as_f64().unwrap_or_default())
+                };
+            }
+            rows.push(entry);
+        }
+    }
+}
+
+fn page_content(
+    bytes: &[u8],
+    stored_encoding: Option<&str>,
+    mime: Option<&str>,
+) -> (&'static str, String) {
+    let explicit_binary = stored_encoding.is_some_and(|enc| matches!(enc, "binary" | "base64"));
+    let binary_mime = mime.is_some_and(|mime| {
+        mime.starts_with("image/") && !mime.starts_with("image/svg+xml")
+            || mime.starts_with("audio/")
+            || mime.starts_with("video/")
+            || mime == "application/octet-stream"
+    });
+    if !explicit_binary && !binary_mime && !bytes.contains(&0) {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return ("utf-8", text.to_owned());
+        }
+    }
+    ("base64", encode_base64(bytes))
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        output.push(char::from(ALPHABET[usize::from(a >> 2)]));
+        output.push(char::from(ALPHABET[usize::from(((a & 3) << 4) | (b >> 4))]));
+        output.push(if chunk.len() > 1 {
+            char::from(ALPHABET[usize::from(((b & 15) << 2) | (c >> 6))])
+        } else {
+            '='
+        });
+        output.push(if chunk.len() > 2 {
+            char::from(ALPHABET[usize::from(c & 63)])
+        } else {
+            '='
+        });
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id<'a>(row: &'a Value, field: &str) -> &'a str {
+        row[field].as_str().unwrap()
+    }
+
+    #[test]
+    fn run_and_events_survive_sqlite_reopen_and_replace_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("research.sqlite");
+        let run = json!({"run_id":"r1","summary":{"navigation_kind":"reload","degraded":true}});
+        let event = json!({"layer":"network","nav_id":"n1","event_id":17,"request_id":"req"});
+        let db = ZeusResearchDb::open(&path).unwrap();
+        assert!(db.is_persistent());
+        db.upsert_run(
+            "scope",
+            "r1",
+            "observe",
+            1,
+            Some("n1"),
+            None,
+            None,
+            &run.to_string(),
+            &[event],
+        )
+        .unwrap();
+        drop(db);
+
+        let db = ZeusResearchDb::open(&path).unwrap();
+        assert_eq!(
+            db.get_run_json("scope", "r1").unwrap(),
+            Some(run.to_string())
+        );
+        assert_eq!(db.get_run_json("other", "r1").unwrap(), None);
+        assert_eq!(
+            db.query_sql(
+                "scope",
+                "SELECT e.event_id,e.request_id,r.navigation_kind,r.degraded
+             FROM v_events AS e JOIN v_runs AS r USING (run_id)",
+                0,
+                0
+            )
+            .unwrap()["rows"],
+            json!([["17", "req", "reload", 1]])
+        );
+        db.upsert_run(
+            "scope",
+            "r1",
+            "observe",
+            1,
+            None,
+            None,
+            None,
+            &run.to_string(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(db.stats("scope")["events_count"], 0);
+        assert_eq!(db.stats("scope")["runs_count"], 1);
+    }
+
+    #[test]
+    fn blob_pages_preserve_bytes_and_scope() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let text = db
+            .put_blob(
+                "scope",
+                "cdp_response",
+                Some("application/json"),
+                Some("utf-8"),
+                None,
+                None,
+                &json!({"sample":true}),
+                "aé!".as_bytes(),
+            )
+            .unwrap();
+        let text = id(&text, "blob_id");
+        let page = db.get_blob_page("scope", text, 1, 2).unwrap().unwrap();
+        assert_eq!(page["encoding"], "utf-8");
+        assert_eq!(page["content"], "é");
+        assert_eq!(page["total_bytes"], 4);
+        assert_eq!(page["returned_bytes"], 2);
+        assert_eq!(page["has_more"], true);
+        assert_eq!(page["next_offset"], 3);
+        assert_eq!(page["meta"]["sample"], true);
+        assert_eq!(
+            db.get_blob_page("scope", text, 1, 1).unwrap().unwrap()["content"],
+            "ww=="
+        );
+        assert_eq!(db.get_blob_page("other", text, 0, 0).unwrap(), None);
+        let binary = db
+            .put_blob(
+                "scope",
+                "body",
+                Some("application/octet-stream"),
+                None,
+                None,
+                None,
+                &Value::Null,
+                &[0, 255, 65],
+            )
+            .unwrap();
+        let tail = db
+            .get_blob_page("scope", id(&binary, "blob_id"), 2, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail["encoding"], "base64");
+        assert_eq!(tail["content"], "QQ==");
+        assert_eq!(tail["has_more"], false);
+        assert!(tail["next_offset"].is_null());
+        assert_eq!(
+            db.list_blobs("scope", Some("body"), 1, 0).unwrap()["returned"],
+            1
+        );
+    }
+
+    #[test]
+    fn snapshots_distinguish_zero_absent_and_null() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let left = db
+            .save_snapshot(
+                "scope",
+                Some("before"),
+                None,
+                None,
+                &json!({"left":0,"number":3,"nullable":null}),
+            )
+            .unwrap();
+        let right = db
+            .save_snapshot("scope", None, None, None, &json!({"right":0,"number":0}))
+            .unwrap();
+        let left = id(&left, "snapshot_id");
+        let right = id(&right, "snapshot_id");
+        assert_eq!(db.list_snapshots("scope", 1, 0).unwrap()["has_more"], true);
+        assert_eq!(
+            db.get_snapshot("scope", left).unwrap().unwrap()["state"]["left"],
+            0
+        );
+        let diff = db
+            .diff_snapshots("scope", left, right, None)
+            .unwrap()
+            .unwrap();
+        let lookup = |path: &str| {
+            diff["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["path"] == path)
+                .unwrap()
+        };
+        assert_eq!(lookup("/left")["status"], "missing_right");
+        assert_eq!(lookup("/left")["left"], 0);
+        assert_eq!(lookup("/right")["status"], "missing_left");
+        assert_eq!(lookup("/right")["right"], 0);
+        assert_eq!(lookup("/number")["delta"], -3);
+        assert!(lookup("/nullable").get("left").unwrap().is_null());
+        assert!(lookup("/nullable").get("right").is_none());
+        let missing = db
+            .diff_snapshots("scope", left, right, Some("/nobody"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(missing["rows"][0]["status"], "both_missing");
+    }
+
+    #[test]
+    fn saved_queries_and_bundle_round_trip_into_the_callers_scope() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        db.save_query("source", "runs", "SELECT * FROM runs", None)
+            .unwrap();
+        db.save_query(
+            "source",
+            "runs",
+            "SELECT count(*) FROM runs",
+            Some("counts"),
+        )
+        .unwrap();
+        db.upsert_run(
+            "source",
+            "r1",
+            "trial",
+            0,
+            None,
+            None,
+            None,
+            "{}",
+            &[json!({"layer":"test","event_id":"e1"})],
+        )
+        .unwrap();
+        db.upsert_run("source", "r2", "trial", 1, None, None, None, "{}", &[])
+            .unwrap();
+        db.save_snapshot("source", None, None, None, &json!(0))
+            .unwrap();
+        let blob = db
+            .put_blob(
+                "source",
+                "raw",
+                None,
+                Some("binary"),
+                None,
+                None,
+                &json!({}),
+                &[1, 2, 3, 4],
+            )
+            .unwrap();
+        let blob = id(&blob, "blob_id");
+        let bundle = db
+            .export_bundle("source", Some(&["r1".into()]), true, 4096)
+            .unwrap();
+        let small = db
+            .export_bundle("source", Some(&["r1".into()]), false, 4096)
+            .unwrap();
+        let capped = db
+            .export_bundle(
+                "source",
+                Some(&["r1".into()]),
+                true,
+                small.to_string().len() + 20,
+            )
+            .unwrap();
+        assert_eq!(capped["blobs_truncated"], true);
+        assert_eq!(capped["blobs"], json!([]));
+
+        let mut bad_bundle = bundle.clone();
+        bad_bundle["blobs"][0]["content"] = json!("??");
+        assert!(db.import_bundle("destination", &bad_bundle).is_err());
+        assert_eq!(db.stats("destination")["runs_count"], 0);
+        for _ in 0..2 {
+            let counts = db.import_bundle("destination", &bundle).unwrap();
+            for key in [
+                "runs_imported",
+                "events_imported",
+                "snapshots_imported",
+                "queries_imported",
+                "blobs_imported",
+            ] {
+                assert_eq!(counts[key], 1);
+            }
+        }
+        assert_eq!(db.stats("destination")["events_count"], 1);
+        assert_eq!(db.stats("source")["runs_count"], 2);
+        assert_eq!(db.stats("destination")["runs_count"], 1);
+        assert_eq!(
+            db.get_blob_page("destination", blob, 0, 0)
+                .unwrap()
+                .unwrap()["content"],
+            "AQIDBA=="
+        );
+        assert_eq!(
+            db.list_queries("destination").unwrap()["queries"][0]["description"],
+            "counts"
+        );
+        assert_eq!(
+            db.delete_query("destination", "runs").unwrap()["deleted"],
+            true
+        );
+        assert_eq!(
+            db.delete_query("destination", "runs").unwrap()["deleted"],
+            false
+        );
+        assert_eq!(
+            db.list_queries("source").unwrap()["queries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        for i in 0..64 {
+            db.save_query("another", &i.to_string(), "SELECT 1", None)
+                .unwrap();
+        }
+        assert!(db
+            .save_query("another", "overflow", "SELECT 1", None)
+            .is_err());
+        assert!(db.import_bundle("another", &bundle).is_err());
+        assert_eq!(db.stats("another")["runs_count"], 0);
+    }
+}
