@@ -11,7 +11,8 @@ use zephium_core::{ids::ProfileId, work::WorkId};
 pub(super) type Scope = (ProfileId, Option<WorkId>);
 const MAX_RUNS: usize = 256;
 const MAX_SCOPES: usize = 48;
-pub(super) const MAX_SUMMARY_BYTES: usize = 256 * 1024;
+pub(super) const MAX_SUMMARY_BYTES: usize = 1024 * 1024;
+const MAX_SCOPE_BYTES: usize = 16 * MAX_SUMMARY_BYTES;
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -58,12 +59,15 @@ pub(super) struct Run {
     #[serde(flatten)]
     metadata: RunMetadata,
     summary: Value,
+    #[serde(skip)]
+    summary_bytes: usize,
 }
 
 #[derive(Default)]
 struct ScopeHistory {
     runs: VecDeque<Run>,
     dropped_runs: u64,
+    summary_bytes: usize,
 }
 
 #[derive(Default)]
@@ -130,6 +134,7 @@ impl RunsStore {
         let url = result["url"].as_str().and_then(origin_path);
         let captured_body_ids = body_ids(result);
         let summary = bounded_summary(result, url.as_deref());
+        let summary_bytes = summary.to_string().len();
         let mut store = self.lock();
         let run = Run {
             metadata: RunMetadata {
@@ -141,6 +146,7 @@ impl RunsStore {
                 trial,
             },
             summary,
+            summary_bytes,
         };
         let mut history = store
             .scopes
@@ -149,10 +155,17 @@ impl RunsStore {
             .and_then(|index| store.scopes.remove(index))
             .map(|(_, history)| history)
             .unwrap_or_default();
-        if history.runs.len() == MAX_RUNS {
-            history.runs.pop_front();
+        while history.runs.len() >= MAX_RUNS
+            || history.summary_bytes + summary_bytes > MAX_SCOPE_BYTES
+        {
+            let oldest = history
+                .runs
+                .pop_front()
+                .expect("history exceeds its budget");
+            history.summary_bytes -= oldest.summary_bytes;
             history.dropped_runs += 1;
         }
+        history.summary_bytes += summary_bytes;
         history.runs.push_back(run);
         if store.scopes.len() == MAX_SCOPES {
             store.scopes.pop_front();
@@ -265,7 +278,8 @@ impl RunsStore {
             "dropped_runs":dropped_runs,
             "observe":observe,"experiment":experiment,"ab_experiment":ab_experiment,
             "trial":trial,
-            "capacity":MAX_RUNS,"detail_capacity_bytes":MAX_SUMMARY_BYTES
+            "capacity":MAX_RUNS,"detail_capacity_bytes":MAX_SUMMARY_BYTES,
+            "scope_capacity_bytes":MAX_SCOPE_BYTES
         })
     }
 }
@@ -494,6 +508,24 @@ mod tests {
         assert!(runs.get(other, "r1").is_some());
         assert_eq!(runs.stats(scope)["dropped_runs"], 1);
         assert_eq!(runs.stats(other)["dropped_runs"], 0);
+    }
+
+    #[test]
+    fn zeus_model_runs_store_evicts_by_scope_byte_budget() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(1), None);
+        let detail = json!({"detail":"x".repeat(MAX_SUMMARY_BYTES - 32)});
+        let capacity = MAX_SCOPE_BYTES / MAX_SUMMARY_BYTES;
+        let first = runs.record(scope, Kind::Observe, &detail);
+        for _ in 1..capacity {
+            runs.record(scope, Kind::Observe, &detail);
+        }
+        assert!(runs.get(scope, &first).is_some());
+        let last = runs.record(scope, Kind::Experiment, &detail);
+        assert!(runs.get(scope, &first).is_none());
+        assert_eq!(runs.stats(scope)["dropped_runs"], 1);
+        assert_eq!(runs.list(scope).len(), capacity);
+        assert_eq!(runs.get(scope, &last).unwrap().summary, detail);
     }
 
     #[test]

@@ -149,6 +149,34 @@ test("stream diagnostics observe the caller's reads without pulling extra chunks
     assert.equal(rows[0].last_epoch_ms, 1020);
 });
 
+test("media drop range spans evicted lifecycle events and append samples", () => {
+    class SourceBuffer extends EventTarget {
+        appendBuffer() {}
+    }
+    class MediaSource extends EventTarget {
+        addSourceBuffer() { return new SourceBuffer(); }
+    }
+    const { page, at, media } = installProbe({ MediaSource, SourceBuffer });
+    const buffer = new page.MediaSource().addSourceBuffer("video/mp4");
+    const video = new page.HTMLMediaElement();
+    const pipeline = page.__zeusQaMediaPipeline;
+    assert.equal(pipeline.dropped_range, null);
+    for (let i = 0; i < 43; i++) {
+        at(i);
+        buffer.appendBuffer(new Uint8Array(1));
+    }
+    assert.equal(pipeline.buffer_appends.length, 40);
+    assert.equal(pipeline.buffer_appends_dropped, 3);
+    assert.deepEqual({ ...pipeline.dropped_range }, { from_epoch_ms: 1020, to_epoch_ms: 1022 });
+    for (let i = 100; i < 223; i++) {
+        at(i);
+        media("playing", video);
+    }
+    assert.equal(pipeline.events.length, 120);
+    assert.equal(pipeline.dropped, 4); // Includes the event from addSourceBuffer.
+    assert.deepEqual({ ...pipeline.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1102 });
+});
+
 test("timer rows correlate firing, cancellation, callback arguments and the caller", () => {
     const { page, at, fire } = installProbe();
     const diag = page.__zeusQaRuntimeDiag;
@@ -183,6 +211,41 @@ test("timer rows correlate firing, cancellation, callback arguments and the call
     assert.equal(rows[1].cleared_epoch_ms, 1005);
     assert.equal(rows[2].timer_id, pending);
     assert.equal(rows[2].status, "pending");
+});
+
+test("short timers pass through and long timers reuse the first sanitized caller", () => {
+    let stackCaptures = 0;
+    const nativeCalls = [];
+    const { page } = installProbe({
+        Error: class {
+            get stack() {
+                stackCaptures++;
+                return "Error\n    at schedule (https://example.test/private:12:9)";
+            }
+        },
+        setTimeout(...args) {
+            nativeCalls.push({ receiver: this, args });
+            return nativeCalls.length;
+        }
+    });
+    const diag = page.__zeusQaRuntimeDiag;
+    const callback = () => {};
+    assert.equal(page.setTimeout(callback, 249, "argument"), 1);
+    assert.equal(page.setTimeout(callback, "10"), 2);
+    assert.equal(nativeCalls[0].receiver, page);
+    assert.deepEqual(nativeCalls[0].args, [callback, 249, "argument"]);
+    assert.equal(nativeCalls[1].args[0], callback);
+    assert.equal(stackCaptures, 0);
+    assert.equal(diag.long_timers.length, 0);
+    assert.equal(diag.dropped_long_timers_range, null);
+
+    page.setTimeout(callback, 250);
+    page.setTimeout(callback, 300);
+    assert.notEqual(nativeCalls[2].args[0], callback);
+    assert.equal(stackCaptures, 1);
+    assert.deepEqual(Array.from(diag.long_timers, row => row.caller), ["schedule:12:9", "schedule:12:9"]);
+    page.setTimeout(() => {}, 250);
+    assert.equal(stackCaptures, 2);
 });
 
 test("pinned timers survive tail rotation and keep their synchronous fetch and XHR", () => {
@@ -224,31 +287,36 @@ test("pinned timers survive tail rotation and keep their synchronous fetch and X
         page.fetch(new Request("https://example.test/nested?secret", { method: "DELETE" }));
         throw error;
     }, 250);
-    for (let i = 2; i < 320; i++) page.setTimeout(() => {}, 250);
-    at(280);
+    const callback = () => {};
+    for (let i = 2; i < 1120; i++) {
+        at(i);
+        page.setTimeout(callback, 250);
+    }
+    at(1280);
     assert.equal(fire(initial), "forwarded");
     page.fetch("/outside");
 
     const diag = page.__zeusQaRuntimeDiag;
     const rows = diag.long_timers;
-    assert.equal(diag.total_long_timers, 320);
-    assert.equal(diag.dropped_long_timers, 64);
+    assert.equal(diag.total_long_timers, 1120);
+    assert.equal(diag.dropped_long_timers, 120);
+    assert.deepEqual({ ...diag.dropped_long_timers_range }, { from_epoch_ms: 1128, to_epoch_ms: 1247 });
     assert.deepEqual(Array.from(rows, row => row.timer_id), [
-        ...Array.from({ length: 64 }, (_, i) => i + 1),
-        ...Array.from({ length: 192 }, (_, i) => i + 129),
+        ...Array.from({ length: 128 }, (_, i) => i + 1),
+        ...Array.from({ length: 872 }, (_, i) => i + 249),
     ]);
     const first = rows.find(row => row.timer_id === initial);
     assert.equal(first.triggered_requests.length, 8);
     assert.deepEqual({ ...first.triggered_requests[0] }, {
-        method: "POST", url: "https://example.test/token/[redacted]", epoch_ms: 1280, t_ms: 280,
+        method: "POST", url: "https://example.test/token/[redacted]", epoch_ms: 2280, t_ms: 1280,
     });
     assert.deepEqual({ ...first.triggered_requests[7] }, {
-        method: "PUT", url: "https://example.test/api", epoch_ms: 1280, t_ms: 280,
+        method: "PUT", url: "https://example.test/api", epoch_ms: 2280, t_ms: 1280,
     });
     const second = rows.find(row => row.timer_id === nested);
     assert.equal(second.triggered_requests.length, 1);
     assert.deepEqual({ ...second.triggered_requests[0] }, {
-        method: "DELETE", url: "https://example.test/nested", epoch_ms: 1280, t_ms: 280,
+        method: "DELETE", url: "https://example.test/nested", epoch_ms: 2280, t_ms: 1280,
     });
     assert.equal(rows[2].triggered_requests, undefined);
 });

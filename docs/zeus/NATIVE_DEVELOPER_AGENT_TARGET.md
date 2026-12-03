@@ -109,14 +109,22 @@
   known. `append_summary` reports append counts and bytes, first and last append
   times, and totals by MIME type. `append_summary.by_session` reports those
   metrics per `playback_session_id`, using `session_id` in each summary row.
+  `dropped` and `buffer_appends_dropped` count the two kinds of evictions.
+  `media_pipeline.dropped_range` spans both kinds using `from_epoch_ms` and
+  `to_epoch_ms`.
   `runtime_diagnostics.data_consumptions` samples `fetch_arraybuffer` and
   `xhr_binary` with `byte_length`. It also aggregates ReadableStream reads as
   `stream_read` with `chunk_count`, `first_epoch_ms`, `last_epoch_ms`, and
-  `byte_length`. `runtime_diagnostics.long_timers` retains up to 256 timeouts
-  with `delay_ms >= 250`, pinning the first 64 per document and rotating the
-  newest 192. `total_long_timers` counts observed timers and
-  `dropped_long_timers` counts evicted middle entries. Capture windows and
-  output limits still apply. Each `timer_id` ties `scheduled_epoch_ms` and `caller`
+  `byte_length`. `runtime_diagnostics.long_timers` retains up to 1000 timeouts
+  with `delay_ms >= 250`, pinning the first 128 per document and rotating the
+  newest 872. `total_long_timers` counts observed timers.
+  `dropped_long_timers` counts evicted middle entries, and
+  `dropped_long_timers_range` spans their scheduled epochs with
+  `from_epoch_ms` and `to_epoch_ms`. The range is null before the first
+  eviction. Timeouts under 250 ms pass directly to the native timer without
+  a wrapper, record or stack capture. A `WeakMap` caches the sanitized caller
+  from the first recorded use of each callback. Capture windows and output
+  limits still apply. Each `timer_id` ties `scheduled_epoch_ms` and `caller`
   to a `status` of `pending`, `fired`, or `cleared`. Fired timers record
   `fired_epoch_ms` and `actual_delay_ms`. Cleared timers record
   `cleared_epoch_ms`. A fired timer can include up to eight synchronous fetch
@@ -344,9 +352,16 @@ seconds old) for the requested profile.
 CDP observation and reload benchmarks capture matching redacted responses
 in the same scoped `body_store` and return body IDs. The process-local ring
 holds up to 32 bodies, with a 2 MiB per-body limit and a 16 MiB store budget.
+Network collection retains up to 512 responses per capture.
+`observer_diagnostics.dropped_responses` counts omitted responses, and
+`dropped_responses_range` reports their earliest and latest response epochs.
+If a capture exceeds 1 MiB, the engine can shorten response details to keep
+the response rows and their causal IDs. It sets `response_details_truncated`
+in `observer_diagnostics` when it does so.
 The process-local `runs_store` retains up to 256 runs per scope across up
 to 48 scopes. Each `observe`, `experiment`, `ab_experiment`, or `trial`
-summary has a 256 KiB limit and can mark `history_truncated`. Evicting a
+summary has a 1 MiB (1024 KiB) limit and can mark `history_truncated`. The
+16 MiB per-scope summary budget evicts the oldest runs first. Evicting a
 scope also discards its drop counter.
 
 Work and the owner MCP bridge store each completed `zeus_page_cdp_observe`
@@ -437,8 +452,9 @@ available with browser control off. It reports the current tool catalog,
 permission state, CDP availability, supported native controls, and known
 boundaries. `observability_health` reports scope availability and stats for
 `body_store`, `adblock_trace` and `runs_store`. Run stats include
-`stored_runs`, `dropped_runs` from the retained scope's ring, `capacity`
-and `detail_capacity_bytes`. An unavailable scope has null store stats.
+`stored_runs`, `dropped_runs` from the retained scope's ring, `capacity`,
+`detail_capacity_bytes` and `scope_capacity_bytes`. An unavailable scope has
+null store stats.
 `data_ops`, `data_layers`, and `self_discovery_hints` expose stored-data
 queries, CDP methods, tab management and A/B options. The capability response
 also describes A/B outcomes, correlation IDs and observer metrics.

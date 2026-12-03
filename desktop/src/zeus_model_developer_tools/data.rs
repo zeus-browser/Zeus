@@ -23,7 +23,7 @@ pub(super) const OPS: [&str; 8] = [
     "trace_chain",
     "aggregate",
 ];
-const MAX_PAGE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_PAGE_BYTES: usize = 64 * 1024;
 const MAX_ITEM_LIMIT: usize = 200;
 const MAX_TIMELINE_PAGE_BYTES: usize = 384 * 1024;
 
@@ -935,6 +935,60 @@ mod tests {
         }
         assert_eq!(pages, 4);
         assert_eq!(assembled, expected);
+    }
+
+    #[test]
+    fn zeus_model_data_pages_1000_timers_after_capture_reply_trimming() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(1), None);
+        let timers: Vec<_> = (1..=1000)
+            .map(|id| json!({
+                "timer_id":id,"scheduled_epoch_ms":1_700_000_000_000u64 + id,
+                "epoch_ms":1_700_000_000_000u64 + id,"t_ms":id,"delay_ms":500,
+                "caller":"retry:12:9","status":"fired","fired_epoch_ms":1_700_000_000_500u64 + id,
+                "actual_delay_ms":500,"cleared_epoch_ms":null,
+                "triggered_requests":[{"method":"GET","url":"https://example.test/再試行"}]
+            }))
+            .collect();
+        let detail = json!({"ok":true,"runtime_diagnostics":{"long_timers":timers}});
+        assert!(detail.to_string().len() > 256 * 1024);
+        let reply = super::super::store_capture_reply(&runs, scope, Kind::Observe, detail.clone());
+        assert!(reply.to_string().len() <= 96 * 1024);
+        assert_eq!(reply["reply_truncated"], true);
+        assert_eq!(reply["full_detail_in_runs_store"], true);
+        let run_id = reply["run_id"].as_str().unwrap();
+
+        let mut assembled = String::new();
+        let mut next_offset = 0;
+        loop {
+            let request = parse(&json!({
+                "op":"get_run","run_id":run_id,"offset":next_offset,"limit":MAX_PAGE_BYTES
+            }))
+            .unwrap();
+            let Request::GetRun {
+                run_id,
+                json_path,
+                offset,
+                limit,
+            } = request
+            else {
+                panic!("expected a get_run request");
+            };
+            let page = get_run(&runs, scope, &run_id, json_path.as_deref(), offset, limit).unwrap();
+            let text = page["text"].as_str().unwrap();
+            assert!(!text.is_empty() && text.len() <= MAX_PAGE_BYTES);
+            assembled.push_str(text);
+            if page["has_more"] == false {
+                assert!(page["next_offset"].is_null());
+                assert_eq!(page["total_bytes"], assembled.len());
+                break;
+            }
+            next_offset = page["next_offset"].as_u64().unwrap() as usize;
+            assert_eq!(next_offset, assembled.len());
+        }
+        let stored: Value = serde_json::from_str(&assembled).unwrap();
+        assert_eq!(stored["run_id"], run_id);
+        assert_eq!(stored["summary"], detail);
     }
 
     #[test]

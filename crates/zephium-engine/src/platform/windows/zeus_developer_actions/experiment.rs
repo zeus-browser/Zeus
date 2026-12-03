@@ -849,7 +849,7 @@ const SNAPSHOT: &str = r#"(since, cutoff, isYouTube) => {
         resource_count:entries.length, video_count:videos.length, sampled_at_ms:elapsed};
 }"#;
 
-const STARTUP_TIMELINE: &str = r#"(() => {
+pub(super) const STARTUP_TIMELINE: &str = r#"(() => {
     const qa = window.__zeusQaYtTimeline;
     const st = window.__zeusQaScriptletTrace;
     const pipeline = window.__zeusQaMediaPipeline;
@@ -862,8 +862,10 @@ const STARTUP_TIMELINE: &str = r#"(() => {
                      events:nav?.events?.slice(-60)},
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
                               dropped_long_timers:runtime?.dropped_long_timers,
+                              dropped_long_timers_range:runtime?.dropped_long_timers_range,
                               data_consumptions:runtime?.data_consumptions},
         media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped,
+                         dropped_range:pipeline?.dropped_range, buffer_appends_dropped:pipeline?.buffer_appends_dropped,
                          buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary},
         scriptlet: Array.isArray(st?.events) ? st.events.slice(-120) : [],
         scriptlet_dropped: typeof st?.dropped === 'number' ? st.dropped : 0
@@ -1763,11 +1765,11 @@ fn sample_now(
                 "slow_resources",
                 "youtube_timeline",
                 "adblock_decisions",
-                "early_network_events",
                 "network_failures",
                 "scriptlet_trace",
                 "spa_transitions",
                 "media_pipeline",
+                "early_network_events",
             ],
             super::MAX_CAPTURE_BYTES,
         ));

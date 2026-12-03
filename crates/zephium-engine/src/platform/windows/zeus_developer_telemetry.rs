@@ -30,6 +30,12 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     const __snap = Array.from.bind(Array);
     const __elapsed = performance.now.bind(performance);
     const __origin = performance.timeOrigin;
+    const includeDroppedEpoch = (range, epoch) => {
+        if (!range) return { from_epoch_ms:epoch, to_epoch_ms:epoch };
+        range.from_epoch_ms = Math.min(range.from_epoch_ms, epoch);
+        range.to_epoch_ms = Math.max(range.to_epoch_ms, epoch);
+        return range;
+    };
     const __stackError = Error;
     const __traceText = value => {
         if (typeof value !== "string") return null;
@@ -177,13 +183,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     }
 
     if (!window.__zeusQaRuntimeDiag) {
+        const PINNED_TIMERS = 128;
+        const TAIL_TIMERS = 872;
         const initialTimers = [];
-        const recentTimers = new Array(192);
+        const recentTimers = new Array(TAIL_TIMERS);
         let nextTimer = 0;
         let recentTimerCount = 0;
         let droppedLongTimers = 0;
+        let droppedLongTimersRange = null;
         let activeTimerId = null;
         const timersById = new Map();
+        const timerCallerCache = new WeakMap();
         const dataConsumptions = [];
         const listen = EventTarget.prototype.addEventListener;
         let totalLongTimers = 0;
@@ -210,7 +220,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     for (let i = 0; i < recentTimerCount; i++) {
                         rows.push(recentTimers[(start + i) % recentTimers.length]);
                     }
-                    // Leave room for timer lifecycle and other diagnostics in the 256 KiB capture.
+                    // Bound supplemental request details independently of timer retention.
                     let requestBytes = 96 * 1024;
                     return rows.map(timer => {
                         const { triggered_requests, ...row } = timer;
@@ -228,44 +238,51 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 },
                 get total_long_timers() { return totalLongTimers; },
                 get dropped_long_timers() { return droppedLongTimers; },
+                get dropped_long_timers_range() { return droppedLongTimersRange && { ...droppedLongTimersRange }; },
                 get data_consumptions() { return dataConsumptions.map(row => ({ ...row })); }
             })
         });
         try {
             window.setTimeout = new Proxy(window.setTimeout, {
                 apply(native, receiver, args) {
-                    const [callback, delay] = args;
-                    let delayMs, scheduled, caller, wrapped, id;
+                    const callback = args[0];
+                    const delay = args[1];
+                    // Native handles string callbacks and delays with custom coercion.
+                    if (typeof callback !== "function" ||
+                        (typeof delay !== "number" && typeof delay !== "string")) {
+                        return apply(native, receiver, args);
+                    }
+                    const delayMs = delay | 0;
+                    if (delayMs < 250) return apply(native, receiver, args);
+                    let scheduled, caller, wrapped, id;
                     try {
-                        // Leave string callbacks and delays with custom coercion to the browser.
-                        if (typeof callback === "function" &&
-                            (typeof delay === "number" || typeof delay === "string")) {
-                            delayMs = Number(delay) | 0;
-                            if (delayMs >= 250) {
-                                scheduled = __elapsed();
-                                caller = __traceCaller();
-                                wrapped = function (...params) {
-                                    const prev = activeTimerId;
-                                    activeTimerId = null;
-                                    try {
-                                        const row = timersById.get(id);
-                                        if (row?.t_ms === scheduled && row.status === "pending") {
-                                            const now = __elapsed();
-                                            row.status = "fired";
-                                            row.fired_epoch_ms = Math.round(__origin + now);
-                                            row.actual_delay_ms = Math.round(now - scheduled);
-                                            activeTimerId = id;
-                                        }
-                                    } catch {}
-                                    try {
-                                        return apply(callback, this, params);
-                                    } finally {
-                                        activeTimerId = prev;
-                                    }
-                                };
-                                args[0] = wrapped;
-                            }
+                        scheduled = __elapsed();
+                        if (timerCallerCache.has(callback)) {
+                            caller = timerCallerCache.get(callback);
+                        } else {
+                            caller = __traceCaller();
+                            timerCallerCache.set(callback, caller);
                         }
+                        wrapped = function (...params) {
+                            const prev = activeTimerId;
+                            activeTimerId = null;
+                            try {
+                                const row = timersById.get(id);
+                                if (row?.t_ms === scheduled && row.status === "pending") {
+                                    const now = __elapsed();
+                                    row.status = "fired";
+                                    row.fired_epoch_ms = Math.round(__origin + now);
+                                    row.actual_delay_ms = Math.round(now - scheduled);
+                                    activeTimerId = id;
+                                }
+                            } catch {}
+                            try {
+                                return apply(callback, this, params);
+                            } finally {
+                                activeTimerId = prev;
+                            }
+                        };
+                        args[0] = wrapped;
                     } catch {}
                     id = apply(native, receiver, args);
                     try {
@@ -275,13 +292,15 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                                 t_ms:scheduled, delay_ms:delayMs, caller, status:"pending",
                                 fired_epoch_ms:null, actual_delay_ms:null, cleared_epoch_ms:null
                             };
-                            if (initialTimers.length < 64) {
+                            if (initialTimers.length < PINNED_TIMERS) {
                                 initialTimers.push(row);
                             } else {
                                 const oldest = recentTimers[nextTimer];
                                 if (oldest) {
                                     if (timersById.get(oldest.timer_id) === oldest) timersById.delete(oldest.timer_id);
                                     droppedLongTimers++;
+                                    droppedLongTimersRange = includeDroppedEpoch(
+                                        droppedLongTimersRange, oldest.scheduled_epoch_ms);
                                 } else {
                                     recentTimerCount++;
                                 }
@@ -487,6 +506,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         let mediaNext = 0;
         let mediaSize = 0;
         let mediaDropped = 0;
+        let bufferAppendsDropped = 0;
+        let mediaDroppedRange = null;
         const bufferAppends = [];
         const newAppendSummary = () => ({
             total_count:0, total_bytes:0, first_append_epoch_ms:null, last_append_epoch_ms:null,
@@ -524,11 +545,18 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     countAppend(summary, event);
                     sessionAppends.set(event.session_id, summary);
                 }
-                if (bufferAppends.length === 40) bufferAppends.splice(20, 1);
+                if (bufferAppends.length === 40) {
+                    mediaDroppedRange = includeDroppedEpoch(mediaDroppedRange, bufferAppends[20].epoch_ms);
+                    bufferAppends.splice(20, 1);
+                    bufferAppendsDropped++;
+                }
                 bufferAppends.push(Object.freeze(event));
                 return;
             }
-            if (mediaSize === mediaRing.length) mediaDropped++;
+            if (mediaSize === mediaRing.length) {
+                mediaDropped++;
+                mediaDroppedRange = includeDroppedEpoch(mediaDroppedRange, mediaRing[mediaNext].epoch_ms);
+            }
             mediaRing[mediaNext] = Object.freeze(event);
             mediaNext = (mediaNext + 1) % mediaRing.length;
             mediaSize = Math.min(mediaSize + 1, mediaRing.length);
@@ -536,6 +564,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         Object.defineProperty(window, "__zeusQaMediaPipeline", {
             value: Object.freeze({
                 get dropped() { return mediaDropped; },
+                get buffer_appends_dropped() { return bufferAppendsDropped; },
+                get dropped_range() { return mediaDroppedRange && { ...mediaDroppedRange }; },
                 get pre_transition_session_id() { checkUrl(); return lastTransition?.pre_transition_session_id ?? null; },
                 get awaiting_new_session() { checkUrl(); return lastTransition?.awaiting_new_session ?? false; },
                 get buffer_appends() { return bufferAppends.slice(); },
@@ -918,6 +948,8 @@ const EXPRESSION: &str = r#"(() => {
     return {
         page_epoch_ms: Date.now(),
         media_pipeline: {events: window.__zeusQaMediaPipeline?.events, dropped: window.__zeusQaMediaPipeline?.dropped,
+            dropped_range: window.__zeusQaMediaPipeline?.dropped_range,
+            buffer_appends_dropped: window.__zeusQaMediaPipeline?.buffer_appends_dropped,
             buffer_appends: window.__zeusQaMediaPipeline?.buffer_appends, append_summary: window.__zeusQaMediaPipeline?.append_summary},
         clock_origin_epoch_ms: Math.round(timeOrigin),
         epoch_ms: Math.round(timeOrigin + sampled),
@@ -1552,6 +1584,18 @@ fn append_summary(raw: &Value) -> Value {
     })
 }
 
+fn sanitized_dropped_range(raw: &Value) -> Option<Value> {
+    let from = opt_u64(raw, "from_epoch_ms")?;
+    let to = opt_u64(raw, "to_epoch_ms")?;
+    (from <= to).then(|| json!({"from_epoch_ms":from, "to_epoch_ms":to}))
+}
+
+pub(super) fn include_dropped_epoch(range: &mut Value, epoch: u64) {
+    let from = opt_u64(range, "from_epoch_ms").map_or(epoch, |from| from.min(epoch));
+    let to = opt_u64(range, "to_epoch_ms").map_or(epoch, |to| to.max(epoch));
+    *range = json!({"from_epoch_ms":from, "to_epoch_ms":to});
+}
+
 pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
     let lifecycle = &raw["events"];
     let events: Vec<_> = recent_rows(lifecycle, MAX_MEDIA_PIPELINE_EVENTS, window_ms)
@@ -1574,19 +1618,43 @@ pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Valu
         })
         .collect();
     summary["by_session"] = json!(by_session);
-    let overflow = lifecycle
-        .as_array()
-        .map_or(0, Vec::len)
-        .saturating_sub(MAX_MEDIA_PIPELINE_EVENTS);
-    let dropped = raw["dropped"]
-        .as_u64()
-        .unwrap_or_default()
-        .saturating_add(overflow as u64);
+    let mut dropped = raw["dropped"].as_u64().unwrap_or_default();
+    let total_appends = summary["total_count"].as_u64().unwrap_or_default();
+    let appends = appends.as_array().map_or(&[][..], Vec::as_slice);
+    let mut appends_dropped = raw["buffer_appends_dropped"].as_u64().unwrap_or_else(|| {
+        let samples = appends
+            .iter()
+            .filter(|event| event["op"] == "appendBuffer")
+            .count();
+        total_appends.saturating_sub(samples as u64)
+    });
+    let mut range = if dropped > 0 || appends_dropped > 0 {
+        sanitized_dropped_range(&raw["dropped_range"]).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let lifecycle = lifecycle.as_array().map_or(&[][..], Vec::as_slice);
+    for event in lifecycle[..lifecycle.len().saturating_sub(MAX_MEDIA_PIPELINE_EVENTS)]
+        .iter()
+        .filter(|event| event["op"] != "appendBuffer")
+    {
+        dropped = dropped.saturating_add(1);
+        if let Some(epoch) = opt_u64(event, "epoch_ms") {
+            include_dropped_epoch(&mut range, epoch);
+        }
+    }
+    for event in appends[..appends.len().saturating_sub(40)]
+        .iter()
+        .filter(|event| event["op"] == "appendBuffer")
+    {
+        appends_dropped = appends_dropped.saturating_add(1);
+        if let Some(epoch) = opt_u64(event, "epoch_ms") {
+            include_dropped_epoch(&mut range, epoch);
+        }
+    }
     json!({
         "events":events, "buffer_appends":buffer_appends, "append_summary":summary,
-        "dropped":dropped,
-        "buffer_appends_dropped":summary["total_count"].as_u64().unwrap_or_default()
-            .saturating_sub(appends.as_array().map_or(0, |rows| rows.len().min(40)) as u64)
+        "dropped":dropped, "buffer_appends_dropped":appends_dropped, "dropped_range":range
     })
 }
 
@@ -1603,8 +1671,11 @@ pub(super) fn media_pipeline_drop_field(pipeline: &Value) -> &'static str {
 
 pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
     let field = media_pipeline_drop_field(pipeline);
-    if pipeline[field].as_array_mut().and_then(Vec::pop).is_none() {
+    let Some(event) = pipeline[field].as_array_mut().and_then(Vec::pop) else {
         return false;
+    };
+    if let Some(epoch) = opt_u64(&event, "epoch_ms") {
+        include_dropped_epoch(&mut pipeline["dropped_range"], epoch);
     }
     let counter = if field == "events" {
         "dropped"
@@ -1621,7 +1692,7 @@ pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
 
 #[cfg(feature = "zeus-qa-trace")]
 pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
-    let long_timers: Vec<_> = recent_rows(&raw["long_timers"], 256, window_ms)
+    let long_timers: Vec<_> = recent_rows(&raw["long_timers"], 1000, window_ms)
         .filter_map(|item| {
             let caller = item["caller"].as_str().and_then(|value| {
                 let (function, coords) = value.split_once(':')?;
@@ -1703,9 +1774,12 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
             Some(row)
         })
         .collect();
+    let dropped_long_timers = opt_u64(raw, "dropped_long_timers").unwrap_or(0);
     json!({
         "long_timers":long_timers, "total_long_timers":opt_u64(raw, "total_long_timers").unwrap_or(0),
-        "dropped_long_timers":opt_u64(raw, "dropped_long_timers").unwrap_or(0),
+        "dropped_long_timers":dropped_long_timers,
+        "dropped_long_timers_range":(dropped_long_timers > 0)
+            .then(|| sanitized_dropped_range(&raw["dropped_long_timers_range"])).flatten(),
         "data_consumptions":data_consumptions, "retry_summary":[]
     })
 }
@@ -2013,6 +2087,7 @@ mod tests {
             &json!({
                 "total_long_timers":75,
                 "dropped_long_timers":3,
+                "dropped_long_timers_range":{"from_epoch_ms":104,"to_epoch_ms":108,"untrusted":"secret"},
                 "long_timers":[
                     {"timer_id":1,"t_ms":10,"scheduled_epoch_ms":110,"delay_ms":500,"caller":"tick:12:9","status":"pending"},
                     {"timer_id":2,"t_ms":20,"scheduled_epoch_ms":120,"delay_ms":250,"caller":"https://example.test/?token=secret",
@@ -2037,6 +2112,10 @@ mod tests {
         );
         assert_eq!(rows["total_long_timers"], 75);
         assert_eq!(rows["dropped_long_timers"], 3);
+        assert_eq!(
+            rows["dropped_long_timers_range"],
+            json!({"from_epoch_ms":104,"to_epoch_ms":108})
+        );
         assert_eq!(
             rows["long_timers"],
             json!([
@@ -2133,6 +2212,10 @@ mod tests {
         assert!(drop_media_pipeline_event(&mut trimmed));
         assert_eq!(trimmed["events"].as_array().unwrap().len(), 4);
         assert_eq!(trimmed["buffer_appends_dropped"], 99);
+        assert_eq!(
+            trimmed["dropped_range"],
+            json!({"from_epoch_ms":11,"to_epoch_ms":11})
+        );
     }
 
     #[test]
@@ -2160,6 +2243,10 @@ mod tests {
         );
         assert!(drop_media_pipeline_event(&mut result));
         assert_eq!(result["dropped"], 4);
+        assert_eq!(
+            result["dropped_range"],
+            json!({"from_epoch_ms":10,"to_epoch_ms":11})
+        );
     }
 
     #[test]

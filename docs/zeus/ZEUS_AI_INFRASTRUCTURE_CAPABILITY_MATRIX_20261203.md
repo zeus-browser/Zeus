@@ -16,16 +16,17 @@
 | `zeus_native_control` | `full` + `confirm` | Profile-scoped temporary QA overrides with TTL auto-expiry & WebView2 scriptlet refresh ACK: `raw_mode` (disables network blocking + scriptlets + cosmetics for pure WebView2 comparison), `disable_network_blocking`, `disable_scriptlets`, `disabled_scriptlets` (named scriptlets), `disable_cosmetics`, `bypass_hosts`, immediate `reset`, and internal `diagnostics` |
 | `zeus_ab_experiment` | `full` + `confirm` | Async 2–6 arm runner with 1–10 interleaved or sequential trials per arm. Transition mode and script can be set on the plan and overridden per arm. An explicit `reload` arm discards an inherited SPA script. Supports native and CDP overrides, diagnostic metrics and stop predicates. Reports linked `trial_run_ids`, restoration, missing samples and baseline deltas, including `spa_transition_to_playing_ms`. Optional raw trial summaries retain navigation, failure and observer diagnostics. `runner_ok_rate` uses all recorded trials. `target_ok_rate` uses boolean script results and is null when none are available. |
 | `zeus_data` | `full` + `confirm` | `list` / `get` / `diff` read captured bodies. `list_runs` filters metadata by kind (including `trial`), `parent_run_id`, `nav_id` and substring. `get_run` projects retained detail by dot path and pages UTF-8 JSON text in up to 64 KiB, reporting `total_bytes`, `returned_bytes`, `has_more` and `next_offset`. `query_timeline` and `trace_chain` expose causal rows. `aggregate` counts one layer with optional substring and time filters and returns up to 50 dot-path groups. |
-| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds 256 runs per scope across at most 48 scopes, with a 256 KiB detail cap per run. `data_ops` includes `trace_chain`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
+| `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds up to 256 runs and 16 MiB of summaries per scope across at most 48 scopes, with a 1 MiB detail cap per run. `data_ops` includes `trace_chain`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
 
 Both experiment MCP schemas expose flat `transition_mode` and
 `transition_script` properties. Rust enforces their permitted combinations.
 Work and the owner MCP bridge store completed observations and page
-experiments in `runs_store` first, with up to 256 KiB per run. The reply
+experiments in `runs_store` first, with up to 1 MiB (1024 KiB) per run. The reply
 includes `run_id` and is capped at 96 KiB. To meet that cap, the reply can
 drop data consumption, long timer and buffer append rows. A shortened reply marks
 `reply_truncated` and `full_detail_in_runs_store`. Use `zeus_data` with
-`op: "get_run"` and that ID to page the retained detail. Captured body text
+`op: "get_run"` and that ID to retrieve the retained detail in up to 64 KiB
+UTF-8 pages. Captured body text
 is available separately through its scoped body ID.
 
 Timeline and trace read retained `adblock`, `bodies`, `jobs` and `runs`
@@ -85,13 +86,23 @@ Both timings require a `playing` event from a new playback session.
 `session_id` when known. `append_summary` reports append counts, bytes, first
 and last times, and MIME totals. `append_summary.by_session` reports those
 metrics per `playback_session_id`, using `session_id` in each summary row.
+`media_pipeline.dropped_range` spans evictions from both event lists, with
+separate counts in `dropped` and `buffer_appends_dropped`. Network overflow
+beyond 512 retained responses reports `dropped_responses` and
+`dropped_responses_range` in `observer_diagnostics`.
+`response_details_truncated` marks response rows shortened to meet the 1 MiB
+capture budget while keeping their causal IDs.
 `runtime_diagnostics.data_consumptions` includes `fetch_arraybuffer` and
 `xhr_binary` with `byte_length`, and `stream_read` aggregates ReadableStream
 chunks with `chunk_count`, `first_epoch_ms`, `last_epoch_ms`, and `byte_length`.
-`runtime_diagnostics.long_timers` retains up to 256 timeouts with
-`delay_ms >= 250`, pinning the first 64 per document and rotating the newest
-192. `total_long_timers` counts observed timers and `dropped_long_timers`
-counts evicted middle entries. Capture windows and output limits still apply.
+`runtime_diagnostics.long_timers` retains up to 1000 timeouts with
+`delay_ms >= 250`, pinning the first 128 per document and rotating the newest
+872. `total_long_timers` counts observed timers and `dropped_long_timers`
+counts evicted middle entries. `dropped_long_timers_range` spans their
+scheduled epochs, or is null before any eviction. Each dropped range uses
+`from_epoch_ms` and `to_epoch_ms`. Timeouts under 250 ms pass through
+without a wrapper, record or stack capture. A `WeakMap` caches each
+callback's first sanitized caller. Capture windows and output limits still apply.
 Each `timer_id` ties `scheduled_epoch_ms` and `caller` to a
 `status` of `pending`, `fired`, or `cleared`. Fired timers record
 `fired_epoch_ms` and `actual_delay_ms`. Cleared timers record

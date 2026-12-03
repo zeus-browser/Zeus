@@ -1222,6 +1222,7 @@ fn capabilities_report(
             "tools":[OBSERVE,EXPERIMENT],
             "stored_max_bytes":runs_store::MAX_SUMMARY_BYTES,
             "reply_max_bytes":MAX_CAPTURE_REPLY_BYTES,
+            "get_run_page_max_bytes":data::MAX_PAGE_BYTES,
             "run_id":"Assigned before trimming. Use zeus_data get_run to page retained detail in the same scope.",
             "truncation_fields":["reply_truncated","full_detail_in_runs_store"]
         },
@@ -1257,6 +1258,7 @@ fn capabilities_report(
         "observer_diagnostics":["clock_skew_ms","observer_overhead_ms","degraded","degraded_reasons"],
         "telemetry":{
             "network_capture_limits":{"responses":max_responses,"failures":max_failures},
+            "network_response_overflow":"observer_diagnostics reports dropped_responses and dropped_responses_range with the earliest and latest missing response epochs in milliseconds. response_details_truncated marks response rows shortened to fit the run budget.",
             "network_response_fields":["started_epoch_ms","response_epoch_ms","finished_epoch_ms","encoded_data_length","timestamp_adjustments"],
             "network_timestamps":"A trace-wide CDP clock anchors events without request metadata. Response header offsets and ResourceTiming.requestTime align response and finish phases when available. Available phases satisfy started_epoch_ms <= response_epoch_ms <= finished_epoch_ms. Only clamped timestamps have timestamp_adjustments entries with field, raw_epoch_ms, clamped_epoch_ms and reason. completeness.network.timestamp_clamped_count counts timestamp clamps.",
             "clock_skew_ms":"Accepts integer or floating-point page clock samples. A missing or invalid sample yields null and collection continues.",
@@ -1266,6 +1268,7 @@ fn capabilities_report(
             "media_pipeline_fields":{
                 "events":"HTML media and MSE lifecycle events including playing, buffer_abort and sourceclose.",
                 "buffer_appends":"Separate appendBuffer samples with byte_length and session_id when known.",
+                "dropped_range":"Earliest and latest evicted epochs (from_epoch_ms, to_epoch_ms) across events and buffer_appends. dropped and buffer_appends_dropped count the two kinds separately.",
                 "append_summary":"Append counts and bytes, first and last append times, and totals by MIME type. append_summary.by_session reports the same metrics per playback_session_id, identified by session_id."
             },
             "media_buffer_operations":["appendBuffer","buffer_abort"],
@@ -1276,7 +1279,7 @@ fn capabilities_report(
             "spa_transitions":"Navigation API currententrychange, history and URL changes. Transitions can report trigger=navigation_api and query_changed=true for a same-path query change.",
             "runtime_diagnostics":{
                 "data_consumptions":"fetch_arraybuffer and xhr_binary samples with byte_length. stream_read aggregates ReadableStream chunks with chunk_count, first_epoch_ms, last_epoch_ms and byte_length.",
-                "long_timers":"Up to 256 timeouts with delay_ms >= 250, with the first 64 pinned and the newest 192 rotating. total_long_timers counts observed timers and dropped_long_timers counts evicted middle timers. Each timer_id links scheduling, firing or clearing, and up to 8 synchronous fetch or XHR send calls in triggered_requests (method, redacted origin/path, epoch_ms, t_ms). triggered_requests_truncated marks rows shortened by the request output budget.",
+                "long_timers":"Up to 1000 timeouts with delay_ms >= 250, with the first 128 pinned and the newest 872 rotating. total_long_timers counts observed timers. dropped_long_timers and dropped_long_timers_range report the count and scheduled epoch range of evicted middle timers. Timeouts under 250 ms pass directly to the native timer without wrapping or stack capture. A WeakMap caches the sanitized caller per callback function. Each timer can link up to 8 synchronous fetch or XHR sends in triggered_requests. triggered_requests_truncated marks rows shortened by the request output budget.",
                 "retry_summary":"Repeated network attempts grouped by method and redacted URL path."
             },
             "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition","data_consumption","buffer_append","long_timer"],
@@ -2791,7 +2794,8 @@ mod tests {
         assert_eq!(
             report["observability_health"]["runs_store"],
             json!({
-                "stored_runs":1,"dropped_runs":0,"capacity":256,"detail_capacity_bytes":262144,
+                "stored_runs":1,"dropped_runs":0,"capacity":256,"detail_capacity_bytes":1048576,
+                "scope_capacity_bytes":16777216,
                 "observe":1,"experiment":0,"ab_experiment":0,"trial":0
             })
         );

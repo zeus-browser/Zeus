@@ -16,9 +16,9 @@ use windows::core::HSTRING;
 use wry::WebViewExtWindows;
 
 use super::zeus_developer_telemetry::{
-    clock_skew_ms, drop_media_pipeline_event, epoch_ms, media_pipeline, media_pipeline_drop_field,
-    navigation_transitions, origin_path, page_session_id, runtime_diagnostics,
-    scriptlet_trace_event, youtube_timeline_event,
+    clock_skew_ms, drop_media_pipeline_event, epoch_ms, include_dropped_epoch, media_pipeline,
+    media_pipeline_drop_field, navigation_transitions, origin_path, page_session_id,
+    runtime_diagnostics, scriptlet_trace_event, youtube_timeline_event,
 };
 
 pub(crate) mod body_store;
@@ -26,8 +26,9 @@ pub(crate) mod experiment;
 pub(crate) mod network;
 
 const MAX_REPLY_BYTES: usize = 512 * 1024;
+const MAX_RUNTIME_REPLY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 96 * 1024;
-const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
 const MAX_BATCH_STEPS: usize = 12;
 const MAX_SELECTOR_BYTES: usize = 1024;
 const MAX_SCRIPT_CHARS: usize = 16_384;
@@ -459,6 +460,18 @@ impl Target {
     ) {
         let done: Completion = Rc::new(RefCell::new(Some(Box::new(done))));
         let reply = done.clone();
+        let limit = match method {
+            "Network.getResponseBody" => MAX_BODY_REPLY_BYTES,
+            "Runtime.evaluate"
+                if matches!(
+                    params["expression"].as_str(),
+                    Some(TIMELINE | experiment::STARTUP_TIMELINE)
+                ) =>
+            {
+                MAX_RUNTIME_REPLY_BYTES
+            }
+            _ => MAX_REPLY_BYTES,
+        };
         let handler =
             CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |status, data| {
                 // Screenshot replies can exceed the normal JSON parsing cap. A
@@ -470,11 +483,6 @@ impl Target {
                     settle(&reply, Some(json!({"oversized":true})));
                     return Ok(());
                 }
-                let limit = if method == "Network.getResponseBody" {
-                    MAX_BODY_REPLY_BYTES
-                } else {
-                    MAX_REPLY_BYTES
-                };
                 let value = (status.is_ok() && data.len() <= limit)
                     .then(|| serde_json::from_str::<Value>(&data).ok())
                     .flatten()
@@ -825,6 +833,16 @@ fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value>
     }
     value["truncated"] = json!(true);
     for &key in arrays {
+        let counter = match key {
+            "network_events" | "early_network_events" => Some("dropped_responses"),
+            "network_failures" => Some("dropped_failures"),
+            _ => None,
+        };
+        if counter == Some("dropped_responses") {
+            // Preserve response rows and their causal IDs before dropping whole rows.
+            keep_response_rows(&mut value, key, max_bytes);
+            bytes = value.to_string().len();
+        }
         while bytes > max_bytes {
             let items = if key == "media_pipeline" {
                 &value[key][media_pipeline_drop_field(&value[key])]
@@ -834,22 +852,23 @@ fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value>
             let Some(items) = items.as_array().filter(|items| !items.is_empty()) else {
                 break;
             };
-            let item_bytes =
-                items[items.len() - 1].to_string().len() + usize::from(items.len() > 1);
+            let last = &items[items.len() - 1];
+            let item_bytes = last.to_string().len() + usize::from(items.len() > 1);
+            let response_epoch = last["response_epoch_ms"].as_u64();
             if key == "media_pipeline" {
                 drop_media_pipeline_event(&mut value[key]);
             } else if let Some(items) = value[key].as_array_mut() {
                 items.pop();
             }
-            let counter = match key {
-                "network_events" | "early_network_events" => Some("dropped_responses"),
-                "network_failures" => Some("dropped_failures"),
-                _ => None,
-            };
             if let Some(dropped) =
                 counter.and_then(|field| value.get_mut("observer_diagnostics")?.get_mut(field))
             {
                 *dropped = json!(dropped.as_u64().unwrap_or(0) + 1);
+            }
+            if let Some(epoch) = response_epoch.filter(|_| counter == Some("dropped_responses")) {
+                if let Some(diagnostics) = value.get_mut("observer_diagnostics") {
+                    include_dropped_epoch(&mut diagnostics["dropped_responses_range"], epoch);
+                }
             }
             if let Some(completeness) = value
                 .get_mut("completeness")
@@ -872,6 +891,64 @@ fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value>
     }
     unavailable(&mut value["observer_diagnostics"], "output_budget_exceeded");
     Some(value)
+}
+
+fn keep_response_rows(payload: &mut Value, key: &str, max_bytes: usize) {
+    let Some(rows) = payload[key].as_array().filter(|rows| !rows.is_empty()) else {
+        return;
+    };
+    let bytes = payload.to_string().len();
+    if bytes <= max_bytes {
+        return;
+    }
+    let fixed_bytes = bytes - (payload[key].to_string().len() - 2);
+    // Reserve room for the detail-truncation marker and JSON separators.
+    let row_budget = max_bytes.saturating_sub(fixed_bytes + 64) / rows.len();
+    // The causal IDs and timestamps fit within this minimum per-row budget.
+    if row_budget < 512 {
+        return;
+    }
+    for row in payload[key].as_array_mut().expect("checked response rows") {
+        if row.to_string().len() < row_budget {
+            continue;
+        }
+        let mut compact = serde_json::Map::new();
+        let mut bytes = 3; // Braces and a separator between response rows.
+        for key in [
+            "request_id",
+            "event_id",
+            "nav_id",
+            "epoch_ms",
+            "started_epoch_ms",
+            "response_epoch_ms",
+            "finished_epoch_ms",
+            "status",
+            "method",
+            "url",
+            "t_ms",
+            "encoded_data_length",
+            "media_role",
+            "mime_type",
+            "response_origin",
+            "failure_source",
+            "timestamp_adjustments",
+            "timing",
+            "query_class",
+            "initiator_type",
+            "initiator_url",
+            "initiator_stack",
+        ] {
+            if let Some(field) = row.get(key) {
+                let field_bytes = key.len() + field.to_string().len() + 4;
+                if bytes + field_bytes <= row_budget {
+                    compact.insert(key.to_owned(), field.clone());
+                    bytes += field_bytes;
+                }
+            }
+        }
+        *row = Value::Object(compact);
+    }
+    payload["observer_diagnostics"]["response_details_truncated"] = json!(true);
 }
 
 fn snapshot_payload(mut value: Value) -> Option<Value> {
@@ -1487,8 +1564,10 @@ const TIMELINE: &str = r#"(() => {
                      events:nav?.events?.slice(-60)},
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
                               dropped_long_timers:runtime?.dropped_long_timers,
+                              dropped_long_timers_range:runtime?.dropped_long_timers_range,
                               data_consumptions:runtime?.data_consumptions},
         media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped,
+                         dropped_range:pipeline?.dropped_range, buffer_appends_dropped:pipeline?.buffer_appends_dropped,
                          buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary} };
 })()"#;
 
@@ -1950,7 +2029,6 @@ impl Observation {
                     bounded(
                         payload,
                         &[
-                            "network_events",
                             "network_failures",
                             "adblock_decisions",
                             "scriptlet_trace",
@@ -1960,6 +2038,7 @@ impl Observation {
                             "youtube_timeline",
                             "spa_transitions",
                             "media_pipeline",
+                            "network_events",
                         ],
                         MAX_CAPTURE_BYTES,
                     )
@@ -2484,20 +2563,57 @@ mod tests {
 
     #[test]
     fn capture_keeps_diagnostics_above_the_action_output_budget() {
-        let events = vec![json!({"path":"x".repeat(512)}); 300];
-        let payload = json!({"network_events":events});
+        let events = vec![json!({"path":"x".repeat(512)}); 512];
+        let timers: Vec<_> = (1..=1000)
+            .map(|id| {
+                json!({
+                    "timer_id":id,"scheduled_epoch_ms":1_700_000_000_000u64 + id,
+                    "t_ms":id,"delay_ms":250,"caller":"schedule:12:9","status":"pending"
+                })
+            })
+            .collect();
+        let timers = runtime_diagnostics(&json!({"long_timers":timers}), None);
+        assert_eq!(timers["long_timers"].as_array().unwrap().len(), 1000);
+        let payload = json!({"network_events":events,"runtime_diagnostics":timers});
         let bytes = payload.to_string().len();
-        assert!(bytes > MAX_OUTPUT_BYTES && bytes <= MAX_CAPTURE_BYTES);
+        assert!(bytes > 256 * 1024 && bytes <= MAX_CAPTURE_BYTES);
         assert_eq!(
             bounded(payload.clone(), &["network_events"], MAX_CAPTURE_BYTES),
-            Some(payload)
+            Some(payload.clone())
+        );
+        let mut wide = payload;
+        wide["network_events"] = json!((0..512)
+            .map(|id| json!({
+                "request_id":id.to_string(),"response_epoch_ms":1000 + id,
+                "url":"https://example.test/resource",
+                "initiator_stack":vec!["x".repeat(512);5]
+            }))
+            .collect::<Vec<_>>());
+        assert!(wide.to_string().len() > MAX_CAPTURE_BYTES);
+        let compact = bounded(wide, &["network_events"], MAX_CAPTURE_BYTES).unwrap();
+        assert!(compact.to_string().len() <= MAX_CAPTURE_BYTES);
+        assert_eq!(compact["network_events"].as_array().unwrap().len(), 512);
+        assert_eq!(compact["network_events"][511]["request_id"], "511");
+        assert_eq!(compact["network_events"][511]["response_epoch_ms"], 1511);
+        assert_eq!(
+            compact["runtime_diagnostics"]["long_timers"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1000
+        );
+        assert_eq!(
+            compact["observer_diagnostics"]["response_details_truncated"],
+            true
         );
     }
 
     #[test]
     fn oversized_observation_keeps_diagnostics_after_trimming_512_responses() {
         let payload = json!({
-            "network_events": vec![json!({"path":"x".repeat(512)}); 512],
+            "network_events": (1000..1512).map(|epoch| json!({
+                "path":"x".repeat(512),"response_epoch_ms":epoch
+            })).collect::<Vec<_>>(),
             "fixed": "x".repeat(MAX_CAPTURE_BYTES),
             "observer_diagnostics":network::observer_diagnostics(
                 "nav1", None, Duration::ZERO, &Value::Null, 0
@@ -2507,6 +2623,10 @@ mod tests {
         let result = bounded(payload, &["network_events"], MAX_CAPTURE_BYTES).unwrap();
         assert_eq!(result["network_events"], json!([]));
         assert_eq!(result["observer_diagnostics"]["dropped_responses"], 512);
+        assert_eq!(
+            result["observer_diagnostics"]["dropped_responses_range"],
+            json!({"from_epoch_ms":1000,"to_epoch_ms":1511})
+        );
         assert!(result["observer_diagnostics"]["clock_skew_ms"].is_null());
         assert_eq!(
             result["observer_diagnostics"]["unavailable_reasons"],

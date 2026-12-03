@@ -2,7 +2,7 @@
 use super::super::content_filter::AdblockViewScope;
 use super::super::zeus_developer_telemetry::{
     classification_field, classify_diagnostic_query, diagnostic_method, diagnostic_request_key,
-    epoch_ms, next_event_id, next_nav_id,
+    epoch_ms, include_dropped_epoch, next_event_id, next_nav_id,
 };
 use super::Receiver;
 
@@ -74,6 +74,7 @@ pub(super) struct Trace {
     cdp_anchor: Option<(f64, u64)>,
     dropped_requests: usize,
     dropped_responses: usize,
+    dropped_responses_range: Value,
     dropped_failures: usize,
     responses_without_request: usize,
     failures_without_request: usize,
@@ -568,20 +569,27 @@ impl Trace {
                 if self.responses.len() < MAX_RESPONSES {
                     self.responses.push(response);
                 } else {
+                    let replace = reload
+                        .then(|| {
+                            self.responses.iter().enumerate().min_by(|(_, a), (_, b)| {
+                                a.priority
+                                    .cmp(&b.priority)
+                                    .then(a.elapsed.total_cmp(&b.elapsed))
+                            })
+                        })
+                        .flatten()
+                        .filter(|(_, worst)| (priority, elapsed) > (worst.priority, worst.elapsed))
+                        .map(|(index, _)| index);
+                    let dropped = if let Some(index) = replace {
+                        let dropped = self.responses.remove(index);
+                        self.responses.push(response);
+                        dropped
+                    } else {
+                        response
+                    };
                     self.dropped_responses += 1;
-                    if !reload {
-                        return;
-                    }
-                    let worst = self.responses.iter().enumerate().min_by(|(_, a), (_, b)| {
-                        a.priority
-                            .cmp(&b.priority)
-                            .then(a.elapsed.total_cmp(&b.elapsed))
-                    });
-                    if let Some((index, worst)) = worst {
-                        if (priority, elapsed) > (worst.priority, worst.elapsed) {
-                            self.responses.remove(index);
-                            self.responses.push(response);
-                        }
+                    if let Some(epoch) = dropped.row["response_epoch_ms"].as_u64() {
+                        include_dropped_epoch(&mut self.dropped_responses_range, epoch);
                     }
                 }
             }
@@ -662,6 +670,7 @@ impl Trace {
             },
             "dropped_requests": self.dropped_requests,
             "dropped_responses": self.dropped_responses,
+            "dropped_responses_range": self.dropped_responses_range,
             "dropped_failures": self.dropped_failures,
             "responses_without_request": self.responses_without_request,
             "failures_without_request": self.failures_without_request,
@@ -738,6 +747,7 @@ pub(super) fn observer_diagnostics(
         "observer_overhead_ms": overhead.as_millis() as u64,
         "dropped_requests": network["dropped_requests"].as_u64().unwrap_or(0),
         "dropped_responses": network["dropped_responses"].as_u64().unwrap_or(0),
+        "dropped_responses_range": network["dropped_responses_range"],
         "dropped_failures": network["dropped_failures"].as_u64().unwrap_or(0),
         "timestamp_clamped_count": network["timestamp_clamped_count"].as_u64().unwrap_or(0),
         "truncated_bodies": truncated_bodies,
@@ -1069,6 +1079,9 @@ mod tests {
         assert_eq!(counts["recorded_counts"]["responses"], MAX_RESPONSES);
         assert_eq!(counts["recorded_counts"]["failures"], MAX_FAILURES);
         assert_eq!(counts["dropped_responses"], 1);
+        let range = &counts["dropped_responses_range"];
+        assert!(range["from_epoch_ms"].is_u64());
+        assert_eq!(range["from_epoch_ms"], range["to_epoch_ms"]);
         assert_eq!(counts["dropped_failures"], 1);
     }
 
