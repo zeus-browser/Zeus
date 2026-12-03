@@ -1720,7 +1720,9 @@ fn capabilities_report(
                 "retry_summary":"Repeated network attempts grouped by method and redacted URL path."
             },
             "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition","data_consumption","buffer_append","long_timer"],
-            "trace_chain":"Use zeus_data trace_chain with nav_id to view retained network responses, data consumption, buffer appends, media lifecycle and long timers chronologically. Expanded long_timer rows retain triggered_requests. query_timeline expands the same run rows."
+            "trace_chain":"Use zeus_data trace_chain with nav_id to view retained network responses, data consumption, buffer appends, media lifecycle and long timers chronologically. Expanded long_timer rows retain triggered_requests. query_timeline expands the same run rows.",
+            "event_graph":"Traverse retained event relationships in either direction. Read edge_kind, confidence and basis for each link. Set include_correlated=false for direct evidence only.",
+            "first_divergence":"Compare retained event sequences by structural signature or sub_kind. Review both runs' degradation and event counts alongside the earliest mismatch."
         },
         "cdp_ops":CDP_OPS,
         "cdp":{
@@ -3062,6 +3064,24 @@ mod tests {
                 for key in ["if", "then", "else", "dependentSchemas", "oneOf", "anyOf"] {
                     assert!(!schema.contains_key(key), "{} exposes {key}", tool["name"]);
                 }
+                if tool["name"] == data::NAME {
+                    assert_eq!(schema["required"], json!(["op"]));
+                    let properties = &schema["properties"];
+                    for op in ["event_graph", "first_divergence"] {
+                        assert!(properties["op"]["enum"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!(op)));
+                    }
+                    assert_eq!(
+                        properties["direction"]["enum"],
+                        json!(["forward", "reverse", "both"])
+                    );
+                    assert_eq!(
+                        properties["align_by"]["enum"],
+                        json!(["signature", "sub_kind"])
+                    );
+                }
             }
         }
     }
@@ -4098,6 +4118,8 @@ mod tests {
                 "diff_runs",
                 "query_timeline",
                 "trace_chain",
+                "event_graph",
+                "first_divergence",
                 "aggregate",
                 "sql",
                 "save_query",

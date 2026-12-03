@@ -463,6 +463,46 @@ value. If an explicit path is unobserved on both sides, it gives
 `both_missing`. A `changed` numeric row includes the finite right-minus-left
 `delta`. The capabilities report includes `diff_runs` in `data_ops`.
 
+`event_graph` starts from retained SQLite events in the caller's scope. Supply
+at least one of `run_id`, `event_id`, `request_id`, or `nav_id`. Multiple
+selectors intersect. Traversal expands through the matching rows' run,
+navigation, and request neighborhoods. `direction` defaults to `both` and also
+accepts `forward` and `reverse`. The default `max_depth` is 3 (range 1–6) and
+the default `limit` is 80 nodes (range 1–200). Each node has a canonical
+`node_id` and a `row_id` to distinguish repeated native IDs in retained rows.
+`completeness.total_nodes_in_scope` counts the selected neighborhood.
+`truncated` marks an omitted neighborhood row, reachable node, or edge due to
+the query, depth, node, or response limits.
+
+Every edge reports `edge_kind`, `confidence`, and `basis`. Explicit parent IDs,
+request IDs observed in the same capture with explicit or uniquely matched
+scriptlet evidence, and recorded timer sends with a unique matching response
+are `direct` with `high` confidence. A timer match uses HTTP method, origin,
+path and a request-start window of −50 to +500 ms from firing, with the
+response or event timestamp used when start time is missing. Media-session
+progression and the first network response and media-pipeline event after
+each SPA transition are `correlated` with `medium` confidence. Scriptlet
+candidate request IDs yield `ambiguous` edges with `low` confidence. Set
+`include_correlated: false` to return only direct edges.
+Request and media links require the corresponding identifiers in the
+retained rows. Native buffer-appends and media-pipeline events expose the
+same playback-session identifier as `session_id` and `playback_session_id`,
+respectively. The graph accepts these fields alongside `media_session_id`.
+Current Windows capture emits data-consumption rows without `request_id` or
+`media_session_id`, and network-response rows without `media_session_id`.
+Those captures can yield a partial media chain. The graph leaves links that
+require those identifiers absent.
+
+`first_divergence` compares two scoped runs supplied as `left_run_id` and
+`right_run_id`. It compares events in timestamp order, using SQLite row
+order for ties. The default `align_by: "signature"` compares layer, sub-kind
+and semantic fields such as status and failure source. `align_by: "sub_kind"`
+compares layer and sub-kind. Both ignore per-run IDs and timestamps as
+signature fields. The result includes the zero-based first mismatch or
+length difference, field differences and up to five matched pairs before
+that point. It always reports retained event counts and recorded degradation
+for both runs. Equal retained sequences can come from degraded captures.
+
 `zeus_data sql` runs one read-only SQLite statement over scoped
 `runs`, `events`, `blobs`, `snapshots`, and `saved_queries`. The
 `v_` views expose the same scoped rows. Results return ordered column

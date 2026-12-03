@@ -1,6 +1,7 @@
 //! Scoped research evidence for the desktop Native QA tools.
 
 mod bundle;
+mod graph;
 mod sql;
 
 use std::path::{Path, PathBuf};
@@ -1003,5 +1004,280 @@ mod tests {
             .is_err());
         assert!(db.import_bundle("another", &bundle).is_err());
         assert_eq!(db.stats("another")["runs_count"], 0);
+    }
+
+    #[test]
+    fn event_graph_traverses_scoped_evidence_in_both_directions() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let events = [
+            json!({"event_id":"transition","sub_kind":"spa_transition","epoch_ms":5}),
+            json!({"event_id":"timer","sub_kind":"long_timer","epoch_ms":6,"fired_epoch_ms":20,
+                    "triggered_requests":[{"method":"get","url":"https://example.test/api?ignore=1"}]}),
+            json!({"event_id":"response","sub_kind":"network_response","epoch_ms":40,"started_epoch_ms":21,
+                    "method":"GET","origin":"https://example.test","path":"/api","request_id":"req1","media_session_id":"s1"}),
+            json!({"event_id":"failure","sub_kind":"network_failure","epoch_ms":41,"request_id":"req2"}),
+            json!({"event_id":"trace","sub_kind":"scriptlet_trace","epoch_ms":42,"request_id":"req1",
+                    "correlation_status":"matched_unique"}),
+            json!({"event_id":"ambiguous","sub_kind":"scriptlet_trace","epoch_ms":43,"request_id":"req1",
+                    "correlation_status":"ambiguous","candidate_request_ids":["req1","req2"]}),
+            json!({"event_id":"read","sub_kind":"data_consumption","epoch_ms":44,"request_id":"req1","media_session_id":"s1"}),
+            json!({"event_id":"","sub_kind":"buffer_append","epoch_ms":45,"session_id":"s1","parent_event_id":"read"}),
+            json!({"event_id":"play","sub_kind":"media_pipeline","epoch_ms":46,"playback_session_id":"s1"}),
+            json!({"event_id":"nearby","sub_kind":"network_response","epoch_ms":47,"method":"GET","url":"https://example.test/other"}),
+        ];
+        for scope in ["owner", "other"] {
+            db.upsert_run(
+                scope,
+                "r1",
+                "observe",
+                0,
+                Some("nav1"),
+                None,
+                None,
+                "{}",
+                &events,
+            )
+            .unwrap();
+        }
+        let graph = |seed, direction, depth, limit, correlated| {
+            db.traverse_event_graph(
+                "owner",
+                None,
+                Some(seed),
+                None,
+                None,
+                direction,
+                depth,
+                limit,
+                correlated,
+            )
+            .unwrap()
+        };
+        let has_edge =
+            |graph: &Value, from: &str, to: &str, basis: &str, kind: &str, confidence: &str| {
+                graph["edges"].as_array().unwrap().iter().any(|edge| {
+                    edge["from"] == from
+                        && edge["to"] == to
+                        && edge["basis"] == basis
+                        && edge["edge_kind"] == kind
+                        && edge["confidence"] == confidence
+                })
+            };
+        let forward = graph("timer", "forward", 6, 200, true);
+        assert_eq!(forward["seed_node_ids"], json!(["timer"]));
+        assert_eq!(
+            forward["completeness"]["total_nodes_in_scope"],
+            events.len()
+        );
+        assert!(has_edge(
+            &forward,
+            "timer",
+            "response",
+            "timer_triggered_request",
+            "direct",
+            "high"
+        ));
+        assert!(has_edge(
+            &forward,
+            "response",
+            "trace",
+            "request_id",
+            "direct",
+            "high"
+        ));
+        assert!(has_edge(
+            &forward,
+            "trace",
+            "read",
+            "request_id",
+            "direct",
+            "high"
+        ));
+        assert!(has_edge(
+            &forward,
+            "response",
+            "read",
+            "media_session_sequence",
+            "correlated",
+            "medium"
+        ));
+        assert!(!forward["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["node_id"] == "nearby"));
+        let append = forward["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["sub_kind"] == "buffer_append")
+            .unwrap()["node_id"]
+            .as_str()
+            .unwrap();
+        assert!(append.starts_with("ev_"));
+        assert!(has_edge(
+            &forward,
+            "read",
+            append,
+            "parent_event_id",
+            "direct",
+            "high"
+        ));
+        assert!(has_edge(
+            &forward,
+            append,
+            "play",
+            "media_session_sequence",
+            "correlated",
+            "medium"
+        ));
+
+        let reverse = graph("response", "reverse", 3, 80, true);
+        assert!(has_edge(
+            &reverse,
+            "transition",
+            "response",
+            "nav_transition_sequence",
+            "correlated",
+            "medium"
+        ));
+        assert!(has_edge(
+            &reverse,
+            "ambiguous",
+            "response",
+            "ambiguous_request_candidates",
+            "ambiguous",
+            "low"
+        ));
+        assert!(!reverse["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["node_id"] == "trace"));
+        let both = graph("response", "both", 3, 80, true);
+        assert!(has_edge(
+            &both,
+            "ambiguous",
+            "failure",
+            "ambiguous_request_candidates",
+            "ambiguous",
+            "low"
+        ));
+        assert!(has_edge(
+            &both,
+            "response",
+            "trace",
+            "request_id",
+            "direct",
+            "high"
+        ));
+        let direct = graph("response", "both", 6, 80, false);
+        assert!(direct["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edge| edge["edge_kind"] == "direct"));
+        assert_eq!(direct["completeness"]["returned_nodes"], 5);
+        assert_eq!(
+            graph(append, "reverse", 1, 2, false)["seed_node_ids"],
+            json!([append])
+        );
+        let limited = graph("timer", "forward", 0, 200, false);
+        assert_eq!(limited["max_depth"], 1);
+        assert_eq!(limited["completeness"]["returned_nodes"], 2);
+        assert_eq!(limited["truncated"], true);
+        assert_eq!(graph("timer", "forward", 6, 1, true)["truncated"], true);
+        let missing = db
+            .traverse_event_graph(
+                "owner",
+                Some("r2"),
+                Some("response"),
+                None,
+                None,
+                "both",
+                3,
+                80,
+                true,
+            )
+            .unwrap();
+        assert_eq!(missing["completeness"]["total_nodes_in_scope"], 0);
+    }
+
+    #[test]
+    fn first_divergence_reports_structural_changes_and_capture_completeness() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let event = |id: &str, epoch: i64, status: i32| json!({"layer":"runs","sub_kind":"network_response","event_id":id,"epoch_ms":epoch,"status":status});
+        let record = |scope, run, degraded, events: &[Value]| {
+            db.upsert_run(
+                scope,
+                run,
+                "observe",
+                0,
+                None,
+                None,
+                None,
+                &json!({"summary":{"degraded":degraded}}).to_string(),
+                events,
+            )
+            .unwrap();
+        };
+        let baseline = [event("one", 10, 200), event("two", 20, 200)];
+        record("scope", "r1", false, &baseline);
+        record(
+            "scope",
+            "r2",
+            false,
+            &[event("three", 100, 200), event("four", 200, 200)],
+        );
+        record(
+            "scope",
+            "r3",
+            true,
+            &[
+                event("five", 110, 200),
+                event("six", 220, 503),
+                json!({"layer":"runs","sub_kind":"long_timer","epoch_ms":230,"status":"fired"}),
+            ],
+        );
+        record("other", "r4", false, &baseline);
+        let compare = |left, right, align| {
+            db.find_first_divergence("scope", left, right, align)
+                .unwrap()
+        };
+        let same = compare("r1", "r2", "signature").unwrap();
+        assert_eq!(same["diverged"], false);
+        assert_eq!(same["matched_prefix_len"], 2);
+        assert_eq!(same["first_divergence"], Value::Null);
+        let changed = compare("r1", "r3", "").unwrap();
+        assert_eq!(changed["diverged"], true);
+        assert_eq!(changed["matched_prefix_len"], 1);
+        assert_eq!(
+            changed["shared_prefix_tail"][0]["left_event"]["event_id"],
+            "one"
+        );
+        let mismatch = &changed["first_divergence"];
+        assert_eq!(mismatch["index"], 1);
+        assert_eq!(mismatch["kind"], "signature_mismatch");
+        assert_eq!(
+            mismatch["field_diffs"],
+            json!([
+                {"path":"/status","status":"changed","left":200,"right":503,"delta":303}
+            ])
+        );
+        assert_eq!(
+            changed["completeness"],
+            json!({
+                "left_degraded":false,"right_degraded":true,"left_event_count":2,"right_event_count":3
+            })
+        );
+        let extra = compare("r1", "r3", "sub_kind").unwrap();
+        assert_eq!(extra["first_divergence"]["index"], 2);
+        assert_eq!(extra["first_divergence"]["kind"], "extra_in_right");
+        assert_eq!(extra["first_divergence"]["left_event"], Value::Null);
+        assert_eq!(
+            compare("r3", "r1", "sub_kind").unwrap()["first_divergence"]["kind"],
+            "missing_in_right"
+        );
+        assert!(compare("r1", "r4", "signature").is_none());
     }
 }
