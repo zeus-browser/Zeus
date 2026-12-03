@@ -104,10 +104,26 @@
   including `zero_events_captured` for an empty event sample. Structured
   observation and experiment failures preserve `failure_stage` and
   `failure_reason` while the caller's scope and permissions remain valid.
-  Scriptlet mutation traces include bounded, redacted `target`,
-  `op`, `before_preview`, and `after_preview` when supplied by the scriptlet.
-  Rows expose `status` as `applied`, `no_change`, `failed`, `skipped`, or
-  `unknown`. When a comparison is available, `diff` contains up to 24
+  The `zeus-qa-trace` bundle records `registered` when it loads in a
+  document and `invoked` for each selected filter call and native adapter.
+  Registration and invocation use the applied generation as `rule_version`.
+  The page assigns a per-document `execution_order` and `context_kind`.
+  Completed calls include `started_epoch_ms`, `finished_epoch_ms` and
+  `duration_ms`. A host, route or pause guard can produce an `invoked`
+  decision with `status: "not_executed"` and absent timing. Filter calls use
+  the generated function name, including when multiple rules share an alias.
+  An unrecognized generated format keeps the original program and reports
+  an unknown aggregate outcome.
+  Mutation rows record observed changes separately from invocation. They
+  include bounded, redacted `target`, `op`, `before_preview` and
+  `after_preview` when supplied. `applied` means an existing mutation hook
+  or a watched own-property descriptor showed a synchronous change.
+  `no_change` means none was observed within that coverage. Deferred
+  mutations are visible where the adapter emits mutation events.
+  `failed` indicates an exception that reached the dispatch boundary.
+  The document-local ring can record subframe context. The current Work
+  collector reads the selected top document's ring.
+  When a comparison is available, `diff` contains up to 24
   redacted add, remove, or replace entries, with `changed_count` and
   `diff_truncated` describing the comparison. A depth-limited comparison
   with no confirmed changes reports `skipped`.

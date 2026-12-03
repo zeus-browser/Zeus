@@ -7,7 +7,7 @@ const { runInNewContext } = require("node:vm");
 const rustSource = readFileSync(join(__dirname, "zeus_developer_telemetry.rs"), "utf8");
 const preload = rustSource.split('const YOUTUBE_TIMELINE_PRELOAD: &str = r#"')[1].split('"#;')[0];
 
-function installProbe(overrides = {}) {
+function installProbe(overrides = {}, contextKind = "top_frame") {
     let now = 0;
     let nextTimer = 0;
     const timers = new Map();
@@ -32,7 +32,17 @@ function installProbe(overrides = {}) {
         clearTimeout(id) { timers.delete(Number(id)); },
         ...overrides,
     };
-    page.window = page.top = page;
+    page.window = page;
+    if (contextKind === "unknown") {
+        page.window = new Proxy(page, {
+            get(target, key) {
+                if (key === "top") throw new Error("cross-origin");
+                return Reflect.get(target, key);
+            },
+        });
+    } else {
+        page.top = contextKind === "subframe" ? {} : page;
+    }
     page.history = { pushState: (_, __, url) => { page.location = new URL(url, page.location); } };
     runInNewContext(preload, page);
     return {
@@ -41,6 +51,97 @@ function installProbe(overrides = {}) {
         media: (type, target) => listeners.get(type)({ isTrusted: true, target }),
         fire: (id) => timers.get(id)?.(),
     };
+}
+
+test("scriptlet trace assigns document order and frame context and validates timing metadata", () => {
+    for (const kind of ["top_frame", "subframe", "unknown"]) {
+        const { page } = installProbe({}, kind);
+        const trace = page.__zeusQaScriptletTrace;
+        trace.record({ scriptlet: "sample", phase: "invalid" });
+        trace.record({
+            scriptlet: "sample", phase: "registered", status: "registered", rule_version: 9,
+            execution_order: 123, context_kind: "ignored",
+        });
+        trace.record({
+            scriptlet: "sample", phase: "invoked", status: "no_change", rule_version: 0,
+            started_epoch_ms: 0, finished_epoch_ms: -1, duration_ms: 0.5,
+        });
+        const [registered, invoked] = trace.events;
+        assert.equal(trace.events.length, 2);
+        assert.equal(registered.execution_order, 1);
+        assert.equal(invoked.execution_order, 2);
+        assert.equal(registered.context_kind, kind);
+        assert.equal(invoked.context_kind, kind);
+        assert.equal(registered.rule_version, 9);
+        assert.equal(invoked.rule_version, null);
+        assert.equal(invoked.started_epoch_ms, 0);
+        assert.equal(invoked.finished_epoch_ms, null);
+        assert.equal(invoked.duration_ms, null);
+    }
+});
+
+if (process.env.ZEUS_TEST_GENERATED_SCRIPTLETS) {
+    test("the actual blocker dispatch records matched calls without changing behavior", () => {
+        const generated = readFileSync(process.env.ZEUS_TEST_GENERATED_SCRIPTLETS, "utf8");
+        const original = readFileSync(process.env.ZEUS_TEST_ORIGINAL_SCRIPTLETS, "utf8");
+        const paused = readFileSync(process.env.ZEUS_TEST_PAUSED_SCRIPTLETS, "utf8");
+        function run(source, url, contextKind) {
+            let getterCalls = 0;
+            let now = 0;
+            const { page } = installProbe({
+                location: new URL(url),
+                performance: { now: () => ++now, timeOrigin: 1000 },
+                DOMParser: class DOMParser {},
+            }, contextKind);
+            // Node's contextified global can swallow an accessor's exception.
+            // A separate WindowProxy stand-in preserves ordinary JS throws.
+            page.window = new Proxy(page, {});
+            if (contextKind !== "subframe") page.top = page.window;
+            Object.defineProperty(page, "qaFailed", {
+                get() { getterCalls++; throw new Error("fixture"); },
+            });
+            Object.defineProperty(page, "qaUnchanged", { value: false });
+            runInNewContext(source, page);
+            return {
+                effects: [page.qaApplied, page.qaUnchanged, getterCalls, page.qaOther],
+                events: Array.from(page.__zeusQaScriptletTrace.events),
+            };
+        }
+        const url = "https://www.amazon.com/unrelated";
+        const { effects, events } = run(generated, url);
+        assert.deepEqual(effects, [true, false, 1, undefined]);
+        assert.deepEqual(effects, run(original, url).effects);
+        assert.deepEqual(events.map(row => row.execution_order), events.map((_, i) => i + 1));
+        assert.ok(events.every(row => row.rule_version === 42 && row.context_kind === "top_frame"));
+        const calls = events.filter(row => row.scriptlet === "zephiumSetConstant");
+        assert.deepEqual(calls.map(row => [row.phase, row.status]), [
+            ["registered", "registered"], ["mutation", "applied"], ["invoked", "applied"],
+            ["invoked", "failed"], ["invoked", "no_change"],
+        ]);
+        for (const row of calls.filter(row => row.phase === "invoked")) {
+            assert.ok(row.started_epoch_ms >= 1000);
+            assert.ok(row.finished_epoch_ms > row.started_epoch_ms);
+            assert.equal(row.duration_ms, row.finished_epoch_ms - row.started_epoch_ms);
+        }
+        assert.ok(events.some(row => row.scriptlet === "prime" && row.phase === "invoked" &&
+            row.status === "not_executed" && row.reason === "host_or_route_guard"));
+        const prime = run(generated, "https://www.amazon.com/gp/video/detail");
+        assert.ok(prime.events.some(row => row.scriptlet === "prime" && row.phase === "invoked" &&
+            row.status === "applied" && row.duration_ms > 0));
+        const recording = run(generated, "https://www.twitch.tv/videos/42");
+        assert.ok(recording.events.some(row => row.scriptlet === "twitch" && row.phase === "invoked" &&
+            row.status === "not_executed" && row.reason === "adapter_entry_guard"));
+        const noMatch = run(generated, "https://unmatched.test/");
+        assert.ok(noMatch.events.some(row => row.scriptlet === "filter_scriptlets" &&
+            row.status === "not_executed" && row.reason === "no_matching_filter_calls"));
+        const child = run(generated, url, "subframe");
+        assert.deepEqual(child.effects, effects);
+        assert.ok(child.events.every(row => row.context_kind === "subframe"));
+        const blocked = run(paused, url);
+        assert.deepEqual(blocked.effects, [undefined, false, 0, undefined]);
+        assert.ok(blocked.events.some(row => row.scriptlet === "filter_scriptlets" &&
+            row.status === "not_executed" && row.reason === "pause_gate"));
+    });
 }
 
 test("scriptlet diffs summarize adds, removals and nested replacements", () => {
@@ -144,7 +245,7 @@ test("legacy scriptlet wrappers emit structured preview diffs and forward explic
     const { page } = installProbe();
     const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
     const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
-    runInNewContext(wrappers + String.raw`
+    runInNewContext("const __qaVersion = 42;\n" + wrappers + String.raw`
         __zt("sample", "error", "execution_failed");
         __ztMutation("sample", "player", "set", "waiting", "ready");
         __ztMutation("sample", "player", "set", "ready", "ready");

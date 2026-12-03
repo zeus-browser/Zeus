@@ -1539,7 +1539,7 @@ impl EngineHost {
         if !matches!(partition, Partition::Ephemeral(_)) {
             builder = builder.with_initialization_script_for_main_only(
                 crate::platform::windows::zeus_developer_telemetry::YOUTUBE_TIMELINE_PRELOAD,
-                true,
+                false,
             );
         }
         #[cfg(all(

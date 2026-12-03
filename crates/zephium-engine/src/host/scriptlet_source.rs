@@ -1,3 +1,6 @@
+#[cfg(all(target_os = "windows", feature = "zeus", feature = "zeus-qa-trace"))]
+use std::fmt::Write as _;
+
 use zephium_core::blocker::scriptlet_program_with_pauses;
 #[cfg(all(target_os = "windows", feature = "zeus"))]
 use zephium_core::blocker::BlockerSite;
@@ -10,24 +13,25 @@ impl EngineHost {
     /// govern document-start scripts, including bundled Windows site adapters.
     /// None without an applied cosmetic policy or site preferences.
     pub(super) fn scriptlet_source(&self, profile: ProfileId) -> Option<String> {
-        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
-        let (disable_all, disabled_names) =
-            crate::platform::windows::scriptlet_override_for(profile);
-        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
-        if disable_all {
-            return Some("window.__zeusQaScriptletTrace?.record({scriptlet:'all',phase:'skipped',target:'document_start_scriptlets',op:'register',before_preview:'policy_selected',after_preview:'disabled',reason:'qa_override_raw_or_disabled'});".into());
-        }
-        let sites = self
-            .blocker_sites
-            .get(&profile)
-            .and_then(|sites| sites.borrow().clone());
         let applied = self
             .content_policies
             .get(&profile)
             .and_then(|policy| policy.applied.as_ref());
         #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+        let generation = applied.map_or(0, |policy| policy.generation.get());
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+        let (disable_all, disabled_names) =
+            crate::platform::windows::scriptlet_override_for(profile);
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+        if disable_all {
+            return Some(format!("try {{ window.__zeusQaScriptletTrace?.record({{scriptlet:'all',phase:'invoked',status:'not_executed',rule_version:{generation},reason:'qa_override_raw_or_disabled'}}); }} catch {{}}"));
+        }
+        let sites = self
+            .blocker_sites
+            .get(&profile)
+            .and_then(|sites| sites.borrow().clone());
+        #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
         {
-            let generation = applied.map_or(0, |policy| policy.generation.get());
             let state = if sites.is_none() {
                 "site_settings_missing"
             } else if let Some(applied) = applied {
@@ -46,7 +50,8 @@ impl EngineHost {
             );
         }
         let sites = sites?;
-        let cosmetics = applied?.cosmetics.as_ref()?;
+        let applied = applied?;
+        let cosmetics = applied.cosmetics.as_ref()?;
         #[cfg(all(target_os = "windows", feature = "zeus"))]
         {
             let scriptlets = cosmetics.scriptlet_program();
@@ -57,6 +62,8 @@ impl EngineHost {
                 &disabled_names,
                 #[cfg(not(feature = "zeus-qa-trace"))]
                 &[],
+                #[cfg(feature = "zeus-qa-trace")]
+                generation,
             );
         }
         #[cfg(not(all(target_os = "windows", feature = "zeus")))]
@@ -69,6 +76,66 @@ impl EngineHost {
     }
 }
 
+/// Consume only the generated dispatch table. The blocker emits one
+/// adblock-rust try/catch block per call, with all arguments JS-escaped on its
+/// single call line. Keep the original program if that format ever changes.
+#[cfg(all(target_os = "windows", feature = "zeus", feature = "zeus-qa-trace"))]
+fn trace_filter_dispatch(program: &str) -> Option<String> {
+    let (header, dispatch) = program.rsplit_once("\nconst runs = [")?;
+    let (runs, tail) = dispatch.split_once("];\nruns[entry]();\n")?;
+    if tail != "})();\n})();\n" {
+        return None;
+    }
+    let runs = runs.strip_prefix("function () {\n")?.strip_suffix("\n}")?;
+    let mut traced = format!("{header}\nconst runs = [");
+    for (index, calls) in runs.split("\n},\nfunction () {\n").enumerate() {
+        if index != 0 {
+            traced.push_str(",\n");
+        }
+        traced.push_str("function () {\n");
+        let mut invocations = String::new();
+        let mut registered = std::collections::BTreeSet::new();
+        if !calls.is_empty() {
+            traced.push_str("__qaFilterEntered = true;\n");
+        }
+        for block in calls.split_inclusive("\n} catch ( e ) { }") {
+            let call = block
+                .trim_start()
+                .strip_prefix("try {\n")?
+                .strip_suffix("\n} catch ( e ) { }")?;
+            let (name, args) = call.split_once('(')?;
+            let args = args.strip_suffix(')')?;
+            let mut identifier = name.bytes();
+            let start = |byte: u8| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$');
+            if !identifier.next().is_some_and(start)
+                || !identifier.all(|byte| start(byte) || byte.is_ascii_digit())
+                || args.contains('\n')
+            {
+                return None;
+            }
+            if registered.insert(name) {
+                writeln!(traced, "__zt('{name}','registered');").ok()?;
+            }
+            let watched_key = if name == "zephiumSetConstant" {
+                serde_json::Deserializer::from_str(args)
+                    .into_iter::<String>()
+                    .next()
+                    .and_then(Result::ok)
+                    .and_then(|chain| serde_json::to_string(chain.split('.').next()?).ok())
+            } else {
+                None
+            };
+            let key = watched_key.as_deref().unwrap_or("null");
+            writeln!(invocations, "__qaInvoke('{name}', () => {call}, {key});").ok()?;
+        }
+        traced.push_str(&invocations);
+        traced.push('}');
+    }
+    traced.push_str("];\nruns[entry]();\n");
+    traced.push_str(tail);
+    Some(traced)
+}
+
 /// Built-in adapters share the existing scriptlet owner and the same
 /// top-document paused-site gate. A profile with no cosmetic policy never
 /// calls this function. None means disabled; Some("") permits the adapters
@@ -78,9 +145,10 @@ fn bundled_scriptlet_source<'a>(
     filter_scriptlets: Option<&str>,
     paused_sites: impl IntoIterator<Item = &'a BlockerSite>,
     disabled_names: &[String],
+    #[cfg(feature = "zeus-qa-trace")] generation: u64,
 ) -> Option<String> {
     let filter_scriptlets = filter_scriptlets?;
-    let program = {
+    {
         // Embedded in the engine crate so installed Zeus needs neither an
         // unpacked MV3 extension nor a mutable external source directory.
         const PRIME: &str = include_str!("native_site_adapters/prime.js");
@@ -94,15 +162,79 @@ fn bundled_scriptlet_source<'a>(
         // adapters only in top-level HTTPS documents on the exact reviewed
         // hosts; Amazon also requires its /gp/video route.
         #[cfg(feature = "zeus-qa-trace")]
-        let trace_fn = r#"const __zt = (scriptlet, phase, reason) => {
+        let trace_fn = r#"const __qaRecord = (entry) => {
+    try { window.__zeusQaScriptletTrace?.record({ ...entry, rule_version: __qaVersion }); } catch {}
+};
+const __qaAdapters = ['prime', 'zeta', 'twitch', 'abema', 'tver', 'spotify', 'youtube-midroll'];
+const __qaVisited = new Set();
+let __qaPastPause = false;
+let __qaFilterEntered = false;
+let __qaActive;
+const __qaGuardExit = () => { if (__qaActive) __qaActive.guardExit = true; };
+const __zt = (scriptlet, phase, reason) => {
+    const status = phase === 'error' ? 'failed' : phase === 'skipped' ? 'skipped' : phase;
+    __qaRecord({ scriptlet, phase, reason, target: scriptlet, op: 'register', status });
+    if (phase === 'skipped') {
+        __qaVisited.add(scriptlet);
+        __qaRecord({ scriptlet, phase: 'invoked', status: 'not_executed', reason });
+    }
+};
+const __qaNow = () => {
     try {
-        window.__zeusQaScriptletTrace?.record({
-            scriptlet, phase, reason, target: scriptlet, op: 'register',
-            status: phase === 'error' ? 'failed' : phase === 'skipped' ? 'skipped' : phase === 'applied' ? 'applied' : null,
-            before_preview: phase === 'applied' || phase === 'error' ? 'running' : 'not_run',
-            after_preview: phase === 'applied' ? 'returned' : phase === 'error' ? 'threw' : phase
-        });
+        return Math.round(performance.timeOrigin + performance.now());
     } catch {}
+};
+const __qaSlots = ['fetch', 'XMLHttpRequest', 'DOMParser', 'Audio', 'Worker', 'setTimeout',
+    'setInterval', 'ytcfg', '__LiminalTverMainV0712',
+    '__zeusMidrollFallbackV1'];
+const __qaDescriptor = Object.getOwnPropertyDescriptor;
+const __qaHasOwn = Object.hasOwn;
+const __qaSame = Object.is;
+const __qaInvoke = (scriptlet, fn, key) => {
+    __qaVisited.add(scriptlet);
+    const run = { scriptlet, changed: false };
+    const previous = __qaActive;
+    __qaActive = run;
+    let slots, before, observe;
+    try {
+        observe = !!window.__zeusQaScriptletTrace;
+        if (observe) {
+            slots = __qaSlots.map(key => [key, key]);
+            if (key && !__qaSlots.includes(key)) slots.push([key, 'window property']);
+            before = slots.map(([key]) => __qaDescriptor(window, key));
+        }
+    } catch {}
+    const started_epoch_ms = observe ? __qaNow() : undefined;
+    let failed = false;
+    try { return fn(); }
+    catch { failed = true; }
+    finally {
+        const finished_epoch_ms = observe ? __qaNow() : undefined;
+        try {
+            if (before) for (let i = 0; i < slots.length; i++) {
+                const [key, target] = slots[i];
+                const a = before[i], b = __qaDescriptor(window, key);
+                if ((!a && !b) || (a && b && ['configurable', 'enumerable', 'writable', 'value', 'get', 'set']
+                    .every(field => __qaHasOwn(a, field) === __qaHasOwn(b, field) &&
+                        (!__qaHasOwn(a, field) || __qaSame(a[field], b[field]))))) continue;
+                run.changed = true;
+                __qaRecord({ scriptlet, phase: 'mutation', status: 'applied', target,
+                    op: !a ? 'add' : !b ? 'remove' : 'replace', changed_count: 1,
+                    reason: 'own_property_descriptor_changed' });
+            }
+        } catch { before = undefined; }
+        __qaActive = previous;
+        if (run.guardExit) __qaRecord({
+            scriptlet, phase: 'invoked', status: 'not_executed', reason: 'adapter_entry_guard'
+        });
+        else __qaRecord({
+            scriptlet, phase: 'invoked', status: failed ? 'failed' : run.changed ? 'applied' : before ? 'no_change' : 'unknown',
+            reason: failed ? 'execution_failed' : !run.changed && before ? 'no_observed_sync_mutation' : undefined,
+            started_epoch_ms, finished_epoch_ms,
+            duration_ms: started_epoch_ms == null || finished_epoch_ms == null
+                ? undefined : Math.max(0, finished_epoch_ms - started_epoch_ms)
+        });
+    }
 };
 const __ztMutation = (scriptlet, target, op, before_preview, after_preview, meta = undefined) => {
     try {
@@ -122,7 +254,8 @@ const __ztMutation = (scriptlet, target, op, before_preview, after_preview, meta
                 diff_truncated: false, changed_count: Number(changed)
             };
         }
-        window.__zeusQaScriptletTrace?.record({
+        if (__qaActive?.scriptlet === scriptlet && details?.status === 'applied') __qaActive.changed = true;
+        __qaRecord({
             scriptlet, phase: 'mutation', target, op, before_preview, after_preview, ...details
         });
     } catch {}
@@ -132,16 +265,46 @@ const __ztMutation = (scriptlet, target, op, before_preview, after_preview, meta
         let trace_fn = "const __zt = () => {}; const __ztMutation = null;\n";
         let skipped = |name| format!("__zt('{name}','skipped','qa_override_disabled');");
         let disabled = |name: &str| disabled_names.iter().any(|entry| entry == name);
-        let adapter = |name, source| {
+        let adapter = |name, source: &str| {
             if disabled(name) {
                 skipped(name)
             } else {
+                // These two adapters have stricter early exits inside their own entry
+                // point. Record the actual branch without duplicating its predicate.
+                #[cfg(feature = "zeus-qa-trace")]
+                let source = match name {
+                    "twitch" => source.replacen(
+                        "typeof window.Blob !== 'function') return;",
+                        "typeof window.Blob !== 'function') { __qaGuardExit(); return; }",
+                        1,
+                    ),
+                    "youtube-midroll" => source.replacen(
+                        "location.hostname !== \"www.youtube.com\") return;",
+                        "location.hostname !== \"www.youtube.com\") { __qaGuardExit(); return; }",
+                        1,
+                    ),
+                    _ => source.to_owned(),
+                };
                 format!("__run('{name}', () => {{\n{source}\n}});")
             }
         };
         let filter = if disabled("filter_scriptlets") {
             skipped("filter_scriptlets")
         } else {
+            #[cfg(feature = "zeus-qa-trace")]
+            {
+                let filter = if filter_scriptlets.is_empty() {
+                    String::new()
+                } else {
+                    trace_filter_dispatch(filter_scriptlets).unwrap_or_else(|| {
+                        format!(
+                            "__qaFilterEntered = true;\n{filter_scriptlets}\n__qaRecord({{scriptlet:'filter_scriptlets', phase:'invoked', status:'unknown', reason:'unrecognized_dispatch'}});"
+                        )
+                    })
+                };
+                format!("try {{\n{filter}\n}} catch {{ __zt('filter_scriptlets','error','execution_failed'); }}")
+            }
+            #[cfg(not(feature = "zeus-qa-trace"))]
             format!(
                 "__zt('filter_scriptlets','started');
 try {{
@@ -150,14 +313,22 @@ __zt('filter_scriptlets','applied');
 }} catch {{ __zt('filter_scriptlets','error', 'execution_failed'); }}"
             )
         };
-        format!(
-            "{trace_fn}{filter}
+        #[cfg(feature = "zeus-qa-trace")]
+        let prelude = "__qaPastPause = true;";
+        #[cfg(not(feature = "zeus-qa-trace"))]
+        let prelude = trace_fn;
+        #[cfg(feature = "zeus-qa-trace")]
+        let runner = "const __run = __qaInvoke;";
+        #[cfg(not(feature = "zeus-qa-trace"))]
+        let runner = "const __run = (name, fn) => { __zt(name,'started'); try { fn(); __zt(name,'applied'); } catch { __zt(name,'error', 'execution_failed'); } };";
+        let program = format!(
+            "{prelude}{filter}
 (()=>{{
   'use strict';
   if (window.top !== window || location.protocol !== 'https:') return;
   const host = location.hostname.toLowerCase().replace(/\\.$/, '');
   const path = location.pathname;
-  const __run = (name, fn) => {{ __zt(name,'started'); try {{ fn(); __zt(name,'applied'); }} catch {{ __zt(name,'error', 'execution_failed'); }} }};
+  {runner}
   if (host === 'www.primevideo.com' ||
       ((host === 'www.amazon.co.jp' || host === 'www.amazon.com') &&
        (path === '/gp/video' || path.startsWith('/gp/video/')))) {{
@@ -184,19 +355,60 @@ __zt('filter_scriptlets','applied');
             tver = adapter("tver", TVER),
             spotify = adapter("spotify", SPOTIFY),
             youtube_midroll = adapter("youtube-midroll", YOUTUBE_MIDROLL),
-        )
-    };
-    Some(scriptlet_program_with_pauses(&program, paused_sites))
+        );
+        let program = scriptlet_program_with_pauses(&program, paused_sites);
+        #[cfg(feature = "zeus-qa-trace")]
+        let program = format!(
+            "(() => {{
+const __qaVersion = {generation};
+{trace_fn}
+for (const name of __qaAdapters) __zt(name,'registered');
+__zt('filter_scriptlets','registered');
+{program}
+for (const scriptlet of __qaAdapters) {{
+    if (!__qaVisited.has(scriptlet)) __qaRecord({{
+        scriptlet, phase:'invoked', status:'not_executed',
+        reason: __qaPastPause ? 'host_or_route_guard' : 'pause_gate'
+    }});
+}}
+if (!__qaFilterEntered && !__qaVisited.has('filter_scriptlets')) __qaRecord({{
+    scriptlet:'filter_scriptlets', phase:'invoked', status:'not_executed',
+    reason: !__qaPastPause ? 'pause_gate' : {filter_reason}
+}});
+}})();
+",
+            filter_reason = if filter_scriptlets.is_empty() {
+                "'no_filter_program'"
+            } else {
+                "'no_matching_filter_calls'"
+            },
+        );
+        Some(program)
+    }
 }
 
 #[cfg(all(test, target_os = "windows", feature = "zeus"))]
 mod tests {
     use super::*;
 
+    fn bundle<'a>(
+        filter: Option<&str>,
+        paused: impl IntoIterator<Item = &'a BlockerSite>,
+        disabled: &[String],
+    ) -> Option<String> {
+        bundled_scriptlet_source(
+            filter,
+            paused,
+            disabled,
+            #[cfg(feature = "zeus-qa-trace")]
+            42,
+        )
+    }
+
     #[test]
     fn native_adapters_are_in_the_existing_pause_wrapper() {
         let site = BlockerSite::try_from("www.primevideo.com".to_owned()).unwrap();
-        let source = bundled_scriptlet_source(Some("filterScriptlet();"), [&site], &[]).unwrap();
+        let source = bundle(Some("filterScriptlet();"), [&site], &[]).unwrap();
         assert!(source.contains(r#"new Set(["www.primevideo.com"])"#));
         assert!(source.find("new Set(").unwrap() < source.find("filterScriptlet();").unwrap());
         assert!(source.find("new Set(").unwrap() < source.find("const host =").unwrap());
@@ -214,7 +426,7 @@ mod tests {
     #[test]
     fn spotify_adapter_shares_the_site_pause_gate() {
         let site = BlockerSite::try_from("open.spotify.com".to_owned()).unwrap();
-        let source = bundled_scriptlet_source(Some(""), [&site], &[]).unwrap();
+        let source = bundle(Some(""), [&site], &[]).unwrap();
         let pause = source.find(r#"new Set(["open.spotify.com"])"#).unwrap();
         let route = source.find("host === 'open.spotify.com'").unwrap();
         let adapter = source.find("__run('spotify',").unwrap();
@@ -224,7 +436,7 @@ mod tests {
     #[cfg(feature = "zeus-qa-trace")]
     #[test]
     fn spotify_adapter_is_omitted_by_the_named_qa_override() {
-        let source = bundled_scriptlet_source(Some(""), [], &["spotify".into()]).unwrap();
+        let source = bundle(Some(""), [], &["spotify".into()]).unwrap();
         assert!(source.contains("host === 'open.spotify.com'"));
         assert!(!source.contains("__run('spotify',"));
         assert!(!source.contains("now-playing-widget"));
@@ -235,7 +447,7 @@ mod tests {
     #[cfg(feature = "zeus-qa-trace")]
     #[test]
     fn disabled_blocks_are_omitted_and_traced() {
-        let source = bundled_scriptlet_source(
+        let source = bundle(
             Some("filterScriptlet();"),
             [],
             &["filter_scriptlets".into(), "youtube-midroll".into()],
@@ -252,7 +464,7 @@ mod tests {
     #[cfg(feature = "zeus-qa-trace")]
     #[test]
     fn generated_source_traces_scriptlet_mutations() {
-        let source = bundled_scriptlet_source(Some(""), [], &[]).unwrap();
+        let source = bundle(Some(""), [], &[]).unwrap();
         assert!(source.contains("phase: 'mutation', target, op, before_preview, after_preview"));
         assert!(
             source.contains(r#"traceMutation?.("prime","ads","prune","own property","absent")"#)
@@ -260,10 +472,49 @@ mod tests {
         assert!(source.contains(r#"traceMutation?.("prime","MPD.Period","prune","#));
     }
 
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn real_filter_scriptlet_dispatch_records_execution_in_a_js_vm() {
+        let policy = zephium_blocker::CosmeticPolicy::compile([concat!(
+            "www.amazon.com##+js(set, qaApplied, true)\n",
+            "www.amazon.com##+js(set, qaFailed.child, true)\n",
+            "www.amazon.com##+js(set, qaUnchanged, true)\n",
+            "example.test##+js(set, qaOther, true)\n",
+        )])
+        .unwrap();
+        let filter = policy.scriptlet_program().unwrap();
+        assert!(trace_filter_dispatch(filter).is_some());
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("generated-scriptlets.js");
+        let original = temp.path().join("original-scriptlets.js");
+        let paused = temp.path().join("paused-scriptlets.js");
+        let site = BlockerSite::try_from("www.amazon.com".to_owned()).unwrap();
+        std::fs::write(&source, bundle(Some(filter), [], &[]).unwrap()).unwrap();
+        std::fs::write(&original, filter).unwrap();
+        std::fs::write(&paused, bundle(Some(filter), [&site], &[]).unwrap()).unwrap();
+        let output = std::process::Command::new("node")
+            .arg("--test")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/src/platform/windows/zeus_developer_telemetry.test.cjs"
+            ))
+            .env("ZEUS_TEST_GENERATED_SCRIPTLETS", source)
+            .env("ZEUS_TEST_ORIGINAL_SCRIPTLETS", original)
+            .env("ZEUS_TEST_PAUSED_SCRIPTLETS", paused)
+            .output()
+            .expect("Node is required for the generated scriptlet VM test");
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn source_without_filter_scriptlets_still_has_native_adapters() {
-        assert!(bundled_scriptlet_source(None, [], &[]).is_none());
-        let source = bundled_scriptlet_source(Some(""), [], &[]).unwrap();
+        assert!(bundle(None, [], &[]).is_none());
+        let source = bundle(Some(""), [], &[]).unwrap();
         assert!(source.contains("host === 'www.primevideo.com'"));
         assert!(source.contains("host === 'zeta-ai.io'"));
         assert!(source.contains("host === 'www.twitch.tv'"));

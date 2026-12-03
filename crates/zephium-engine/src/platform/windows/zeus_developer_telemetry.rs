@@ -21,7 +21,9 @@ const MAX_PRETTY_TELEMETRY_BYTES: usize = 32 * 1024;
 
 pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     "use strict";
-    if (window !== window.top || (location.protocol !== "http:" && location.protocol !== "https:")) return;
+    if (location.protocol !== "http:" && location.protocol !== "https:") return;
+    let contextKind = "unknown";
+    try { contextKind = window === window.top ? "top_frame" : "subframe"; } catch {}
 
     const __sRing = new Array(120);
     const __sRowSizes = new Array(__sRing.length);
@@ -30,6 +32,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     let __sSize = 0;
     let __sDropped = 0;
     let __sChars = 0;
+    let __sOrder = 0;
     const __snap = Array.from.bind(Array);
     const __stringify = JSON.stringify.bind(JSON);
     const __elapsed = performance.now.bind(performance);
@@ -166,7 +169,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 const match = /^\s*at\s+(?:(.*?)\s+\()?(.+):(\d{1,9}):(\d{1,9})\)?$/.exec(frame);
                 if (!match) continue;
                 const name = match[1] || "<anonymous>";
-                if (/^(?:(?:Object\.)?(?:record|recordDiff)|__traceCaller|recordLongTimer|__zt|__ztMutation|traceMutation|__run|Object\.(?:apply|pruneJson|pruneXmlDocument)|pruneJson|pruneXmlDocument|sanitizeText)$/.test(name)) continue;
+                if (/^(?:(?:Object\.)?(?:record|recordDiff)|__traceCaller|recordLongTimer|__zt|__ztMutation|__qaRecord|__qaInvoke|traceMutation|__run|Object\.(?:apply|pruneJson|pruneXmlDocument)|pruneJson|pruneXmlDocument|sanitizeText)$/.test(name)) continue;
                 if (!/^(?:<anonymous>|[a-zA-Z_$][\w.$<>]{0,79})$/.test(name)) continue;
                 // Keep the function label and coordinates only. Stack locations can carry secrets.
                 return __traceText(name + ":" + match[3] + ":" + match[4]);
@@ -175,6 +178,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         return "unknown";
     };
     if (!window.__zeusQaScriptletTrace) {
+        const phases = new Set(["registered", "invoked", "injected", "started", "applied", "skipped", "error", "mutation", "state_change"]);
+        const statuses = new Set(["registered", "not_executed", "applied", "no_change", "failed", "skipped", "unknown"]);
+        const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min ? value : null;
         Object.defineProperty(window, "__zeusQaScriptletTrace", {
             value: Object.freeze({
                 diffValues,
@@ -185,12 +191,13 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     this.record({
                         scriptlet, target, op, phase: "mutation", ...outcome,
                         request_url_hint: meta?.request_url_hint, request_method: meta?.request_method,
-                        request_id: meta?.request_id, reason: meta?.reason
+                        request_id: meta?.request_id, reason: meta?.reason, rule_version: meta?.rule_version
                     });
                 },
                 record(entry) {
                     if (!entry || typeof entry !== "object") return;
-                    const status = ["applied", "no_change", "failed", "skipped"].includes(entry.status) ? entry.status
+                    if (!phases.has(entry.phase)) return;
+                    const status = statuses.has(entry.status) ? entry.status
                         : entry.phase === "error" ? "failed" : entry.phase === "skipped" ? "skipped"
                         : null;
                     const target = __traceText(entry.target, 96);
@@ -209,7 +216,13 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         epoch_ms: Math.round(__origin + __elapsed()),
                         t_ms: Math.round(__elapsed()),
                         scriptlet: __traceText(entry.scriptlet, 64) ?? "unknown",
-                        phase: __traceText(entry.phase, 24) ?? "unknown",
+                        phase: entry.phase,
+                        execution_order: ++__sOrder,
+                        context_kind: contextKind,
+                        rule_version: integer(entry.rule_version, 1),
+                        started_epoch_ms: integer(entry.started_epoch_ms),
+                        finished_epoch_ms: integer(entry.finished_epoch_ms),
+                        duration_ms: integer(entry.duration_ms),
                         target,
                         op: __traceText(entry.op, 32),
                         fields: Array.isArray(entry.fields) ? Object.freeze(entry.fields.slice(0, 12).filter(f => typeof f === "string").map(f => __traceText(f, 48))) : null,
@@ -248,6 +261,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         });
     }
 
+    if (contextKind !== "top_frame") return;
     const apply = Reflect.apply;
     const wrap = (target, op, observe, failed) => {
         try {
@@ -1532,8 +1546,8 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         .take(64)
         .collect();
     let phase = match item.get("phase")?.as_str()? {
-        p @ ("injected" | "started" | "applied" | "skipped" | "error" | "mutation"
-        | "state_change") => p,
+        p @ ("registered" | "invoked" | "injected" | "started" | "applied" | "skipped"
+        | "error" | "mutation" | "state_change") => p,
         _ => return None,
     };
     let t_ms = item.get("t_ms").and_then(Value::as_u64);
@@ -1551,8 +1565,12 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         .as_str()
         .zip(item["after_preview"].as_str());
     let status = match item["status"].as_str() {
-        Some(status @ ("applied" | "no_change" | "failed" | "skipped" | "unknown")) => status,
+        Some(
+            status @ ("registered" | "not_executed" | "applied" | "no_change" | "failed"
+            | "skipped" | "unknown"),
+        ) => status,
         _ => match phase {
+            "registered" => "registered",
             "error" => "failed",
             "skipped" => "skipped",
             "applied" if previews.is_some() => "applied",
@@ -1595,11 +1613,26 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
             scriptlet_preview(&item[key])
         }
     };
+    let integer = |key: &str, min| {
+        item[key]
+            .as_u64()
+            .filter(|&value| (min..=(1_u64 << 53) - 1).contains(&value))
+    };
+    let context_kind = match item["context_kind"].as_str() {
+        Some(kind @ ("top_frame" | "subframe")) => kind,
+        _ => "unknown",
+    };
     Some(json!({
         "epoch_ms": epoch_ms,
         "t_ms": t_ms,
         "scriptlet": scriptlet,
         "phase": phase,
+        "execution_order": integer("execution_order", 1),
+        "context_kind": context_kind,
+        "rule_version": integer("rule_version", 1),
+        "started_epoch_ms": integer("started_epoch_ms", 0),
+        "finished_epoch_ms": integer("finished_epoch_ms", 0),
+        "duration_ms": integer("duration_ms", 0),
         "target": target,
         "op": op,
         "fields": fields,
@@ -2715,6 +2748,40 @@ mod tests {
             json!({"media_role":"unknown","media_role_reason":"insufficient_signals",
                 "classification_status":"undetermined","confidence":"low","ad_signals":[]})
         );
+    }
+
+    #[test]
+    fn scriptlet_execution_metadata_is_validated_at_the_native_boundary() {
+        let row = scriptlet_trace_event(&json!({
+            "scriptlet": "zephiumSetConstant", "phase": "invoked", "status": "applied",
+            "execution_order": 12, "context_kind": "subframe", "rule_version": 42,
+            "started_epoch_ms": 1000, "finished_epoch_ms": 1001, "duration_ms": 1,
+        }))
+        .unwrap();
+        assert_eq!(row["execution_order"], 12);
+        assert_eq!(row["context_kind"], "subframe");
+        assert_eq!(row["rule_version"], 42);
+        assert_eq!(row["started_epoch_ms"], 1000);
+        assert_eq!(row["finished_epoch_ms"], 1001);
+        assert_eq!(row["duration_ms"], 1);
+
+        let invalid = scriptlet_trace_event(&json!({
+            "scriptlet": "prime", "phase": "invoked", "status": "not_executed",
+            "execution_order": 0, "context_kind": "unknown?secret", "rule_version": 1_u64 << 53,
+            "started_epoch_ms": -1, "finished_epoch_ms": "1000", "duration_ms": 0.5,
+        }))
+        .unwrap();
+        assert_eq!(invalid["status"], "not_executed");
+        assert_eq!(invalid["context_kind"], "unknown");
+        for field in [
+            "execution_order",
+            "rule_version",
+            "started_epoch_ms",
+            "finished_epoch_ms",
+            "duration_ms",
+        ] {
+            assert!(invalid[field].is_null(), "{field}");
+        }
     }
 
     #[test]

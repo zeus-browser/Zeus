@@ -106,9 +106,16 @@ its run and inherits available navigation and parent-run IDs. A `trace_chain`
 query by `nav_id` can show the run header, captured body metadata, and the
 network response, data consumption, buffer append, and playback sequence in
 timestamp order, alongside long timers.
-Scriptlet mutation rows can include bounded redacted `target`, `op`,
-`before_preview`, and `after_preview`, plus a structured `diff` and outcome
-`status`. A request chain includes scriptlet rows with an explicit
+Scriptlet trace rows distinguish `registered`, `invoked`, and `mutation`
+for native adapter dispatch and the real host-selected filter program.
+They carry per-document `execution_order`, `context_kind`, and applied
+filter `rule_version`. Completed calls carry start and finish epoch
+milliseconds and duration. Guard decisions carry `not_executed` with a
+reason and absent timing. Invocation outcomes describe synchronous
+evidence from watched property descriptors and existing mutation hooks.
+Mutation rows can include bounded redacted `target`, `op`, previews,
+and a structured `diff`. Work reads the top document's trace ring.
+A request chain includes scriptlet rows with an explicit
 `request_id` or a unique match from the same capture. Ambiguous rows carry
 `candidate_request_ids`. The generic `media_pipeline` probe
 captures HTML audio/video and MSE transitions on instrumented documents.
