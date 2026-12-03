@@ -23,13 +23,19 @@ const MAX_EXPERIMENTS: usize = 6;
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(4);
 const SCOPE_CHANGED: &str = "The experiment tab or document changed.";
 const UNAVAILABLE: &str = "The experiment is unavailable or outside the current scope.";
-const ARM_OVERRIDES: &[&str] = &["clear_cache", "disable_cache", "capture_body_url_patterns"];
+const ARM_OVERRIDES: &[&str] = &[
+    "clear_cache",
+    "disable_cache",
+    "capture_body_url_patterns",
+    "transition_mode",
+    "transition_script",
+];
 const PLAN_SCRIPTS: &[&str] = &["metric_script", "stop_condition_script", "target_ok_script"];
 
 pub(super) fn definition() -> WorkModelTool {
     WorkModelTool {
         name: NAME.into(),
-        description: "Run alternating or sequential reload trials on one ordinary Zeus QA tab. Start returns an experiment ID immediately. Poll status for per-arm statistics and baseline deltas, or stop to restore native blocking. Status returns lightweight trial IDs. Use zeus_data get_run with a trial ID for full observation details. runner_ok measures execution and restoration. target_ok measures the configured boolean script. Requires Developer full permission and browser control. Keep the Work run open while its experiment is active.".into(),
+        description: "Run alternating or sequential reload or same-document SPA trials on one ordinary Zeus QA tab. Start returns an experiment ID immediately. Poll status for per-arm statistics and baseline deltas, or stop to restore native blocking. Status returns lightweight trial IDs. Use zeus_data get_run with a trial ID for full observation details. runner_ok measures execution and restoration. target_ok measures the configured boolean script. Requires Developer full permission and browser control. Keep the Work run open while its experiment is active.".into(),
         schema: json!({
             "type":"object","required":["op"],"additionalProperties":false,
             "properties":{
@@ -49,11 +55,15 @@ pub(super) fn definition() -> WorkModelTool {
                         "clear_cache":{"type":"boolean"},
                         "disable_cache":{"type":"boolean"},
                         "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256}},
+                        "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"description":"Override the plan mode. reload discards an inherited transition_script."},
+                        "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Override the plan script. Required after inheritance for spa_navigate only."},
                         "ignore_cache":{"type":"boolean","default":false}
                     }}},
                 "clear_cache":{"type":"boolean","default":false,"description":"Default for all arms."},
                 "disable_cache":{"type":"boolean","default":false,"description":"Default for all arms."},
                 "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Default for all arms. An empty array on an arm disables capture for that arm."},
+                "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"default":"reload","description":"Default transition mode for all arms."},
+                "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Required for a spa_navigate plan. Inherited by its SPA arms."},
                 "metric_script":{"type":"string","maxLength":16384,"description":"Shared diagnostic metrics script evaluated at sample time."},
                 "stop_condition_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. A truthy result ends the trial early."},
                 "target_ok_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. Return a boolean for target success at sample time."},
@@ -62,7 +72,10 @@ pub(super) fn definition() -> WorkModelTool {
                 "interleave":{"type":"boolean","default":true},
                 "experiment_id":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"Required for status and stop."},
                 "include_raw_trials":{"type":"boolean","default":false,"description":"Status only."}
-            }
+            },
+            "if":{"properties":{"transition_mode":{"const":"spa_navigate"}},"required":["transition_mode"]},
+            "then":{"required":["transition_script"]},
+            "else":{"not":{"required":["transition_script"]}}
         }),
         strict: false,
     }
@@ -170,6 +183,9 @@ fn bounded_number(
 
 fn parse_arm(value: &Value, mut reload: Value) -> Option<Arm> {
     let fields = value.as_object()?;
+    if value["transition_mode"] == "reload" {
+        reload.as_object_mut()?.remove("transition_script");
+    }
     let mut blocker = json!({"op":"blocker_override"});
     for (key, value) in fields {
         match key.as_str() {
@@ -179,7 +195,9 @@ fn parse_arm(value: &Value, mut reload: Value) -> Option<Arm> {
             | "preload_script"
             | "clear_cache"
             | "disable_cache"
-            | "capture_body_url_patterns" => reload[key] = value.clone(),
+            | "capture_body_url_patterns"
+            | "transition_mode"
+            | "transition_script" => reload[key] = value.clone(),
             "raw_mode"
             | "disable_network_blocking"
             | "disable_scriptlets"
@@ -260,8 +278,21 @@ struct TrialOutcome {
     trial_run_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     nav_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    navigation_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    spa_transitions: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_reason: Option<String>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    observer_diagnostics: Value,
     epoch_ms: u64,
     nav_to_playing_ms: Option<f64>,
+    spa_transition_to_playing_ms: Option<f64>,
     ttfb_ms: Option<f64>,
     dom_content_loaded_ms: Option<f64>,
     player_api_max_ms: Option<f64>,
@@ -312,8 +343,15 @@ impl TrialOutcome {
             target_ok: sample["target_ok"].as_bool(),
             trial_run_id: None,
             nav_id: sample["nav_id"].as_str().map(str::to_owned),
+            navigation_kind: sample["navigation_kind"].as_str().map(str::to_owned),
+            page_session_id: sample["page_session_id"].as_str().map(str::to_owned),
+            spa_transitions: sample["spa_transitions"].clone(),
+            failure_stage: sample["failure_stage"].as_str().map(str::to_owned),
+            failure_reason: sample["failure_reason"].as_str().map(str::to_owned),
+            observer_diagnostics: sample["observer_diagnostics"].clone(),
             epoch_ms: time_end.unwrap_or_else(epoch_ms),
             nav_to_playing_ms: sample["nav_to_playing_ms"].as_f64(),
+            spa_transition_to_playing_ms: number(&sample["spa_transition_to_playing_ms"]),
             ttfb_ms: sample["ttfb_ms"].as_f64(),
             dom_content_loaded_ms: sample["dom_content_loaded_ms"].as_f64(),
             player_api_max_ms: sample["player_api_max_ms"].as_f64(),
@@ -531,6 +569,7 @@ struct ArmStats<'a> {
     target_ok_missing: usize,
     trial_run_ids: Vec<String>,
     nav_to_playing_ms: MetricStats,
+    spa_transition_to_playing_ms: Value,
     ttfb_ms: MetricStats,
     dom_content_loaded_ms: MetricStats,
     player_api_max_ms: MetricStats,
@@ -555,6 +594,16 @@ fn compute_arm_stats<'a>(arms: &'a [String], outcomes: &[TrialOutcome]) -> Vec<A
         )
     };
     let baseline_stop = by_arm.first().map(|trials| stop(trials));
+    let spa = |trials: &[&TrialOutcome]| {
+        summarize(
+            trials
+                .iter()
+                .filter_map(|trial| trial.spa_transition_to_playing_ms)
+                .collect(),
+            trials.len(),
+        )
+    };
+    let baseline_spa = by_arm.first().map(|trials| spa(trials));
     arms.iter()
         .zip(&by_arm)
         .enumerate()
@@ -584,6 +633,10 @@ fn compute_arm_stats<'a>(arms: &'a [String], outcomes: &[TrialOutcome]) -> Vec<A
                     .filter_map(|trial| trial.trial_run_id.clone())
                     .collect(),
                 nav_to_playing_ms: metric(|trial| trial.nav_to_playing_ms),
+                spa_transition_to_playing_ms: numeric_summary(
+                    &spa(trials),
+                    baseline_spa.as_ref().filter(|_| index != 0),
+                ),
                 ttfb_ms: metric(|trial| trial.ttfb_ms),
                 dom_content_loaded_ms: metric(|trial| trial.dom_content_loaded_ms),
                 player_api_max_ms: metric(|trial| trial.player_api_max_ms),
@@ -1075,7 +1128,7 @@ async fn run(
                 attempt,
                 replies: Some((cdp, restored)),
             };
-            let mut reload_dispatched = false;
+            let mut trial_dispatched = false;
             let result = tokio::select! {
                 biased;
                 _ = &mut work_stopped => None,
@@ -1086,7 +1139,7 @@ async fn run(
                     if current != document || !permitted() {
                         return Err(SCOPE_CHANGED);
                     }
-                    reload_dispatched = true;
+                    trial_dispatched = true;
                     sample_trial(&shell, target, scope, current, &cleanup, (&arm.reload, experiment.owner), &permitted).await
                 } => Some(result),
             };
@@ -1103,11 +1156,12 @@ async fn run(
                 break;
             };
             let (payload, abort) = match result {
-                Ok((fresh, payload)) => {
+                Ok((Some(fresh), payload)) => {
                     document = fresh;
                     (Ok(payload), false)
                 }
-                Err(error) => (Err(error), reload_dispatched || error == SCOPE_CHANGED),
+                Ok((None, failure)) => (Ok(failure), true),
+                Err(error) => (Err(error), trial_dispatched || error == SCOPE_CHANGED),
             };
             experiment.record_trial(&arm.name, trial_index, payload, restored && cdp_restored);
             if !restored || !cdp_restored || abort {
@@ -1203,46 +1257,65 @@ async fn sample_trial(
     cleanup: &TrialCleanup<'_>,
     (options, owner): (&ZeusPageExperiment, Owner),
     permitted: impl Fn() -> bool,
-) -> Result<(ZeusNativeDocumentWitness, Value), &'static str> {
+) -> Result<(Option<ZeusNativeDocumentWitness>, Value), &'static str> {
     let engine = cleanup.engine;
     let attempt = &cleanup.attempt;
-    let (_, window) = options.reload_options().ok_or(UNAVAILABLE)?;
-    let deadline = Instant::now() + Duration::from_secs(6);
-    let (send, receive) = oneshot::channel();
-    engine.zeus_experiment_reload(
-        original,
-        options.clone(),
-        (owner.profile, owner.work),
-        attempt.clone(),
-        deadline,
-        move |reply| {
-            let _ = send.send(reply);
-        },
-    );
-    let reload = native_reply(deadline, receive)
+    let (fresh, reload, deadline) = if let Some((_, window)) = options.reload_options() {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let (send, receive) = oneshot::channel();
+        engine.zeus_experiment_reload_detailed(
+            original,
+            options.clone(),
+            (owner.profile, owner.work),
+            attempt.clone(),
+            deadline,
+            move |reply| {
+                let _ = send.send(reply);
+            },
+        );
+        let started = tokio::time::timeout_at(deadline.into(), receive).await;
+        let reload = match started {
+            Ok(Ok(Ok(reload))) => reload,
+            Ok(Ok(Err(failure))) => {
+                if target.query(shell).await != Some(scope) || !permitted() {
+                    return Err(SCOPE_CHANGED);
+                }
+                return Ok((None, failure));
+            }
+            _ => return Err("The trial reload did not start."),
+        };
+        let observe_until = reload.started_at() + window;
+        let fresh = super::reload_sample_document(
+            shell,
+            engine,
+            target,
+            scope,
+            original,
+            observe_until,
+            options.stop_condition_script.is_some(),
+        )
         .await
-        .ok_or("The trial reload did not start.")?;
-    let observe_until = reload.started_at() + window;
-    let fresh = super::reload_sample_document(
-        shell,
-        engine,
-        target,
-        scope,
-        original,
-        observe_until,
-        options.stop_condition_script.is_some(),
-    )
-    .await
-    .ok_or(SCOPE_CHANGED)?;
+        .ok_or(SCOPE_CHANGED)?;
+        (
+            fresh,
+            Some(reload),
+            Instant::now().max(observe_until) + Duration::from_secs(5),
+        )
+    } else {
+        (
+            original,
+            None,
+            Instant::now() + super::experiment_sample_budget(options),
+        )
+    };
     if !permitted() {
         return Err(super::CANCELLED);
     }
-    let deadline = Instant::now().max(observe_until) + Duration::from_secs(5);
     let (send, receive) = oneshot::channel();
     engine.zeus_experiment_sample(
         fresh,
         options.clone(),
-        Some(reload),
+        reload,
         attempt.clone(),
         deadline,
         move |reply| {
@@ -1251,7 +1324,7 @@ async fn sample_trial(
     );
     let payload = native_reply(deadline, receive)
         .await
-        .ok_or("The reloaded trial document could not be sampled.")?;
+        .ok_or("The trial document could not be sampled.")?;
     if !permitted()
         || target.query(shell).await != Some(scope)
         || witness(engine, scope).await != Some(fresh)
@@ -1262,7 +1335,7 @@ async fn sample_trial(
     if engine.zeus_blocker_override_status(scope.profile)["active"] != true {
         return Err("The blocker override expired before the trial sample settled.");
     }
-    Ok((fresh, payload))
+    Ok((Some(fresh), payload))
 }
 
 #[cfg(test)]
@@ -1446,6 +1519,113 @@ mod tests {
             -50.0
         );
         assert_eq!(json!(outcomes[0])["captured_bodies"][0]["body_id"], "b2");
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_resolves_spa_modes_and_scripts() {
+        let args = json!({
+            "op":"start","transition_mode":"spa_navigate","transition_script":"history.back()",
+            "arms":[{"name":"base"},{"name":"reload","transition_mode":"reload"},
+                    {"name":"next","transition_script":"history.forward()"}]
+        });
+        let Some(Request::Start(plan)) = parse(&args) else {
+            panic!("expected a mixed plan");
+        };
+        assert_eq!(
+            plan.arms[0].reload.transition_script.as_deref(),
+            Some("history.back()")
+        );
+        assert!(plan.arms[0].reload.reload_options().is_none());
+        assert!(plan.arms[1].reload.reload_options().is_some());
+        assert_eq!(plan.arms[1].reload.transition_script, None);
+        assert_eq!(
+            plan.arms[2].reload.transition_script.as_deref(),
+            Some("history.forward()")
+        );
+
+        let arm_only = json!({"op":"start","arms":[{"name":"base"},{"name":"spa",
+            "transition_mode":"spa_navigate","transition_script":"history.back()"}]});
+        assert!(parse(&arm_only).is_some());
+        for invalid in [
+            Value::Null,
+            json!(""),
+            json!(" ".repeat(4)),
+            json!("x".repeat(8193)),
+        ] {
+            let mut bad_plan = args.clone();
+            bad_plan["transition_script"] = invalid.clone();
+            assert!(parse(&bad_plan).is_none());
+            let mut bad_arm = arm_only.clone();
+            bad_arm["arms"][1]["transition_script"] = invalid;
+            assert!(parse(&bad_arm).is_none());
+        }
+        let mut missing = arm_only.clone();
+        missing["arms"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("transition_script");
+        assert!(parse(&missing).is_none());
+        let mut wrong_mode = arm_only;
+        wrong_mode["arms"][1]["transition_mode"] = json!("reload");
+        assert!(parse(&wrong_mode).is_none());
+        let schema = definition().schema;
+        assert_eq!(schema["properties"]["transition_mode"]["default"], "reload");
+        assert_eq!(
+            schema["properties"]["arms"]["items"]["properties"]["transition_script"]["maxLength"],
+            8192
+        );
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_aggregates_spa_timing_and_keeps_trial_diagnostics() {
+        let trial = |arm, index, timing| {
+            TrialOutcome::new(
+                arm,
+                index,
+                Ok(&json!({
+                    "ok":true, "spa_transition_to_playing_ms":timing, "navigation_kind":"spa_transition",
+                    "page_session_id":"ps-original", "spa_transitions":[{"seq":1}],
+                    "observer_diagnostics":{"degraded":true,"degraded_reasons":["zero_events_captured"]}
+                })),
+            )
+        };
+        let failure = TrialOutcome::new(
+            "next",
+            2,
+            Ok(&json!({
+                "ok":false, "failure_stage":"transition_trigger", "failure_reason":"transition_script_failed"
+            })),
+        );
+        let outcomes = [
+            trial("base", 0, 20),
+            trial("next", 0, 10),
+            trial("next", 1, 30),
+            failure,
+        ];
+        let arms = ["base".to_owned(), "next".to_owned()];
+        let stats = compute_arm_stats(&arms, &outcomes);
+        let metric = &stats[1].spa_transition_to_playing_ms;
+        assert_eq!(
+            metric,
+            &json!({
+                "count":2, "missing":1, "min":10.0, "median":20.0, "mean":20.0,
+                "p95":29.0, "max":30.0, "stddev":10.0,
+                "deltas_vs_baseline":{"min":-10.0,"median":0.0,"mean":0.0,"p95":9.0,"max":10.0,"stddev":10.0}
+            })
+        );
+        let summary = json!(outcomes[0]);
+        assert_eq!(summary["navigation_kind"], "spa_transition");
+        assert_eq!(summary["page_session_id"], "ps-original");
+        assert_eq!(summary["spa_transitions"], json!([{"seq":1}]));
+        assert_eq!(summary["observer_diagnostics"]["degraded"], true);
+        assert_eq!(
+            summary["observer_diagnostics"]["degraded_reasons"],
+            json!(["zero_events_captured"])
+        );
+        let failed_summary = json!(outcomes[3]);
+        assert_eq!(failed_summary["runner_ok"], false);
+        assert_eq!(failed_summary["failure_stage"], "transition_trigger");
+        assert_eq!(failed_summary["failure_reason"], "transition_script_failed");
     }
 
     #[test]

@@ -10,11 +10,11 @@
 |---|---|---|
 | `zeus_page_action` | `full` (mutations/tabs/eval/screenshot/batch require `confirm`) | `ax_snapshot` (up to 150 visible interactive refs `e1`..`e150`), `query_dom` (up to 100), `click`/`type` (selector, coordinates, or `ref`), `navigate`, `reload`, `wait`, `wait_for_selector` (0ms MutationObserver), `batch` (up to 12 steps sharing one isolated world + `after` state), `eval_js` (redacted), `screenshot` (JPEG 65 default / PNG, viewport or selector clip), `adblock_log`, `runtime_config`, `open_tab`, `list_tabs` (includes lazy tabs and reports `webview_ready` / `committed`), `focus_tab` (selects a same-profile tab and requests a WebView for a lazy tab with a saved URL). |
 | `zeus_page_cdp_observe` | `full` (`tab_id` requires `confirm`) | 500–20,000 ms live sampling of network phases, initiators and bounded `initiator_stack`, `failure_source`, `response_origin`, long tasks, classified console, `youtube_timeline`, `scriptlet_trace` and blocker rule provenance. Structural media diagnostics include `media_role` (including `ump_stream`), `query_class.media_role_reason` and `query_class.ad_signals`. Includes scoped body capture, collection `completeness` and `epoch_ms`. |
-| `zeus_page_experiment` | `full` (`reload_benchmark` & `script` require `confirm`) | `measure_now` and `reload_benchmark` (1.5–20s) with a pre-reload Network listener, `ignore_cache`, `clear_cache`, `disable_cache`, temporary `block_url_patterns` and `preload_script`, diagnostic scripts, and `capture_body_url_patterns` into the scoped `body_store`. Results include `scriptlet_trace`, blocker decisions and collection `completeness`. |
+| `zeus_page_experiment` | `full` (`reload_benchmark` & `script` require `confirm`) | `measure_now` and `reload_benchmark` (1.5–20s). A benchmark accepts `transition_mode` with `reload` (default) or `spa_navigate`. SPA requires a nonempty guarded `transition_script` of up to 8192 bytes. Full reload supports scoped `capture_body_url_patterns` and document-start preload. SPA applies preload to the current document and reports `spa_transition_to_playing_ms` when observed. Both support temporary blocking, diagnostic scripts and cache controls. |
 | `zeus_observe_job` | `full` (`tab_id` requires `confirm`) | Async long-running observation (5–120s) resilient across reloads & navigations, local in-memory ring store (8 jobs), filtering by `kind`/`query` and pagination (`offset`/`limit`) |
 | `zeus_cdp` | `full` + `confirm` | Generic low-level CDP primitive: `op: "call"` (any diagnostic/DOM/CSS/JS/Media/Debugger/Profiler/HeapProfiler/Emulation/Performance/Target method) and `op: "subscribe"` (up to 16 arbitrary CDP events for 500–20,000 ms with auto domain enable & receiver cleanup). Blocks only 9 direct cookie/browser-kill methods and redacts sensitive keys. |
 | `zeus_native_control` | `full` + `confirm` | Profile-scoped temporary QA overrides with TTL auto-expiry & WebView2 scriptlet refresh ACK: `raw_mode` (disables network blocking + scriptlets + cosmetics for pure WebView2 comparison), `disable_network_blocking`, `disable_scriptlets`, `disabled_scriptlets` (named scriptlets), `disable_cosmetics`, `bypass_hosts`, immediate `reset`, and internal `diagnostics` |
-| `zeus_ab_experiment` | `full` + `confirm` | Async 2–6 arm runner with 1–10 interleaved or sequential trials per arm. Supports per-arm native and CDP overrides, `clear_cache`, `disable_cache`, `capture_body_url_patterns`, `metric_script`, `stop_condition_script` and `target_ok_script`. Reports linked `trial_run_ids`, restoration, missing samples and baseline deltas. `runner_ok_rate` uses all recorded trials. `target_ok_rate` uses boolean script results only and is null when none are available. Numeric and boolean custom metrics have independent statistics. |
+| `zeus_ab_experiment` | `full` + `confirm` | Async 2–6 arm runner with 1–10 interleaved or sequential trials per arm. Transition mode and script can be set on the plan and overridden per arm. An explicit `reload` arm discards an inherited SPA script. Supports native and CDP overrides, diagnostic metrics and stop predicates. Reports linked `trial_run_ids`, restoration, missing samples and baseline deltas, including `spa_transition_to_playing_ms`. Optional raw trial summaries retain navigation, failure and observer diagnostics. `runner_ok_rate` uses all recorded trials. `target_ok_rate` uses boolean script results and is null when none are available. |
 | `zeus_data` | `full` + `confirm` | `list` / `get` / `diff` read captured bodies. `list_runs` filters metadata by kind (including `trial`), `parent_run_id`, `nav_id` and substring. `get_run` projects retained detail by dot path and pages UTF-8 JSON text in up to 64 KiB, reporting `total_bytes`, `returned_bytes`, `has_more` and `next_offset`. `query_timeline` and `trace_chain` expose causal rows. `aggregate` counts one layer with optional substring and time filters and returns up to 50 dot-path groups. |
 | `zeus_capabilities` | `full` | Active tools, permissions, CDP, native controls and observability health. The blocker ring holds 1024 decisions process-wide. Run history holds 256 runs per scope across at most 48 scopes, with a 256 KiB detail cap per run. `data_ops` includes `trace_chain`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
 
@@ -32,15 +32,24 @@ Blocker and CDP network events use a shared `event_id` sequence. Network
 observation and reload collections retain up to 512 responses and 256 failures
 before output and history limits apply. `observer_diagnostics` reports
 `nav_id`, signed `clock_skew_ms` when the page clock sample is valid,
-`observer_overhead_ms` and drop counts. Captured body metadata carries
+`observer_overhead_ms` and drop counts. The page clock sample can be integer
+or floating-point. A missing or invalid sample yields null and collection
+continues. Work and the owner MCP bridge preserve `degraded` and
+`degraded_reasons` such as `zero_events_captured`, and surface structured
+failures via `failure_stage` and `failure_reason` within the caller's live scope.
+`zeus_capabilities` advertises these fields and the SPA and media lifecycle
+capabilities. Captured body metadata carries
 `nav_id` and `request_id`. Job rows expose IDs on their event payloads.
 Both timeline operations expand saved run details into network response,
-network failure, scriptlet trace, and media pipeline rows. Each child links to
+network failure, scriptlet trace, SPA transition, and media pipeline rows. Each child links to
 its run and inherits the available navigation and parent-run IDs. A navigation
 query can return the run header, its saved events, and its captured body metadata.
 Scriptlet mutation rows can include bounded redacted `target`, `op`,
 `before_preview`, and `after_preview`. The generic `media_pipeline` probe
 captures HTML audio/video and MSE transitions on instrumented documents.
+Run headers project `navigation_kind` and `page_session_id`. Media events
+can expose `media_instance_id`, `playback_session_id`, `lifecycle_phase`
+and `state_diff` to correlate element reuse with the SPA transition.
 See the
 [Native Developer Agent contract](NATIVE_DEVELOPER_AGENT_TARGET.md) for paging
 and validation details.

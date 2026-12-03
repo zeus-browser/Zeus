@@ -27,6 +27,8 @@ pub(crate) use runs_store::RunsStore;
 const ACTION: &str = "zeus_page_action";
 const OBSERVE: &str = "zeus_page_cdp_observe";
 const EXPERIMENT: &str = "zeus_page_experiment";
+const SPA_MODE: &str = "spa_navigate";
+const SPA_SAMPLE_BUDGET: Duration = Duration::from_secs(25);
 const NATIVE_CONTROL: &str = "zeus_native_control";
 const CDP: &str = "zeus_cdp";
 const CAPABILITIES: &str = "zeus_capabilities";
@@ -381,6 +383,22 @@ pub(super) async fn reload_sample_document(
     .flatten()
 }
 
+fn diagnostic_reply(payload: &Value) -> Result<String, String> {
+    let output = payload.to_string();
+    if payload["ok"] == false
+        && payload["failure_stage"].is_string()
+        && payload["failure_reason"].is_string()
+    {
+        Err(output)
+    } else {
+        Ok(output)
+    }
+}
+
+pub(super) fn diagnostic_outcome(payload: Value) -> LeadToolOutcome {
+    diagnostic_reply(&payload).map_or_else(LeadToolOutcome::error, LeadToolOutcome::ok)
+}
+
 fn require_experiment(
     mode: Option<&str>,
     control_enabled: bool,
@@ -515,24 +533,30 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
             },
             WorkModelTool {
                 name: EXPERIMENT.into(),
-                description: format!("Automatically benchmark startup or playback delay in ordinary Zeus QA Browse. Defaults to the selected tab. With browser control enabled, use tab_id for comparisons within the same regular profile. Use measure_now for the current document, or reload_benchmark to reload once and measure the first 1500–20000 ms (default 6000). Developer full permission is required and reload_benchmark and diagnostic scripts also require browser control. Supports temporary block_url_patterns and document_start preload_script (both automatically cleaned up after the benchmark) plus diagnostic script evaluation at sample time for live A/B experiments without rebuilding Zeus. For video startup on a listing page such as YouTube Home, inspect and open the video first, then wait for its document before benchmarking and sampling it. Reload uses the cache by default. Set ignore_cache only when a cache-bypassed measurement is requested. Reload records early CDP responses and failures, including pre-load failures. Timings are relative to navigation start and can include buffered YouTube player and next API timings and video state at sampling time. Missing values are unknown. After a refusal, check the current page before another call. Keep internal tool names out of user-facing answers unless asked.{SAVE_INVESTIGATION}"),
+                description: format!("Automatically benchmark startup or playback delay in ordinary Zeus QA Browse. Defaults to the selected tab. With browser control enabled, use tab_id for comparisons within the same regular profile. Use measure_now for the current document, or reload_benchmark to reload once and measure the first 1500–20000 ms (default 6000). Set transition_mode to spa_navigate with a transition_script to benchmark a same-document transition. Developer full permission is required and reload_benchmark and diagnostic scripts also require browser control. Supports temporary block_url_patterns and document_start preload_script (both automatically cleaned up after the benchmark) plus diagnostic script evaluation at sample time for live A/B experiments without rebuilding Zeus. For video startup on a listing page such as YouTube Home, inspect and open the video first, then wait for its document before benchmarking and sampling it. Reload uses the cache by default. Set ignore_cache only when a cache-bypassed measurement is requested. Reload records early CDP responses and failures, including pre-load failures. Timings are relative to navigation start and can include buffered YouTube player and next API timings and video state at sampling time. Missing values are unknown. After a refusal, check the current page before another call. Keep internal tool names out of user-facing answers unless asked.{SAVE_INVESTIGATION}"),
                 schema: json!({
                     "type":"object","properties":{
                         "mode":{"enum":["measure_now","reload_benchmark"]},
+                        "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"default":"reload","description":"Benchmark only. Reload the document or trigger a same-document SPA transition."},
+                        "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Required for spa_navigate only. Guarded script that triggers a same-document transition."},
                         "tab_id":{"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION},
-                        "ignore_cache":{"type":"boolean","description":"Reload only"},
-                        "clear_cache":{"type":"boolean","default":false,"description":"Reload only. Clear the browser cache before reloading."},
-                        "disable_cache":{"type":"boolean","default":false,"description":"Reload only. Temporarily disable the cache for this trial."},
-                        "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Reload only. Capture matching response bodies."},
-                        "metric_script":{"type":"string","maxLength":16384,"description":"Reload only. Return a diagnostic metrics object at sample time."},
-                        "stop_condition_script":{"type":"string","maxLength":8192,"description":"Reload only. End sampling early when this diagnostic script returns a truthy value."},
-                        "target_ok_script":{"type":"string","maxLength":8192,"description":"Reload only. Return a boolean for target success at sample time."},
-                        "observe_ms":{"type":"integer","minimum":1500,"maximum":20000,"description":"Reload only"},
-                        "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Reload only. Temporarily block matching resource URLs for a live A/B comparison. Automatically cleared on finish."},
-                        "preload_script":{"type":"string","maxLength":16384,"description":"Reload only. Temporary document_start JS injected before reload and automatically removed on finish."},
+                        "ignore_cache":{"type":"boolean","description":"Benchmark only. Bypass cache for reload or temporarily disable it for an SPA trial."},
+                        "clear_cache":{"type":"boolean","default":false,"description":"Benchmark only. Clear the browser cache before the transition."},
+                        "disable_cache":{"type":"boolean","default":false,"description":"Benchmark only. Temporarily disable the cache for this trial."},
+                        "capture_body_url_patterns":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Full reload only. Capture matching response bodies."},
+                        "metric_script":{"type":"string","maxLength":16384,"description":"Benchmark only. Return a diagnostic metrics object at sample time."},
+                        "stop_condition_script":{"type":"string","maxLength":8192,"description":"Benchmark only. End sampling early when this diagnostic script returns a truthy value."},
+                        "target_ok_script":{"type":"string","maxLength":8192,"description":"Benchmark only. Return a boolean for target success at sample time."},
+                        "observe_ms":{"type":"integer","minimum":1500,"maximum":20000,"description":"Benchmark observation window."},
+                        "block_url_patterns":{"type":"array","maxItems":32,"items":{"type":"string","minLength":1,"maxLength":256},"description":"Benchmark only. Temporarily block matching resource URLs for this trial."},
+                        "preload_script":{"type":"string","maxLength":16384,"description":"Benchmark only. Register temporary document-start JS for a reload, or evaluate the setup script in the current document before an SPA transition."},
                         "script":{"type":"string","maxLength":16384,"description":"Optional diagnostic JS expression/block evaluated at sample time (cookies/storage/passwords forbidden)."}
                     },
-                    "required":["mode"],"additionalProperties":false
+                    "required":["mode"],"additionalProperties":false,
+                    "if":{"properties":{"transition_mode":{"const":"spa_navigate"}},"required":["transition_mode"]},
+                    "then":{"required":["transition_script"]},
+                    "else":{"not":{"required":["transition_script"]}},
+                    "dependentSchemas":{"transition_mode":{"properties":{"mode":{"const":"reload_benchmark"}}}}
                 }),
                 strict: false,
             },
@@ -615,6 +639,14 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
             properties.retain(|key, _| fields.contains(&key.as_str()));
             if let Some(choice) = properties.get_mut(choices) {
                 choice["enum"] = allowed;
+            }
+            if tool.name == EXPERIMENT {
+                for key in ["if", "then", "else", "dependentSchemas"] {
+                    tool.schema
+                        .as_object_mut()
+                        .expect("tool schema is an object")
+                        .remove(key);
+                }
             }
         }
     }
@@ -959,7 +991,7 @@ impl LeadToolSet for NativeDeveloperTools {
                     return match observe(&work, &shell, context, target, request, call.arguments)
                         .await
                     {
-                        Some(payload) => LeadToolOutcome::ok(payload.to_string()),
+                        Some(payload) => diagnostic_outcome(payload),
                         None => LeadToolOutcome::error(
                             "The page sample expired, was revoked, or could not be obtained. Treat the page state as unknown.",
                         ),
@@ -1200,8 +1232,9 @@ fn capabilities_report(
             "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*"],
             "zeus_ab_experiment":[
                 "metric_script","stop_condition_script","target_ok_script","clear_cache","disable_cache",
-                "capture_body_url_patterns"
+                "capture_body_url_patterns","transition_mode","transition_script","spa_transition_to_playing_ms"
             ],
+            "zeus_page_experiment":["transition_mode","transition_script","spa_transition_to_playing_ms"],
             "zeus_page_action":["list_tabs","focus_tab","webview_ready","committed"]
         },
         "ab_experiment_outcomes":{
@@ -1210,17 +1243,28 @@ fn capabilities_report(
         },
         "correlation":{
             "event_id":"Shared event identifier for native blocker and network telemetry.",
-            "nav_id":"Observation or reload collection identifier retained on captured bodies and run events.",
+            "nav_id":"Observation or experiment collection identifier retained on captured bodies and run events.",
             "request_id":"CDP request identifier.",
-            "parent_run_id":"A/B run identifier linked to a trial."
+            "parent_run_id":"A/B run identifier linked to a trial.",
+            "page_session_id":"Page identity shared by same-document transitions.",
+            "media_instance_id":"Media element identity within the page session.",
+            "playback_session_id":"Playback identity that can change when a media element is reused."
         },
-        "observer_diagnostics":["clock_skew_ms","observer_overhead_ms"],
+        "experiment_transitions":{
+            "transition_mode":["reload","spa_navigate"],
+            "transition_script":{"required_for":"spa_navigate","max_bytes":8192},
+            "metrics":["spa_transition_to_playing_ms"]
+        },
+        "failure_fields":["failure_stage","failure_reason"],
+        "observer_diagnostics":["clock_skew_ms","observer_overhead_ms","degraded","degraded_reasons"],
         "telemetry":{
             "network_capture_limits":{"responses":max_responses,"failures":max_failures},
-            "clock_skew_ms":"Estimated from valid page clock samples.",
+            "clock_skew_ms":"Accepts integer or floating-point page clock samples. A missing or invalid sample yields null and collection continues.",
+            "zero_event_degraded_reason":"zero_events_captured",
             "scriptlet_mutation_fields":["target","op","before_preview","after_preview"],
             "media_pipeline":["media_element","mse"],
-            "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline"]
+            "media_lifecycle_fields":["media_instance_id","playback_session_id","lifecycle_phase","state_diff"],
+            "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition"]
         },
         "cdp":{
             "generic_call_available":browser_control,
@@ -1382,7 +1426,7 @@ async fn observe(
     let budget = match &request {
         Request::Observe { duration_ms, .. } => Duration::from_millis(duration_ms + 5000),
         Request::ReadDom => page_action_budget(&args),
-        Request::Experiment(_) => Duration::from_secs(10),
+        Request::Experiment(experiment) => experiment_sample_budget(experiment),
         Request::Wait(duration) => *duration + Duration::from_secs(1),
         Request::Cdp(CdpRequest::Call { .. }) => Duration::from_secs(10),
         Request::Cdp(CdpRequest::Subscribe { duration_ms, .. }) => {
@@ -1886,7 +1930,7 @@ pub(crate) async fn execute_owner_bridge_tool(
             }
             work.developer_runs
                 .record((scope.profile, None), runs_store::Kind::Observe, &out);
-            Ok(out.to_string())
+            diagnostic_reply(&out)
         }
         Request::Experiment(experiment) => {
             if let Some((_, window)) = experiment.reload_options() {
@@ -1905,7 +1949,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                 };
                 let reload_deadline = Instant::now() + Duration::from_secs(10);
                 let (send, receive) = tokio::sync::oneshot::channel();
-                engine.zeus_experiment_reload(
+                engine.zeus_experiment_reload_detailed(
                     identity,
                     experiment.clone(),
                     (scope.profile, None),
@@ -1915,12 +1959,23 @@ pub(crate) async fn execute_owner_bridge_tool(
                         let _ = send.send(result);
                     },
                 );
-                let reload = tokio::time::timeout_at(reload_deadline.into(), receive)
+                let started = tokio::time::timeout_at(reload_deadline.into(), receive)
                     .await
                     .ok()
                     .and_then(Result::ok)
-                    .flatten()
                     .ok_or_else(|| "Reload benchmark failed to start.".to_owned())?;
+                let reload = match started {
+                    Ok(reload) => reload,
+                    Err(failure) => {
+                        if target.query(&shell).await != Some(scope)
+                            || !live_tools_allowed(&work, needs_control)
+                        {
+                            return Err("Experiment scope or permission changed.".to_owned());
+                        }
+                        record_page_experiment(&work, (scope.profile, None), &failure);
+                        return diagnostic_reply(&failure);
+                    }
+                };
                 let observe_until = reload.started_at() + window;
                 let early = experiment.stop_condition_script.is_some();
                 let fresh = reload_sample_document(
@@ -1959,9 +2014,9 @@ pub(crate) async fn execute_owner_bridge_tool(
                     return Err("Experiment scope or permission changed.".to_owned());
                 }
                 record_page_experiment(&work, (scope.profile, None), &out);
-                Ok(out.to_string())
+                diagnostic_reply(&out)
             } else {
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + experiment_sample_budget(&experiment);
                 let (send, receive) = tokio::sync::oneshot::channel();
                 engine.zeus_experiment_sample(
                     identity,
@@ -1983,7 +2038,7 @@ pub(crate) async fn execute_owner_bridge_tool(
                     return Err("Experiment scope or permission changed.".to_owned());
                 }
                 record_page_experiment(&work, (scope.profile, None), &out);
-                Ok(out.to_string())
+                diagnostic_reply(&out)
             }
         }
         Request::ListTabs
@@ -1997,6 +2052,14 @@ pub(crate) async fn execute_owner_bridge_tool(
         | Request::Data(_) => {
             unreachable!()
         }
+    }
+}
+
+fn experiment_sample_budget(experiment: &ZeusPageExperiment) -> Duration {
+    if experiment.transition_mode.as_deref() == Some(SPA_MODE) {
+        SPA_SAMPLE_BUDGET
+    } else {
+        Duration::from_secs(10)
     }
 }
 
@@ -2166,6 +2229,70 @@ mod tests {
         assert!(parse(EXPERIMENT, oversized).is_none());
         args["mode"] = json!("measure_now");
         assert!(parse(EXPERIMENT, args).is_none());
+    }
+
+    #[test]
+    fn zeus_model_page_experiment_validates_spa_transition() {
+        let args = json!({
+            "mode":"reload_benchmark","transition_mode":"spa_navigate",
+            "transition_script":"history.pushState({}, '', '/next')"
+        });
+        let Some(Request::Experiment(experiment)) = parse(EXPERIMENT, args.clone()) else {
+            panic!("expected an SPA experiment");
+        };
+        assert_eq!(experiment.transition_mode.as_deref(), Some(SPA_MODE));
+        assert_eq!(
+            experiment.transition_script.as_deref(),
+            args["transition_script"].as_str()
+        );
+        assert!(experiment.reload_options().is_none());
+        assert_eq!(
+            require_experiment(Some("full"), false, &experiment),
+            Err(SCRIPT_CONTROL_REQUIRED)
+        );
+        let mut missing = args.clone();
+        missing.as_object_mut().unwrap().remove("transition_script");
+        assert!(parse(EXPERIMENT, missing).is_none());
+        let mut no_mode = args.clone();
+        no_mode.as_object_mut().unwrap().remove("transition_mode");
+        assert!(parse(EXPERIMENT, no_mode).is_none());
+        for (key, invalid) in [
+            ("transition_mode", json!("reload")),
+            ("transition_mode", json!("navigate")),
+            ("transition_script", json!("")),
+            ("transition_script", json!("  ")),
+            ("transition_script", json!("x".repeat(8193))),
+            ("transition_script", json!(null)),
+            ("mode", json!("measure_now")),
+        ] {
+            let mut invalid_args = args.clone();
+            invalid_args[key] = invalid;
+            assert!(parse(EXPERIMENT, invalid_args).is_none(), "{key}");
+        }
+        let catalog = bridge_catalog(tool_definitions(true));
+        let tool = catalog
+            .iter()
+            .find(|tool| tool["name"] == EXPERIMENT)
+            .unwrap();
+        let properties = &tool["inputSchema"]["properties"];
+        assert_eq!(properties["transition_mode"]["default"], "reload");
+        assert_eq!(properties["transition_script"]["maxLength"], 8192);
+    }
+
+    #[test]
+    fn zeus_model_and_zeus_owner_mcp_bridge_preserve_diagnostic_payloads() {
+        let failure = json!({"ok":false,"failure_stage":"transition_trigger","failure_reason":"no_spa_transition_observed"});
+        assert_eq!(diagnostic_reply(&failure), Err(failure.to_string()));
+        let work_failure = diagnostic_outcome(failure.clone());
+        assert!(work_failure.is_error);
+        assert_eq!(work_failure.content, failure.to_string());
+        let degraded = json!({"ok":true,"observer_diagnostics":{
+            "degraded":true,"degraded_reasons":["zero_events_captured"],"clock_skew_ms":null
+        }});
+        assert_eq!(diagnostic_reply(&degraded), Ok(degraded.to_string()));
+        let work_degraded = diagnostic_outcome(degraded.clone());
+        assert!(!work_degraded.is_error);
+        assert_eq!(work_degraded.content, degraded.to_string());
     }
 
     #[test]
@@ -2498,7 +2625,52 @@ mod tests {
         );
         assert_eq!(
             report["observer_diagnostics"],
-            json!(["clock_skew_ms", "observer_overhead_ms"])
+            json!([
+                "clock_skew_ms",
+                "observer_overhead_ms",
+                "degraded",
+                "degraded_reasons"
+            ])
+        );
+        assert_eq!(
+            report["experiment_transitions"]["transition_mode"],
+            json!(["reload", "spa_navigate"])
+        );
+        assert_eq!(
+            report["experiment_transitions"]["transition_script"]["max_bytes"],
+            8192
+        );
+        assert_eq!(
+            report["experiment_transitions"]["metrics"],
+            json!(["spa_transition_to_playing_ms"])
+        );
+        for key in [
+            "page_session_id",
+            "media_instance_id",
+            "playback_session_id",
+        ] {
+            assert!(report["correlation"][key].is_string());
+        }
+        assert_eq!(
+            report["telemetry"]["media_lifecycle_fields"],
+            json!([
+                "media_instance_id",
+                "playback_session_id",
+                "lifecycle_phase",
+                "state_diff"
+            ])
+        );
+        assert!(report["telemetry"]["timeline_run_event_kinds"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("spa_transition")));
+        assert_eq!(
+            report["telemetry"]["zero_event_degraded_reason"],
+            "zero_events_captured"
+        );
+        assert_eq!(
+            report["failure_fields"],
+            json!(["failure_stage", "failure_reason"])
         );
         assert_eq!(
             report["data_ops"],

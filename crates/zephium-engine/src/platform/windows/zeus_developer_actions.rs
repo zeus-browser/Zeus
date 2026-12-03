@@ -16,8 +16,8 @@ use windows::core::HSTRING;
 use wry::WebViewExtWindows;
 
 use super::zeus_developer_telemetry::{
-    clock_skew_ms, drop_media_pipeline_event, epoch_ms, media_pipeline, origin_path,
-    scriptlet_trace_event, youtube_timeline_event,
+    clock_skew_ms, drop_media_pipeline_event, epoch_ms, media_pipeline, navigation_transitions,
+    origin_path, page_session_id, scriptlet_trace_event, youtube_timeline_event,
 };
 
 pub(crate) mod body_store;
@@ -771,20 +771,71 @@ fn query_payload(raw: Value, limit: usize) -> Option<Value> {
     )
 }
 
+pub(crate) fn failure(stage: &'static str, reason: &'static str) -> Option<Value> {
+    Some(failure_payload(stage, reason))
+}
+
+pub(crate) fn failure_payload(stage: &'static str, reason: &'static str) -> Value {
+    json!({"ok":false,"runner_ok":false,"failure_stage":stage,"failure_reason":reason})
+}
+
+fn sample_failure(target: &Target, stage: &'static str, reason: &'static str) -> Option<Value> {
+    if !(target.current)() {
+        failure("scope_changed", "document_or_permission_changed")
+    } else {
+        failure(stage, reason)
+    }
+}
+
+fn unavailable(diagnostics: &mut Value, reason: &'static str) {
+    let reasons = &mut diagnostics["unavailable_reasons"];
+    if let Some(reasons) = reasons.as_array_mut() {
+        reasons.push(json!(reason));
+    } else {
+        *reasons = json!([reason]);
+    }
+}
+
+fn mark_zero_events(diagnostics: &mut Value) {
+    diagnostics["degraded"] = json!(true);
+    diagnostics["degraded_reasons"] = json!(["zero_events_captured"]);
+}
+
+fn add_navigation(payload: &mut Value, raw: &Value, transitions: Vec<Value>, full_load: bool) {
+    let seq = raw["spa_nav_seq"].as_u64();
+    payload["page_session_id"] = json!(page_session_id(&raw["page_session_id"]));
+    payload["spa_nav_seq"] = json!(seq);
+    payload["navigation_kind"] = json!(if !full_load && seq.is_some_and(|n| n > 0) {
+        "spa_transition"
+    } else {
+        "full_load"
+    });
+    payload["spa_transitions"] = json!(transitions);
+}
+
 fn bounded(mut value: Value, arrays: &[&str]) -> Option<Value> {
-    let mut arrays = arrays.iter();
-    while value.to_string().len() > MAX_OUTPUT_BYTES {
-        let key = *arrays.clone().next()?;
-        let removed = if key == "media_pipeline" {
-            value.get_mut(key).is_some_and(drop_media_pipeline_event)
-        } else {
-            value
-                .get_mut(key)
-                .and_then(Value::as_array_mut)
-                .and_then(Vec::pop)
-                .is_some()
-        };
-        if removed {
+    let mut bytes = value.to_string().len();
+    if bytes <= MAX_OUTPUT_BYTES {
+        return Some(value);
+    }
+    value["truncated"] = json!(true);
+    for &key in arrays {
+        while bytes > MAX_OUTPUT_BYTES {
+            let items = if key == "media_pipeline" {
+                &value[key]["events"]
+            } else {
+                &value[key]
+            };
+            let Some(items) = items.as_array().filter(|items| !items.is_empty()) else {
+                break;
+            };
+            let item_bytes =
+                items[items.len() - 1].to_string().len() + usize::from(items.len() > 1);
+            if key == "media_pipeline" {
+                drop_media_pipeline_event(&mut value[key]);
+            } else if let Some(items) = value[key].as_array_mut() {
+                items.pop();
+            }
             let counter = match key {
                 "network_events" | "early_network_events" => Some("dropped_responses"),
                 "network_failures" => Some("dropped_failures"),
@@ -803,11 +854,18 @@ fn bounded(mut value: Value, arrays: &[&str]) -> Option<Value> {
                 *dropped = json!(dropped.as_u64().unwrap_or(0) + 1);
                 completeness["truncated"] = json!(true);
             }
-        } else {
-            arrays.next();
+            // A removed item accounts for its JSON and the separator. The
+            // counters can add bytes, so verify the size before returning.
+            bytes = bytes.saturating_sub(item_bytes);
+            if bytes <= MAX_OUTPUT_BYTES {
+                bytes = value.to_string().len();
+            }
         }
-        value["truncated"] = json!(true);
+        if bytes <= MAX_OUTPUT_BYTES {
+            return Some(value);
+        }
     }
+    unavailable(&mut value["observer_diagnostics"], "output_budget_exceeded");
     Some(value)
 }
 
@@ -1417,7 +1475,10 @@ const TIMELINE: &str = r#"(() => {
     const scriptlet = Array.isArray(st?.events) ? st.events.slice(-120) : [];
     const scriptlet_dropped = typeof st?.dropped === 'number' ? st.dropped : 0;
     const pipeline = window.__zeusQaMediaPipeline;
+    const nav = window.__zeusQaNavTransitions;
     return { yt, scriptlet, scriptlet_dropped,
+        navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
+                     events:nav?.events?.slice(-60)},
         media_pipeline: { events:pipeline?.events, dropped:pipeline?.dropped } };
 })()"#;
 
@@ -1563,6 +1624,10 @@ struct Observation {
 }
 
 impl Observation {
+    fn fail(&self, stage: &'static str, reason: &'static str) {
+        self.settle(sample_failure(&self.target, stage, reason));
+    }
+
     fn settle(&self, result: Option<Value>) {
         self.timer.borrow_mut().take();
         self.receivers.borrow_mut().clear();
@@ -1573,7 +1638,7 @@ impl Observation {
 
     fn watch(self: &Rc<Self>) {
         if !self.target.active() {
-            self.settle(None);
+            self.fail("observe_timeout", "observation_deadline_elapsed");
             return;
         }
         let sample = self.clone();
@@ -1585,7 +1650,7 @@ impl Observation {
         if let Some(timer) = timer {
             *self.timer.borrow_mut() = Some(timer);
         } else {
-            self.settle(None);
+            self.fail("observe_timer", "timer_registration_failed");
         }
     }
 
@@ -1647,18 +1712,16 @@ impl Observation {
                 sample.window_start.take();
                 let finish_started = Instant::now();
                 let Some(reply) = reply else {
-                    sample.settle(None);
+                    sample.fail("snapshot_eval", "evaluation_failed");
                     return;
                 };
-                let Some(skew) = clock_skew_ms(&reply["page_epoch_ms"]) else {
-                    sample.settle(None);
-                    return;
-                };
-                sample.clock_skew.set(Some(skew));
+                sample
+                    .clock_skew
+                    .set(clock_skew_ms(&reply["page_epoch_ms"]));
                 let page_overhead =
                     Duration::from_millis(reply["observer_ms"].as_u64().unwrap_or(0));
                 let Some(payload) = observation_payload(reply, duration_ms) else {
-                    sample.settle(None);
+                    sample.fail("snapshot_eval", "invalid_snapshot");
                     return;
                 };
                 sample.overhead.set(sample.overhead.get() + page_overhead);
@@ -1693,7 +1756,7 @@ impl Observation {
             if sample.target.active() {
                 next();
             } else {
-                sample.settle(None);
+                sample.fail("cdp_enable", "observation_deadline_elapsed");
             }
         });
     }
@@ -1717,10 +1780,24 @@ impl Observation {
         is_youtube: bool,
         started: Instant,
     ) {
-        let val = timeline
+        if !self.target.active() {
+            self.fail("timeline_eval", "observation_deadline_elapsed");
+            return;
+        }
+        let Some(val) = timeline
             .as_ref()
             .filter(|value| value.get("exceptionDetails").is_none())
-            .and_then(|value| value.pointer("/result/value"));
+            .and_then(|value| value.pointer("/result/value"))
+            .filter(|value| value.is_object())
+        else {
+            self.fail("timeline_eval", "evaluation_failed");
+            return;
+        };
+        let navigation = &val["navigation"];
+        let transitions = navigation_transitions(navigation);
+        let nav_len = transitions.len();
+        add_navigation(&mut payload, navigation, transitions, false);
+        let val = Some(val);
         let yt_events = is_youtube
             .then(|| {
                 val.and_then(|v| v.get("yt")?.as_array()).map(|events| {
@@ -1830,6 +1907,30 @@ impl Observation {
                         network_completeness.as_ref().unwrap_or(&Value::Null),
                         truncated_bodies + self.oversized_bodies.get(),
                     );
+                    let diagnostics = &mut payload["observer_diagnostics"];
+                    if page_session_id(&navigation["page_session_id"]).is_none() {
+                        unavailable(diagnostics, "page_session_unavailable");
+                    }
+                    if !self.performance_enabled.get() {
+                        unavailable(diagnostics, "performance_cdp_unavailable");
+                    }
+                    if !self.console_enabled.get() {
+                        unavailable(diagnostics, "console_cdp_unavailable");
+                    }
+                    if !self.network_enabled.get() {
+                        unavailable(diagnostics, "network_cdp_unavailable");
+                    }
+                    if nav_len
+                        + st_len
+                        + yt_len
+                        + media_len
+                        + console_len
+                        + net_ev_len
+                        + net_fail_len
+                        == 0
+                    {
+                        mark_zero_events(diagnostics);
+                    }
                     bounded(
                         payload,
                         &[
@@ -1841,11 +1942,19 @@ impl Observation {
                             "long_tasks",
                             "console",
                             "youtube_timeline",
+                            "spa_transitions",
                             "media_pipeline",
                         ],
                     )
                 })
-                .flatten(),
+                .flatten()
+                .or_else(|| {
+                    sample_failure(
+                        &self.target,
+                        "timeline_eval",
+                        "observation_deadline_elapsed",
+                    )
+                }),
         );
     }
 }
@@ -2074,7 +2183,7 @@ pub(crate) fn observe(
     let pending = sample.clone();
     sample.target.world(move |context| {
         let Some(context) = context else {
-            pending.settle(None);
+            pending.fail("snapshot_eval", "isolated_world_unavailable");
             return;
         };
         let console = pending.listen("Runtime.consoleAPICalled", capture_console);
@@ -2345,6 +2454,30 @@ pub(crate) fn cdp_subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_observation_keeps_diagnostics_after_trimming_512_responses() {
+        let payload = json!({
+            "network_events": vec![json!({"path":"x".repeat(512)}); 512],
+            "fixed": "x".repeat(MAX_OUTPUT_BYTES),
+            "observer_diagnostics":network::observer_diagnostics(
+                "nav1", None, Duration::ZERO, &Value::Null, 0
+            ),
+            "completeness": {}
+        });
+        let result = bounded(payload, &["network_events"]).unwrap();
+        assert_eq!(result["network_events"], json!([]));
+        assert_eq!(result["observer_diagnostics"]["dropped_responses"], 512);
+        assert!(result["observer_diagnostics"]["clock_skew_ms"].is_null());
+        assert_eq!(
+            result["observer_diagnostics"]["unavailable_reasons"],
+            json!(["clock_skew_unavailable", "output_budget_exceeded"])
+        );
+        assert_eq!(
+            result["completeness"]["output_dropped_counts"]["network_events"],
+            512
+        );
+    }
 
     #[test]
     fn wait_for_selector_defaults_and_bounds() {

@@ -679,7 +679,7 @@ pub(crate) async fn live_page_action(
                         super::zeus_model_developer_tools::record_page_experiment(
                             work, (context.profile(), Some(context.work())), &value,
                         );
-                        LeadToolOutcome::ok(value.to_string())
+                        super::zeus_model_developer_tools::diagnostic_outcome(value)
                     },
                 );
         }
@@ -808,7 +808,7 @@ async fn reload_benchmark(
     };
     let deadline = Instant::now() + APPLY_TIMEOUT;
     let (send, receive) = tokio::sync::oneshot::channel();
-    engine.zeus_experiment_reload(
+    engine.zeus_experiment_reload_detailed(
         identity,
         experiment.clone(),
         (scope.profile, Some(context.work())),
@@ -828,7 +828,14 @@ async fn reload_benchmark(
         _ = context.probe().wait_cancelled() => None,
         _ = interrupted => None,
         value = async {
-            let reload = tokio::time::timeout_at(deadline.into(), receive).await.ok()?.ok()??;
+            let reload = match tokio::time::timeout_at(deadline.into(), receive).await.ok()?.ok()? {
+                Ok(reload) => reload,
+                Err(failure) => {
+                    return (target.query(shell).await == Some(scope)
+                        && !context.cancelled().await && call.current() && live_control_allowed(work))
+                        .then_some(failure);
+                }
+            };
             let observe_until = reload.started_at() + window;
             let fresh = super::zeus_model_developer_tools::reload_sample_document(
                 shell, engine, target, scope, identity, observe_until,

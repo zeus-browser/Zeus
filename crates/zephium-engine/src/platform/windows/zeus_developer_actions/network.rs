@@ -462,6 +462,11 @@ pub(super) fn observer_diagnostics(
     json!({
         "nav_id": nav_id,
         "clock_skew_ms": clock_skew_ms,
+        "unavailable_reasons": if clock_skew_ms.is_none() {
+            vec!["clock_skew_unavailable"]
+        } else {
+            Vec::new()
+        },
         "observer_overhead_ms": overhead.as_millis() as u64,
         "dropped_requests": network["dropped_requests"].as_u64().unwrap_or(0),
         "dropped_responses": network["dropped_responses"].as_u64().unwrap_or(0),

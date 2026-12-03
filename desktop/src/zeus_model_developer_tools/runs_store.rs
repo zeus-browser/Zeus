@@ -229,7 +229,13 @@ impl RunsStore {
         self.read(scope, |history| {
             let mut rows = Vec::new();
             for run in &history.runs {
-                rows.push(json!(run.metadata));
+                let mut row = json!(run.metadata);
+                for key in ["navigation_kind", "page_session_id"] {
+                    if let Some(value) = run.summary.get(key).filter(|value| value.is_string()) {
+                        row[key] = value.clone();
+                    }
+                }
+                rows.push(row);
                 run.append_timeline_events(&mut rows);
             }
             rows
@@ -274,6 +280,7 @@ impl Run {
             (&summary["network"]["failures"], "network_failure"),
             (&summary["scriptlet_trace"], "scriptlet_trace"),
             (&summary["scriptlet_trace"]["events"], "scriptlet_trace"),
+            (&summary["spa_transitions"], "spa_transition"),
             (&summary["media_pipeline"]["events"], "media_pipeline"),
         ] {
             for event in events.as_array().into_iter().flatten() {
@@ -283,7 +290,11 @@ impl Run {
                 fields.insert("run_id".into(), json!(self.metadata.run_id));
                 fields.insert("sub_kind".into(), json!(sub_kind));
                 if !event["epoch_ms"].is_u64() {
-                    fields.insert("epoch_ms".into(), json!(self.metadata.epoch_ms));
+                    let epoch = event["epoch_ms"]
+                        .as_f64()
+                        .filter(|epoch| (0.0..u64::MAX as f64).contains(epoch))
+                        .map_or(self.metadata.epoch_ms, |epoch| epoch as u64);
+                    fields.insert("epoch_ms".into(), json!(epoch));
                 }
                 for (key, inherited) in [
                     ("nav_id", &self.metadata.trial.nav_id),

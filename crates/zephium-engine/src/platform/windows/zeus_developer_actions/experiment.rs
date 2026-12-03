@@ -1,10 +1,12 @@
 //! Fixed startup sampling and a one-shot native reload witness.
-use super::super::zeus_developer_telemetry::{clock_skew_ms, media_pipeline, next_nav_id};
+use super::super::zeus_developer_telemetry::{
+    clock_skew_ms, media_pipeline, navigation_transitions, next_nav_id, page_session_id,
+};
 use super::{
-    body_store, bounded, developer_script_allowed, eval_js_expression, http_url,
-    matching_body_response, network, redact_sensitive_json, response_body_text,
-    scriptlet_trace_event, youtube_timeline_event, Receiver, ResponseBody, Target, TrackedResponse,
-    MAX_CAPTURED_BODIES,
+    add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
+    http_url, mark_zero_events, matching_body_response, network, redact_sensitive_json,
+    response_body_text, sample_failure, scriptlet_trace_event, unavailable, youtube_timeline_event,
+    Receiver, ResponseBody, Target, TrackedResponse, MAX_CAPTURED_BODIES,
 };
 use crate::navigation_epoch::NavigationEpochTracker;
 use crate::ZeusPageExperiment;
@@ -26,6 +28,8 @@ use wry::{NavigationId, WebViewExtWindows};
 const RESOURCE_LIMIT: usize = 2500;
 const TIMELINE_LIMIT: usize = 200;
 const MAX_TARGET_SCRIPT_BYTES: usize = 8 * 1024;
+const MAX_TRANSITION_SCRIPT_BYTES: usize = 8 * 1024;
+const SPA_SAMPLE_RESERVE: Duration = Duration::from_millis(750);
 
 impl ZeusPageExperiment {
     pub fn parse(args: &Value) -> Option<Self> {
@@ -66,6 +70,8 @@ impl ZeusPageExperiment {
                     | "metric_script"
                     | "target_ok_script"
                     | "stop_condition_script"
+                    | "transition_mode"
+                    | "transition_script"
             )
         }) {
             return None;
@@ -111,6 +117,23 @@ impl ZeusPageExperiment {
             }
             Some(_) => None,
         };
+        let transition_mode = match args.get("transition_mode") {
+            None => None,
+            Some(value) if reload.is_some() => {
+                let mode = value.as_str()?;
+                Some(matches!(mode, "reload" | "spa_navigate").then(|| mode.to_owned())?)
+            }
+            Some(_) => return None,
+        };
+        let transition_script = trial_script("transition_script", MAX_TRANSITION_SCRIPT_BYTES)?;
+        let spa = transition_mode.as_deref() == Some("spa_navigate");
+        if spa != transition_script.is_some() {
+            return None;
+        }
+        let capture_body_url_patterns = patterns("capture_body_url_patterns", 8)?;
+        if spa && !capture_body_url_patterns.is_empty() {
+            return None;
+        }
         Some(Self {
             reload,
             script,
@@ -118,10 +141,12 @@ impl ZeusPageExperiment {
             preload_script: trial_script("preload_script", usize::MAX)?,
             clear_cache: flag("clear_cache")?,
             disable_cache: flag("disable_cache")?,
-            capture_body_url_patterns: patterns("capture_body_url_patterns", 8)?,
+            capture_body_url_patterns,
             metric_script: trial_script("metric_script", 16 * 1024)?,
             target_ok_script: trial_script("target_ok_script", MAX_TARGET_SCRIPT_BYTES)?,
             stop_condition_script: trial_script("stop_condition_script", 8 * 1024)?,
+            transition_mode,
+            transition_script,
         })
     }
 
@@ -130,10 +155,18 @@ impl ZeusPageExperiment {
             || self.metric_script.is_some()
             || self.target_ok_script.is_some()
             || self.stop_condition_script.is_some()
+            || self.transition_script.is_some()
+            || self.is_spa()
     }
 
     pub fn reload_options(&self) -> Option<(bool, Duration)> {
-        self.reload
+        // SPA trials sample the current document through the script-authorized
+        // path. Only full reloads need the desktop's fresh-document receipt.
+        self.reload.filter(|_| !self.is_spa())
+    }
+
+    fn is_spa(&self) -> bool {
+        self.transition_mode.as_deref() == Some("spa_navigate")
     }
 
     pub fn has_block_url_patterns(&self) -> bool {
@@ -696,22 +729,40 @@ struct PendingReload {
     revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+type ReloadResult = Result<ZeusReloadWitness, Value>;
+
 impl PendingReload {
-    fn finish(self, done: impl FnOnce(Option<ZeusReloadWitness>) + 'static) {
-        use std::sync::atomic::Ordering;
-        // The original document's permit ends when reload starts. The
-        // operation's revocation fence remains authoritative across the load.
-        if self.revoked.load(Ordering::Acquire)
-            || Instant::now() >= self.target.deadline
-            || self.ack.get() == Some(false)
-        {
-            done(None);
+    fn finish(self, done: impl FnOnce(ReloadResult) + 'static) {
+        // The original document permit ends when reload starts. Revocation
+        // remains authoritative while the new document is being committed.
+        if self.revoked.load(Ordering::Acquire) {
+            done(Err(super::failure_payload(
+                "scope_changed",
+                "reload_revoked",
+            )));
+            return;
+        }
+        if self.ack.get() == Some(false) {
+            done(Err(super::failure_payload(
+                "transition_trigger",
+                "reload_command_failed",
+            )));
+            return;
+        }
+        if Instant::now() >= self.target.deadline {
+            done(Err(super::failure_payload(
+                "reload_timeout",
+                "reload_start_not_confirmed",
+            )));
             return;
         }
         match self.start.replace(ReloadStart::Pending) {
-            ReloadStart::Refused => done(None),
+            ReloadStart::Refused => done(Err(super::failure_payload(
+                "scope_changed",
+                "unexpected_navigation",
+            ))),
             ReloadStart::Started(id, started) if self.ack.get() == Some(true) => {
-                done(Some(ZeusReloadWitness {
+                done(Ok(ZeusReloadWitness {
                     original: self.original.clone(),
                     id,
                     url: self.url.clone(),
@@ -724,28 +775,39 @@ impl PendingReload {
             }
             start => {
                 self.start.set(start);
-                // A failed registration drops the captured callback and tells
-                // the desktop caller that the result channel has closed.
                 let timer = Rc::new(Cell::new(None));
                 let fired = timer.clone();
-                timer.set(super::super::schedule_browser_timeout(
-                    Duration::from_millis(20),
-                    move || {
+                let pending = Rc::new(RefCell::new(Some(done)));
+                let callback = pending.clone();
+                let handle =
+                    super::super::schedule_browser_timeout(Duration::from_millis(20), move || {
                         fired.take();
-                        self.finish(done);
-                    },
-                ));
+                        let done = callback.borrow_mut().take();
+                        if let Some(done) = done {
+                            self.finish(done);
+                        }
+                    });
+                if handle.is_none() {
+                    let done = pending.borrow_mut().take();
+                    if let Some(done) = done {
+                        done(Err(super::failure_payload(
+                            "reload_timeout",
+                            "timer_registration_failed",
+                        )));
+                    }
+                }
+                timer.set(handle);
             }
         }
     }
 }
 
-const SNAPSHOT: &str = r#"(cutoff, isYouTube) => {
+const SNAPSHOT: &str = r#"(since, cutoff, isYouTube) => {
     const nav = performance.getEntriesByType('navigation')[0];
     if (!nav) return null;
     const elapsed = performance.now();
     const timeOrigin = performance.timeOrigin;
-    const within = t => Number.isFinite(t) && t > 0 && t <= cutoff;
+    const within = t => Number.isFinite(t) && t > since && t <= cutoff;
     const videos = document.querySelectorAll('video');
     const media = [];
     for (let i = 0; i < Math.min(videos.length, 4); i++) {
@@ -790,9 +852,12 @@ const STARTUP_TIMELINE: &str = r#"(() => {
     const qa = window.__zeusQaYtTimeline;
     const st = window.__zeusQaScriptletTrace;
     const pipeline = window.__zeusQaMediaPipeline;
+    const nav = window.__zeusQaNavTransitions;
     return {
         events: qa?.events,
         startup: qa?.startup,
+        navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
+                     events:nav?.events?.slice(-60)},
         media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped},
         scriptlet: Array.isArray(st?.events) ? st.events.slice(-120) : [],
         scriptlet_dropped: typeof st?.dropped === 'number' ? st.dropped : 0
@@ -809,16 +874,11 @@ fn payload(
     script_result: Option<Value>,
     experiment: &ZeusPageExperiment,
     is_youtube: bool,
+    (since, cutoff): (f64, f64),
 ) -> Option<Value> {
-    let reload = experiment.reload_options();
     let sampled_at_ms = nonnegative(&raw["sampled_at_ms"])?;
-    let cutoff = reload.map_or(sampled_at_ms, |(_, window)| {
-        sampled_at_ms.min(window.as_millis() as f64)
-    });
-    if sampled_at_ms < cutoff {
-        return None;
-    }
-    let within = |value: &Value| nonnegative(value).filter(|n| *n <= cutoff);
+    let within = |value: &Value| nonnegative(value).filter(|n| *n >= since && *n <= cutoff);
+    let reload = experiment.reload;
     let navigation = json!({
         "ttfb_ms":within(&raw["navigation"]["ttfb_ms"]),
         "dom_content_loaded_ms":within(&raw["navigation"]["dom_content_loaded_ms"]),
@@ -860,7 +920,7 @@ fn payload(
         .filter(|item| item["kind"] == "media_events" && item["ev"] == "playing")
         .filter_map(|item| nonnegative(&item["t_ms"]))
         .min_by(f64::total_cmp);
-    let nav_to_playing = if events.is_some() {
+    let nav_to_playing = if events.is_some() && !experiment.is_spa() {
         within(&qa["startup"]["first_playing_ms"]).or(first_playing)
     } else {
         None
@@ -915,6 +975,7 @@ fn payload(
             items
                 .iter()
                 .take(120)
+                .filter(|item| since == 0.0 || within(&item["t_ms"]).is_some())
                 .filter_map(scriptlet_trace_event)
                 .collect()
         })
@@ -923,52 +984,49 @@ fn payload(
         .get("scriptlet_dropped")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let pipeline = media_pipeline(&qa["media_pipeline"], Some(cutoff));
+    let pipeline = media_pipeline(&qa["media_pipeline"], Some((since, cutoff)));
     let media_len = pipeline["events"].as_array().map_or(0, Vec::len);
     let media_dropped = pipeline["dropped"].as_u64().unwrap_or(0);
     let yt_len = timeline.len();
     let st_len = scriptlet_trace.len();
-    bounded(
-        json!({
-            "ok":true,"runner_ok":true,"mode":if reload.is_some() {"reload_benchmark"} else {"measure_now"},
-            "observe_ms":reload.map(|(_, window)| window.as_millis() as u64),
-            "ignore_cache":reload.map(|(ignore_cache, _)| ignore_cache),
-            "clear_cache":experiment.clear_cache,
-            "disable_cache":experiment.disable_cache,
-            "block_url_pattern_count":experiment.block_url_patterns.len(),
-            "preload_script_active":experiment.preload_script.is_some(),
-            "sampled_at_ms":sampled_at_ms,"script_result":script_result,
-            "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),"epoch_ms":raw["epoch_ms"].as_u64(),
-            "navigation":navigation,"media":media,"youtube_timeline":timeline,
-            "media_pipeline":pipeline,
-            "youtube_timeline_available":events.is_some(),
-            "youtube_timeline_may_be_truncated":events.is_some_and(|events| events.len() >= TIMELINE_LIMIT),
-            "scriptlet_trace":scriptlet_trace,
-            "scriptlet_trace_dropped":scriptlet_dropped,
-            "nav_to_playing_ms":nav_to_playing,"ttfb_ms":navigation["ttfb_ms"],
-            "dom_content_loaded_ms":navigation["dom_content_loaded_ms"],
-            "ad_showing_seen":ad_showing_seen,"player_api_count":player_api_count,
-            "player_api_max_ms":player_api_max_ms,"slow_resources":slow_resources,
-            "resources_truncated":raw["resources_truncated"] == true,
-            "completeness":{
-                "ended_epoch_ms":raw["epoch_ms"].as_u64(),
-                "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),
-                "recorded_counts":{
-                    "youtube_timeline":yt_len,
-                    "media_pipeline":media_len,
-                    "scriptlet_trace":st_len,
-                    "slow_resources":slow_resources.len()
-                },
-                "dropped_counts":{
-                    "scriptlet_trace":scriptlet_dropped,
-                    "media_pipeline":media_dropped
-                },
-                "truncated":media_dropped > 0 || raw["resources_truncated"] == true,
-                "stop_reason":"completed"
-            }
-        }),
-        &["youtube_timeline", "scriptlet_trace", "media_pipeline"],
-    )
+    Some(json!({
+        "ok":true,"runner_ok":true,"mode":if reload.is_some() {"reload_benchmark"} else {"measure_now"},
+        "observe_ms":reload.map(|(_, window)| window.as_millis() as u64),
+        "ignore_cache":reload.map(|(ignore_cache, _)| ignore_cache),
+        "clear_cache":experiment.clear_cache,
+        "disable_cache":experiment.disable_cache,
+        "block_url_pattern_count":experiment.block_url_patterns.len(),
+        "preload_script_active":experiment.preload_script.is_some(),
+        "sampled_at_ms":sampled_at_ms,"script_result":script_result,
+        "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),"epoch_ms":raw["epoch_ms"].as_u64(),
+        "navigation":navigation,"media":media,"youtube_timeline":timeline,
+        "media_pipeline":pipeline,
+        "youtube_timeline_available":events.is_some(),
+        "youtube_timeline_may_be_truncated":events.is_some_and(|events| events.len() >= TIMELINE_LIMIT),
+        "scriptlet_trace":scriptlet_trace,
+        "scriptlet_trace_dropped":scriptlet_dropped,
+        "nav_to_playing_ms":nav_to_playing,"ttfb_ms":navigation["ttfb_ms"],
+        "dom_content_loaded_ms":navigation["dom_content_loaded_ms"],
+        "ad_showing_seen":ad_showing_seen,"player_api_count":player_api_count,
+        "player_api_max_ms":player_api_max_ms,"slow_resources":slow_resources,
+        "resources_truncated":raw["resources_truncated"] == true,
+        "completeness":{
+            "ended_epoch_ms":raw["epoch_ms"].as_u64(),
+            "clock_origin_epoch_ms":raw["clock_origin_epoch_ms"].as_u64(),
+            "recorded_counts":{
+                "youtube_timeline":yt_len,
+                "media_pipeline":media_len,
+                "scriptlet_trace":st_len,
+                "slow_resources":slow_resources.len()
+            },
+            "dropped_counts":{
+                "scriptlet_trace":scriptlet_dropped,
+                "media_pipeline":media_dropped
+            },
+            "truncated":media_dropped > 0 || raw["resources_truncated"] == true,
+            "stop_reason":"completed"
+        }
+    }))
 }
 
 fn finish_sample(
@@ -977,7 +1035,7 @@ fn finish_sample(
     qa: Value,
     experiment: ZeusPageExperiment,
     is_youtube: bool,
-    deadline: Instant,
+    window: (f64, f64),
     done: super::Done,
 ) {
     let done: super::Done = {
@@ -985,7 +1043,7 @@ fn finish_sample(
         let source = experiment.target_ok_script.clone();
         Box::new(move |result| {
             let Some(mut result) = result else {
-                done(None);
+                done(failure("snapshot_eval", "invalid_snapshot"));
                 return;
             };
             let Some(source) = source else {
@@ -1002,47 +1060,46 @@ fn finish_sample(
             evaluate_trial(
                 &target,
                 expression,
-                deadline.saturating_duration_since(Instant::now()),
+                target.deadline.saturating_duration_since(Instant::now()),
                 move |value| {
-                    result["target_ok"] = json!(value.and_then(|value| value.as_bool()));
-                    done(current.active().then_some(result));
+                    let Some(ok) = value.and_then(|value| value.as_bool()) else {
+                        done(sample_failure(
+                            &current,
+                            "target_eval",
+                            "predicate_evaluation_failed",
+                        ));
+                        return;
+                    };
+                    result["target_ok"] = json!(ok);
+                    done(Some(result));
                 },
             );
         })
     };
     let Some(script_src) = experiment.script.clone() else {
-        done(payload(raw, qa, None, &experiment, is_youtube));
+        done(payload(raw, qa, None, &experiment, is_youtube, window));
         return;
     };
-    let still_current = target.clone();
-    target.command(
-        "Runtime.evaluate",
-        json!({
-            "expression": eval_js_expression(&script_src),
-            "returnByValue": true,
-            "awaitPromise": true,
-            "silent": true,
-            "timeout": deadline.saturating_duration_since(Instant::now()).as_millis() as u64
-        }),
-        move |mut reply| {
-            if !still_current.active() {
-                done(None);
+    let current = target.clone();
+    evaluate_trial(
+        &target,
+        eval_js_expression(&script_src),
+        target.deadline.saturating_duration_since(Instant::now()),
+        move |reply| {
+            let Some(mut value) = reply.filter(|value| value["ok"] == true) else {
+                done(sample_failure(&current, "script_eval", "evaluation_failed"));
                 return;
-            }
-            let script_val = reply
-                .as_mut()
-                .filter(|r| r.get("exceptionDetails").is_none())
-                .and_then(|r| r.pointer_mut("/result/value"))
-                .map(Value::take)
-                .map(|mut v| {
-                    redact_sensitive_json(&mut v);
-                    if v.get("ok").and_then(Value::as_bool) == Some(true) {
-                        v.get("value").cloned().unwrap_or(Value::Null)
-                    } else {
-                        v
-                    }
-                });
-            done(payload(raw, qa, script_val, &experiment, is_youtube));
+            };
+            let mut result = value["value"].take();
+            redact_sensitive_json(&mut result);
+            done(payload(
+                raw,
+                qa,
+                Some(result),
+                &experiment,
+                is_youtube,
+                window,
+            ));
         },
     );
 }
@@ -1079,11 +1136,11 @@ fn evaluate_trial(
     );
 }
 
-type StopReply = Box<dyn FnOnce(Option<u64>, Duration)>;
+type StopReply = Box<dyn FnOnce(Result<Option<u64>, &'static str>, Duration)>;
 
 struct StopPoll {
     target: Target,
-    expression: String,
+    expression: Option<String>,
     started: Instant,
     ends: Instant,
     evaluation_started: Cell<Option<Instant>>,
@@ -1093,7 +1150,7 @@ struct StopPoll {
 }
 
 impl StopPoll {
-    fn settle(&self, matched: Option<u64>) {
+    fn settle(&self, matched: Result<Option<u64>, &'static str>) {
         drop(self.timeout.take());
         let finish = self.finish.borrow_mut().take();
         if let Some(finish) = finish {
@@ -1114,43 +1171,47 @@ impl StopPoll {
         }
         let now = Instant::now();
         if now >= self.ends || !self.target.active() {
-            self.settle(None);
+            self.settle(Ok(None));
             return;
         }
+        let Some(expression) = self.expression.clone() else {
+            self.schedule_check(Duration::from_millis(50));
+            return;
+        };
         let next = self.clone();
         self.evaluation_started.set(Some(now));
-        evaluate_trial(
-            &self.target,
-            self.expression.clone(),
-            self.ends - now,
-            move |value| {
-                if next.finish.borrow().is_none() {
-                    return;
-                }
-                next.record_evaluation_time();
-                if value == Some(Value::Bool(true)) && Instant::now() < next.ends {
-                    next.settle(Some(next.started.elapsed().as_millis() as u64));
-                    return;
-                }
-                let timer = Rc::new(Cell::new(None));
-                let fired = timer.clone();
-                let poll = next.clone();
-                let handle = super::super::schedule_browser_timeout(
-                    Duration::from_millis(250)
-                        .saturating_sub(now.elapsed())
-                        .max(Duration::from_millis(1)),
-                    move || {
-                        fired.take();
-                        poll.check();
-                    },
-                );
-                let scheduled = handle.is_some();
-                timer.set(handle);
-                if !scheduled {
-                    drop(next.finish.borrow_mut().take());
-                }
+        evaluate_trial(&self.target, expression, self.ends - now, move |value| {
+            if next.finish.borrow().is_none() {
+                return;
+            }
+            next.record_evaluation_time();
+            if !value.as_ref().is_some_and(Value::is_boolean) && Instant::now() < next.ends {
+                next.settle(Err("predicate_evaluation_failed"));
+                return;
+            }
+            if value == Some(Value::Bool(true)) && Instant::now() < next.ends {
+                next.settle(Ok(Some(next.started.elapsed().as_millis() as u64)));
+                return;
+            }
+            next.schedule_check(Duration::from_millis(250).saturating_sub(now.elapsed()));
+        });
+    }
+
+    fn schedule_check(self: &Rc<Self>, delay: Duration) {
+        let timer = Rc::new(Cell::new(None));
+        let fired = timer.clone();
+        let poll = self.clone();
+        let handle = super::super::schedule_browser_timeout(
+            delay.max(Duration::from_millis(1)),
+            move || {
+                fired.take();
+                poll.check();
             },
         );
+        if handle.is_none() {
+            self.settle(Err("timer_registration_failed"));
+        }
+        timer.set(handle);
     }
 }
 
@@ -1173,6 +1234,30 @@ fn custom_metrics(value: Value) -> Option<Value> {
     Some(bounded)
 }
 
+struct SpaTrial {
+    started: Instant,
+    t0: f64,
+    seq: u64,
+    page_id: String,
+    network: Rc<ReloadNetwork>,
+}
+
+enum Trial {
+    Measure,
+    Reload(ZeusReloadWitness),
+    Spa(SpaTrial),
+}
+
+impl Trial {
+    fn started_at(&self) -> Option<Instant> {
+        match self {
+            Self::Measure => None,
+            Self::Reload(witness) => Some(witness.started_at()),
+            Self::Spa(trial) => Some(trial.started),
+        }
+    }
+}
+
 pub(crate) fn sample(
     view: &wry::WebView,
     experiment: ZeusPageExperiment,
@@ -1181,24 +1266,25 @@ pub(crate) fn sample(
     current: impl Fn() -> bool + 'static,
     done: super::Done,
 ) {
+    let trial_options = experiment.reload.is_some();
     if experiment.metric_script.as_ref().is_some_and(|script| {
-        reload.is_none() || script.len() > 16 * 1024 || !developer_script_allowed(script)
+        !trial_options || script.len() > 16 * 1024 || !developer_script_allowed(script)
     }) || experiment.target_ok_script.as_ref().is_some_and(|script| {
-        reload.is_none()
+        !trial_options
             || script.len() > MAX_TARGET_SCRIPT_BYTES
             || !developer_script_allowed(script)
     }) || experiment
         .stop_condition_script
         .as_ref()
         .is_some_and(|script| {
-            reload.is_none() || script.len() > 8 * 1024 || !developer_script_allowed(script)
+            !trial_options || script.len() > 8 * 1024 || !developer_script_allowed(script)
         })
     {
-        done(None);
+        done(failure("validation", "invalid_trial_script"));
         return;
     }
     let Some(url) = view.url().ok().and_then(|url| http_url(&url)) else {
-        done(None);
+        done(failure("scope_changed", "http_document_unavailable"));
         return;
     };
     let target = Target {
@@ -1208,86 +1294,310 @@ pub(crate) fn sample(
     };
     let adblock = super::super::content_filter::AdblockViewScope::new(view);
     let is_youtube = matches!(url.host_str(), Some("www.youtube.com" | "m.youtube.com"));
-    if let Some((source, witness)) = experiment
-        .stop_condition_script
-        .as_ref()
-        .zip(reload.as_ref())
-    {
-        let started = witness.started_at();
-        let ends = started
-            + experiment
-                .reload_options()
-                .expect("witness requires reload")
-                .1;
-        if ends > Instant::now() {
-            let expression = format!(
-                "({}).then(result => Boolean(result.ok && result.value))",
-                eval_js_expression(source)
-            );
-            let sample_target = target.clone();
-            let poll = Rc::new(StopPoll {
-                target,
-                expression,
-                started,
-                ends,
-                evaluation_started: Cell::new(None),
-                overhead: Cell::new(Duration::ZERO),
-                finish: RefCell::new(Some(Box::new(move |matched, poll_overhead| {
-                    sample_now(
-                        (sample_target, adblock),
-                        experiment,
-                        reload,
-                        is_youtube,
-                        matched,
-                        poll_overhead,
-                        done,
-                    );
-                }))),
-                timeout: Cell::new(None),
-            });
-            let on_timeout = poll.clone();
-            let timer = super::super::schedule_browser_timeout(
-                ends.saturating_duration_since(Instant::now())
-                    .max(Duration::from_millis(1)),
-                move || on_timeout.settle(None),
-            );
-            if timer.is_some() {
-                poll.timeout.set(timer);
-                poll.check();
+    if experiment.is_spa() {
+        start_spa((target, adblock), experiment, is_youtube, done);
+        return;
+    }
+    let trial = reload.map_or(Trial::Measure, Trial::Reload);
+    sample_window((target, adblock), experiment, trial, is_youtube, done);
+}
+
+fn sample_window(
+    (target, adblock): (Target, super::super::content_filter::AdblockViewScope),
+    experiment: ZeusPageExperiment,
+    trial: Trial,
+    is_youtube: bool,
+    done: super::Done,
+) {
+    let spa = matches!(trial, Trial::Spa(_));
+    let timing = trial
+        .started_at()
+        .zip(experiment.reload)
+        .map(|(started, (_, window))| {
+            let ends = started + window;
+            // Some existing callers have a shorter overall deadline than observe_ms.
+            let ends = if spa {
+                ends.min(
+                    target
+                        .deadline
+                        .checked_sub(SPA_SAMPLE_RESERVE)
+                        .unwrap_or(started),
+                )
             } else {
-                drop(poll.finish.borrow_mut().take());
-            }
-            return;
+                ends
+            };
+            (started, ends)
+        });
+    if let Some((started, ends)) = timing.filter(|(_, ends)| {
+        (spa || experiment.stop_condition_script.is_some()) && *ends > Instant::now()
+    }) {
+        let source = experiment.stop_condition_script.as_ref().map(|source| {
+            format!(
+                "({}).then(result => result.ok ? Boolean(result.value) : null)",
+                eval_js_expression(source)
+            )
+        });
+        let sample_target = target.clone();
+        let finish: StopReply = Box::new(move |matched, poll_overhead| {
+            let matched = match matched {
+                Ok(matched) => matched,
+                Err(reason) => {
+                    done(sample_failure(
+                        &sample_target,
+                        "stop_condition_eval",
+                        reason,
+                    ));
+                    return;
+                }
+            };
+            sample_now(
+                (sample_target, adblock),
+                experiment,
+                trial,
+                is_youtube,
+                (matched, poll_overhead),
+                done,
+            );
+        });
+        let poll = Rc::new(StopPoll {
+            target,
+            expression: source,
+            started,
+            ends,
+            evaluation_started: Cell::new(None),
+            overhead: Cell::new(Duration::ZERO),
+            finish: RefCell::new(Some(finish)),
+            timeout: Cell::new(None),
+        });
+        let on_timeout = poll.clone();
+        let timer = super::super::schedule_browser_timeout(
+            ends.saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1)),
+            move || on_timeout.settle(Ok(None)),
+        );
+        if timer.is_some() {
+            poll.timeout.set(timer);
+            poll.check();
+        } else {
+            poll.settle(Err("timer_registration_failed"));
         }
+        return;
     }
     sample_now(
         (target, adblock),
         experiment,
-        reload,
+        trial,
         is_youtube,
-        None,
-        Duration::ZERO,
+        (None, Duration::ZERO),
         done,
     );
+}
+
+fn start_spa(
+    (target, adblock): (Target, super::super::content_filter::AdblockViewScope),
+    mut experiment: ZeusPageExperiment,
+    is_youtube: bool,
+    done: super::Done,
+) {
+    let Some((ignore_cache, window)) = experiment.reload else {
+        done(failure("validation", "missing_observation_window"));
+        return;
+    };
+    let Some(source) = experiment.transition_script.as_deref().filter(|source| {
+        source.len() <= MAX_TRANSITION_SCRIPT_BYTES && developer_script_allowed(source)
+    }) else {
+        done(failure("validation", "invalid_transition_script"));
+        return;
+    };
+    if !experiment.capture_body_url_patterns.is_empty() {
+        done(failure("validation", "spa_body_capture_unavailable"));
+        return;
+    }
+    let expression = format!(
+        r#"(async () => {{
+            const nav = window.__zeusQaNavTransitions;
+            if (!nav) return {{ missing_probe: true }};
+            const t0 = performance.now();
+            const seq = nav.spa_nav_seq;
+            const page_id = nav.page_session_id;
+            const result = await ({});
+            return {{ t0, seq, page_id, ok: result.ok }};
+        }})()"#,
+        eval_js_expression(source)
+    );
+    // Document-start registration would run on a different document. Apply
+    // the requested setup once in this document before taking the baseline.
+    let preload = experiment.preload_script.clone();
+    experiment.disable_cache |= ignore_cache;
+    let mut overrides = experiment.clone();
+    overrides.preload_script = None;
+    let installed_target = target.clone();
+    let attempt = Arc::new(AtomicBool::new(false));
+    let cleanup_attempt = attempt.clone();
+    let current_after_cleanup = target.current.clone();
+    let done: super::Done = Box::new(move |result| {
+        cleanup(
+            &cleanup_attempt,
+            Box::new(move |restored| {
+                if !restored {
+                    done(failure("cleanup", "overrides_not_restored"));
+                } else if !(current_after_cleanup)() {
+                    done(failure("scope_changed", "document_or_permission_changed"));
+                } else {
+                    done(result);
+                }
+            }),
+        );
+    });
+    let capture_attempt = attempt.clone();
+    let after_install = move |installed: bool| {
+        let target = installed_target;
+        if !installed || !target.active() {
+            done(sample_failure(
+                &target,
+                "cdp_enable",
+                "overrides_unavailable",
+            ));
+            return;
+        }
+        let Some(network) = ReloadNetwork::install(
+            &target.core,
+            adblock.clone(),
+            window,
+            capture_attempt,
+            (Vec::new(), String::new()),
+        ) else {
+            done(failure("cdp_enable", "network_receivers_unavailable"));
+            return;
+        };
+        let ready = target.clone();
+        target.command("Network.enable", json!({}), move |reply| {
+            if reply.is_none() || !ready.active() {
+                done(sample_failure(
+                    &ready,
+                    "cdp_enable",
+                    "network_enable_failed",
+                ));
+                return;
+            }
+            let trigger_target = ready.clone();
+            let trigger = move |done: super::Done| {
+                let started = Instant::now();
+                network.started.set(Some(started));
+                let after = trigger_target.clone();
+                evaluate_trial(
+                    &trigger_target,
+                    expression,
+                    window.min(
+                        trigger_target
+                            .deadline
+                            .saturating_duration_since(started)
+                            .saturating_sub(SPA_SAMPLE_RESERVE),
+                    ),
+                    move |value| {
+                        let value = value.unwrap_or(Value::Null);
+                        if value["missing_probe"] == true {
+                            done(failure(
+                                "transition_trigger",
+                                "navigation_probe_unavailable",
+                            ));
+                            return;
+                        }
+                        let (Some(t0), Some(seq), Some(page_id)) = (
+                            nonnegative(&value["t0"]),
+                            value["seq"].as_u64(),
+                            page_session_id(&value["page_id"]),
+                        ) else {
+                            done(sample_failure(
+                                &after,
+                                "transition_trigger",
+                                "transition_evaluation_failed",
+                            ));
+                            return;
+                        };
+                        if value["ok"] != true {
+                            done(failure("transition_trigger", "transition_script_failed"));
+                            return;
+                        }
+                        let trial = Trial::Spa(SpaTrial {
+                            started,
+                            t0,
+                            seq,
+                            page_id: page_id.to_owned(),
+                            network,
+                        });
+                        sample_window((after, adblock), experiment, trial, is_youtube, done);
+                    },
+                );
+            };
+            if let Some(preload) = preload {
+                let current = ready.clone();
+                let expression = format!(
+                    "({}).then(result => result.ok)",
+                    eval_js_expression(&preload)
+                );
+                evaluate_trial(
+                    &ready,
+                    expression,
+                    ready.deadline.saturating_duration_since(Instant::now()),
+                    move |value| {
+                        if value == Some(Value::Bool(true)) {
+                            trigger(done);
+                        } else {
+                            done(sample_failure(
+                                &current,
+                                "preload_eval",
+                                "evaluation_failed",
+                            ));
+                        }
+                    },
+                );
+            } else {
+                trigger(done);
+            }
+        });
+    };
+    if BlockRules::occupied(&target.core) {
+        after_install(false);
+    } else if overrides.has_block_url_patterns() || overrides.clear_cache || overrides.disable_cache
+    {
+        let lifetime = target.deadline.saturating_duration_since(Instant::now());
+        BlockRules::install(target, attempt, lifetime, overrides, after_install);
+    } else {
+        after_install(true);
+    }
 }
 
 fn sample_now(
     (target, adblock): (Target, super::super::content_filter::AdblockViewScope),
     experiment: ZeusPageExperiment,
-    reload: Option<ZeusReloadWitness>,
+    trial: Trial,
     is_youtube: bool,
-    matched: Option<u64>,
-    poll_overhead: Duration,
+    (matched, poll_overhead): (Option<u64>, Duration),
     done: super::Done,
 ) {
     if !target.active() {
-        done(None);
+        done(sample_failure(
+            &target,
+            "snapshot_eval",
+            "sampling_deadline_elapsed",
+        ));
         return;
     }
     let sampling_started = Instant::now();
-    let network = reload.as_ref().and_then(|witness| {
-        witness.finished.store(true, Ordering::Release);
-        let mut trace = witness.network.lock().ok()?;
+    let trace = match &trial {
+        Trial::Measure => None,
+        Trial::Reload(witness) => {
+            witness.finished.store(true, Ordering::Release);
+            Some(&witness.network)
+        }
+        Trial::Spa(spa) => {
+            spa.network.finished.store(true, Ordering::Release);
+            Some(&spa.network.trace)
+        }
+    };
+    let network = trace.and_then(|trace| {
+        let mut trace = trace.lock().ok()?;
         let completeness = trace.completeness();
         let (events, failures) = trace.take();
         Some((
@@ -1301,15 +1611,51 @@ fn sample_now(
     let nav_id = network
         .as_ref()
         .map_or_else(next_nav_id, |(id, ..)| id.clone());
+    let since = match &trial {
+        Trial::Spa(spa) => spa.t0,
+        _ => 0.0,
+    };
+    let elapsed = matched.map_or_else(
+        || {
+            experiment
+                .reload
+                .map_or(u64::MAX, |(_, window)| window.as_millis() as u64)
+        },
+        |ms| ms,
+    );
+    let elapsed = if let Trial::Spa(spa) = &trial {
+        elapsed.min(spa.started.elapsed().as_millis() as u64)
+    } else {
+        elapsed
+    };
+    let window = (since, since + elapsed as f64);
+    let had_trial = !matches!(trial, Trial::Measure);
+    let spa_baseline = match &trial {
+        Trial::Spa(spa) => Some((spa.page_id.clone(), spa.seq)),
+        _ => None,
+    };
+    let spa_baseline_seen = spa_baseline.is_some();
     let skew = Rc::new(Cell::new(None));
     let sampled_skew = skew.clone();
     let deadline = target.deadline;
     let current = target.clone();
     let done: super::Done = Box::new(move |result| {
-        let Some(mut payload) = result.filter(|_| current.active()) else {
-            done(None);
+        if !current.active() {
+            done(sample_failure(
+                &current,
+                "snapshot_eval",
+                "sampling_deadline_elapsed",
+            ));
+            return;
+        }
+        let Some(mut payload) = result else {
+            done(failure("snapshot_eval", "invalid_snapshot"));
             return;
         };
+        if payload["ok"] == false {
+            done(Some(payload));
+            return;
+        }
         payload["adblock_decisions"] = json!(adblock.recent());
         let mut network_completeness = Value::Null;
         let mut overhead = poll_overhead;
@@ -1323,7 +1669,7 @@ fn sample_now(
             payload["network_failures"] = json!(failures);
         }
         let mut truncated_bodies = 0;
-        if let Some(witness) = reload {
+        if let Trial::Reload(witness) = trial {
             let (bodies, pending, oversized) = witness
                 .bodies
                 .lock()
@@ -1355,8 +1701,47 @@ fn sample_now(
             &network_completeness,
             truncated_bodies,
         );
-        if !network_completeness.is_null() {
+        let has_events = [
+            "early_network_events",
+            "network_failures",
+            "youtube_timeline",
+            "scriptlet_trace",
+            "spa_transitions",
+        ]
+        .iter()
+        .any(|key| {
+            payload[*key]
+                .as_array()
+                .is_some_and(|events| !events.is_empty())
+        }) || payload["media_pipeline"]["events"]
+            .as_array()
+            .is_some_and(|events| !events.is_empty());
+        if had_trial && !has_events {
+            mark_zero_events(&mut payload["observer_diagnostics"]);
+        }
+        if had_trial && network_completeness.is_null() {
+            unavailable(
+                &mut payload["observer_diagnostics"],
+                "network_cdp_unavailable",
+            );
+        } else if !network_completeness.is_null() {
             payload["completeness"]["network"] = network_completeness;
+        }
+        if payload["page_session_id"].is_null() {
+            unavailable(
+                &mut payload["observer_diagnostics"],
+                "page_session_unavailable",
+            );
+        }
+        if spa_baseline_seen {
+            payload["effective_observe_ms"] = json!(elapsed);
+            if matched.is_none()
+                && payload["observe_ms"]
+                    .as_u64()
+                    .is_some_and(|requested| elapsed < requested)
+            {
+                payload["completeness"]["stop_reason"] = json!("observation_deadline_budget");
+            }
         }
         if let Some(ms) = matched {
             payload["stop_condition_matched_ms"] = json!(ms);
@@ -1370,35 +1755,37 @@ fn sample_now(
                 "adblock_decisions",
                 "early_network_events",
                 "network_failures",
+                "scriptlet_trace",
+                "spa_transitions",
                 "media_pipeline",
             ],
         ));
     });
-    let cutoff = matched.unwrap_or_else(|| {
-        experiment
-            .reload_options()
-            .map_or(u64::MAX, |(_, window)| window.as_millis() as u64)
-    });
-    let expression = format!("({SNAPSHOT})({cutoff},{is_youtube})");
+    let (since, cutoff) = window;
+    let expression = format!("({SNAPSHOT})({since},{cutoff},{is_youtube})");
     // Ordinary DOM and Performance API reads run in an isolated world.
     // Only the fixed document-start record is read from the main world.
     let sample = target.clone();
     target.world(move |context| {
         let Some(context) = context else {
-            done(None);
+            done(sample_failure(
+                &sample,
+                "snapshot_eval",
+                "isolated_world_unavailable",
+            ));
             return;
         };
         let timeline = sample.clone();
         sample.evaluate(context, expression, false, move |raw| {
-            let Some(raw) = raw else {
-                done(None);
+            let Some(raw) = raw.filter(Value::is_object) else {
+                done(sample_failure(
+                    &timeline,
+                    "snapshot_eval",
+                    "evaluation_failed",
+                ));
                 return;
             };
-            let Some(skew) = clock_skew_ms(&raw["page_epoch_ms"]) else {
-                done(None);
-                return;
-            };
-            sampled_skew.set(Some(skew));
+            sampled_skew.set(clock_skew_ms(&raw["page_epoch_ms"]));
             let still_current = timeline.clone();
             let for_script = timeline.clone();
             timeline.command(
@@ -1409,17 +1796,62 @@ fn sample_now(
                 }),
                 move |mut reply| {
                     if !still_current.active() {
-                        done(None);
+                        done(sample_failure(
+                            &still_current,
+                            "timeline_eval",
+                            "sampling_deadline_elapsed",
+                        ));
                         return;
                     }
-                    let qa = reply
+                    let Some(qa) = reply
                         .as_mut()
                         .filter(|reply| reply.get("exceptionDetails").is_none())
                         .and_then(|reply| reply.pointer_mut("/result/value"))
                         .map(Value::take)
-                        .unwrap_or(Value::Null);
+                        .filter(Value::is_object)
+                    else {
+                        done(failure("timeline_eval", "evaluation_failed"));
+                        return;
+                    };
+                    let navigation = qa["navigation"].clone();
+                    let mut transitions = navigation_transitions(&navigation);
+                    if let Some((page_id, previous_seq)) = spa_baseline {
+                        if page_session_id(&navigation["page_session_id"]) != Some(page_id.as_str())
+                        {
+                            done(failure("scope_changed", "page_session_changed"));
+                            return;
+                        }
+                        transitions.retain(|event| {
+                            event["seq"].as_u64().is_some_and(|seq| seq > previous_seq)
+                                && event["t_ms"]
+                                    .as_f64()
+                                    .is_some_and(|t| t >= since && t <= cutoff)
+                        });
+                        if transitions.is_empty() {
+                            done(failure("transition_trigger", "no_spa_transition_observed"));
+                            return;
+                        }
+                    }
+                    let spa_to_playing = transitions.iter().find_map(|transition| {
+                        let t = transition["t_ms"].as_f64()?;
+                        let duration = transition["first_playing_since_transition_ms"].as_f64()?;
+                        (t + duration <= cutoff).then_some(duration)
+                    });
+                    let full_load = experiment.reload_options().is_some();
+                    let is_spa = experiment.is_spa();
+                    let done: super::Done = Box::new(move |result| {
+                        done(result.map(|mut payload| {
+                            if payload["ok"] == true {
+                                add_navigation(&mut payload, &navigation, transitions, full_load);
+                                if is_spa {
+                                    payload["spa_transition_to_playing_ms"] = json!(spa_to_playing);
+                                }
+                            }
+                            payload
+                        }));
+                    });
                     let Some(source) = experiment.metric_script.as_ref() else {
-                        finish_sample(for_script, raw, qa, experiment, is_youtube, deadline, done);
+                        finish_sample(for_script, raw, qa, experiment, is_youtube, window, done);
                         return;
                     };
                     let expression = format!(
@@ -1432,14 +1864,17 @@ fn sample_now(
                         expression,
                         deadline.saturating_duration_since(Instant::now()),
                         move |value| {
+                            let Some(value) = value else {
+                                done(sample_failure(&next, "metric_eval", "evaluation_failed"));
+                                return;
+                            };
                             let done: super::Done = Box::new(move |result| {
                                 done(result.map(|mut payload| {
-                                    payload["custom_metrics"] =
-                                        json!(value.and_then(custom_metrics));
+                                    payload["custom_metrics"] = json!(custom_metrics(value));
                                     payload
                                 }));
                             });
-                            finish_sample(next, raw, qa, experiment, is_youtube, deadline, done);
+                            finish_sample(next, raw, qa, experiment, is_youtube, window, done);
                         },
                     );
                 },
@@ -1455,7 +1890,7 @@ pub(crate) fn start_reload(
     revoked: Arc<AtomicBool>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
-    done: impl FnOnce(Option<ZeusReloadWitness>) + 'static,
+    done: impl FnOnce(ReloadResult) + 'static,
 ) {
     if experiment.capture_body_url_patterns.len() > 8
         || experiment.capture_body_url_patterns.iter().any(|pattern| {
@@ -1475,15 +1910,24 @@ pub(crate) fn start_reload(
             .as_ref()
             .is_some_and(|script| script.len() > 8 * 1024 || !developer_script_allowed(script))
     {
-        done(None);
+        done(Err(super::failure_payload(
+            "validation",
+            "invalid_benchmark_options",
+        )));
         return;
     }
     let Some((ignore_cache, window)) = experiment.reload_options() else {
-        done(None);
+        done(Err(super::failure_payload(
+            "validation",
+            "reload_mode_required",
+        )));
         return;
     };
     let Some(url) = view.url().ok().and_then(|url| http_url(&url)) else {
-        done(None);
+        done(Err(super::failure_payload(
+            "scope_changed",
+            "http_document_unavailable",
+        )));
         return;
     };
     let target = Target {
@@ -1492,7 +1936,10 @@ pub(crate) fn start_reload(
         current: Rc::new(current),
     };
     if BlockRules::occupied(&target.core) {
-        done(None);
+        done(Err(super::failure_payload(
+            "cdp_enable",
+            "other_experiment_active",
+        )));
         return;
     }
     let scope = super::super::content_filter::AdblockViewScope::new(view);
@@ -1502,7 +1949,10 @@ pub(crate) fn start_reload(
         let revoked = revoked.clone();
         move |installed: bool| {
             if !installed {
-                done(None);
+                done(Err(super::failure_payload(
+                    "cdp_enable",
+                    "overrides_unavailable",
+                )));
                 return;
             }
             reload_document(
@@ -1536,7 +1986,7 @@ fn reload_document(
     original: NavigationEpochTracker,
     (ignore_cache, window): (bool, Duration),
     (patterns, revoked): (Vec<String>, Arc<AtomicBool>),
-    done: impl FnOnce(Option<ZeusReloadWitness>) + 'static,
+    done: impl FnOnce(ReloadResult) + 'static,
 ) {
     let setup_started = Instant::now();
     let reload = target.clone();
@@ -1544,7 +1994,10 @@ fn reload_document(
         let url = url.clone();
         move |loader| {
             let Some(loader) = loader.filter(|_| reload.active()) else {
-                done(None);
+                done(Err(super::failure_payload(
+                    "snapshot_eval",
+                    "reload_loader_unavailable",
+                )));
                 return;
             };
             let start = Rc::new(Cell::new(ReloadStart::Pending));
@@ -1563,7 +2016,10 @@ fn reload_document(
             let mut token = 0;
             // SAFETY: retain and remove the registration on this same STA.
             if unsafe { reload.core.add_NavigationStarting(&handler, &mut token) }.is_err() {
-                done(None);
+                done(Err(super::failure_payload(
+                    "transition_trigger",
+                    "navigation_listener_unavailable",
+                )));
                 return;
             }
             let capture = !patterns.is_empty();
@@ -1574,7 +2030,10 @@ fn reload_document(
                 revoked.clone(),
                 (patterns, loader.clone()),
             ) else {
-                done(None);
+                done(Err(super::failure_payload(
+                    "cdp_enable",
+                    "network_receivers_unavailable",
+                )));
                 return;
             };
             let ack = Rc::new(Cell::new(None));
@@ -1601,7 +2060,10 @@ fn reload_document(
                     || !ready.active()
                     || !pending.network.clone().watch(ready.deadline)
                 {
-                    done(None);
+                    done(Err(super::failure_payload(
+                        "cdp_enable",
+                        "network_enable_or_timer_failed",
+                    )));
                     return;
                 }
                 if let Ok(mut trace) = pending.network.trace.lock() {
@@ -1622,6 +2084,31 @@ fn reload_document(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spa_trial_requires_a_guarded_trigger_and_uses_the_script_authorized_path() {
+        let mut args = json!({
+            "mode":"reload_benchmark", "transition_mode":"spa_navigate",
+            "transition_script":"history.pushState({}, '', '/next')",
+            "observe_ms":1500, "disable_cache":true
+        });
+        let spa = ZeusPageExperiment::parse(&args).unwrap();
+        assert!(spa.is_spa());
+        assert!(spa.has_script());
+        assert_eq!(spa.reload_options(), None);
+        assert_eq!(spa.reload, Some((false, Duration::from_millis(1500))));
+        for invalid in [
+            json!(null),
+            json!("document.cookie"),
+            json!("a".repeat(8193)),
+        ] {
+            args["transition_script"] = invalid;
+            assert!(ZeusPageExperiment::parse(&args).is_none());
+        }
+        args["transition_script"] = json!("history.back()");
+        args["transition_mode"] = json!("reload");
+        assert!(ZeusPageExperiment::parse(&args).is_none());
+    }
 
     #[test]
     fn experiment_accepts_only_bounded_read_only_inputs() {
@@ -1860,7 +2347,15 @@ mod tests {
             ],"dropped":2}
         });
         let live = ZeusPageExperiment::parse(&json!({"mode":"measure_now"})).unwrap();
-        let result = payload(input.clone(), timeline.clone(), None, &live, true).unwrap();
+        let result = payload(
+            input.clone(),
+            timeline.clone(),
+            None,
+            &live,
+            true,
+            (0.0, f64::MAX),
+        )
+        .unwrap();
         assert_eq!(result["clock_origin_epoch_ms"], 1_700_000_000_000u64);
         assert_eq!(result["epoch_ms"], 1_700_000_001_900u64);
         assert_eq!(result["nav_to_playing_ms"], 730.25);
@@ -1877,13 +2372,28 @@ mod tests {
             "mode":"reload_benchmark","observe_ms":1500
         }))
         .unwrap();
-        let result = payload(input.clone(), timeline.clone(), None, &reload, true).unwrap();
+        let result = payload(
+            input.clone(),
+            timeline.clone(),
+            None,
+            &reload,
+            true,
+            (0.0, 1500.0),
+        )
+        .unwrap();
         assert_eq!(result["ad_showing_seen"], false);
         assert_eq!(result["ttfb_ms"], 110.2);
         assert_eq!(result["dom_content_loaded_ms"], Value::Null);
         assert_eq!(result["youtube_timeline"].as_array().unwrap().len(), 1);
-        let generic_reload =
-            payload(input.clone(), timeline.clone(), None, &reload, false).unwrap();
+        let generic_reload = payload(
+            input.clone(),
+            timeline.clone(),
+            None,
+            &reload,
+            false,
+            (0.0, 1500.0),
+        )
+        .unwrap();
         assert_eq!(
             generic_reload["media_pipeline"]["events"]
                 .as_array()
@@ -1896,7 +2406,7 @@ mod tests {
             "audio"
         );
         assert_eq!(generic_reload["media_pipeline"]["dropped"], 2);
-        let result = payload(input, timeline, None, &live, false).unwrap();
+        let result = payload(input, timeline, None, &live, false, (0.0, f64::MAX)).unwrap();
         assert_eq!(
             result["media_pipeline"]["events"].as_array().unwrap().len(),
             2

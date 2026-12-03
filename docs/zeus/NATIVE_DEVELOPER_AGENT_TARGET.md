@@ -81,10 +81,18 @@
   signed `clock_skew_ms` estimate from valid page clock samples,
   `observer_overhead_ms`, and counts for dropped requests, responses and
   failures and truncated bodies. `clock_skew_ms` is null when no valid sample
-  is available. Scriptlet mutation traces include bounded, redacted `target`,
+  is available. The sampler accepts integer and floating-point page timestamps
+  and continues collection when the sample is missing. Work and the owner
+  bridge preserve `observer_diagnostics.degraded` and `degraded_reasons`,
+  including `zero_events_captured` for an empty event sample. Structured
+  observation and experiment failures preserve `failure_stage` and
+  `failure_reason` while the caller's scope and permissions remain valid.
+  Scriptlet mutation traces include bounded, redacted `target`,
   `op`, `before_preview`, and `after_preview` when supplied by the scriptlet.
   The generic `media_pipeline` probe captures HTML audio/video and MSE
   transitions on instrumented documents, including sites outside YouTube.
+  Media rows can identify `media_instance_id`, `playback_session_id`,
+  `lifecycle_phase` and `state_diff` when an element is reused.
 - **The owner-only localhost bridge exposes API version 2.** Its
   Bearer-authenticated `GET /tools` returns the currently permitted QA
   tool schemas. `GET /health` and `GET /tools` expose the same catalog hash
@@ -96,11 +104,20 @@
   `zeus_ab_experiment` on one witnessed Browse tab. Arms can set different
   cache and blocker conditions. Use `clear_cache` before reload,
   `disable_cache` during the trial, and `capture_body_url_patterns` for
-  matching responses. `metric_script` collects custom metrics and a truthy
+  matching responses on full reloads. Both `zeus_page_experiment` in
+  `reload_benchmark` mode and `zeus_ab_experiment` accept `transition_mode`.
+  It defaults to `reload`. Set it to `spa_navigate` with a nonempty guarded
+  `transition_script` of at most 8192 bytes to trigger a transition within
+  the witnessed document. SPA preload runs in the current document. In A/B,
+  arms inherit the plan's mode and script, can override either, and discard
+  the inherited script when explicitly switching to `reload`.
+  `metric_script` collects custom metrics and a truthy
   `stop_condition_script` ends the trial early. Trials alternate arms by
   default, and the first arm is the baseline. Status reports missing samples,
   per-arm statistics and baseline deltas, including numeric and boolean
-  `custom_metrics_stats`, with optional compact trial summaries.
+  `custom_metrics_stats` and numeric `spa_transition_to_playing_ms` statistics.
+  Optional raw trial summaries preserve navigation kind, page session ID,
+  SPA transitions, observer diagnostics and structured failure details.
   The runner waits for native rollback between trials and reports whether
   restoration was confirmed. Live WebView2 qualification remains open.
 - **Future roadmap goal (owner note 2026-12-02):** Stagehand-inspired local
@@ -336,10 +353,14 @@ Trace rows use null for unavailable IDs. Matching uses IDs on stored rows or
 their job event payload. Blocker rows currently carry `event_id`. Captured body
 metadata carries `nav_id` and `request_id`, so a request can match both a saved
 network response and its stored body. Both operations return run metadata and
-expand retained network responses, network failures, scriptlet traces, and
-media transitions into separate `runs` rows identified by `data.sub_kind`.
+expand retained network responses, network failures, scriptlet traces, SPA
+transitions (`spa_transition`), and media pipeline events into separate
+`runs` rows identified by `data.sub_kind`. Run headers expose
+`navigation_kind` and `page_session_id` when observed. Compare these with
+media lifecycle rows to follow a full load and subsequent same-page reuse.
 Child rows carry `run_id` and inherit the run's `nav_id` and `parent_run_id`
-when absent. Rows without a valid timestamp use the run's `epoch_ms`. Use
+when absent. Fractional event timestamps are projected as whole milliseconds.
+Rows without a valid timestamp use the run's `epoch_ms`. Use
 `get_run` for the full retained summary, including observer diagnostics.
 List, timeline and trace pages default to 50 items and allow up to 200.
 Timeline and trace `completeness` reports `total_matched`, `returned`,

@@ -85,6 +85,53 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         });
     }
 
+    const pageSessionId = "pg_" + Math.round(__origin) + "_" + Math.random().toString(36).slice(2);
+    const navTransitions = [];
+    let navSeq = 0;
+    let lastTransition = null;
+    if (!window.__zeusQaNavTransitions) {
+        const apply = Reflect.apply;
+        const pageHistory = history;
+        const path = () => (location.origin + location.pathname).slice(0, 512);
+        let previousPath = path();
+        const recordTransition = trigger => {
+            const toPath = path();
+            const t = __elapsed();
+            lastTransition = {
+                seq: ++navSeq, navigation_kind: "spa_transition", trigger,
+                from_path: previousPath, to_path: toPath,
+                epoch_ms: Math.round(__origin + t), t_ms: t,
+                first_playing_since_transition_ms: null
+            };
+            previousPath = toPath;
+            if (navTransitions.length === 60) navTransitions.shift();
+            navTransitions.push(lastTransition);
+        };
+        Object.defineProperty(window, "__zeusQaNavTransitions", {
+            value: Object.freeze({
+                page_session_id: pageSessionId,
+                get spa_nav_seq() { return navSeq; },
+                get events() { return navTransitions.map(event => ({ ...event })); }
+            })
+        });
+        for (const method of ["pushState", "replaceState"]) {
+            try {
+                pageHistory[method] = new Proxy(pageHistory[method], {
+                    apply(native, receiver, args) {
+                        const result = apply(native, receiver, args);
+                        try { if (receiver === pageHistory) recordTransition(method); } catch {}
+                        return result;
+                    }
+                });
+            } catch {}
+        }
+        for (const type of ["popstate", "hashchange"]) {
+            window.addEventListener(type, event => {
+                try { if (event.isTrusted) recordTransition(type); } catch {}
+            }, { passive:true });
+        }
+    }
+
     if (!window.__zeusQaMediaPipeline) {
         const mediaRing = new Array(120);
         let mediaNext = 0;
@@ -116,20 +163,52 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             return category ? category + (category === message ? "" : ": [redacted]") : "[redacted]";
         };
         const mediaElement = HTMLMediaElement;
+        const instances = new WeakMap();
+        let nextInstance = 0;
+        let nextSession = 0;
         for (const ev of ["loadstart", "loadedmetadata", "canplay", "playing", "waiting",
                           "stalled", "pause", "ended", "error"]) {
             document.addEventListener(ev, event => {
                 try {
                     const v = event.target;
                     if (!event.isTrusted || !(v instanceof mediaElement)) return;
+                    const t = __elapsed();
+                    let instance = instances.get(v);
+                    if (!instance) {
+                        instance = { id: "m" + ++nextInstance, session: null, last: null };
+                        instances.set(v, instance);
+                    }
+                    const previous = ev === "loadstart" ? instance.session : null;
+                    const last = instance.last;
+                    if (ev === "loadstart") {
+                        instance.session = { id: "s" + ++nextSession, phase: previous ? "reused" : "initial" };
+                    }
+                    if (ev === "playing" && lastTransition &&
+                        lastTransition.first_playing_since_transition_ms === null) {
+                        lastTransition.first_playing_since_transition_ms = t - lastTransition.t_ms;
+                    }
                     const buffered = v.buffered;
                     const error = v.error;
+                    const ready = v.readyState;
+                    const network = v.networkState;
+                    const errorCode = error?.code ?? null;
+                    instance.last = { t, ready, network, errorCode };
                     recordMedia({
                         kind: "media_element", tag: v.localName, ev,
-                        ready_state: v.readyState, network_state: v.networkState,
+                        media_instance_id: instance.id, playback_session_id: instance.session?.id ?? null,
+                        lifecycle_phase: instance.session?.phase ?? null,
+                        spa_nav_seq: navSeq,
+                        first_playing_since_transition_ms: ev === "playing"
+                            ? lastTransition?.first_playing_since_transition_ms ?? null : null,
+                        state_diff: previous && last ? {
+                            prev_session_id: previous.id, prev_ready_state: last.ready,
+                            prev_network_state: last.network, prev_error_code: last.errorCode,
+                            elapsed_since_prev_ms: t - last.t, spa_nav_seq: navSeq
+                        } : null,
+                        ready_state: ready, network_state: network,
                         current_time: finite(v.currentTime), duration: finite(v.duration),
                         buffered_end: buffered.length ? finite(buffered.end(buffered.length - 1)) : null,
-                        error_code: error?.code ?? null, error_message: mediaError(error?.message)
+                        error_code: errorCode, error_message: mediaError(error?.message)
                     });
                 } catch {}
             }, { capture: true, passive: true });
@@ -403,7 +482,13 @@ const EXPRESSION: &str = r#"(() => {
 
 // Rebuild a fixed shape before egress. The renderer reply is untrusted.
 fn opt_u64(v: &Value, key: &str) -> Option<u64> {
-    v.get(key).and_then(Value::as_u64)
+    let value = v.get(key)?;
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|n| (0.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0)
+            .map(|n| n as u64)
+    })
 }
 
 fn opt_f64(v: &Value, key: &str) -> Option<f64> {
@@ -475,7 +560,12 @@ pub(super) fn epoch_ms() -> u64 {
 
 #[cfg(feature = "zeus-qa-trace")]
 pub(super) fn clock_skew_ms(page_epoch_ms: &Value) -> Option<i64> {
-    let page_epoch_ms = page_epoch_ms.as_i64()?;
+    let page_epoch_ms = page_epoch_ms.as_i64().or_else(|| {
+        page_epoch_ms
+            .as_f64()
+            .filter(|n| n.is_finite())
+            .map(|n| n.round() as i64)
+    })?;
     Some((epoch_ms() as i64).saturating_sub(page_epoch_ms))
 }
 
@@ -775,6 +865,61 @@ fn media_mime(value: &Value) -> Option<String> {
     scriptlet_preview(value).map(|text| text.chars().take(80).collect())
 }
 
+fn telemetry_id<'a>(value: &'a Value, prefix: &str) -> Option<&'a str> {
+    let id = value.as_str()?;
+    let suffix = id.strip_prefix(prefix)?;
+    (!suffix.is_empty() && suffix.len() <= 40 && suffix.bytes().all(|byte| byte.is_ascii_digit()))
+        .then_some(id)
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) fn page_session_id(value: &Value) -> Option<&str> {
+    let id = value.as_str()?;
+    let (epoch, nonce) = id.strip_prefix("pg_")?.split_once('_')?;
+    (epoch.parse::<u64>().is_ok()
+        && !nonce.is_empty()
+        && nonce.len() <= 16
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()))
+    .then_some(id)
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) fn navigation_transitions(raw: &Value) -> Vec<Value> {
+    let Some(events) = raw["events"].as_array() else {
+        return Vec::new();
+    };
+    let path = |value: &Value| {
+        let url = url::Url::parse(value.as_str()?).ok()?;
+        matches!(url.scheme(), "http" | "https").then(|| {
+            format!(
+                "{}{}",
+                url.origin().ascii_serialization(),
+                diagnostic_path(&url)
+            )
+            .chars()
+            .take(MAX_PATH_LENGTH)
+            .collect::<String>()
+        })
+    };
+    events[events.len().saturating_sub(60)..].iter().filter_map(|item| {
+        let trigger = item["trigger"].as_str()?;
+        if !matches!(trigger, "pushState" | "replaceState" | "popstate" | "hashchange") {
+            return None;
+        }
+        Some(json!({
+            "seq": item["seq"].as_u64().filter(|seq| *seq > 0)?,
+            "navigation_kind":"spa_transition","trigger":trigger,
+            "from_path":path(&item["from_path"])?, "to_path":path(&item["to_path"])?,
+            "epoch_ms":opt_f64(item,"epoch_ms").filter(|t| *t >= 0.0)?,
+            "t_ms":opt_f64(item,"t_ms").filter(|t| *t >= 0.0)?,
+            "first_playing_since_transition_ms":opt_f64(item,"first_playing_since_transition_ms")
+                .filter(|t| *t >= 0.0)
+        }))
+    }).collect()
+}
+
 fn media_pipeline_event(item: &Value) -> Option<Value> {
     let t_ms = opt_u64(item, "t_ms")?;
     let epoch_ms = opt_u64(item, "epoch_ms")?;
@@ -799,8 +944,22 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
             {
                 return None;
             }
+            let diff = &item["state_diff"];
+            let state_diff = telemetry_id(&diff["prev_session_id"], "s").map(|session| json!({
+                "prev_session_id":session,
+                "prev_ready_state":opt_u64(diff,"prev_ready_state").filter(|state| *state <= 4),
+                "prev_network_state":opt_u64(diff,"prev_network_state").filter(|state| *state <= 3),
+                "prev_error_code":opt_u64(diff,"prev_error_code").filter(|code| (1..=4).contains(code)),
+                "elapsed_since_prev_ms":opt_f64(diff,"elapsed_since_prev_ms").filter(|t| *t >= 0.0),
+                "spa_nav_seq":opt_u64(diff,"spa_nav_seq")
+            }));
             Some(json!({
                 "kind":kind,"t_ms":t_ms,"epoch_ms":epoch_ms,"tag":tag,"ev":ev,
+                "media_instance_id":telemetry_id(&item["media_instance_id"], "m"),
+                "playback_session_id":telemetry_id(&item["playback_session_id"], "s"),
+                "lifecycle_phase":item["lifecycle_phase"].as_str().filter(|v| matches!(*v, "initial" | "reused")),
+                "state_diff":state_diff,"spa_nav_seq":opt_u64(item,"spa_nav_seq"),
+                "first_playing_since_transition_ms":opt_f64(item,"first_playing_since_transition_ms").filter(|t| *t >= 0.0),
                 "ready_state":opt_u64(item,"ready_state").filter(|state| *state <= 4),
                 "network_state":opt_u64(item,"network_state").filter(|state| *state <= 3),
                 "current_time":opt_f64(item,"current_time"),"duration":opt_f64(item,"duration"),
@@ -830,13 +989,17 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
     }
 }
 
-pub(super) fn media_pipeline(raw: &Value, cutoff_ms: Option<f64>) -> Value {
+pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
     let items = raw["events"].as_array().map_or(&[][..], Vec::as_slice);
     let overflow = items.len().saturating_sub(MAX_MEDIA_PIPELINE_EVENTS);
     let events: Vec<_> = items[overflow..]
         .iter()
         .filter(|item| {
-            cutoff_ms.is_none_or(|cutoff| item["t_ms"].as_f64().is_some_and(|t| t <= cutoff))
+            window_ms.is_none_or(|(since, cutoff)| {
+                item["t_ms"]
+                    .as_f64()
+                    .is_some_and(|t| t >= since && t <= cutoff)
+            })
         })
         .filter_map(media_pipeline_event)
         .collect();
@@ -1109,7 +1272,47 @@ mod tests {
     fn clock_skew_is_populated_for_a_page_epoch() {
         assert!(clock_skew_ms(&json!(epoch_ms())).is_some());
         assert_eq!(clock_skew_ms(&json!(i64::MIN)), Some(i64::MAX));
+        assert_eq!(clock_skew_ms(&json!(i64::MIN as f64)), Some(i64::MAX));
+        assert!(clock_skew_ms(&json!(epoch_ms() as f64 + 0.25)).is_some());
         assert_eq!(clock_skew_ms(&Value::Null), None);
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn spa_transition_paths_and_media_reuse_fields_are_sanitized() {
+        let item = json!({
+            "seq":1,"trigger":"pushState", "epoch_ms":100.0,"t_ms":5.25,
+            "from_path":"https://u:secret@example.test/start?key=secret#secret",
+            "to_path":"https://example.test/token/secret",
+            "first_playing_since_transition_ms":2.5
+        });
+        let mut events = vec![item; 61];
+        events[0]["seq"] = json!(9);
+        events[1]["trigger"] = json!("secret");
+        let transitions = navigation_transitions(&json!({"events":events}));
+        assert_eq!(transitions.len(), 59);
+        assert_eq!(transitions[0]["seq"], 1);
+        assert_eq!(transitions[0]["from_path"], "https://example.test/start");
+        assert_eq!(
+            transitions[0]["to_path"],
+            "https://example.test/token/[redacted]"
+        );
+        assert_eq!(transitions[0]["first_playing_since_transition_ms"], 2.5);
+        let media = media_pipeline_event(&json!({
+            "kind":"media_element","tag":"video","ev":"loadstart","t_ms":7.0,"epoch_ms":102.0,
+            "media_instance_id":"m1","playback_session_id":"s2","lifecycle_phase":"reused",
+            "state_diff":{"prev_session_id":"s1","prev_ready_state":4,"prev_network_state":2,
+                "prev_error_code":404,"elapsed_since_prev_ms":0.5,"spa_nav_seq":1,"url":"secret"}
+        }))
+        .unwrap();
+        assert_eq!(media["media_instance_id"], "m1");
+        assert_eq!(
+            media["state_diff"],
+            json!({
+                "prev_session_id":"s1","prev_ready_state":4,"prev_network_state":2,
+                "prev_error_code":null,"elapsed_since_prev_ms":0.5,"spa_nav_seq":1
+            })
+        );
     }
 
     #[test]

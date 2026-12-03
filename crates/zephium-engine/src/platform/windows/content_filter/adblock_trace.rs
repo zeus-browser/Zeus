@@ -224,7 +224,7 @@ pub(super) struct AdblockDecisionEvent {
     applied: bool,
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(in crate::platform::windows) struct AdblockViewScope {
     view: String,
     origin: Option<url::Origin>,

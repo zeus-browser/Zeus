@@ -74,6 +74,8 @@ pub struct ZeusPageExperiment {
     /// Optional reload-trial predicate (up to 8 KiB of JavaScript).
     pub target_ok_script: Option<String>,
     pub stop_condition_script: Option<String>,
+    pub transition_mode: Option<String>,
+    pub transition_script: Option<String>,
 }
 
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
@@ -2056,23 +2058,58 @@ impl WebviewEngine {
         deadline: std::time::Instant,
         done: impl FnOnce(Option<ZeusReloadWitness>) + Send + 'static,
     ) {
-        use platform::windows::zeus_developer_actions::experiment;
+        self.zeus_experiment_reload_detailed(
+            document,
+            experiment,
+            body_scope,
+            revoked,
+            deadline,
+            move |result| done(result.ok()),
+        );
+    }
+
+    /// Start a witnessed reload with structured diagnostics on refusal or failure.
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_experiment_reload_detailed(
+        &self,
+        document: ZeusNativeDocumentWitness,
+        experiment: ZeusPageExperiment,
+        body_scope: (
+            zephium_core::ids::ProfileId,
+            Option<zephium_core::ids::WorkId>,
+        ),
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: impl FnOnce(Result<ZeusReloadWitness, serde_json::Value>) + Send + 'static,
+    ) {
+        use platform::windows::zeus_developer_actions::{experiment, failure_payload};
         self.answer_on_host(
             done,
-            |done| done(None),
+            |done| {
+                done(Err(failure_payload(
+                    "host_dispatch",
+                    "engine_host_unavailable",
+                )))
+            },
             move |host, done| {
                 if body_scope.0 != document.profile {
-                    done(None);
+                    done(Err(failure_payload("scope_changed", "profile_mismatch")));
                     return;
                 }
                 let Some((view, current)) =
                     host.zeus_live_developer_target(document, revoked.clone())
                 else {
-                    done(None);
+                    done(Err(failure_payload(
+                        "scope_changed",
+                        "document_or_permission_changed",
+                    )));
                     return;
                 };
                 let Some(original) = host.zeus_experiment_navigation_tracker(document.tab) else {
-                    done(None);
+                    done(Err(failure_payload(
+                        "scope_changed",
+                        "navigation_tracker_unavailable",
+                    )));
                     return;
                 };
                 experiment::start_reload(
@@ -2127,10 +2164,10 @@ impl WebviewEngine {
         deadline: std::time::Instant,
         done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
     ) {
-        use platform::windows::zeus_developer_actions::experiment as benchmark;
+        use platform::windows::zeus_developer_actions::{experiment as benchmark, failure};
         self.answer_on_host(
             done,
-            |done| done(None),
+            |done| done(failure("host_dispatch", "engine_host_unavailable")),
             move |host, done| {
                 let valid = match (experiment.reload_options(), reload.as_ref()) {
                     (None, None) => true,
@@ -2142,12 +2179,12 @@ impl WebviewEngine {
                     _ => false,
                 };
                 if !valid {
-                    done(None);
+                    done(failure("scope_changed", "valid_reload_commit_unavailable"));
                     return;
                 }
                 let Some((view, current)) = host.zeus_live_developer_target(document, revoked)
                 else {
-                    done(None);
+                    done(failure("scope_changed", "document_or_permission_changed"));
                     return;
                 };
                 benchmark::sample(view, experiment, reload, deadline, current, Box::new(done));
@@ -2354,13 +2391,14 @@ impl WebviewEngine {
         deadline: std::time::Instant,
         done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
     ) {
+        use platform::windows::zeus_developer_actions::failure;
         self.answer_on_host(
             done,
-            |done| done(None),
+            |done| done(failure("host_dispatch", "engine_host_unavailable")),
             move |host, done| {
                 let Some((view, current)) = host.zeus_live_developer_target(document, revoked)
                 else {
-                    done(None);
+                    done(failure("scope_changed", "document_or_permission_changed"));
                     return;
                 };
                 platform::windows::zeus_developer_actions::observe(
