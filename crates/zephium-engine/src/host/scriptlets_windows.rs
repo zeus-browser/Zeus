@@ -42,6 +42,7 @@ enum InstallResult {
     Timeout,
     TimerUnavailable,
     Superseded,
+    CleanupPending,
 }
 
 #[cfg(feature = "zeus-qa-trace")]
@@ -82,6 +83,7 @@ impl InstallTrace {
             InstallResult::Timeout => "timeout",
             InstallResult::TimerUnavailable => "timer_unavailable",
             InstallResult::Superseded => "superseded",
+            InstallResult::CleanupPending => "cleanup_pending",
         };
         let generation = self.generation;
         write!(
@@ -140,7 +142,30 @@ type QaWait = (Option<[u8; 32]>, Box<dyn FnOnce(bool) + Send>);
 
 /// The script one view runs.
 #[derive(Default)]
-pub(super) struct ViewScriptlet(RefCell<Option<Installed>>);
+pub(super) struct ViewScriptlet(Rc<RefCell<RegistrationState>>);
+
+#[derive(Default)]
+struct RegistrationState {
+    installed: Option<Installed>,
+    retired_adds: Vec<u64>,
+    pending_removals: Vec<(String, u64)>,
+    #[cfg(feature = "zeus-qa-trace")]
+    diagnostics: RemovalDiagnostics,
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+#[derive(Default)]
+struct RemovalDiagnostics {
+    last_removal_error: Option<RemovalError>,
+    stale_registration_detected: bool,
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+struct RemovalError {
+    hresult: i32,
+    message: String,
+    generation: u64,
+}
 
 struct Installed {
     digest: [u8; 32],
@@ -161,23 +186,101 @@ fn digest(source: &str) -> [u8; 32] {
     Sha256::digest(source.as_bytes()).into()
 }
 
-/// Records a finished add in its view's slot and returns a script to remove:
-/// one a newer program replaced while it was being added. A failed add of the
-/// current program empties the slot, so the next ensure or refresh adds it
-/// again.
-fn settle_add(slot: &mut Option<Installed>, add: u64, id: Option<String>) -> Option<String> {
-    if slot.as_ref().is_none_or(|installed| installed.add != add) {
-        return id;
-    }
-    match id {
-        Some(id) => {
-            if let Some(installed) = slot.as_mut() {
-                installed.id = Some(id);
+impl RegistrationState {
+    fn retire(&mut self, generation: u64) {
+        if let Some(installed) = self.installed.take() {
+            match installed.id {
+                Some(id) => self.pending_removals.push((id, generation)),
+                None => self.retired_adds.push(installed.add),
             }
         }
-        None => *slot = None,
     }
-    None
+
+    fn settle(&mut self, add: u64, id: Option<String>, generation: u64) {
+        self.retired_adds.retain(|pending| *pending != add);
+        if let Some(current) = self.installed.as_mut().filter(|slot| slot.add == add) {
+            if current.id.is_none() {
+                match id {
+                    Some(id) => current.id = Some(id),
+                    None => self.installed = None,
+                }
+                return;
+            }
+        }
+        if let Some(id) = id {
+            #[cfg(feature = "zeus-qa-trace")]
+            {
+                self.diagnostics.stale_registration_detected = true;
+            }
+            // A repeated completion can report the active ID again. It still
+            // refers to the same registration and must not be unregistered.
+            if !self
+                .installed
+                .as_ref()
+                .is_some_and(|slot| slot.id.as_ref() == Some(&id))
+                && !self
+                    .pending_removals
+                    .iter()
+                    .any(|(pending, _)| pending == &id)
+            {
+                self.pending_removals.push((id, generation));
+            }
+        }
+    }
+
+    fn retry_removals(&mut self, mut remove: impl FnMut(&str) -> Result<(), (i32, String)>) {
+        self.pending_removals
+            .retain(|(id, _generation)| match remove(id) {
+                Ok(()) => false,
+                Err((_hresult, _message)) => {
+                    #[cfg(feature = "zeus-qa-trace")]
+                    {
+                        self.diagnostics.stale_registration_detected = true;
+                        self.diagnostics.last_removal_error = Some(RemovalError {
+                            hresult: _hresult,
+                            message: _message,
+                            generation: *_generation,
+                        });
+                    }
+                    true
+                }
+            });
+    }
+
+    fn cleanup_pending(&self) -> bool {
+        !self.pending_removals.is_empty() || !self.retired_adds.is_empty()
+    }
+
+    #[cfg(any(test, feature = "zeus-qa-trace"))]
+    fn ready(&self, wanted: Option<[u8; 32]>) -> bool {
+        !self.cleanup_pending()
+            && match self.installed.as_ref() {
+                Some(slot) => slot.id.is_some() && Some(slot.digest) == wanted,
+                None => wanted.is_none(),
+            }
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    fn trace_cleanup(&self, trace: InstallTrace) {
+        if self.cleanup_pending() || self.diagnostics.stale_registration_detected {
+            let state = serde_json::json!({
+                "pending_removal_count": self.pending_removals.len(),
+                "last_removal_error": self.diagnostics.last_removal_error.as_ref().map(|error| serde_json::json!({
+                    "hresult": error.hresult,
+                    "message": error.message,
+                    "generation": error.generation,
+                })),
+                "stale_registration_detected": self.diagnostics.stale_registration_detected,
+            });
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr().lock(),
+                format_args!(
+                    "zeus: scriptlet_registration generation={} {state}\n",
+                    trace.generation
+                ),
+            );
+        }
+    }
 }
 
 /// Handles the window messages that deliver WebView2's completions, waiting
@@ -200,26 +303,47 @@ fn pump_until(deadline: Instant) {
     }
 }
 
-fn remove(view: &wry::WebView, id: &str) {
+fn remove(view: &wry::WebView, id: &str) -> Result<(), (i32, String)> {
+    remove_from_core(&view.webview(), id)
+}
+
+fn remove_from_core(
+    core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    id: &str,
+) -> Result<(), (i32, String)> {
     // SAFETY: the view's core stays on its creating STA, where this runs.
-    let _ = unsafe {
-        view.webview()
-            .RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id))
-    };
+    unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id)) }.map_err(|error| {
+        // COM error text may embed page data or registration identifiers.
+        (
+            error.code().0,
+            "WebView2 scriptlet registration removal failed".to_owned(),
+        )
+    })
 }
 
 impl EngineHost {
+    fn scriptlet_generation(&self, profile: ProfileId) -> u64 {
+        self.content_policies
+            .get(&profile)
+            .and_then(|policy| policy.applied.as_ref())
+            .map_or(0, |policy| policy.generation.get())
+    }
+
     #[cfg(feature = "zeus-qa-trace")]
     fn scriptlet_install_trace(&self, profile: ProfileId, phase: InstallPhase) -> InstallTrace {
         InstallTrace {
             phase,
-            generation: self
-                .content_policies
-                .get(&profile)
-                .and_then(|policy| policy.applied.as_ref())
-                .map_or(0, |policy| policy.generation.get()),
+            generation: self.scriptlet_generation(profile),
             started: Instant::now(),
         }
+    }
+
+    fn scriptlet_cleanup_pending(&self, profile: ProfileId) -> bool {
+        self.partitions
+            .iter()
+            .filter(|(_, partition)| partition.profile() == profile)
+            .filter_map(|(id, _)| self.views.get(id))
+            .any(|view| view.scriptlet.0.borrow().cleanup_pending())
     }
 
     /// Puts the profile's program on a view about to navigate, waiting for
@@ -232,16 +356,27 @@ impl EngineHost {
     ) {
         #[cfg(feature = "zeus-qa-trace")]
         let trace = self.scriptlet_install_trace(profile, InstallPhase::BeforeLoad);
+        let generation = self.scriptlet_generation(profile);
         let source = self.scriptlet_source(profile);
         let wanted = source.as_deref().map(digest);
-        let current = slot.0.borrow().as_ref().map(|installed| installed.digest);
-        if wanted == current {
+        {
+            let mut state = slot.0.borrow_mut();
+            let unchanged = wanted == state.installed.as_ref().map(|installed| installed.digest);
+            if !unchanged {
+                state.retire(generation);
+            }
+            state.retry_removals(|id| remove(view, id));
             #[cfg(feature = "zeus-qa-trace")]
-            trace.record(unchanged_install(slot.0.borrow().as_ref()));
-            return;
-        }
-        if let Some(id) = slot.0.take().and_then(|installed| installed.id) {
-            remove(view, &id);
+            state.trace_cleanup(trace);
+            if unchanged || state.cleanup_pending() {
+                #[cfg(feature = "zeus-qa-trace")]
+                trace.record(if state.cleanup_pending() {
+                    InstallResult::CleanupPending
+                } else {
+                    unchanged_install(state.installed.as_ref())
+                });
+                return;
+            }
         }
         let (Some(source), Some(digest)) = (source, wanted) else {
             #[cfg(feature = "zeus-qa-trace")]
@@ -255,18 +390,18 @@ impl EngineHost {
         let outcome: Rc<RefCell<Option<Option<String>>>> = Rc::default();
         let late = Rc::new(Cell::new(false));
         let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new({
-            let (outcome, late, core) = (outcome.clone(), late.clone(), core.clone());
+            let (outcome, late, core, state) =
+                (outcome.clone(), late.clone(), core.clone(), slot.0.clone());
             move |error, id| {
                 let id = error.ok().map(|()| id);
                 // An add that finished after the view moved on without it is
                 // taken back, so the view never runs a program nothing tracks.
                 if late.get() {
-                    if let Some(id) = id {
-                        // SAFETY: the view's core stays on its creating STA, where this runs.
-                        let _ = unsafe {
-                            core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(id))
-                        };
-                    }
+                    let mut state = state.borrow_mut();
+                    state.settle(add, id, generation);
+                    state.retry_removals(|id| remove_from_core(&core, id));
+                    #[cfg(feature = "zeus-qa-trace")]
+                    state.trace_cleanup(trace);
                 } else {
                     outcome.replace(Some(id));
                 }
@@ -284,11 +419,11 @@ impl EngineHost {
         }
         match outcome.take() {
             Some(Some(id)) => {
-                slot.0.replace(Some(Installed {
+                slot.0.borrow_mut().installed = Some(Installed {
                     digest,
                     add,
                     id: Some(id),
-                }));
+                });
                 #[cfg(feature = "zeus-qa-trace")]
                 trace.record(InstallResult::Ok);
             }
@@ -299,6 +434,9 @@ impl EngineHost {
             }
             None => {
                 late.set(true);
+                if started.is_ok() {
+                    slot.0.borrow_mut().retired_adds.push(add);
+                }
                 #[cfg(feature = "zeus-qa-trace")]
                 trace.record(if started.is_ok() {
                     InstallResult::Timeout
@@ -362,10 +500,7 @@ impl EngineHost {
             .iter()
             .filter(|(_, partition)| partition.profile() == profile)
             .filter_map(|(id, _)| self.views.get(id))
-            .all(|view| match view.scriptlet.0.borrow().as_ref() {
-                Some(slot) => slot.id.is_some() && Some(slot.digest) == wanted,
-                None => wanted.is_none(),
-            })
+            .all(|view| view.scriptlet.0.borrow().ready(wanted))
     }
 
     /// Replaces the program on every view of the profile whose program
@@ -373,6 +508,7 @@ impl EngineHost {
     pub(super) fn refresh_profile_scriptlets(&mut self, profile: ProfileId) -> bool {
         #[cfg(feature = "zeus-qa-trace")]
         let trace = self.scriptlet_install_trace(profile, InstallPhase::Refresh);
+        let generation = self.scriptlet_generation(profile);
         let source = self.scriptlet_source(profile);
         let wanted = source.as_deref().map(digest);
         let ids: Vec<ItemId> = self
@@ -386,14 +522,25 @@ impl EngineHost {
                 continue;
             };
             let slot = &observed.scriptlet;
-            let current = slot.0.borrow().as_ref().map(|installed| installed.digest);
-            if current == wanted {
+            {
+                let mut state = slot.0.borrow_mut();
+                let unchanged =
+                    wanted == state.installed.as_ref().map(|installed| installed.digest);
+                if !unchanged {
+                    state.retire(generation);
+                }
+                state.retry_removals(|id| remove(&observed.view, id));
                 #[cfg(feature = "zeus-qa-trace")]
-                trace.record(unchanged_install(slot.0.borrow().as_ref()));
-                continue;
-            }
-            if let Some(old) = slot.0.take().and_then(|installed| installed.id) {
-                remove(&observed.view, &old);
+                state.trace_cleanup(trace);
+                if unchanged || !state.pending_removals.is_empty() {
+                    #[cfg(feature = "zeus-qa-trace")]
+                    trace.record(if state.cleanup_pending() {
+                        InstallResult::CleanupPending
+                    } else {
+                        unchanged_install(state.installed.as_ref())
+                    });
+                    continue;
+                }
             }
             let (Some(source), Some(digest)) = (source.as_ref(), wanted) else {
                 #[cfg(feature = "zeus-qa-trace")]
@@ -402,37 +549,54 @@ impl EngineHost {
             };
             self.scriptlets.adds += 1;
             let add = self.scriptlets.adds;
-            let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
+            let core = observed.view.webview();
+            let state = slot.0.clone();
+            let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new({
+                let core = core.clone();
                 move |error, script| {
+                    let mut state = state.borrow_mut();
                     let script = error.ok().map(|()| script);
-                    with_scriptlets(move |host| {
-                        host.scriptlet_added(
-                            profile,
-                            id,
-                            add,
-                            script,
-                            #[cfg(feature = "zeus-qa-trace")]
-                            trace,
-                        )
-                    });
+                    #[cfg(feature = "zeus-qa-trace")]
+                    let result = if !state
+                        .installed
+                        .as_ref()
+                        .is_some_and(|slot| slot.add == add && slot.id.is_none())
+                    {
+                        InstallResult::Superseded
+                    } else if script.is_some() {
+                        InstallResult::Ok
+                    } else {
+                        InstallResult::CallbackError
+                    };
+                    state.settle(add, script, generation);
+                    state.retry_removals(|id| remove_from_core(&core, id));
+                    #[cfg(feature = "zeus-qa-trace")]
+                    {
+                        state.trace_cleanup(trace);
+                        trace.record(if state.cleanup_pending() {
+                            InstallResult::CleanupPending
+                        } else {
+                            result
+                        });
+                    }
+                    drop(state);
+                    with_scriptlets(move |host| host.scriptlet_added(profile, add));
                     Ok(())
-                },
-            ));
+                }
+            }));
+            slot.0.borrow_mut().installed = Some(Installed {
+                digest,
+                add,
+                id: None,
+            });
             // SAFETY: the view's core stays on its creating STA, where this runs.
             let started = unsafe {
-                observed
-                    .view
-                    .webview()
-                    .AddScriptToExecuteOnDocumentCreated(&HSTRING::from(source.as_str()), &handler)
+                core.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(source.as_str()), &handler)
             };
             if started.is_ok() {
-                slot.0.replace(Some(Installed {
-                    digest,
-                    add,
-                    id: None,
-                }));
                 pending.push(add);
             } else {
+                slot.0.borrow_mut().settle(add, None, generation);
                 #[cfg(feature = "zeus-qa-trace")]
                 trace.record(InstallResult::DispatchError);
                 eprintln!("content blocker: the scriptlet program could not be replaced on a view");
@@ -464,37 +628,7 @@ impl EngineHost {
         true
     }
 
-    fn scriptlet_added(
-        &mut self,
-        profile: ProfileId,
-        view: ItemId,
-        add: u64,
-        id: Option<String>,
-        #[cfg(feature = "zeus-qa-trace")] trace: InstallTrace,
-    ) {
-        #[cfg(feature = "zeus-qa-trace")]
-        {
-            let is_current = self.views.get(&view).is_some_and(|observed| {
-                observed
-                    .scriptlet
-                    .0
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|slot| slot.add == add)
-            });
-            trace.record(if !is_current {
-                InstallResult::Superseded
-            } else if id.is_some() {
-                InstallResult::Ok
-            } else {
-                InstallResult::CallbackError
-            });
-        }
-        if let Some(observed) = self.views.get(&view) {
-            if let Some(stale) = settle_add(&mut observed.scriptlet.0.borrow_mut(), add, id) {
-                remove(&observed.view, &stale);
-            }
-        }
+    fn scriptlet_added(&mut self, profile: ProfileId, add: u64) {
         let done = self.scriptlets.waits.get_mut(&profile).is_some_and(|wait| {
             wait.adds.retain(|pending| *pending != add);
             wait.adds.is_empty()
@@ -504,19 +638,20 @@ impl EngineHost {
         }
     }
 
-    /// Site changes finish applied even when a view missed the program, since
-    /// their network side did; that miss is logged where it happens.
+    /// Preserve the existing bounded wait for an add. Retiring a stale
+    /// registration is a separate requirement for acknowledging the update.
     fn release_scriptlet_wait(&mut self, profile: ProfileId) {
         if let Some(wait) = self.scriptlets.waits.remove(&profile) {
-            if let Some(generation) = wait.generation {
-                self.settle_applied_content_policy(profile, generation);
-            }
+            let clean = !self.scriptlet_cleanup_pending(profile);
             #[cfg(feature = "zeus-qa-trace")]
             for (wanted, done) in wait.qa {
                 done(self.qa_scriptlets_ready(profile, wanted));
             }
             for site in wait.sites {
-                site.finish(true);
+                site.finish(clean);
+            }
+            if let Some(generation) = wait.generation {
+                self.settle_windows_scriptlet_policy(profile, generation, clean);
             }
         }
     }
@@ -530,7 +665,7 @@ impl EngineHost {
     ) {
         match self.scriptlets.waits.get_mut(&profile) {
             Some(wait) => wait.sites.push(completion),
-            None => completion.finish(true),
+            None => completion.finish(!self.scriptlet_cleanup_pending(profile)),
         }
     }
 
@@ -545,11 +680,15 @@ impl EngineHost {
         self.refresh_profile_scriptlets(profile);
         // A generation joins the wait still open from an earlier change; the
         // one it replaces settles now.
+        let clean = !self.scriptlet_cleanup_pending(profile);
         let Some(wait) = self.scriptlets.waits.get_mut(&profile) else {
-            return false;
+            if !clean {
+                self.settle_windows_scriptlet_policy(profile, generation, false);
+            }
+            return !clean;
         };
         if let Some(replaced) = wait.generation.replace(generation) {
-            self.settle_applied_content_policy(profile, replaced);
+            self.settle_windows_scriptlet_policy(profile, replaced, clean);
         }
         true
     }
@@ -607,25 +746,102 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_add_of_the_current_program_is_added_again() {
-        let mut slot = installed(4);
-        assert_eq!(settle_add(&mut slot, 4, None), None);
-        assert!(slot.is_none());
+    fn scriptlet_add_failure_allows_retry() {
+        let mut state = RegistrationState {
+            installed: installed(4),
+            ..Default::default()
+        };
+        state.settle(4, None, 1);
+        assert!(state.installed.is_none());
     }
 
     #[test]
-    fn a_finished_add_is_kept_and_a_replaced_one_removed() {
-        let mut slot = installed(4);
-        assert_eq!(settle_add(&mut slot, 4, Some("a".into())), None);
-        assert_eq!(
-            slot.as_ref().and_then(|installed| installed.id.as_deref()),
-            Some("a")
-        );
-        assert_eq!(
-            settle_add(&mut slot, 3, Some("old".into())).as_deref(),
-            Some("old")
-        );
-        assert_eq!(settle_add(&mut slot, 3, None), None);
-        assert!(slot.is_some());
+    fn scriptlet_register_replace_and_remove() {
+        let mut state = RegistrationState {
+            installed: installed(1),
+            ..Default::default()
+        };
+        state.settle(1, Some("old".into()), 1);
+        assert!(state.ready(Some([1; 32])));
+        state.retire(2);
+        assert!(!state.ready(None));
+        state.retry_removals(|id| {
+            assert_eq!(id, "old");
+            Ok(())
+        });
+        state.installed = installed(2);
+        state.settle(2, Some("new".into()), 2);
+        assert!(state.ready(Some([1; 32])));
+        state.retire(3);
+        state.retry_removals(|id| {
+            assert_eq!(id, "new");
+            Ok(())
+        });
+        assert!(state.ready(None));
+    }
+
+    #[test]
+    fn scriptlet_removal_failure_retains_id_until_success() {
+        let mut state = RegistrationState {
+            installed: installed(1),
+            ..Default::default()
+        };
+        state.settle(1, Some("old".into()), 1);
+        state.retire(2);
+        state.retry_removals(|_| Err((-2147467259, "sanitized".into())));
+        assert_eq!(state.pending_removals, [("old".to_owned(), 2)]);
+        assert!(!state.ready(None));
+        #[cfg(feature = "zeus-qa-trace")]
+        {
+            let error = state.diagnostics.last_removal_error.as_ref().unwrap();
+            assert_eq!(
+                (error.hresult, error.message.as_str(), error.generation),
+                (-2147467259, "sanitized", 2)
+            );
+            assert!(state.diagnostics.stale_registration_detected);
+        }
+        state.retry_removals(|id| {
+            assert_eq!(id, "old");
+            Ok(())
+        });
+        assert!(state.ready(None));
+    }
+
+    #[test]
+    fn scriptlet_late_callback_retains_failed_removal_and_marks_stale() {
+        let mut state = RegistrationState {
+            installed: installed(1),
+            ..Default::default()
+        };
+        state.retire(2);
+        assert!(!state.ready(None));
+        state.settle(1, Some("late".into()), 1);
+        state.retry_removals(|_| Err((-1, "sanitized".into())));
+        assert_eq!(state.pending_removals, [("late".to_owned(), 1)]);
+        assert!(!state.ready(None));
+        #[cfg(feature = "zeus-qa-trace")]
+        assert!(state.diagnostics.stale_registration_detected);
+    }
+
+    #[test]
+    fn scriptlet_duplicate_completion_preserves_active_id_and_retires_extra_id_once() {
+        let mut state = RegistrationState {
+            installed: installed(1),
+            ..Default::default()
+        };
+        state.settle(1, Some("active".into()), 1);
+        state.settle(1, Some("active".into()), 1);
+        assert!(state.ready(Some([1; 32])));
+        state.settle(1, Some("extra".into()), 1);
+        state.settle(1, Some("extra".into()), 1);
+        assert!(!state.ready(Some([1; 32])));
+        #[cfg(feature = "zeus-qa-trace")]
+        assert!(state.diagnostics.stale_registration_detected);
+        assert_eq!(state.pending_removals, [("extra".to_owned(), 1)]);
+        state.retry_removals(|id| {
+            assert_eq!(id, "extra");
+            Ok(())
+        });
+        assert!(state.ready(Some([1; 32])));
     }
 }

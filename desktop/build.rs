@@ -64,7 +64,59 @@ fn main() {
 }
 
 fn record_source_revision() {
-    let git = |args: &[&str]| std::process::Command::new("git").args(args).output().ok();
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .arg("--no-optional-locks")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+    };
+    if Path::new("../.git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=../.git/HEAD");
+    }
+    if env::var_os("CARGO_FEATURE_ZEUS_NATIVE_QA").is_some() {
+        // Cargo otherwise reuses build-script output when these Rust inputs
+        // change without a new Git commit.
+        for source in ["src", "../crates", "../vendor", "../Cargo.lock"] {
+            println!("cargo:rerun-if-changed={source}");
+        }
+        let commit = git(&["rev-parse", "--short=12", "HEAD"])
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .map(|hash| hash.trim().to_owned())
+            .filter(|hash| hash.len() >= 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or_else(|| "unknown".into());
+        let (dirty, state) = match git(&["status", "--porcelain"]) {
+            Some(output) if output.stdout.is_empty() => ("false", "clean"),
+            Some(_) => ("true", "dirty"),
+            None => ("unknown", "unknown"),
+        };
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs().to_string())
+            .unwrap_or_else(|_| "unknown".into());
+        let mut features: Vec<_> = env::vars_os()
+            .filter_map(|(name, _)| {
+                Some(
+                    name.to_str()?
+                        .strip_prefix("CARGO_FEATURE_")?
+                        .to_ascii_lowercase()
+                        .replace('_', "-"),
+                )
+            })
+            .collect();
+        features.sort_unstable();
+        let profile = cargo_profile_name().unwrap_or_else(|| "unknown".into());
+        println!("cargo:rustc-env=ZEUS_GIT_COMMIT={commit}");
+        println!("cargo:rustc-env=ZEUS_GIT_DIRTY={dirty}");
+        println!("cargo:rustc-env=ZEUS_BUILD_TIMESTAMP={timestamp}");
+        println!(
+            "cargo:rustc-env=ZEUS_FEATURE_FINGERPRINT={}",
+            features.join(",")
+        );
+        println!("cargo:rustc-env=ZEUS_BUILD_ID={commit}-{state}-{timestamp}");
+        println!("cargo:rustc-env=ZEUS_BUILD_PROFILE={profile}");
+    }
     let revision = git(&["rev-parse", "HEAD"])
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())

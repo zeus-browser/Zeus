@@ -26,6 +26,14 @@ fn process_times() -> Option<(FILETIME, FILETIME, FILETIME)> {
     .map(|()| (created, kernel, user))
 }
 
+pub fn zeus_native_process_started_epoch_ms() -> Option<u64> {
+    const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+    let (created, _, _) = process_times()?;
+    ticks(created)
+        .checked_sub(UNIX_EPOCH_FILETIME)
+        .map(|ticks| ticks / 10_000)
+}
+
 pub fn zeus_native_process_uptime_ms() -> Option<u64> {
     let (created, _, _) = process_times()?;
     // SAFETY: This reads the system clock into a FILETIME returned by value.

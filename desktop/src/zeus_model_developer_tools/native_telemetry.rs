@@ -22,12 +22,21 @@ pub(super) static TELEMETRY: NativeTelemetryStore = NativeTelemetryStore {
     }),
 };
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(super) struct BuildProvenance {
-    pkg_version: &'static str,
-    target_os: &'static str,
-    target_arch: &'static str,
-    build_profile: &'static str,
+    pkg_version: String,
+    git_commit: String,
+    git_dirty: String,
+    build_id: String,
+    build_timestamp: Option<u64>,
+    feature_fingerprint: String,
+    api_version: String,
+    catalog_hash: String,
+    webview2_runtime_version: Option<String>,
+    process_started_epoch_ms: Option<u64>,
+    target_os: String,
+    target_arch: String,
+    build_profile: String,
     pid: u32,
     uptime_ms: Option<u64>,
 }
@@ -35,14 +44,20 @@ pub(super) struct BuildProvenance {
 impl BuildProvenance {
     pub(super) fn current() -> Self {
         Self {
-            pkg_version: env!("CARGO_PKG_VERSION"),
-            target_os: std::env::consts::OS,
-            target_arch: std::env::consts::ARCH,
-            build_profile: if cfg!(debug_assertions) {
-                "debug"
-            } else {
-                "release"
-            },
+            pkg_version: env!("CARGO_PKG_VERSION").into(),
+            git_commit: env!("ZEUS_GIT_COMMIT").into(),
+            git_dirty: env!("ZEUS_GIT_DIRTY").into(),
+            build_id: env!("ZEUS_BUILD_ID").into(),
+            build_timestamp: env!("ZEUS_BUILD_TIMESTAMP").parse().ok(),
+            feature_fingerprint: env!("ZEUS_FEATURE_FINGERPRINT").into(),
+            api_version: "2.0".into(),
+            catalog_hash: super::build_catalog_hash().into(),
+            webview2_runtime_version: zephium_engine::zeus_webview2_runtime_version()
+                .map(str::to_owned),
+            process_started_epoch_ms: zephium_engine::zeus_native_process_started_epoch_ms(),
+            target_os: std::env::consts::OS.into(),
+            target_arch: std::env::consts::ARCH.into(),
+            build_profile: env!("ZEUS_BUILD_PROFILE").into(),
             pid: std::process::id(),
             uptime_ms: zephium_engine::zeus_native_process_uptime_ms(),
         }
@@ -256,6 +271,44 @@ impl DispatchSpan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeus_model_build_provenance_describes_the_running_binary() {
+        let proof = json!(BuildProvenance::current());
+        for (field, expected) in [
+            ("pkg_version", env!("CARGO_PKG_VERSION")),
+            ("git_commit", env!("ZEUS_GIT_COMMIT")),
+            ("git_dirty", env!("ZEUS_GIT_DIRTY")),
+            ("build_id", env!("ZEUS_BUILD_ID")),
+            ("feature_fingerprint", env!("ZEUS_FEATURE_FINGERPRINT")),
+            ("api_version", "2.0"),
+            ("catalog_hash", super::super::build_catalog_hash()),
+            ("target_os", "windows"),
+            ("target_arch", std::env::consts::ARCH),
+            ("build_profile", env!("ZEUS_BUILD_PROFILE")),
+        ] {
+            assert_eq!(proof[field], expected, "{field}");
+        }
+        assert_eq!(proof["pid"], std::process::id());
+        assert_eq!(
+            proof["build_timestamp"],
+            env!("ZEUS_BUILD_TIMESTAMP").parse::<u64>().unwrap()
+        );
+        assert_eq!(
+            proof["webview2_runtime_version"],
+            json!(zephium_engine::zeus_webview2_runtime_version())
+        );
+        let started = proof["process_started_epoch_ms"].as_u64().unwrap();
+        assert!(started <= epoch_ms());
+        assert!(proof["uptime_ms"].is_u64());
+        let features: Vec<_> = proof["feature_fingerprint"]
+            .as_str()
+            .unwrap()
+            .split(',')
+            .collect();
+        assert!(features.contains(&"zeus-native-qa"));
+        assert!(features.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
 
     #[test]
     fn zeus_model_telemetry_ring_evicts_and_keeps_scope() {

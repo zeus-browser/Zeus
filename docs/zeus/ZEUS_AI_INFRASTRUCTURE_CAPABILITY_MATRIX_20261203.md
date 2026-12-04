@@ -267,11 +267,11 @@ and validation details.
 |---|---|---|
 | 1 | SQLite archive, read-only SQL, saved queries, blob paging, snapshots and diffs, versioned bundle export/import | Profile and Work/owner-scoped data. Live body IDs are separate from archived blob IDs. |
 | 2 | Root and attached CDP sessions, dynamic domain discovery, frame and target inspection | Runtime-reported support and per-event session attribution. Live multi-context verification remains pending. |
-| 3 | Unified archived event graph and `first_divergence` | Distinguishes direct, correlated, and ambiguous edges. Compares structural signatures or sub-kinds and reports capture completeness. |
-| 4 | Real generated filter program and native adapter scriptlet traces | Registration, invocation, guard skips, mutation evidence, generic hook installation and later execution, execution order, timing and rule version. Capture remains bounded and redacted. |
+| 3 | Unified archived event graph and `first_divergence` | Distinguishes direct, correlated, and ambiguous edges. Compares structural signatures or sub-kinds and reports capture completeness. Both `first_divergence` and `diff_runs` report differing known build IDs. |
+| 4 | Real generated filter program and native adapter scriptlet traces | Registration, invocation, guard skips, mutation evidence, generic hook installation and later execution, execution order, timing and rule version. Capture remains bounded and redacted. The Windows registration trace reports pending removals, sanitized HRESULT errors and stale registrations. Refresh acknowledgement waits for stale registration cleanup. |
 | 5 | Versioned probe presets, composition, parameter overrides, bundles and execution history | Scoped preset visibility and execution history in memory and the SQLite `probes` layer when available. |
 | 6 | A/B/n experiments with pause/resume, seeded random order, Cartesian sweeps and adaptive stopping | Live status and persistent archives linked to trial runs. Pause waits between trials after restoration. |
-| 7 | Native self-profiling, process counters, dispatch spans and SQLite timeline rows | Windows QA only. A process-wide 512-span ring reports scoped distributions and recent rows. Process totals and provenance are visible in capabilities. Scoped events are queryable with `WHERE layer = 'native_telemetry'` in `v_events`. |
+| 7 | Native self-profiling, process counters, dispatch spans and SQLite timeline rows | Windows QA only. A process-wide 512-span ring reports scoped distributions and recent rows. Process totals and running-build provenance are visible in capabilities. Runs capture provenance, and `v_runs` exposes build IDs and commits. Scoped events are queryable with `WHERE layer = 'native_telemetry'` in `v_events`. |
 
 See the [self-profiling contract](NATIVE_DEVELOPER_AGENT_TARGET.md#native-self-profiling)
 for the counter, duration and scope semantics.

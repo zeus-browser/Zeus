@@ -617,18 +617,20 @@ impl ZeusResearchDb {
         }
         let conn = self.connection()?;
         let tx = conn.unchecked_transaction().map_err(db_error)?;
-        let metadata = |id| -> Result<Option<(bool, usize)>, String> {
+        let metadata = |id| -> Result<Option<(bool, usize, Option<String>)>, String> {
             tx.query_row(
                 "SELECT degraded,(SELECT count(*) FROM events e WHERE e.scope_key=r.scope_key
-                    AND e.run_id=r.run_id) FROM runs r WHERE scope_key=?1 AND run_id=?2",
+                    AND e.run_id=r.run_id), build_id FROM runs r WHERE scope_key=?1 AND run_id=?2",
                 params![scope_key, id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(db_error)
         };
-        let (Some((left_degraded, left_count)), Some((right_degraded, right_count))) =
-            (metadata(left_run_id)?, metadata(right_run_id)?)
+        let (
+            Some((left_degraded, left_count, left_build)),
+            Some((right_degraded, right_count, right_build)),
+        ) = (metadata(left_run_id)?, metadata(right_run_id)?)
         else {
             return Ok(None);
         };
@@ -697,6 +699,7 @@ impl ZeusResearchDb {
             "ok":true,"left_run_id":left_run_id,"right_run_id":right_run_id,"align_by":align_by,
             "diverged":!first.is_null(),"matched_prefix_len":index,"left_total_events":left_count,
             "right_total_events":right_count,"shared_prefix_tail":prefix_tail,"first_divergence":first,
+            "build_comparison":super::build_comparison(left_build.as_deref(), right_build.as_deref()),
             "completeness":{"left_degraded":left_degraded,"right_degraded":right_degraded,
                 "left_event_count":left_count,"right_event_count":right_count}
         })))

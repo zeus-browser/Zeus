@@ -445,6 +445,12 @@ match the named host and its subdomains. The override expires after 30
 seconds by default and at most 120 seconds. Reset, Native QA Stop, and
 revoking either required preference clear it. Override and reset wait for
 WebView2 to acknowledge the scriptlet program for the next document.
+A failed removal leaves the registration ID attached to its view for retry
+during the next sync, refresh or callback cleanup. Late add callbacks also
+retain their IDs when removal fails. Pending cleanup prevents acknowledgement.
+Windows QA registration traces report `pending_removal_count`,
+`last_removal_error` with HRESULT, fixed message and generation, and
+`stale_registration_detected`. They exclude registration IDs and script content.
 Bypassed network blocks are recorded as `bypassed_qa_override` when the
 trace buffer is available.
 The diagnostics operation reports recent blocker trace counts and observed
@@ -491,7 +497,10 @@ events are written through to the QA SQLite research database at
 database write fails and reports `persistence_write_failures`. Archived
 `list_runs`, `get_run`, and `diff_runs` use the same profile and Work/owner
 scope across restarts. Live body IDs and live timeline layers are still
-process-local. Archived events are available through SQL.
+process-local. Archived events are available through SQL. New runs carry
+`build_id`, `git_commit` and a `provenance` snapshot. The SQLite migration
+makes the first two fields available through `v_runs` and leaves legacy
+rows null.
 
 Work and the owner MCP bridge store each completed `zeus_page_cdp_observe`
 or `zeus_page_experiment` capture before applying the 96 KiB tool reply
@@ -526,7 +535,10 @@ and body-capture failure counts. A numeric zero is an observation. A null or
 absent value gives `missing_left` or `missing_right` if the other side has a
 value. If an explicit path is unobserved on both sides, it gives
 `both_missing`. A `changed` numeric row includes the finite right-minus-left
-`delta`. The capabilities report includes `diff_runs` in `data_ops`.
+`delta`. Both `diff_runs` and `first_divergence` return `build_comparison`
+with `left_build_id`, `right_build_id` and `build_mismatch`. The flag is true
+when both IDs are known and different. A null ID means the build is
+unknown. The capabilities report includes `diff_runs` in `data_ops`.
 
 `event_graph` starts from retained SQLite events in the caller's scope. Supply
 at least one of `run_id`, `event_id`, `request_id`, or `nav_id`. Multiple
@@ -869,9 +881,16 @@ accepts integers from 1 through 200 and defaults to 50. The read remains
 available during A/B runs. `zeus_capabilities` includes `provenance`,
 `native_telemetry` health, and the currently permitted `native_control_ops`.
 
-`provenance` includes `pkg_version`, `target_os`, `target_arch`, `build_profile`,
-`pid`, and `uptime_ms`. Uptime is elapsed wall time since the Win32 process
-creation timestamp and is null if unavailable. `process_metrics` samples
+`provenance` reports `pkg_version`, `git_commit`, `git_dirty`, `build_id`,
+`build_timestamp` (UTC epoch seconds), `feature_fingerprint`, `api_version`
+(`2.0`), `catalog_hash`, `webview2_runtime_version`, `target_os`,
+`target_arch`, `build_profile`, `pid`, `process_started_epoch_ms` and
+`uptime_ms`. The catalog hash covers the compiled owner MCP catalog at full
+permissions and stays stable as runtime permissions change. The runtime
+version is null until a native WebView2 environment is verified. Git metadata
+uses `unknown` when Git is unavailable. Uptime is elapsed wall time since
+Win32 process creation. Unavailable process timestamps and uptime are null.
+`process_metrics` samples
 the current Zeus process: working set, private usage, pagefile usage,
 cumulative user and kernel CPU time in milliseconds, and handle count.
 Each unavailable counter is null. `available` is true if at least one counter

@@ -207,6 +207,14 @@ const PAGE_URL_UTF16_LIMIT: usize = 8 * 1_024;
 const PAGE_URL_UTF8_LIMIT: usize = 8 * 1_024;
 const WINDOWS_PATH_UTF16_LIMIT: usize = 32_767;
 const WINDOWS_PATH_UTF8_LIMIT: usize = 4 * WINDOWS_PATH_UTF16_LIMIT;
+#[cfg(feature = "zeus-qa-trace")]
+static ZEUS_WEBVIEW2_RUNTIME_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+#[cfg(feature = "zeus-qa-trace")]
+pub fn zeus_webview2_runtime_version() -> Option<&'static str> {
+    ZEUS_WEBVIEW2_RUNTIME_VERSION.get().map(String::as_str)
+}
+
 const VERSION_UTF16_LIMIT: usize = 256;
 const VERSION_UTF8_LIMIT: usize = 256;
 
@@ -827,6 +835,8 @@ pub(crate) fn attest_environment(
             ),
         )
     })?;
+    #[cfg(feature = "zeus-qa-trace")]
+    let _ = ZEUS_WEBVIEW2_RUNTIME_VERSION.set(reported_version);
     Ok(())
 }
 

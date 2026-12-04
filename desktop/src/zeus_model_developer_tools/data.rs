@@ -1151,6 +1151,9 @@ fn diff_runs(
     Some(json!({
         "ok":true,"op":"diff_runs","left_run_id":left_id,"right_run_id":right_id,
         "json_path":path,"diffs":diffs.rows,"truncated":diffs.truncated,
+        "build_comparison":zephium_store::zeus_research_db::build_comparison(
+            left_run["build_id"].as_str(), right_run["build_id"].as_str(),
+        ),
         "completeness":{"left":run_completeness(left),"right":run_completeness(right)}
     }))
 }
@@ -1473,7 +1476,7 @@ mod tests {
         let scope = (ProfileId::from(41), Some(WorkId::from(7)));
         for (run, status) in [("r1", 200), ("r2", 503)] {
             db.upsert_run(&research_scope_key(scope), run, "observe", 0, Some("nav1"), None, None,
-                &json!({"degraded":status == 503}).to_string(),
+                &json!({"degraded":status == 503,"build_id":run}).to_string(),
                 &[
                     json!({"layer":"runs","sub_kind":"spa_transition","event_id":"ev1","epoch_ms":1}),
                     json!({"layer":"runs","sub_kind":"network_response","event_id":"ev2","epoch_ms":2,
@@ -1511,6 +1514,12 @@ mod tests {
             "/status"
         );
         assert_eq!(result["completeness"]["right_degraded"], true);
+        assert_eq!(
+            result["build_comparison"],
+            json!({
+                "left_build_id":"r1","right_build_id":"r2","build_mismatch":true
+            })
+        );
         assert!(execute((scope.0, None), &divergence).is_err());
     }
 
@@ -1679,6 +1688,39 @@ mod tests {
         assert_eq!(result["total"], 3);
         assert_eq!(result["truncated_by_byte_budget"], true);
         assert!(result.to_string().len() <= super::super::MAX_BATCH_REPLY_BYTES);
+    }
+
+    #[test]
+    fn zeus_model_data_diff_runs_warns_for_archived_runs_from_different_builds() {
+        let db = std::sync::Arc::new(ZeusResearchDb::open_in_memory().unwrap());
+        let scope = (ProfileId::from(9822), None);
+        let runs = RunsStore::with_test_database(db.clone());
+        for (id, build) in [("r1", "older"), ("r2", "newer")] {
+            let run = json!({
+                "run_id":id,"kind":"observe","epoch_ms":0,"captured_body_ids":[],
+                "build_id":build,"summary":{"ok":true}
+            });
+            db.upsert_run(
+                &research_scope_key(scope),
+                id,
+                "observe",
+                0,
+                None,
+                None,
+                None,
+                &run.to_string(),
+                &[],
+            )
+            .unwrap();
+        }
+        let report = diff_runs(&runs, scope, "r1", "r2", None).unwrap();
+        assert_eq!(report["diffs"], json!([]));
+        assert_eq!(
+            report["build_comparison"],
+            json!({
+                "left_build_id":"older","right_build_id":"newer","build_mismatch":true
+            })
+        );
     }
 
     #[test]

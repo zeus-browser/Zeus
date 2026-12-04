@@ -73,6 +73,10 @@ pub(super) struct RunMetadata {
     tab_id: Option<String>,
     url: Option<String>,
     captured_body_ids: Vec<String>,
+    #[serde(default)]
+    build_id: Option<String>,
+    #[serde(default)]
+    git_commit: Option<String>,
     #[serde(flatten)]
     trial: TrialMetadata,
 }
@@ -82,6 +86,8 @@ pub(super) struct Run {
     #[serde(flatten)]
     metadata: RunMetadata,
     summary: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance: Option<super::native_telemetry::BuildProvenance>,
     #[serde(skip)]
     summary_bytes: usize,
     #[serde(skip)]
@@ -111,6 +117,14 @@ pub(crate) struct RunsStore {
 }
 
 impl RunsStore {
+    #[cfg(test)]
+    pub(super) fn with_test_database(database: Arc<ZeusResearchDb>) -> Self {
+        Self {
+            test_database: Some(database),
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Store> {
         self.cache
             .lock()
@@ -191,9 +205,12 @@ impl RunsStore {
                 tab_id: result["tab_id"].as_str().map(str::to_owned),
                 url,
                 captured_body_ids,
+                build_id: Some(env!("ZEUS_BUILD_ID").into()),
+                git_commit: Some(env!("ZEUS_GIT_COMMIT").into()),
                 trial,
             },
             summary,
+            provenance: Some(super::native_telemetry::BuildProvenance::current()),
             summary_bytes,
             persisted: false,
         };
@@ -636,6 +653,45 @@ mod tests {
             rows[0]["url"]
         );
         assert_eq!(runs.stats(scope)["observe"], 1);
+    }
+
+    #[test]
+    fn zeus_model_runs_store_archives_binary_provenance_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("research.sqlite");
+        let open = || RunsStore {
+            test_database: Some(Arc::new(ZeusResearchDb::open(&path).unwrap())),
+            ..RunsStore::default()
+        };
+        let scope = (ProfileId::from(1), None);
+        let run_id = open().record(
+            scope,
+            Kind::Observe,
+            &json!({
+                "build_id":"spoofed", "git_commit":"spoofed",
+            }),
+        );
+        let store = open();
+        let run = json!(store.get(scope, &run_id).unwrap());
+        assert_eq!(run["build_id"], env!("ZEUS_BUILD_ID"));
+        assert_eq!(run["git_commit"], env!("ZEUS_GIT_COMMIT"));
+        assert_eq!(run["provenance"]["build_id"], run["build_id"]);
+        assert_eq!(run["provenance"]["git_commit"], run["git_commit"]);
+        let rows = store
+            .database()
+            .unwrap()
+            .unwrap()
+            .query_sql(
+                &research_scope_key(scope),
+                "SELECT build_id,git_commit FROM v_runs",
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            rows["rows"],
+            json!([[env!("ZEUS_BUILD_ID"), env!("ZEUS_GIT_COMMIT")]])
+        );
     }
 
     #[test]

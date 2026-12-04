@@ -361,7 +361,7 @@ async fn read_http_message(stream: &mut TcpStream) -> Result<Vec<u8>, HttpReject
     Ok(buf)
 }
 
-fn catalog_hash(tools: &[Value]) -> String {
+pub(super) fn catalog_hash(tools: &[Value]) -> String {
     let encoded = serde_json::to_vec(tools).expect("JSON values are serializable");
     let hash = encoded
         .into_iter()

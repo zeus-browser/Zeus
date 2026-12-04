@@ -1367,6 +1367,27 @@ impl EngineHost {
         self.start_queued_content_policy(profile);
     }
 
+    #[cfg(target_os = "windows")]
+    pub(super) fn settle_windows_scriptlet_policy(
+        &mut self,
+        profile: ProfileId,
+        generation: ContentPolicyGeneration,
+        clean: bool,
+    ) {
+        if clean {
+            self.settle_applied_content_policy(profile, generation);
+            return;
+        }
+        self.emit_content_policy_settlement(
+            profile,
+            generation,
+            ContentRuleSettlement::Unavailable {
+                failure: ContentRuleApplyFailure::NativeCleanup,
+            },
+        );
+        self.start_queued_content_policy(profile);
+    }
+
     fn rollback_content_policy_cohort(
         &mut self,
         registrations: Vec<(

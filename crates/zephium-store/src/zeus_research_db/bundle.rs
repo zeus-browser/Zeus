@@ -25,6 +25,8 @@ const TABLES: [(&str, &[&str]); 5] = [
             "degraded",
             "summary_json",
             "detail_bytes",
+            "build_id",
+            "git_commit",
         ],
     ),
     (
@@ -240,7 +242,8 @@ impl ZeusResearchDb {
                     let value = record
                         .get(*key)
                         .or_else(|| match (table, *key) {
-                            ("events", "event_epoch_ms" | "collected_epoch_ms") => {
+                            ("runs", "build_id" | "git_commit")
+                            | ("events", "event_epoch_ms" | "collected_epoch_ms") => {
                                 Some(&Value::Null)
                             }
                             _ => None,

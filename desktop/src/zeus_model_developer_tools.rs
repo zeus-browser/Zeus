@@ -1021,6 +1021,19 @@ pub(crate) fn owner_bridge_tool_catalog(work: &WorkProductState) -> Vec<Value> {
     )
 }
 
+fn build_catalog_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        // Hash the complete compiled catalog so permission changes do not
+        // change the build's identity.
+        crate::zeus_owner_mcp_bridge::catalog_hash(&owner_bridge_tool_catalog_for_permissions(
+            Some("full"),
+            true,
+            true,
+        ))
+    })
+}
+
 fn owner_bridge_tool_catalog_for_permissions(
     mode: Option<&str>,
     operations_available: bool,

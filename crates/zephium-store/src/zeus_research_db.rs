@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT NOT NULL, scope_key TEXT NOT NULL, kind TEXT NOT NULL,
     epoch_ms INTEGER NOT NULL, nav_id TEXT, parent_run_id TEXT, tab_id TEXT,
     navigation_kind TEXT, page_session_id TEXT, degraded INTEGER NOT NULL DEFAULT 0,
+    build_id TEXT, git_commit TEXT,
     summary_json TEXT NOT NULL CHECK(json_valid(summary_json)), detail_bytes INTEGER NOT NULL,
     PRIMARY KEY(scope_key, run_id)
 ) STRICT;
@@ -93,6 +94,15 @@ fn read_text_json(row: &Row<'_>, index: usize) -> rusqlite::Result<Value> {
             rusqlite::types::Type::Text,
             Box::new(error),
         )
+    })
+}
+
+/// Unknown identities remain null and cannot establish a mismatch.
+pub fn build_comparison(left: Option<&str>, right: Option<&str>) -> Value {
+    json!({
+        "left_build_id": left,
+        "right_build_id": right,
+        "build_mismatch": left.zip(right).is_some_and(|(left, right)| left != right)
     })
 }
 
@@ -191,6 +201,21 @@ impl ZeusResearchDb {
             )
             .map_err(db_error)?;
         }
+        for (name, alter) in [
+            ("build_id", "ALTER TABLE runs ADD COLUMN build_id TEXT"),
+            ("git_commit", "ALTER TABLE runs ADD COLUMN git_commit TEXT"),
+        ] {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runs') WHERE name = ?1)",
+                    [name],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            if !exists {
+                tx.execute_batch(alter).map_err(db_error)?;
+            }
+        }
         tx.commit().map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -229,8 +254,8 @@ impl ZeusResearchDb {
         tx.execute(
             "INSERT OR REPLACE INTO runs
             (scope_key, run_id, kind, epoch_ms, nav_id, parent_run_id, tab_id, navigation_kind,
-             page_session_id, degraded, summary_json, detail_bytes)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+             page_session_id, degraded, summary_json, detail_bytes, build_id, git_commit)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
             params![
                 scope_key,
                 run_id,
@@ -245,7 +270,9 @@ impl ZeusResearchDb {
                 summary_json,
                 summary["summary_bytes"]
                     .as_u64()
-                    .unwrap_or(summary_json.len() as u64)
+                    .unwrap_or(summary_json.len() as u64),
+                summary["build_id"].as_str(),
+                summary["git_commit"].as_str()
             ],
         )
         .map_err(db_error)?;
@@ -847,6 +874,86 @@ mod tests {
                 .unwrap();
             assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
             assert_eq!(graph["edges"], json!([]));
+        }
+    }
+
+    #[test]
+    fn legacy_runs_migrate_and_build_mismatch_survives_reopen_and_bundle_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("research.sqlite");
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(&SCHEMA.replace("    build_id TEXT, git_commit TEXT,\n", ""))
+            .unwrap();
+        legacy
+            .execute_batch(
+                "PRAGMA user_version=1;
+             INSERT INTO runs (scope_key,run_id,kind,epoch_ms,summary_json,detail_bytes)
+             VALUES ('scope','legacy','observe',0,'{}',2);",
+            )
+            .unwrap();
+        drop(legacy);
+        {
+            let db = ZeusResearchDb::open(&path).unwrap();
+            for (id, build) in [("r1", "old"), ("r2", "new")] {
+                db.upsert_run(
+                    "scope",
+                    id,
+                    "observe",
+                    0,
+                    None,
+                    None,
+                    None,
+                    &json!({"build_id":build,"git_commit":"abcdef123456"}).to_string(),
+                    &[],
+                )
+                .unwrap();
+            }
+        }
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let rows = db
+            .query_sql(
+                "scope",
+                "SELECT build_id, git_commit FROM v_runs ORDER BY run_id",
+                0,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            rows["rows"],
+            json!([
+                [null, null],
+                ["old", "abcdef123456"],
+                ["new", "abcdef123456"]
+            ])
+        );
+        let bundle = db.export_bundle("scope", None, false, 64 * 1024).unwrap();
+        db.import_bundle("imported", &bundle).unwrap();
+        for scope in ["scope", "imported"] {
+            for (left, right, expected) in [
+                (
+                    "r1",
+                    "r2",
+                    json!({"left_build_id":"old","right_build_id":"new","build_mismatch":true}),
+                ),
+                (
+                    "legacy",
+                    "r2",
+                    json!({"left_build_id":null,"right_build_id":"new","build_mismatch":false}),
+                ),
+                (
+                    "r1",
+                    "r1",
+                    json!({"left_build_id":"old","right_build_id":"old","build_mismatch":false}),
+                ),
+            ] {
+                let diff = db
+                    .find_first_divergence(scope, left, right, "signature")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(diff["build_comparison"], expected);
+                assert_eq!(diff["diverged"], false);
+            }
         }
     }
 
