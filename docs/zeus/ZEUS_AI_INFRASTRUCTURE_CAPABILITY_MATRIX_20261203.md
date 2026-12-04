@@ -128,7 +128,7 @@ failed rows. Each bucket has its own byte limit. The additive
 `observation_certainty` field carries `observed`, `partial`, or `unknown`.
 Partial and unknown outcomes aggregate alongside routine outcomes and use
 no protected slots. Up to 64 groups carry `repeat_count`, `first_epoch_ms`,
-and `last_epoch_ms`. Groups and up to 120 other recent rows share a 64 KiB
+and `last_epoch_ms`. Groups and up to 120 other recent rows share a 64 KiB base-row
 budget that evicts tail rows first. Observe and experiment results expose
 the evicted occurrence count and epoch span via
 `scriptlet_trace_dropped` and `scriptlet_trace_dropped_range`.
@@ -150,6 +150,13 @@ adapters retain their explicit traces. Routine group hits update counters and
 span in place, with caller attribution and row formatting on the first hit.
 The saved native stack getter is used only when the Error stack hooks are
 safe. Other cases report unknown attribution.
+Scriptlet traces, media lifecycle events and long timers expose up to eight
+frames in `caller_stack`, with caller order, sanitized origin and pathname,
+source coordinates, origin kind and a `wrapper` or `subject` role.
+`primary_caller` is the first subject after filtering observer frames.
+The legacy caller label remains available when supplemental stack data is
+omitted by an export budget. Stack URLs omit credentials, queries and
+fragments. Guarded captures report null stack fields.
 A request chain includes scriptlet rows with an explicit
 `request_id` or a unique match from the same capture. Ambiguous rows carry
 `candidate_request_ids`. The generic `media_pipeline` probe
@@ -207,7 +214,7 @@ counts evicted middle entries. `dropped_long_timers_range` spans their
 scheduled epochs, or is null before any eviction. Each dropped range uses
 `from_epoch_ms` and `to_epoch_ms`. Timeouts under 250 ms pass through
 without a wrapper, record or stack capture. A `WeakMap` caches each
-callback's first sanitized caller. Capture windows and output limits still apply.
+callback's first sanitized caller and stack. Capture windows and output limits still apply.
 Each `timer_id` ties `scheduled_epoch_ms` and `caller` to a
 `status` of `pending`, `fired`, or `cleared`. Fired timers record
 `fired_epoch_ms` and `actual_delay_ms`. Cleared timers record

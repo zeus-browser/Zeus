@@ -119,7 +119,10 @@ test("scriptlet trace pins important events, coalesces routine hits and reports 
     assert.equal(trace.dropped + events.length + 499, 703);
     assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 1504, to_epoch_ms: events[4].epoch_ms - 1 });
     assert.equal(JSON.stringify(trace.summary.events), JSON.stringify(trace.events));
-    assert.ok(Buffer.byteLength(JSON.stringify(events.slice(3))) <= 64 * 1024);
+    const routineAndTail = events.slice(3);
+    const baseRows = routineAndTail.map(({ caller_stack, primary_caller, ...base }) => base);
+    assert.ok(Buffer.byteLength(JSON.stringify(baseRows)) <= 64 * 1024);
+    assert.ok(Buffer.byteLength(JSON.stringify(routineAndTail)) <= 84 * 1024);
     assert.ok(events.every(row => row.caller_source === "page_or_scriptlet" && /^pageCaller:/.test(row.caller)), JSON.stringify(events[0]));
 });
 
@@ -212,18 +215,37 @@ test("uncertain floods leave all protected scriptlet slots intact and report obs
 test("caller attribution distinguishes filtered frames from unavailable frames", () => {
     const { page } = installProbe();
     runInNewContext(`
-        function __qaProgram(target) {
-            window.__zeusQaScriptletTrace.record({ scriptlet: "sample", target, phase: "registered" });
+        function __qaProgram(target, forward) {
+            function __qaInvoke() {
+                window.__zeusQaScriptletTrace.record({ scriptlet: "sample", target, phase: "registered" });
+            }
+            if (forward) {
+                new Proxy(__qaInvoke, {
+                    apply(fn, receiver, args) { return Reflect.apply(fn, receiver, args); }
+                })();
+            } else {
+                __qaInvoke();
+            }
         }
         __qaProgram("filtered");
+        __qaProgram("wrapper-only", true);
         Error.stackTraceLimit = 0;
         __qaProgram("unavailable");
     `, page);
-    const [filtered, unknown] = page.__zeusQaScriptletTrace.events;
+    const [filtered, wrapper, unknown] = page.__zeusQaScriptletTrace.events;
     assert.equal(filtered.caller, null);
     assert.equal(filtered.caller_source, "observer_filtered_out");
+    assert.equal(filtered.caller_stack, null);
+    assert.equal(filtered.primary_caller, null);
+    assert.match(wrapper.caller, /^Object\.apply:\d+:\d+$/);
+    assert.equal(wrapper.caller_source, "page_or_scriptlet");
+    assert.equal(wrapper.caller_stack.length, 1);
+    assert.equal(wrapper.caller_stack[0].role, "wrapper");
+    assert.equal(wrapper.primary_caller, null);
     assert.equal(unknown.caller, null);
     assert.equal(unknown.caller_source, "unknown");
+    assert.equal(unknown.caller_stack, null);
+    assert.equal(unknown.primary_caller, null);
 });
 
 test("observer ON and OFF never invoke page-defined stack getters", () => {
@@ -755,7 +777,7 @@ test("SPA playing requires a session loaded after the transition", () => {
     assert.notEqual(nav.events[1].first_playing_session_id, nav.events[0].first_playing_session_id);
 });
 
-function installMediaProbe(observed = true) {
+function installMediaProbe(observed = true, location = new URL("https://example.test/start")) {
     const addError = new DOMException("cannot add buffer", "NotSupportedError");
     const appendError = new DOMException("cannot append buffer", "QuotaExceededError");
     const loadError = new DOMException("load failed: ?token=secret", "InvalidStateError");
@@ -829,10 +851,117 @@ function installMediaProbe(observed = true) {
     }
     return {
         ...installProbe({ MediaSource, SourceBuffer, HTMLMediaElement, Element, DOMException,
-            URL: PageUrl }, "top_frame", observed),
+            URL: PageUrl, location }, "top_frame", observed),
         addError, appendError, loadError, removeError,
     };
 }
+
+test("nested forwarding retains caller order and provenance without changing calls", () => {
+    const run = (observed, getter) => {
+        const { page, loadError, fire } = installMediaProbe(observed, new URL("https://app.example.test/"));
+        const runScript = (source, filename) => runInNewContext(source, page, { filename });
+        page.expectedLoadError = loadError;
+        runScript(`
+            Error.stackTraceLimit = 32;
+            const video = new HTMLMediaElement();
+            const expectedApiError = {};
+            function scheduledCallback(value) {
+                __qaInvoke(false);
+                return value;
+            }
+            function __qaInvoke(fail) {
+                try {
+                    if (fail) throw expectedApiError;
+                    return JSON.parse('{"value":42}').value;
+                } finally {
+                    window.__zeusQaScriptletTrace?.record({ phase: "mutation", status: "applied" });
+                }
+            }
+            const trampoline = new Proxy(function __qaWrapFixture(op, fail) {
+                if (op === "api") return __qaInvoke(fail);
+                if (op === "timer") return setTimeout(scheduledCallback, 250, 7);
+                video.failLoad = fail;
+                return video.load();
+            }, {
+                apply(fn, receiver, args) { return Reflect.apply(fn, receiver, args); }
+            });
+        `, "https://app.example.test/fixture.js");
+        runScript(`
+            function thirdPartyHelper(op, fail) { return trampoline(op, fail); }
+        `, "https://fixture-user:fixture-password@cdn.other.test/lib.js#frag");
+        runScript(`
+            function pageBusinessLogic(op, fail) { return thirdPartyHelper(op, fail); }
+        `, "https://app.example.test/app.js?token=secret");
+        runScript(`
+            const injectedEntry = eval("(function injectedEntry(op, fail) { return pageBusinessLogic(op, fail); })\\n//# sourceURL=VM724");
+        `, "https://app.example.test/setup.js");
+        runScript(`
+            function extensionEntry(op, fail) { return injectedEntry(op, fail); }
+        `, "chrome-extension://example-extension/bridge.js?private=value#private-fragment");
+        runScript(`
+            function firstHop(op, fail) { return extensionEntry(op, fail); }
+            function secondHop(op, fail) { return firstHop(op, fail); }
+            function thirdHop(op, fail) { return secondHop(op, fail); }
+        `, "https://app.example.test/driver.js");
+        if (getter) runScript(`
+            Object.defineProperty(${getter[0]}, "${getter[1]}", {
+                configurable: true, get() { window.getterReads++; return undefined; }
+            });
+        `, "getter-fixture.js");
+        page.getterReads = 0;
+        const results = runScript(`
+            const results = [thirdHop("api", false), thirdHop("load", false)];
+            try { thirdHop("api", true); } catch (error) { results.push(error === expectedApiError); }
+            try { thirdHop("load", true); } catch (error) { results.push(error === expectedLoadError); }
+            const timerId = thirdHop("timer");
+            [...results, timerId];
+        `, "https://app.example.test/test.js");
+        const outcome = [...results, fire(results.at(-1)), page.getterReads];
+        return {
+            outcome,
+            rows: observed ? [
+                page.__zeusQaScriptletTrace.events[0],
+                page.__zeusQaMediaPipeline.events.find(row => row.op === "load_reinit"),
+                page.__zeusQaRuntimeDiag.long_timers[0],
+            ] : [],
+            callbackTrace: page.__zeusQaScriptletTrace?.events.at(-1),
+        };
+    };
+    const off = run(false);
+    const on = run(true);
+    assert.deepEqual(on.outcome, off.outcome);
+    assert.deepEqual(on.outcome, [42, "load-result", true, true, 1, 7, 0]);
+    assert.equal(on.callbackTrace.primary_caller.fn_name, "scheduledCallback");
+    assert.ok(on.callbackTrace.caller_stack.every(frame => !/(?:__trace|\bwrapped\b)/.test(frame.fn_name)));
+    for (const row of on.rows) {
+        const stack = JSON.parse(JSON.stringify(row.caller_stack));
+        assert.deepEqual(stack.map(({ fn_name, role, script_origin_kind, origin, path }) =>
+            [fn_name, role, script_origin_kind, origin, path]), [
+            ["Object.apply", "wrapper", "same_origin_page", "https://app.example.test", "/fixture.js"],
+            ["thirdPartyHelper", "subject", "third_party_script", "https://cdn.other.test", "/lib.js"],
+            ["pageBusinessLogic", "subject", "same_origin_page", "https://app.example.test", "/app.js"],
+            ["injectedEntry", "subject", "injected_or_eval", null, null],
+            ["extensionEntry", "subject", "extension_or_internal", "chrome-extension://example-extension", "/bridge.js"],
+            ...["firstHop", "secondHop", "thirdHop"].map(name =>
+                [name, "subject", "same_origin_page", "https://app.example.test", "/driver.js"]),
+        ]);
+        assert.ok(stack.every(frame => !/(?:__qa|__trace|\brecord\b)/.test(frame.fn_name)));
+        assert.doesNotMatch(JSON.stringify(stack), /[?#@]|fixture-user|fixture-password|private-fragment|secret/);
+        const { role, ...subject } = stack[1];
+        assert.deepEqual(JSON.parse(JSON.stringify(row.primary_caller)), subject);
+        assert.equal(row.caller, `thirdPartyHelper:${subject.line}:${subject.col}`);
+    }
+    for (const getter of [["Error", "prepareStackTrace"], ["Error", "stackTraceLimit"], ["Error.prototype", "stack"]]) {
+        const guarded = run(true, getter);
+        assert.deepEqual(guarded.outcome, run(false, getter).outcome, getter.join("."));
+        assert.equal(guarded.outcome.at(-1), 0);
+        for (const row of guarded.rows) {
+            assert.equal(row.caller_stack, null);
+            assert.equal(row.primary_caller, null);
+            assert.ok(row.caller === null || row.caller === "unknown");
+        }
+    }
+});
 
 test("appendBuffer totals follow the bound element across load sessions", () => {
     const { page, at, media } = installMediaProbe();
@@ -1351,9 +1480,12 @@ test("short timers pass through and long timers reuse the first sanitized caller
         schedule();
     `, page, { filename: "https://example.test/private" });
     assert.equal(page.stackCaptures, baseline + 1);
-    const callers = Array.from(diag.long_timers, row => row.caller);
-    assert.match(callers[0], /^schedule:\d+:\d+$/);
-    assert.equal(callers[1], callers[0]);
+    const [first, second] = diag.long_timers;
+    assert.match(first.caller, /^schedule:\d+:\d+$/);
+    assert.equal(second.caller, first.caller);
+    assert.ok(first.caller_stack.length >= 1);
+    assert.equal(second.caller_stack, first.caller_stack);
+    assert.equal(second.primary_caller, first.primary_caller);
     page.setTimeout(() => {}, 250);
     assert.equal(page.stackCaptures, baseline + 2);
 });

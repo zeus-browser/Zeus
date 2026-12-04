@@ -189,7 +189,7 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   `from_epoch_ms` and `to_epoch_ms`. The range is null before the first
   eviction. Timeouts under 250 ms pass directly to the native timer without
   a wrapper, record or stack capture. A `WeakMap` caches the sanitized caller
-  from the first recorded use of each callback. Capture windows and output
+  and its stack from the first recorded use of each callback. Capture windows and output
   limits still apply. Each `timer_id` ties `scheduled_epoch_ms` and `caller`
   to a `status` of `pending`, `fired`, or `cleared`. Fired timers record
   `fired_epoch_ms` and `actual_delay_ms`. Cleared timers record
@@ -740,7 +740,7 @@ the protected buckets even when their phase describes a mutation or error.
 They aggregate alongside `no_change`, `not_executed`, and `skipped`. Up to 64
 groups are keyed by scriptlet, phase, target, operation, status, observation
 scope, observability reason, and sanitized request URL hint. The groups share
-a 64 KiB budget with a tail of up to 120 other rows. Groups carry
+a 64 KiB base-row budget with a tail of up to 120 other rows. Groups carry
 `repeat_count`, `first_epoch_ms`, and `last_epoch_ms`. Their representative
 metadata and caller describe the first recorded hit. The span covers the
 earliest and latest occurrence timestamps, including out-of-order hits.
@@ -759,6 +759,28 @@ the native stack getter saved at document start. A defined `Error.prepareStackTr
 an accessor or nonnumeric `Error.stackTraceLimit`, a replaced
 `Error.prototype.stack` getter, setter, or value, or an unavailable native
 getter yields unknown attribution.
+
+Scriptlet traces, `media_pipeline.events` lifecycle rows and
+`runtime_diagnostics.long_timers` carry `caller_stack` and `primary_caller`.
+The stack lists up to eight frames, innermost first, with `fn_name`,
+`origin`, `path`, `line`, `col`, `script_origin_kind`, and `role`.
+Observer frames are filtered. Recognized forwarding frames remain visible
+as `wrapper`. `primary_caller` contains the first `subject` frame without
+`role`. It is null if the stack contains only wrappers. The legacy
+`caller` uses the first wrapper's label in that case.
+
+Origin kinds are `same_origin_page`, `third_party_script`,
+`injected_or_eval`, `extension_or_internal`, and `unknown`.
+Only HTTP(S) and Chrome or Edge extension frames expose an origin and
+pathname. Credentials, queries and fragments are stripped in the probe
+and at the Rust boundary. Paths are capped at 128 characters and recognized
+credential text is redacted. Provenance describes V8's reported stack
+locations, which scripts can label with `sourceURL`.
+Stack fields are null when capture is guarded or unavailable or when the
+supplemental export budget is exhausted. The four scriptlet export groups
+have independent stack budgets totaling 48 KiB. Media lifecycle and timers
+have 48 KiB and 32 KiB respectively. The legacy caller remains available
+when only the stack budget is exhausted.
 
 Observe and experiment results expose `observer_diagnostics.scriptlet_observer_overhead`.
 Its document-lifetime counters are `wrapper_calls`, `snapshot_calls`,

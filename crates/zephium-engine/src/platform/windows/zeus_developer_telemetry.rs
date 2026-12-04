@@ -57,9 +57,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         && __traceText(value) !== "[redacted]" ? value : null;
     const __traceMethod = value => typeof value === "string" && /^[A-Za-z0-9!#$%&'*+.^_\x60|~-]{1,16}$/.test(value)
         ? value.toUpperCase() : null;
-    const __traceUrlPath = url => {
+    const __traceUrlPath = ({ pathname }) => {
         let privateTail = false;
-        return url.pathname.split("/").map(segment => {
+        return pathname.split("/").map(segment => {
             const part = segment.split(";", 1)[0];
             if (privateTail) return "[redacted]";
             privateTail = /^(tokens?|access_token|refresh_token|id_token|api-key|apikey|password|reset-password|authorization)$/i.test(part);
@@ -235,7 +235,51 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         } else compare(before, after, root);
         return { diff, diff_truncated: changedCount > diff.length, changed_count: changedCount };
     };
-    const __traceObserverFrame = /(?:^|\.)(?:__qa\w*|__trace\w*|__zt\w*|__run|record|recordDiff|recordLongTimer|traceMutation|apply|construct)$/;
+    const __traceObserverFrame = /(?:^|\.)(?:__qa\w*|__trace\w*|__zt\w*|__run|record|recordDiff|recordLongTimer|traceMutation)$/;
+    const __traceWrapperFrame = /^(?:bound\s+|(?:Proxy|Reflect|Object|Function(?:\.prototype)?)\.(?:apply|construct)$|(?:apply|construct|(?:scriptlet|adapter)(?:Wrapper|Trampoline))$)/;
+    const __traceFunctionLabel = /^[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)*$/;
+    const __traceFreeze = Object.freeze;
+    const __traceUrlConstructor = URL;
+    const __traceUrlGetter = key => {
+        for (let owner = URL.prototype; owner; owner = Object.getPrototypeOf(owner)) {
+            const descriptor = __traceDescriptor(owner, key);
+            if (descriptor) return descriptor.get;
+        }
+    };
+    const __traceUrlProtocol = __traceUrlGetter("protocol");
+    const __traceUrlHost = __traceUrlGetter("host");
+    const __traceUrlPathname = __traceUrlGetter("pathname");
+    const __tracePageOrigin = location.origin;
+    const __traceDecode = decodeURIComponent;
+    const __traceFrameLocation = location => {
+        let origin = null, path = null, script_origin_kind = "unknown";
+        if (/^(?:blob|data|zeus):/i.test(location)) {
+            script_origin_kind = "extension_or_internal";
+        } else if (/^(?:eval\b|<anonymous>$|VM\d*\b|about:blank(?:[?#]|$)|evalmachine\.<anonymous>$|$)/i.test(location)) {
+            script_origin_kind = "injected_or_eval";
+        } else if (/^(?:https?|chrome-extension|edge-extension):\/\//i.test(location)) {
+            try {
+                const url = new __traceUrlConstructor(location);
+                const protocol = __traceApply(__traceUrlProtocol, url, []);
+                const host = __traceApply(__traceUrlHost, url, []);
+                if (host && host.length <= 253 && /^[a-z0-9.\-:\[\]]+$/i.test(host)) {
+                    const web = protocol === "http:" || protocol === "https:";
+                    const candidate = protocol + "//" + host;
+                    script_origin_kind = web ? (candidate === __tracePageOrigin ? "same_origin_page" : "third_party_script")
+                        : "extension_or_internal";
+                    origin = candidate;
+                    const pathname = __traceApply(__traceUrlPathname, url, []);
+                    if (pathname && !pathname.startsWith("//")) {
+                        const safe = __traceUrlPath({ pathname });
+                        const decoded = __traceDecode(safe);
+                        path = /[@\\\x00-\x1f\x7f]/.test(decoded) || __traceText(decoded) === "[redacted]"
+                            ? "/[redacted]" : safe.slice(0, 128).replace(/%(?:[0-9a-f])?$/i, "");
+                    }
+                }
+            } catch {}
+        }
+        return { origin, path, script_origin_kind };
+    };
     const __stackPrototype = __stackError.prototype;
     const __stackGetPrototype = Object.getPrototypeOf;
     const __stackOwners = [__stackError, __stackFunctionPrototype, __stackObjectPrototype];
@@ -269,24 +313,52 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     const __traceCaller = () => {
         let filtered = false;
         try {
-            if (!__stackGet || !__stackSafe()) return { caller: null, caller_source: "unknown" };
-            const stack = __traceApply(__stackGet, new __stackError(), []);
-            for (const frame of typeof stack === "string" ? stack.slice(0, 8192).split("\n").slice(1, 16) : []) {
-                const match = /^\s*at\s+(?:(.*?)\s+\()?(.+):(\d{1,9}):(\d{1,9})\)?$/.exec(frame);
-                if (!match) continue;
-                const name = (match[1] || "<anonymous>").replace(/^(?:async |new )/, "").replace(/ \[as \w+\]$/, "");
-                if (__traceObserverFrame.test(name)) {
-                    filtered = true;
-                    if (/(?:^|\.)__qa(?:Program|Dispatch)$/.test(name)) break;
-                    continue;
+            if (__stackGet && __stackSafe()) {
+                const stack = __traceApply(__stackGet, new __stackError(), []);
+                const caller_stack = [];
+                let primary_caller = null;
+                for (const frame of typeof stack === "string" ? stack.slice(0, 8192).split("\n").slice(1, 65) : []) {
+                    const body = /^\s*at\s+(.*)$/.exec(frame)?.[1];
+                    if (!body) continue;
+                    const named = /^([^()]+?) \((.*)\)$/.exec(body);
+                    const name = (named?.[1] ?? "<anonymous>").replace(/^(?:async |new )+/, "").replace(/ \[as [\w$]+\]$/, "");
+                    if (__traceObserverFrame.test(name)) {
+                        filtered = true;
+                        if (/(?:^|\.)__qa(?:Program|Dispatch)$/.test(name)) break;
+                        continue;
+                    }
+                    const wrapper = __traceWrapperFrame.test(name);
+                    const source = named?.[2] ?? body.replace(/^async /, "");
+                    const coords = /^(.*):(\d{1,9}):(\d{1,9})$/.exec(source);
+                    if ((!coords && !(wrapper && (source === "native" || source === "<anonymous>")))
+                        || source.startsWith("node:")) continue;
+                    const label = name.replace(/^bound\s+/, "");
+                    const fn_name = label.length <= 80 && __traceFunctionLabel.test(label) && __traceText(label) !== "[redacted]"
+                        ? label : "<anonymous>";
+                    const details = { fn_name, ...__traceFrameLocation(coords?.[1] ?? ""), line: +(coords?.[2] ?? 0), col: +(coords?.[3] ?? 0) };
+                    caller_stack.push(__traceFreeze({ ...details, role: wrapper ? "wrapper" : "subject" }));
+                    if (!wrapper && primary_caller === null) primary_caller = __traceFreeze(details);
+                    if (caller_stack.length === 8) break;
                 }
-                if (match[2].startsWith("node:")) continue;
-                if (!/^(?:<anonymous>|[a-zA-Z_$][\w.$<>]{0,79})$/.test(name)) continue;
-                // Keep the function label and coordinates only. Stack locations can carry secrets.
-                return { caller: __traceText(name + ":" + match[3] + ":" + match[4]), caller_source: "page_or_scriptlet" };
+                if (caller_stack.length) {
+                    const { fn_name, line, col } = primary_caller ?? caller_stack[0];
+                    return { caller: fn_name + ":" + line + ":" + col, caller_source: "page_or_scriptlet",
+                        caller_stack: __traceFreeze(caller_stack), primary_caller };
+                }
             }
         } catch {}
-        return { caller: null, caller_source: filtered ? "observer_filtered_out" : "unknown" };
+        return { caller: null, caller_source: filtered ? "observer_filtered_out" : "unknown", caller_stack: null, primary_caller: null };
+    };
+    // Bound supplemental attribution at export without displacing base evidence rows.
+    const __traceBudgetCallers = (rows, remaining) => {
+        for (let i = rows.length - 1; i >= 0; i--) {
+            const row = rows[i];
+            if (!row.caller_stack) continue;
+            const bytes = __stringify(row.caller_stack).length + __stringify(row.primary_caller).length + 35;
+            if (bytes <= remaining) remaining -= bytes;
+            else rows[i] = __traceFreeze({ ...row, caller_stack: null, primary_caller: null });
+        }
+        return rows;
     };
     if (!window.__zeusQaScriptletTrace) {
         // Collect document-start owners once, before a scriptlet or page can
@@ -331,16 +403,25 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         const retain = (tier, key, row) => {
             if (tier.rows.size === tier.cap) evict(tier);
-            const bytes = encode(__stringify(row)).length + 1;
+            const { caller_stack, primary_caller, ...base } = row;
+            const bytes = encode(__stringify(base)).length + 1;
             const { repeat_count, first_epoch_ms, last_epoch_ms } = row;
             tier.rows.set(key, { row: Object.freeze(row), bytes, repeat_count, first_epoch_ms, last_epoch_ms });
             tier.bytes += bytes;
             enforceBudget(tier);
         };
-        const events = () => [init, change, error, routine, tail].flatMap(tier => [...tier.rows.values()])
-            .map(({ row, repeat_count, first_epoch_ms, last_epoch_ms }) => repeat_count > 1
-                ? Object.freeze({ ...row, repeat_count, first_epoch_ms, last_epoch_ms }) : row)
-            .sort((a, b) => a.epoch_ms - b.epoch_ms || a.execution_order - b.execution_order);
+        const byOccurrence = (a, b) => a.epoch_ms - b.epoch_ms || a.execution_order - b.execution_order;
+        const exportTiers = (tiers, callerBytes) => __traceBudgetCallers(
+            tiers.flatMap(tier => [...tier.rows.values()])
+                .map(({ row, repeat_count, first_epoch_ms, last_epoch_ms }) => repeat_count > 1
+                    ? Object.freeze({ ...row, repeat_count, first_epoch_ms, last_epoch_ms }) : row)
+                .sort(byOccurrence), callerBytes);
+        const events = () => [
+            ...exportTiers([init], 8 * 1024),
+            ...exportTiers([change], 16 * 1024),
+            ...exportTiers([error], 8 * 1024),
+            ...exportTiers([routine, tail], 16 * 1024)
+        ].sort(byOccurrence);
         const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min ? value : null;
         const boolean = value => typeof value === "boolean" ? value : null;
         Object.defineProperty(window, "__zeusQaScriptletTrace", {
@@ -509,7 +590,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const original = target?.[op];
             if (typeof original !== "function") return;
             target[op] = new Proxy(original, {
-                apply(native, receiver, args) {
+                apply: function __traceObserveApply(native, receiver, args) {
                     let result;
                     try {
                         result = apply(native, receiver, args);
@@ -572,7 +653,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         for (const method of ["pushState", "replaceState"]) {
             try {
                 pageHistory[method] = new Proxy(pageHistory[method], {
-                    apply(native, receiver, args) {
+                    apply: function __traceHistoryApply(native, receiver, args) {
                         const result = apply(native, receiver, args);
                         try { if (receiver === pageHistory) recordTransition(method); } catch {}
                         return result;
@@ -633,7 +714,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     }
                     // Bound supplemental request details independently of timer retention.
                     let requestBytes = 96 * 1024;
-                    return rows.map(timer => {
+                    return __traceBudgetCallers(rows.map(timer => {
                         const { triggered_requests, ...row } = timer;
                         row.t_ms = Math.round(row.t_ms);
                         for (const request of triggered_requests ?? []) {
@@ -646,7 +727,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                             (row.triggered_requests ??= []).push({ ...request });
                         }
                         return row;
-                    });
+                    }), 32 * 1024);
                 },
                 get total_long_timers() { return totalLongTimers; },
                 get dropped_long_timers() { return droppedLongTimers; },
@@ -656,7 +737,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         });
         try {
             window.setTimeout = new Proxy(window.setTimeout, {
-                apply(native, receiver, args) {
+                apply: function __traceTimerApply(native, receiver, args) {
                     const callback = args[0];
                     const delay = args[1];
                     // Native handles string callbacks and delays with custom coercion.
@@ -666,16 +747,16 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     }
                     const delayMs = delay | 0;
                     if (delayMs < 250) return apply(native, receiver, args);
-                    let scheduled, caller, wrapped, id;
+                    let scheduled, attribution, wrapped, id;
                     try {
                         scheduled = __elapsed();
                         if (timerCallerCache.has(callback)) {
-                            caller = timerCallerCache.get(callback);
+                            attribution = timerCallerCache.get(callback);
                         } else {
-                            caller = __traceCaller().caller ?? "unknown";
-                            timerCallerCache.set(callback, caller);
+                            attribution = __traceCaller();
+                            timerCallerCache.set(callback, attribution);
                         }
-                        wrapped = function (...params) {
+                        wrapped = function __traceTimerCallback(...params) {
                             const prev = activeTimerId;
                             activeTimerId = null;
                             try {
@@ -701,7 +782,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         if (wrapped) {
                             const row = {
                                 timer_id:id, scheduled_epoch_ms:Math.round(__origin + scheduled),
-                                t_ms:scheduled, delay_ms:delayMs, caller, status:"pending",
+                                t_ms:scheduled, delay_ms:delayMs, caller:attribution.caller ?? "unknown",
+                                caller_stack:attribution.caller_stack, primary_caller:attribution.primary_caller, status:"pending",
                                 fired_epoch_ms:null, actual_delay_ms:null, cleared_epoch_ms:null
                             };
                             if (initialTimers.length < PINNED_TIMERS) {
@@ -796,7 +878,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             Object.defineProperty(responsePrototype, "body", {
                 ...descriptor,
                 get: new Proxy(descriptor.get, {
-                    apply(native, response, args) {
+                    apply: function __traceResponseBodyApply(native, response, args) {
                         const stream = apply(native, response, args);
                         try {
                             if (stream && !streams.has(stream)) {
@@ -840,7 +922,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const xhrRequests = new WeakMap();
         try {
             xhrPrototype.open = new Proxy(xhrPrototype.open, {
-                apply(native, xhr, args) {
+                apply: function __traceXhrOpenApply(native, xhr, args) {
                     let previous, entry;
                     try {
                         previous = xhrRequests.get(xhr);
@@ -882,7 +964,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         try {
             xhrPrototype.send = new Proxy(xhrPrototype.send, {
-                apply(native, xhr, args) {
+                apply: function __traceXhrSendApply(native, xhr, args) {
                     // Register before send for synchronous XHR as well.
                     try { watchXhr(xhr); } catch {}
                     let timer, request, t;
@@ -985,7 +1067,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 },
                 get events() {
                     const oldest = (mediaNext + mediaRing.length - mediaSize) % mediaRing.length;
-                    return __snap({ length: mediaSize }, (_, i) => mediaRing[(oldest + i) % mediaRing.length]);
+                    return __traceBudgetCallers(__snap({ length: mediaSize }, (_, i) =>
+                        mediaRing[(oldest + i) % mediaRing.length]), 48 * 1024);
                 }
             })
         });
@@ -1198,7 +1281,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 Object.defineProperty(owner, key, {
                     ...descriptor,
                     [slot]:new Proxy(descriptor[slot], {
-                        apply(native, receiver, args) {
+                        apply: function __traceLifecycleApply(native, receiver, args) {
                             let context, t;
                             try {
                                 context = prepare(receiver, args);
@@ -2031,6 +2114,132 @@ fn scriptlet_url_hint(raw: &str) -> Option<String> {
     (hint.len() <= 160).then_some(hint)
 }
 
+fn sanitized_caller_origin(value: &Value, kind: &str) -> Option<String> {
+    let url = url::Url::parse(value.as_str()?).ok()?;
+    match (kind, url.scheme()) {
+        ("same_origin_page" | "third_party_script", "http" | "https")
+        | ("extension_or_internal", "chrome-extension" | "edge-extension") => {}
+        _ => return None,
+    }
+    let host = url.host_str().filter(|host| {
+        host.len() <= 253
+            && host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b".-:[]".contains(&byte))
+    })?;
+    let mut origin = format!("{}://{host}", url.scheme());
+    if let Some(port) = url.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    Some(origin)
+}
+
+fn sanitized_caller_path(value: &Value) -> Option<String> {
+    let path = value.as_str()?.split(['?', '#']).next()?;
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+        || path.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let url = url::Url::parse(&format!("https://example.invalid{path}")).ok()?;
+    let path = diagnostic_path(&url);
+    // Decode only for redaction checks. The exported pathname stays URL-encoded.
+    let encoded = path
+        .replace('+', "%2B")
+        .replace('&', "%26")
+        .replace('=', "%3D");
+    let (decoded, _) = url::form_urlencoded::parse(encoded.as_bytes()).next()?;
+    if decoded.contains(['@', '\\'])
+        || decoded.chars().any(char::is_control)
+        || scriptlet_sensitive_preview(&decoded)
+    {
+        return Some("/[redacted]".to_owned());
+    }
+    let mut path: String = path.chars().take(128).collect();
+    if let Some(index) = path.rfind('%').filter(|index| path.len() - index < 3) {
+        path.truncate(index);
+    }
+    Some(path)
+}
+
+fn sanitized_caller_frame(value: &Value) -> Option<Value> {
+    let name = value["fn_name"].as_str()?;
+    let leaf = name.rsplit('.').next()?;
+    if ["__qa", "__trace", "__zt"]
+        .iter()
+        .any(|prefix| leaf.starts_with(prefix))
+        || matches!(
+            leaf,
+            "__run" | "record" | "recordDiff" | "recordLongTimer" | "traceMutation"
+        )
+        || name.len() > 80
+        || !(name == "<anonymous>"
+            || name.split('.').all(|part| {
+                let mut bytes = part.bytes();
+                bytes
+                    .next()
+                    .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$'))
+                    && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+            }))
+    {
+        return None;
+    }
+    let name = if scriptlet_sensitive_preview(name) {
+        "<anonymous>"
+    } else {
+        name
+    };
+    let kind = value["script_origin_kind"].as_str().filter(|kind| {
+        matches!(
+            *kind,
+            "same_origin_page"
+                | "third_party_script"
+                | "injected_or_eval"
+                | "extension_or_internal"
+                | "unknown"
+        )
+    })?;
+    let role = value["role"]
+        .as_str()
+        .filter(|role| matches!(*role, "subject" | "wrapper"))?;
+    let origin = sanitized_caller_origin(&value["origin"], kind);
+    let path = origin
+        .as_ref()
+        .and_then(|_| sanitized_caller_path(&value["path"]));
+    Some(json!({
+        "fn_name":name, "origin":origin, "path":path,
+        "line":value["line"].as_u64().filter(|line| *line <= 999_999_999)?,
+        "col":value["col"].as_u64().filter(|col| *col <= 999_999_999)?,
+        "script_origin_kind":kind, "role":role
+    }))
+}
+
+fn sanitized_caller_stack(value: &Value) -> Option<Vec<Value>> {
+    let frames: Vec<_> = value
+        .as_array()?
+        .iter()
+        .take(8)
+        .filter_map(sanitized_caller_frame)
+        .collect();
+    (!frames.is_empty()).then_some(frames)
+}
+
+fn sanitized_caller_attribution(item: &Value) -> (Option<Vec<Value>>, Option<Value>) {
+    let stack = sanitized_caller_stack(&item["caller_stack"]);
+    let primary = stack.as_ref().and_then(|frames| {
+        let mut primary = frames
+            .iter()
+            .find(|frame| frame["role"] == "subject")?
+            .as_object()?
+            .clone();
+        primary.remove("role");
+        Some(Value::Object(primary))
+    });
+    (stack, primary)
+}
+
 fn scriptlet_request_method(value: &Value) -> Option<String> {
     let method = value.as_str()?;
     ((1..=16).contains(&method.len())
@@ -2155,6 +2364,7 @@ pub fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         Some(kind @ ("top_frame" | "subframe")) => kind,
         _ => "unknown",
     };
+    let (caller_stack, primary_caller) = sanitized_caller_attribution(item);
     let caller_source = match item["caller_source"].as_str() {
         Some(source @ ("page_or_scriptlet" | "observer_filtered_out")) => source,
         _ => "unknown",
@@ -2185,6 +2395,8 @@ pub fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         "after_preview": preview("after_preview"),
         "caller": (caller_source != "observer_filtered_out").then(|| scriptlet_preview(&item["caller"])).flatten(),
         "caller_source": caller_source,
+        "caller_stack": caller_stack,
+        "primary_caller": primary_caller,
         "status": status,
         "observation_scope": observation_scope,
         "observability_reason": scriptlet_preview(&item["observability_reason"]),
@@ -2522,6 +2734,7 @@ fn media_lifecycle_event(item: &Value, t_ms: u64, epoch_ms: u64) -> Option<Value
     } else {
         "unknown"
     };
+    let (caller_stack, primary_caller) = sanitized_caller_attribution(item);
     let mut event = json!({
         "kind":"media_lifecycle","op":op,"t_ms":t_ms,"epoch_ms":epoch_ms,"status":status,
         "media_instance_id":telemetry_id(&item["media_instance_id"], "m"),
@@ -2530,7 +2743,8 @@ fn media_lifecycle_event(item: &Value, t_ms: u64, epoch_ms: u64) -> Option<Value
         "playback_session_id":telemetry_id(&item["playback_session_id"], "s"),
         "previous_session_id":telemetry_id(&item["previous_session_id"], "s"),
         "before_state":before,"after_state":after,"state_diff":state_diff,
-        "causal_certainty":certainty,"causal_basis":basis,"caller":caller,"caller_source":caller_source
+        "causal_certainty":certainty,"causal_basis":basis,"caller":caller,"caller_source":caller_source,
+        "caller_stack":caller_stack,"primary_caller":primary_caller
     });
     if op == "remove_source_buffer" {
         event["source_buffer_id"] = json!(telemetry_id(&item["source_buffer_id"], "sb_"));
@@ -2924,12 +3138,14 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
                 ),
                 _ => return None,
             };
+            let (caller_stack, primary_caller) = sanitized_caller_attribution(item);
             let mut row = json!({
                 "timer_id":opt_u64(item, "timer_id").filter(|id| (1..=i32::MAX as u64).contains(id))?,
                 "epoch_ms":scheduled, "scheduled_epoch_ms":scheduled,
                 "t_ms":opt_u64(item, "t_ms")?,
                 "delay_ms":opt_u64(item, "delay_ms").filter(|delay| (250..=i32::MAX as u64).contains(delay))?,
-                "caller":caller, "status":status, "fired_epoch_ms":fired,
+                "caller":caller, "caller_stack":caller_stack, "primary_caller":primary_caller,
+                "status":status, "fired_epoch_ms":fired,
                 "actual_delay_ms":actual_delay, "cleared_epoch_ms":cleared
             });
             let triggered_requests: Vec<_> = item["triggered_requests"]
@@ -3359,6 +3575,76 @@ mod tests {
         );
     }
 
+    #[test]
+    fn scriptlet_caller_stack_rebuilds_primary_and_bounds_untrusted_frames() {
+        let wrapper = json!({
+            "fn_name":"Object.apply","role":"wrapper","script_origin_kind":"extension_or_internal",
+            "origin":"edge-extension://fixture/hidden?token=secret#frag","path":"/bridge.js#frag",
+            "line":0,"col":0,"untrusted":"secret"
+        });
+        let subject = json!({
+            "fn_name":"businessLogic","role":"subject","script_origin_kind":"third_party_script",
+            "origin":"https://fixture-user:fixture-password@cdn.example.test:8443/private?token=secret#frag",
+            "path":"/lib.js?token=secret#frag","line":42,"col":3
+        });
+        let mut entries = vec![wrapper.clone(), subject.clone()];
+        entries.extend(std::iter::repeat_n(subject.clone(), 8));
+        let input = json!({
+            "scriptlet":"sample","phase":"mutation","caller":"businessLogic:42:3",
+            "caller_source":"page_or_scriptlet","caller_stack":entries,"primary_caller":wrapper
+        });
+        let row = scriptlet_trace_event(&input).unwrap();
+        let stack = row["caller_stack"].as_array().unwrap();
+        assert_eq!(stack.len(), 8);
+        assert_eq!(
+            stack[0],
+            json!({"fn_name":"Object.apply","role":"wrapper","script_origin_kind":"extension_or_internal",
+                "origin":"edge-extension://fixture","path":"/bridge.js","line":0,"col":0})
+        );
+        let primary = json!({"fn_name":"businessLogic","script_origin_kind":"third_party_script",
+            "origin":"https://cdn.example.test:8443","path":"/lib.js","line":42,"col":3});
+        assert_eq!(row["primary_caller"], primary);
+        assert_eq!(row["caller"], "businessLogic:42:3");
+        assert_eq!(row["caller_source"], "page_or_scriptlet");
+        assert!(!row.to_string().contains("secret"));
+        assert!(!row.to_string().contains("fixture-user"));
+
+        for (key, invalid) in [
+            ("role", json!("observer")),
+            ("script_origin_kind", json!("page")),
+            ("fn_name", json!("__qaRecord")),
+            ("line", json!(-1)),
+            ("col", json!(1.5)),
+        ] {
+            let mut frame = subject.clone();
+            frame[key] = invalid;
+            assert!(sanitized_caller_stack(&json!([frame])).is_none(), "{key}");
+        }
+        assert_eq!(
+            sanitized_caller_attribution(&json!({"caller_stack":[wrapper]})).1,
+            None
+        );
+        assert_eq!(
+            sanitized_caller_attribution(&json!({"primary_caller":subject})),
+            (None, None)
+        );
+
+        let mut frame = subject;
+        frame["path"] = json!("/%74oken/private");
+        frame["fn_name"] = json!("readPassword");
+        let clean = sanitized_caller_frame(&frame).unwrap();
+        assert_eq!(clean["path"], "/[redacted]");
+        assert_eq!(clean["fn_name"], "<anonymous>");
+        frame["path"] = json!(format!("/{}%20.js", "x".repeat(126)));
+        assert_eq!(
+            sanitized_caller_frame(&frame).unwrap()["path"],
+            format!("/{}", "x".repeat(126))
+        );
+        frame["script_origin_kind"] = json!("injected_or_eval");
+        let clean = sanitized_caller_frame(&frame).unwrap();
+        assert!(clean["origin"].is_null() && clean["path"].is_null());
+    }
+
     #[cfg(feature = "zeus-qa-trace")]
     #[test]
     fn runtime_rows_are_windowed_and_redacted_with_document_timer_total() {
@@ -3378,6 +3664,8 @@ mod tests {
                         ]},
                     {"timer_id":3,"t_ms":21,"scheduled_epoch_ms":121,"delay_ms":200,"caller":"short:12:9","status":"pending"},
                     {"timer_id":4,"t_ms":22,"scheduled_epoch_ms":122,"delay_ms":600,"caller":"tick:12:9",
+                        "caller_stack":[{"fn_name":"tick","role":"subject","script_origin_kind":"same_origin_page",
+                            "origin":"https://example.test/private?token=secret","path":"/timer.js#frag","line":12,"col":9}],
                         "status":"cleared","cleared_epoch_ms":123}
                 ],
                 "data_consumptions":[
@@ -3399,9 +3687,14 @@ mod tests {
             rows["long_timers"],
             json!([
                 {"timer_id":2,"t_ms":20,"epoch_ms":120,"scheduled_epoch_ms":120,"delay_ms":250,"caller":"unknown",
+                    "caller_stack":null,"primary_caller":null,
                     "status":"fired","fired_epoch_ms":380,"actual_delay_ms":260,"cleared_epoch_ms":null,
                     "triggered_requests":[{"method":"POST","url":"https://example.test/api","epoch_ms":381,"t_ms":281}]},
                 {"timer_id":4,"t_ms":22,"epoch_ms":122,"scheduled_epoch_ms":122,"delay_ms":600,"caller":"tick:12:9",
+                    "caller_stack":[{"fn_name":"tick","role":"subject","script_origin_kind":"same_origin_page",
+                        "origin":"https://example.test","path":"/timer.js","line":12,"col":9}],
+                    "primary_caller":{"fn_name":"tick","script_origin_kind":"same_origin_page",
+                        "origin":"https://example.test","path":"/timer.js","line":12,"col":9},
                     "status":"cleared","fired_epoch_ms":null,"actual_delay_ms":null,"cleared_epoch_ms":123}
             ])
         );
@@ -3569,6 +3862,8 @@ mod tests {
             "playback_session_id":"s3","previous_session_id":"s3",
             "causal_certainty":"confirmed","causal_basis":"object_url_binding",
             "caller":"selectMedia:7:10","caller_source":"page_or_scriptlet",
+            "caller_stack":[{"fn_name":"selectMedia","origin":"https://example.test","path":"/media.js",
+                "line":7,"col":10,"script_origin_kind":"same_origin_page","role":"subject"}],
             "before_state":{"has_src":true,"src_kind":"blob","has_src_object":false,
                 "media_source_id":"ms_1","ready_state":4,"network_state":2,"paused":false,
                 "current_time_ms":1250.25,"playback_session_id":"s3","url":"https://host/path?token=secret"},
@@ -3600,6 +3895,14 @@ mod tests {
             assert_eq!(clean[key], input[key]);
         }
         assert!(!clean.to_string().contains("secret"));
+        assert_eq!(clean["caller_stack"], input["caller_stack"]);
+        assert_eq!(
+            clean["primary_caller"],
+            json!({
+                "fn_name":"selectMedia","origin":"https://example.test","path":"/media.js",
+                "line":7,"col":10,"script_origin_kind":"same_origin_page"
+            })
+        );
         assert!(clean.get("error_name").is_none());
 
         input["op"] = json!("remove_source_buffer");
