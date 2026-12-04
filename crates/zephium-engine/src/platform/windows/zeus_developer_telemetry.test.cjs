@@ -758,40 +758,79 @@ test("SPA playing requires a session loaded after the transition", () => {
 function installMediaProbe(observed = true) {
     const addError = new DOMException("cannot add buffer", "NotSupportedError");
     const appendError = new DOMException("cannot append buffer", "QuotaExceededError");
+    const loadError = new DOMException("load failed: ?token=secret", "InvalidStateError");
+    const removeError = new DOMException("buffer not found: ?token=secret", "NotFoundError");
     class SourceBuffer extends EventTarget {
         appendBuffer(data) { if (!data) throw appendError; }
         abort() {}
     }
     class MediaSource extends EventTarget {
-        get readyState() { return "open"; }
+        #buffers = new Set();
+        get readyState() { return this.#buffers ? "open" : "closed"; }
         addSourceBuffer(type) {
             if (!type) throw addError;
-            return new SourceBuffer();
+            const buffer = new SourceBuffer();
+            this.#buffers.add(buffer);
+            return buffer;
+        }
+        removeSourceBuffer(buffer) {
+            if (!this.#buffers.delete(buffer)) throw removeError;
+            return buffer;
         }
         endOfStream() {}
     }
     class Element {
-        setAttribute(name, value) { this[name.toLowerCase() + "Value"] = String(value); }
-        removeAttribute(name) { delete this[name.toLowerCase() + "Value"]; }
+        getAttribute(name) { return this[name.toLowerCase() + "Value"] ?? null; }
+        setAttribute(name, value) { this[String(name).toLowerCase() + "Value"] = String(value); return this; }
+        removeAttribute(name) { delete this[String(name).toLowerCase() + "Value"]; return this; }
     }
     class HTMLMediaElement extends Element {
+        #object = null;
+        #ready = 0;
+        #network = 0;
+        #paused = true;
+        #time = 0;
         localName = "video";
         buffered = { length: 0 };
-        get srcObject() { return this.object ?? null; }
-        set srcObject(value) { this.object = value; }
-        get src() { return this.srcValue ?? ""; }
-        set src(value) { this.srcValue = value; }
+        get srcObject() { return this.#object; }
+        set srcObject(value) { this.#object = value; }
+        get src() {
+            if (!(#paused in this)) throw new TypeError("invalid media receiver");
+            return this.srcValue ?? "";
+        }
+        set src(value) { this.srcValue = String(value); }
         get currentSrc() { return this.current ?? ""; }
+        get readyState() { return this.#ready; }
+        get networkState() { return this.#network; }
+        get paused() { return this.#paused; }
+        get currentTime() { return this.#time; }
+        play() {
+            this.#paused = false;
+            this.#time = 1.25;
+            this.#ready = 4;
+            this.#network = 2;
+            this.onMediaEvent?.("playing");
+            return "play-result";
+        }
+        load() {
+            if (this.failLoad) throw loadError;
+            this.#paused = true;
+            this.#time = 0;
+            this.#ready = 0;
+            this.#network = 1;
+            this.onMediaEvent?.("loadstart");
+            return "load-result";
+        }
     }
     let nextUrl = 0;
     class PageUrl extends URL {
         static createObjectURL() { return "blob:https://example.test/" + ++nextUrl; }
-        static revokeObjectURL() {}
+        static revokeObjectURL(url) { return String(url).startsWith("blob:"); }
     }
     return {
         ...installProbe({ MediaSource, SourceBuffer, HTMLMediaElement, Element, DOMException,
             URL: PageUrl }, "top_frame", observed),
-        addError, appendError,
+        addError, appendError, loadError, removeError,
     };
 }
 
@@ -903,13 +942,150 @@ test("MSE exceptions preserve the thrown object and leave ownership usable", () 
         assert.equal(appendFailure.reason, "QuotaExceededError");
         for (const row of [addFailure, added, appendFailure, appended]) {
             assert.equal(row.media_source_id, added.media_source_id);
-            assert.equal(row.session_id, pipeline.events[0].playback_session_id);
-            assert.equal(row.media_instance_id, pipeline.events[0].media_instance_id);
+            const load = pipeline.events.find(row => row.ev === "loadstart");
+            assert.equal(row.session_id, load.playback_session_id);
+            assert.equal(row.media_instance_id, load.media_instance_id);
             assert.equal(row.ownership_status, "confirmed");
         }
         assert.equal(pipeline.append_summary.total_count, 1);
         assert.equal(appended.byte_length, 5);
     }
+});
+
+function mediaLifecycleScenario(observed) {
+    const { page, at, media, loadError, removeError } = installMediaProbe(observed);
+    const video = new page.HTMLMediaElement();
+    const source1 = new page.MediaSource();
+    const source2 = new page.MediaSource();
+    const url = page.URL.createObjectURL(source1);
+    const buffer = source1.addSourceBuffer("video/mp4");
+    const external = "https://alice:password@example.test/video.mp4?token=secret";
+    const events = [];
+    const states = [];
+    const results = [];
+    const thrown = [];
+    let coercions = 0;
+    let getterReads = 0;
+    const readTime = Object.getOwnPropertyDescriptor(page.HTMLMediaElement.prototype, "currentTime").get;
+    Object.defineProperty(video, "currentTime", { get() { getterReads++; return readTime.call(this); } });
+    video.onMediaEvent = event => {
+        events.push(event);
+        media(event, video);
+    };
+    const capture = () => ({ src:video.src, srcObject:video.srcObject === source1 ? "source1" :
+        video.srcObject === source2 ? "source2" : video.srcObject,
+        readyState:video.readyState, networkState:video.networkState, paused:video.paused,
+        currentTime:readTime.call(video), attribute:video.getAttribute("src") });
+    const step = (time, invoke, expectedError) => {
+        at(time);
+        if (expectedError) {
+            assert.throws(invoke, error => {
+                thrown.push([error.name, error.message]);
+                return error === expectedError;
+            });
+        } else {
+            const result = invoke();
+            results.push(result === video ? "same-media" : result === buffer ? "same-buffer" : result);
+        }
+        states.push(capture());
+    };
+    const srcSetter = Object.getOwnPropertyDescriptor(page.HTMLMediaElement.prototype, "src").set;
+    const srcObjectSetter = Object.getOwnPropertyDescriptor(page.HTMLMediaElement.prototype, "srcObject").set;
+    step(10, () => srcObjectSetter.call(video, source1));
+    step(15, () => video.play());
+    step(20, () => srcObjectSetter.call(video, source2));
+    const runLoad = video.onMediaEvent;
+    video.onMediaEvent = event => { at(33); runLoad(event); };
+    step(30, () => video.load());
+    video.onMediaEvent = runLoad;
+    step(40, () => srcObjectSetter.call(video, null));
+    step(50, () => srcSetter.call(video, url));
+    step(55, () => video.setAttribute("SRC", { toString() { coercions++; return url; } }));
+    step(60, () => source1.removeSourceBuffer(buffer));
+    step(61, () => source1.removeSourceBuffer(buffer), removeError);
+    step(70, () => page.URL.revokeObjectURL(url));
+    step(80, () => video.removeAttribute("src"));
+    step(90, () => srcSetter.call(video, external));
+    video.failLoad = true;
+    step(100, () => video.load(), loadError);
+    const customError = new Proxy({}, { get() { throw new Error("page getter invoked"); } });
+    at(110);
+    assert.throws(() => srcSetter.call(video, { toString() { coercions++; throw customError; } }),
+        error => error === customError);
+    // Native event readout may sample currentTime, but operation wrappers must use the captured getter.
+    step(120, () => video.removeAttribute({ toString() { coercions++; return "title"; } }));
+    assert.equal(getterReads, observed ? events.length : 0);
+    return { pipeline:page.__zeusQaMediaPipeline, behavior:{ events, results, thrown, states, coercions } };
+}
+
+test("media lifecycle records operation timestamps, transitions, and causal evidence", () => {
+    const { pipeline } = mediaLifecycleScenario(true);
+    const rows = JSON.parse(JSON.stringify(pipeline.events.filter(row => row.kind === "media_lifecycle")));
+    assert.deepEqual(rows.map(row => [row.t_ms, row.epoch_ms, row.op, row.status]), [
+        [10, 1010, "attach_src_object", "ok"],
+        [20, 1020, "reinit_src_object", "ok"],
+        [30, 1030, "load_reinit", "ok"],
+        [40, 1040, "detach_src_object", "ok"],
+        [50, 1050, "attach_src", "ok"],
+        [55, 1055, "reinit_src", "ok"],
+        [60, 1060, "remove_source_buffer", "ok"],
+        [61, 1061, "remove_source_buffer", "failed"],
+        [70, 1070, "revoke_object_url", "ok"],
+        [80, 1080, "detach_src", "ok"],
+        [90, 1090, "attach_src", "ok"],
+        [100, 1100, "load_reinit", "failed"],
+        [110, 1110, "reinit_src", "failed"],
+    ]);
+    assert.ok(rows.every(row => row.media_instance_id === "m1"));
+    const [attach, replace, load, detachObject, blob, attr, remove, failedRemove, revoke,
+        detach, untracked, failedLoad, failedConversion] = rows;
+    assert.deepEqual(attach.before_state, { has_src:false, src_kind:"none", has_src_object:false,
+        media_source_id:null, ready_state:0, network_state:0, paused:true, current_time_ms:0,
+        playback_session_id:null });
+    assert.deepEqual(attach.state_diff, { has_src_object:true, media_source_id:"ms_1" });
+    assert.deepEqual(attach.after_state, { ...attach.before_state, ...attach.state_diff });
+    assert.deepEqual([replace.previous_media_source_id, replace.media_source_id], ["ms_1", "ms_2"]);
+    assert.equal(replace.before_state.current_time_ms, 1250);
+    assert.deepEqual(load.state_diff, { ready_state:0, network_state:1, paused:true,
+        current_time_ms:0, playback_session_id:"s1" });
+    assert.deepEqual([load.previous_session_id, load.playback_session_id], [null, "s1"]);
+    assert.equal(detachObject.previous_session_id, "s1");
+    assert.deepEqual(detachObject.state_diff, { has_src_object:false, media_source_id:null });
+    assert.deepEqual(blob.state_diff, { has_src:true, src_kind:"blob", media_source_id:"ms_1" });
+    assert.deepEqual(attr.state_diff, {});
+    assert.deepEqual([remove.media_source_id, remove.source_buffer_id, remove.causal_basis],
+        ["ms_1", "sb_1", "buffer_membership"]);
+    assert.deepEqual([failedRemove.source_buffer_id, failedRemove.causal_basis, failedRemove.error_name],
+        ["sb_1", "direct_api_call", "NotFoundError"]);
+    assert.deepEqual([revoke.media_source_id, revoke.causal_basis], ["ms_1", "object_url_binding"]);
+    assert.deepEqual(detach.state_diff, { has_src:false, src_kind:"none", media_source_id:null });
+    assert.deepEqual([detach.causal_certainty, detach.causal_basis], ["inferred", "retained_object_url_binding"]);
+    assert.deepEqual([untracked.media_source_id, untracked.causal_certainty, untracked.causal_basis],
+        [null, "unknown", "untracked_src_url"]);
+    assert.equal(untracked.after_state.src_kind, "http");
+    assert.ok(rows.slice(0, 9).every(row => row.causal_certainty === "confirmed"));
+    assert.equal(failedLoad.error_name, "InvalidStateError");
+    assert.equal(failedConversion.error_name, "UnknownError");
+    for (const row of [failedLoad, failedRemove, failedConversion]) {
+        assert.deepEqual(row.before_state, row.after_state);
+        assert.deepEqual(row.state_diff, {});
+    }
+    assert.ok(rows.every(row => ["unknown", "page_or_scriptlet", "observer_filtered_out"].includes(row.caller_source)));
+    assert.doesNotMatch(JSON.stringify(rows), /alice|password|token|secret|example\.test/);
+});
+
+test("media lifecycle observation ON and OFF preserve playback, return values and exact exceptions", () => {
+    const off = mediaLifecycleScenario(false);
+    const on = mediaLifecycleScenario(true);
+    assert.equal(off.pipeline, undefined);
+    assert.deepEqual(on.behavior, off.behavior);
+    assert.deepEqual(on.behavior.events, ["playing", "loadstart"]);
+    assert.equal(on.behavior.coercions, 3);
+    assert.deepEqual(on.behavior.states.at(-1), {
+        src:"https://alice:password@example.test/video.mp4?token=secret", srcObject:null,
+        readyState:0, networkState:1, paused:true, currentTime:0,
+        attribute:"https://alice:password@example.test/video.mp4?token=secret",
+    });
 });
 
 test("stream diagnostics observe the caller's reads without pulling extra chunks", async () => {

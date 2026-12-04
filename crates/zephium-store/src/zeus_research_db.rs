@@ -1441,4 +1441,90 @@ mod tests {
         );
         assert!(compare("r1", "r4", "signature").is_none());
     }
+
+    #[test]
+    fn media_lifecycle_graph_preserves_causal_evidence_and_compares_structurally() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let record = |run, id, epoch, session, op, certainty, basis| {
+            db.upsert_run(
+                "scope",
+                run,
+                "observe",
+                0,
+                None,
+                None,
+                None,
+                "{}",
+                &[
+                    json!({"layer":"runs","sub_kind":"media_pipeline","kind":"media_lifecycle",
+                    "event_id":id,"epoch_ms":epoch,"playback_session_id":session,
+                    "op":op,"status":"ok","causal_certainty":certainty,"causal_basis":basis}),
+                ],
+            )
+            .unwrap();
+        };
+        record(
+            "left",
+            "lifecycle1",
+            10,
+            "s1",
+            "attach_src",
+            "confirmed",
+            "object_url_binding",
+        );
+        record(
+            "same",
+            "lifecycle2",
+            30,
+            "s9",
+            "attach_src",
+            "confirmed",
+            "object_url_binding",
+        );
+        record(
+            "changed",
+            "lifecycle3",
+            50,
+            "s9",
+            "reinit_src",
+            "unknown",
+            "untracked_src_url",
+        );
+        let graph = db
+            .traverse_event_graph(
+                "scope",
+                None,
+                Some("lifecycle1"),
+                None,
+                None,
+                "forward",
+                1,
+                10,
+                false,
+            )
+            .unwrap();
+        let node = &graph["nodes"][0];
+        assert_eq!(node["kind"], "media_lifecycle");
+        assert_eq!(node["media_session_id"], "s1");
+        assert_eq!(node["causal_certainty"], "confirmed");
+        assert_eq!(node["causal_basis"], "object_url_binding");
+
+        let compare = |right, align| {
+            db.find_first_divergence("scope", "left", right, align)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(compare("same", "signature")["diverged"], false);
+        assert_eq!(compare("changed", "sub_kind")["diverged"], false);
+        let result = compare("changed", "signature");
+        let divergence = &result["first_divergence"];
+        assert_eq!(divergence["index"], 0);
+        assert_eq!(divergence["left_signature"]["op"], "attach_src");
+        assert_eq!(divergence["right_signature"]["op"], "reinit_src");
+        assert_eq!(divergence["right_signature"]["causal_certainty"], "unknown");
+        assert_eq!(
+            divergence["right_signature"]["causal_basis"],
+            "untracked_src_url"
+        );
+    }
 }

@@ -174,6 +174,16 @@ from `srcObject` or a tracked object URL. An unbound source reports
 `outcome_status: "threw"`. `append_summary` reports counts, bytes, first
 and last times, and MIME totals for successful calls.
 `append_summary.by_session` includes the associated source and element IDs.
+`media_pipeline.events` also carries Windows Native QA `media_lifecycle`
+rows for source attachment, detachment, reinitialization, tracked URL
+revocation, and source-buffer removal. Each row includes the dispatch
+timestamp, observed element, source and session IDs, redacted before and after
+state, changed fields, `causal_certainty`, `causal_basis`, and `status`.
+Failed calls preserve the original exception and expose its sanitized name.
+Unbound source operations have null element snapshots. Graph nodes keep the
+causal fields, and `first_divergence` compares operation, status and causal
+evidence alongside the existing structural fields. Synthetic ON/OFF playback
+equivalence covers the fixture scenario. Native parity is pending.
 `media_pipeline.dropped_range` spans evictions from both event lists, with
 separate counts in `dropped` and `buffer_appends_dropped`. Network overflow
 beyond 512 retained responses reports `dropped_responses` and

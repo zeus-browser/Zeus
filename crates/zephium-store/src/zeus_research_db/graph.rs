@@ -28,6 +28,8 @@ const SIGNATURE_FIELDS: &[&str] = &[
     "kind",
     "correlation_status",
     "close_reason",
+    "causal_certainty",
+    "causal_basis",
 ];
 
 struct Event {

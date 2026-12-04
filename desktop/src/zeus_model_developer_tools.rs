@@ -1808,9 +1808,9 @@ fn capabilities_report(
             "clock_skew_ms":"Accepts integer or floating-point page clock samples. A missing or invalid sample yields null and collection continues.",
             "zero_event_degraded_reason":"zero_events_captured",
             "scriptlet_mutation_fields":["target","op","before_preview","after_preview"],
-            "media_pipeline":["media_element","mse"],
+            "media_pipeline":["media_element","mse","media_lifecycle"],
             "media_pipeline_fields":{
-                "events":"HTML media and MSE lifecycle events including playing, buffer_abort and sourceclose.",
+                "events":"HTML media events, MSE events and synchronous media_lifecycle operations with before_state, after_state, state_diff, causal_certainty, causal_basis and status.",
                 "buffer_appends":"Separate appendBuffer samples with byte_length, media_source_id, ownership_status, and media_instance_id and session_id when observed. Synchronous failures report outcome_status=threw.",
                 "dropped_range":"Earliest and latest evicted epochs (from_epoch_ms, to_epoch_ms) across events and buffer_appends. dropped and buffer_appends_dropped count the two kinds separately.",
                 "append_summary":"Successful append calls and bytes, first and last append times, and totals by MIME type. append_summary.by_session includes the source and element IDs and ownership status."
@@ -1819,6 +1819,7 @@ fn capabilities_report(
             "media_buffer_fields":["byte_length","close_reason"],
             "media_element_loadstart_fields":["recreation_reason"],
             "media_lifecycle_fields":["media_instance_id","playback_session_id","lifecycle_phase","state_diff"],
+            "media_lifecycle_operations":["attach_src","detach_src","reinit_src","attach_src_object","detach_src_object","reinit_src_object","load_reinit","revoke_object_url","remove_source_buffer"],
             "navigation_kind":"spa_transition when transition events are observed or an existing document has a positive spa_nav_seq. For a fresh reload, only transitions observed in the new capture count. Otherwise full_load.",
             "spa_transitions":"Navigation API currententrychange, history and URL changes. Transitions can report trigger=navigation_api and query_changed=true for a same-path query change.",
             "runtime_diagnostics":{
@@ -4366,6 +4367,24 @@ mod tests {
                 "playback_session_id",
                 "lifecycle_phase",
                 "state_diff"
+            ])
+        );
+        assert_eq!(
+            report["telemetry"]["media_pipeline"],
+            json!(["media_element", "mse", "media_lifecycle"])
+        );
+        assert_eq!(
+            report["telemetry"]["media_lifecycle_operations"],
+            json!([
+                "attach_src",
+                "detach_src",
+                "reinit_src",
+                "attach_src_object",
+                "detach_src_object",
+                "reinit_src_object",
+                "load_reinit",
+                "revoke_object_url",
+                "remove_source_buffer"
             ])
         );
         assert!(report["telemetry"]["timeline_run_event_kinds"]

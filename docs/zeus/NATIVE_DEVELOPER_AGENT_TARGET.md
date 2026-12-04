@@ -150,6 +150,24 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   including counts and bytes by MIME type and first and last append times.
   `append_summary.by_session` includes the corresponding source and element
   IDs alongside those metrics.
+  The Windows `zeus-qa-trace` probe also records `kind: "media_lifecycle"`
+  for `src` and `srcObject` assignments, `setAttribute("src", …)`,
+  `removeAttribute("src")`, `load()`, tracked MediaSource URL revocation,
+  and `removeSourceBuffer()`. `t_ms` and `epoch_ms` sample the call boundary
+  before native dispatch at millisecond resolution. `before_state` and
+  `after_state` describe the synchronous element state when available.
+  `state_diff` contains the new values of changed fields. Source and session
+  IDs are document-local. Sessions still originate from observed `loadstart`
+  events. The `source_buffer_id` identifies a previously observed buffer.
+  Direct calls and tracked bindings carry `causal_certainty: "confirmed"`.
+  A retained binding after URL revocation can be `"inferred"`, and an untracked
+  URL is `"unknown"`. `causal_basis` names the evidence. Rows carry only a URL
+  category, guarded caller attribution, and a fixed error category for
+  `status: "failed"`. Attribute names and revocation URLs must already be
+  strings for operation attribution. The browser owns argument coercion.
+  The synthetic ON/OFF regression compares playback state, events, return
+  values, and exception identity. It covers the fixture scenario. WebView2
+  playback parity requires separate native validation.
   `dropped` and `buffer_appends_dropped` count the two kinds of evictions.
   `media_pipeline.dropped_range` spans both kinds using `from_epoch_ms` and
   `to_epoch_ms`.

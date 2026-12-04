@@ -904,6 +904,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     }
 
     if (!window.__zeusQaMediaPipeline) {
+        const freeze = Object.freeze;
+        const min = Math.min;
         const mediaRing = new Array(120);
         let mediaNext = 0;
         let mediaSize = 0;
@@ -936,8 +938,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             by_mime:Object.fromEntries(Array.from(summary.by_mime, ([mime, counts]) => [mime, { ...counts }]))
         });
         const recordMedia = event => {
-            event.t_ms = Math.round(__elapsed());
-            event.epoch_ms = Math.round(__origin + event.t_ms);
+            event.t_ms ??= Math.round(__elapsed());
+            event.epoch_ms ??= Math.round(__origin + event.t_ms);
             if (event.op === "appendBuffer") {
                 const succeeded = event.outcome_status !== "threw";
                 if (succeeded) countAppend(pageAppends, event);
@@ -963,9 +965,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 mediaDropped++;
                 mediaDroppedRange = includeDroppedEpoch(mediaDroppedRange, mediaRing[mediaNext].epoch_ms);
             }
-            mediaRing[mediaNext] = Object.freeze(event);
+            mediaRing[mediaNext] = freeze(event);
             mediaNext = (mediaNext + 1) % mediaRing.length;
-            mediaSize = Math.min(mediaSize + 1, mediaRing.length);
+            mediaSize = min(mediaSize + 1, mediaRing.length);
         };
         Object.defineProperty(window, "__zeusQaMediaPipeline", {
             value: Object.freeze({
@@ -988,7 +990,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             })
         });
 
-        const finite = n => Number.isFinite(n) ? n : null;
+        const isFiniteNumber = Number.isFinite;
+        const finite = n => isFiniteNumber(n) ? n : null;
         const mediaError = message => {
             if (typeof message !== "string" || !message) return null;
             // Keep Chromium's category. Details can contain URLs or media bytes.
@@ -1000,28 +1003,44 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const sourceMeta = new WeakMap();
         const bufferMeta = new WeakMap();
         const objectUrlToSource = new Map();
+        const weakGet = Function.call.bind(WeakMap.prototype.get);
+        const weakSet = Function.call.bind(WeakMap.prototype.set);
+        const sourceForUrl = objectUrlToSource.get.bind(objectUrlToSource);
+        const forgetUrl = objectUrlToSource.delete.bind(objectUrlToSource);
+        const MediaRef = WeakRef;
+        const deref = Function.call.bind(MediaRef.prototype.deref);
+        const ownerOf = state => state?.media ? deref(state.media) : null;
         const prototype = window.MediaSource?.prototype;
+        const sourceReadyState = prototype && Object.getOwnPropertyDescriptor(prototype, "readyState")?.get;
+        const exceptionName = window.DOMException &&
+            Object.getOwnPropertyDescriptor(window.DOMException.prototype, "name")?.get;
         const sourceState = source => {
-            let state = sourceMeta.get(source);
+            let state = weakGet(sourceMeta, source);
             if (!state) {
                 state = { id:"ms_" + ++nextSource, media:null, ownership:"unknown", closeSeq:0,
                     watching:false, endReason:undefined, ended:false, bufferError:false };
-                sourceMeta.set(source, state);
+                weakSet(sourceMeta, source, state);
             }
             return state;
         };
-        const isSource = value => sourceMeta.has(value) || (prototype && value instanceof window.MediaSource);
+        const isSource = value => {
+            if (weakGet(sourceMeta, value)) return true;
+            try {
+                if (sourceReadyState) { apply(sourceReadyState, value, []); return true; }
+            } catch {}
+            return false;
+        };
         const instanceFor = media => {
-            let instance = instances.get(media);
+            let instance = weakGet(instances, media);
             if (!instance) {
                 instance = { id:"m" + ++nextInstance, session:null, last:null, source:null, objectUrl:null };
-                instances.set(media, instance);
+                weakSet(instances, media, instance);
             }
             return instance;
         };
         const bindings = source => {
-            const state = sourceMeta.get(source);
-            const instance = instances.get(state?.media?.deref());
+            const state = weakGet(sourceMeta, source);
+            const instance = weakGet(instances, ownerOf(state));
             return {
                 media_source_id:state?.id ?? null,
                 media_instance_id:instance?.id ?? null,
@@ -1032,8 +1051,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const bindSource = (media, source, objectUrl) => {
             const instance = instanceFor(media);
             if (instance.source && instance.source !== source) {
-                const previous = sourceMeta.get(instance.source);
-                if (previous.media?.deref() === media) {
+                const previous = weakGet(sourceMeta, instance.source);
+                if (ownerOf(previous) === media) {
                     previous.media = null;
                     previous.ownership = "unknown";
                 }
@@ -1042,12 +1061,12 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             instance.objectUrl = objectUrl;
             if (source) {
                 const state = sourceState(source);
-                const other = instances.get(state.media?.deref());
+                const other = weakGet(instances, ownerOf(state));
                 if (other && other !== instance) {
                     other.source = null;
                     other.objectUrl = null;
                 }
-                state.media = new WeakRef(media);
+                state.media = new MediaRef(media);
                 state.ownership = "confirmed";
             }
         };
@@ -1055,6 +1074,18 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const srcObject = Object.getOwnPropertyDescriptor(mediaPrototype, "srcObject")?.get;
         const src = Object.getOwnPropertyDescriptor(mediaPrototype, "src")?.get;
         const currentSrc = Object.getOwnPropertyDescriptor(mediaPrototype, "currentSrc")?.get;
+        const elementPrototype = window.Element?.prototype;
+        const getAttribute = elementPrototype?.getAttribute;
+        const mediaGetters = ["readyState", "networkState", "paused", "currentTime"]
+            .map(field => Object.getOwnPropertyDescriptor(mediaPrototype, field)?.get);
+        const split = Function.call.bind(String.prototype.split);
+        const startsWith = Function.call.bind(String.prototype.startsWith);
+        const objectUrlKey = url => split(url, '#', 1)[0];
+        const stateKeys = Object.keys;
+        const round = Math.round;
+        const isError = Error.isError;
+        const getPrototype = Object.getPrototypeOf;
+        const typeErrorPrototype = TypeError.prototype;
         const refreshBinding = (media, lifecycle = null) => {
             const object = srcObject ? apply(srcObject, media, []) : null;
             if (object != null) {
@@ -1064,21 +1095,130 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const instance = instanceFor(media);
             const assigned = src ? apply(src, media, []) : null;
             const current = lifecycle && currentSrc ? apply(currentSrc, media, []) : null;
-            const url = (lifecycle === "loadedmetadata" ? current || assigned : assigned || current)
-                ?.split('#', 1)[0];
-            const source = objectUrlToSource.get(url) ??
+            const selected = lifecycle === "loadedmetadata" ? current || assigned : assigned || current;
+            const url = selected == null ? null : objectUrlKey(selected);
+            const source = sourceForUrl(url) ??
                 (url && url === instance.objectUrl ? instance.source : null);
             bindSource(media, source, source ? url : null);
         };
-        const watchSetter = field => {
+        const mediaSnapshot = media => {
+            // Captured getters brand-check the receiver without invoking page accessors.
+            if (!src) return null;
+            const assigned = apply(src, media, []);
+            const attribute = getAttribute ? apply(getAttribute, media, ["src"]) : assigned;
+            const object = srcObject ? apply(srcObject, media, []) : null;
+            const instance = instanceFor(media);
+            const hasSrc = !!attribute;
+            const srcKind = !hasSrc ? "none" : startsWith(assigned, "blob:") ? "blob" :
+                (startsWith(assigned, "http:") || startsWith(assigned, "https:")) ? "http" : "other";
+            const url = srcKind === "blob" ? objectUrlKey(assigned) : null;
+            const tracked = url ? sourceForUrl(url) : null;
+            const retained = url && url === instance.objectUrl ? instance.source : null;
+            const source = object != null ? (isSource(object) ? object : null) : tracked ?? retained;
+            const urlBasis = tracked ? "object_url_binding" :
+                retained ? "retained_object_url_binding" : "untracked_src_url";
+            const read = index => mediaGetters[index] ? apply(mediaGetters[index], media, []) : null;
+            const currentTime = read(3);
+            return { instance, urlBasis, state:freeze({
+                has_src:hasSrc, src_kind:srcKind, has_src_object:object != null,
+                media_source_id:source ? sourceState(source).id : null,
+                ready_state:read(0), network_state:read(1), paused:read(2),
+                current_time_ms:currentTime === null ? null : finite(currentTime * 1000),
+                playback_session_id:instance.session?.id ?? null
+            }) };
+        };
+        const __traceLifecycleError = error => {
+            let name;
+            try { if (exceptionName) name = apply(exceptionName, error, []); } catch {}
+            switch (name) {
+                case "InvalidStateError": case "NotFoundError": case "NotSupportedError":
+                case "InvalidAccessError": case "QuotaExceededError": case "SecurityError":
+                case "AbortError": return name;
+            }
+            if (!isError?.(error)) return "UnknownError";
+            return getPrototype(error) === typeErrorPrototype ? "TypeError" : "Error";
+        };
+        const __traceLifecycleResult = (context, key, args, t, status, error) => {
+            const { media, before, source, buffer } = context;
+            let after = null;
+            if (media) {
+                if (status === "ok" && (key === "src" || key === "srcObject" ||
+                    key === "setAttribute" || key === "removeAttribute")) refreshBinding(media);
+                after = mediaSnapshot(media);
+            }
+            const srcChange = key === "src" || key === "setAttribute" || key === "removeAttribute";
+            let op = key;
+            let basis = "direct_api_call";
+            if (srcChange || key === "srcObject") {
+                const field = srcChange ? "has_src" : "has_src_object";
+                const hadValue = before?.state[field];
+                const hasValue = status === "ok" ? after?.state[field] : key !== "removeAttribute" &&
+                    (srcChange ? args[key === "src" ? 0 : 1] !== "" : args[0] != null);
+                op = (hasValue ? hadValue ? "reinit_" : "attach_" : "detach_") +
+                    (srcChange ? "src" : "src_object");
+                basis = !srcChange ? "src_object_binding" :
+                    status === "failed" && hasValue ? "untracked_src_url" :
+                    (hasValue ? after : before)?.urlBasis ?? "untracked_src_url";
+            } else if (key === "revokeObjectURL") {
+                op = "revoke_object_url";
+                basis = "object_url_binding";
+            } else if (key === "removeSourceBuffer") {
+                op = "remove_source_buffer";
+                if (buffer?.source === source && buffer.attached) basis = "buffer_membership";
+            } else {
+                op = "load_reinit";
+            }
+            const beforeState = before?.state ?? null;
+            const afterState = after?.state ?? null;
+            const diff = {};
+            if (beforeState && afterState) {
+                const fields = stateKeys(beforeState);
+                for (let i = 0; i < fields.length; i++) {
+                    const field = fields[i];
+                    if (beforeState[field] !== afterState[field]) diff[field] = afterState[field];
+                }
+            }
+            recordMedia({ kind:"media_lifecycle", op, t_ms:round(t), epoch_ms:round(__origin + t),
+                media_instance_id:before?.instance.id ?? null,
+                media_source_id:source ? sourceState(source).id : afterState?.media_source_id ?? null,
+                previous_media_source_id:beforeState?.media_source_id ?? null,
+                playback_session_id:afterState?.playback_session_id ?? null,
+                previous_session_id:beforeState?.playback_session_id ?? null,
+                ...(buffer ? { source_buffer_id:buffer.id } : {}),
+                before_state:beforeState, after_state:afterState, state_diff:freeze(diff),
+                causal_certainty:basis === "untracked_src_url" ? "unknown" :
+                    basis === "retained_object_url_binding" ? "inferred" : "confirmed",
+                causal_basis:basis, status, ...(status === "failed" ? { error_name:__traceLifecycleError(error) } : {}),
+                ...__traceCaller()
+            });
+        };
+        const observeLifecycle = (owner, key, prepare, slot = "value") => {
             try {
-                const descriptor = Object.getOwnPropertyDescriptor(mediaPrototype, field);
-                Object.defineProperty(mediaPrototype, field, {
+                const descriptor = Object.getOwnPropertyDescriptor(owner, key);
+                Object.defineProperty(owner, key, {
                     ...descriptor,
-                    set:new Proxy(descriptor.set, {
-                        apply(native, media, args) {
-                            const result = apply(native, media, args);
-                            try { refreshBinding(media); } catch {}
+                    [slot]:new Proxy(descriptor[slot], {
+                        apply(native, receiver, args) {
+                            let context, t;
+                            try {
+                                context = prepare(receiver, args);
+                                if (context) t = __elapsed();
+                            } catch {}
+                            let result;
+                            try { result = apply(native, receiver, args); }
+                            catch (error) {
+                                try { if (t !== undefined) __traceLifecycleResult(context, key, args, t, "failed", error); } catch {}
+                                throw error;
+                            }
+                            try {
+                                if (key === "revokeObjectURL" && typeof args[0] === "string") {
+                                    forgetUrl(objectUrlKey(args[0]));
+                                }
+                                if (t !== undefined) __traceLifecycleResult(context, key, args, t, "ok");
+                            } catch {}
+                            if (key === "removeSourceBuffer" && context?.buffer && context.buffer.source === receiver) {
+                                context.buffer.attached = false;
+                            }
                             return result;
                         }
                     })
@@ -1088,6 +1228,25 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         let nextSource = 0;
         let nextInstance = 0;
         let nextSession = 0;
+        let nextBuffer = 0;
+        const forMedia = media => {
+            const before = mediaSnapshot(media);
+            return before && { media, before };
+        };
+        const forSource = (source, buffer) => {
+            const media = ownerOf(sourceState(source));
+            return { source, buffer, media, before:media ? mediaSnapshot(media) : null };
+        };
+        for (const field of ["src", "srcObject"]) observeLifecycle(mediaPrototype, field, forMedia, "set");
+        observeLifecycle(mediaPrototype, "load", forMedia);
+        const lowerCase = Function.call.bind(String.prototype.toLowerCase);
+        for (const key of ["setAttribute", "removeAttribute"]) {
+            // Web IDL owns string coercion. Inspect only names already provided as strings.
+            observeLifecycle(elementPrototype, key, (media, args) => {
+                const name = args[0];
+                return typeof name === "string" && name.length === 3 && lowerCase(name) === "src" ? forMedia(media) : null;
+            });
+        }
         if (prototype) {
             wrap(URL, "createObjectURL", (_, [object], url) => {
                 if (!isSource(object)) return;
@@ -1095,17 +1254,15 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 if (objectUrlToSource.size === 64) objectUrlToSource.delete(objectUrlToSource.keys().next().value);
                 objectUrlToSource.set(url, object);
             });
-            wrap(URL, "revokeObjectURL", (_, [url]) => {
-                if (typeof url === "string") objectUrlToSource.delete(url.split('#', 1)[0]);
+            observeLifecycle(URL, "revokeObjectURL", (_, args) => {
+                const url = args[0];
+                const source = typeof url === "string" && sourceForUrl(objectUrlKey(url));
+                return source ? forSource(source) : null;
             });
-            for (const field of ["src", "srcObject"]) watchSetter(field);
-            for (const op of ["setAttribute", "removeAttribute"]) {
-                wrap(window.Element?.prototype, op, (media, [name]) => {
-                    if (media instanceof mediaElement && typeof name === "string" && /^src$/i.test(name)) {
-                        refreshBinding(media);
-                    }
-                });
-            }
+            observeLifecycle(prototype, "removeSourceBuffer", (source, args) => {
+                if (!isSource(source)) return null;
+                return forSource(source, weakGet(bufferMeta, args[0]));
+            });
         }
         for (const ev of ["loadstart", "loadedmetadata", "canplay", "playing", "waiting",
                           "stalled", "pause", "ended", "error"]) {
@@ -1194,7 +1351,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         if (prototype) {
             const listen = EventTarget.prototype.addEventListener;
-            const readyState = Object.getOwnPropertyDescriptor(prototype, "readyState")?.get;
+            const readyState = sourceReadyState;
             const bufferPrototype = window.SourceBuffer?.prototype;
             const buffered = bufferPrototype && Object.getOwnPropertyDescriptor(bufferPrototype, "buffered")?.get;
             const byteLengthGetters = [ArrayBuffer.prototype, window.SharedArrayBuffer?.prototype,
@@ -1241,8 +1398,6 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 }
                 return state;
             };
-            const exceptionName = window.DOMException &&
-                Object.getOwnPropertyDescriptor(window.DOMException.prototype, "name")?.get;
             const failureFields = error => {
                 let name;
                 try { if (exceptionName) name = apply(exceptionName, error, []); } catch {}
@@ -1257,7 +1412,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             wrap(prototype, "addSourceBuffer", (source, [type], buffer) => {
                 const state = watchSource(source);
                 const mime = safeMime(type);
-                bufferMeta.set(buffer, { source, mime });
+                bufferMeta.set(buffer, { source, mime, id:"sb_" + ++nextBuffer, attached:true });
                 apply(listen, buffer, ["error", event => {
                     if (!event.isTrusted) return;
                     state.bufferError = true;
@@ -2265,11 +2420,149 @@ pub(super) fn diagnostic_origin_path(value: &str) -> Option<String> {
     })
 }
 
+#[cfg(feature = "zeus-qa-trace")]
+fn media_lifecycle_state(raw: &Value) -> Option<Value> {
+    raw.as_object()?;
+    Some(json!({
+        "has_src":raw["has_src"].as_bool(),
+        "src_kind":raw["src_kind"].as_str().filter(|kind| matches!(*kind, "blob" | "http" | "other" | "none")),
+        "has_src_object":raw["has_src_object"].as_bool(),
+        "media_source_id":telemetry_id(&raw["media_source_id"], "ms_"),
+        "ready_state":opt_u64(raw,"ready_state").filter(|state| *state <= 4),
+        "network_state":opt_u64(raw,"network_state").filter(|state| *state <= 3),
+        "paused":raw["paused"].as_bool(),
+        "current_time_ms":opt_f64(raw,"current_time_ms"),
+        "playback_session_id":telemetry_id(&raw["playback_session_id"], "s")
+    }))
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+fn media_lifecycle_caller(raw: &Value) -> Option<String> {
+    let mut parts = raw.as_str()?.rsplitn(3, ':');
+    let column = parts.next()?;
+    let line = parts.next()?;
+    let name = parts.next()?;
+    let coordinate = |part: &str| {
+        !part.is_empty() && part.len() <= 9 && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    if name.len() > 80
+        || !coordinate(line)
+        || !coordinate(column)
+        || !(name == "<anonymous>"
+            || (name
+                .bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$'))
+                && name.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.' | b'<' | b'>')
+                })))
+    {
+        return None;
+    }
+    scriptlet_preview(raw).filter(|caller| caller != "[redacted]")
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+fn media_lifecycle_event(item: &Value, t_ms: u64, epoch_ms: u64) -> Option<Value> {
+    let op = item["op"].as_str().filter(|op| {
+        matches!(
+            *op,
+            "attach_src"
+                | "detach_src"
+                | "reinit_src"
+                | "attach_src_object"
+                | "detach_src_object"
+                | "reinit_src_object"
+                | "load_reinit"
+                | "revoke_object_url"
+                | "remove_source_buffer"
+        )
+    })?;
+    let status = item["status"]
+        .as_str()
+        .filter(|status| matches!(*status, "ok" | "failed"))?;
+    let (certainty, basis) = match (
+        item["causal_certainty"].as_str(),
+        item["causal_basis"].as_str(),
+    ) {
+        (
+            Some("confirmed"),
+            Some(
+                basis @ ("direct_api_call" | "src_object_binding" | "object_url_binding"
+                | "buffer_membership"),
+            ),
+        ) => ("confirmed", Some(basis)),
+        (Some("inferred"), Some("retained_object_url_binding")) => {
+            ("inferred", Some("retained_object_url_binding"))
+        }
+        (Some("unknown"), Some("untracked_src_url")) => ("unknown", Some("untracked_src_url")),
+        _ => ("unknown", None),
+    };
+    let before = media_lifecycle_state(&item["before_state"]);
+    let after = media_lifecycle_state(&item["after_state"]);
+    let state_diff: Map<String, Value> = before
+        .as_ref()
+        .and_then(Value::as_object)
+        .zip(after.as_ref().and_then(Value::as_object))
+        .into_iter()
+        .flat_map(|(before, after)| {
+            after
+                .iter()
+                .filter(|(key, value)| before.get(*key) != Some(*value))
+                .map(|(key, value)| (key.clone(), value.clone()))
+        })
+        .collect();
+    let caller = (item["caller_source"] == "page_or_scriptlet")
+        .then(|| media_lifecycle_caller(&item["caller"]))
+        .flatten();
+    let caller_source = if caller.is_some() {
+        "page_or_scriptlet"
+    } else if item["caller_source"] == "observer_filtered_out" {
+        "observer_filtered_out"
+    } else {
+        "unknown"
+    };
+    let mut event = json!({
+        "kind":"media_lifecycle","op":op,"t_ms":t_ms,"epoch_ms":epoch_ms,"status":status,
+        "media_instance_id":telemetry_id(&item["media_instance_id"], "m"),
+        "media_source_id":telemetry_id(&item["media_source_id"], "ms_"),
+        "previous_media_source_id":telemetry_id(&item["previous_media_source_id"], "ms_"),
+        "playback_session_id":telemetry_id(&item["playback_session_id"], "s"),
+        "previous_session_id":telemetry_id(&item["previous_session_id"], "s"),
+        "before_state":before,"after_state":after,"state_diff":state_diff,
+        "causal_certainty":certainty,"causal_basis":basis,"caller":caller,"caller_source":caller_source
+    });
+    if op == "remove_source_buffer" {
+        event["source_buffer_id"] = json!(telemetry_id(&item["source_buffer_id"], "sb_"));
+    }
+    if status == "failed" {
+        event["error_name"] = json!(item["error_name"]
+            .as_str()
+            .filter(|name| matches!(
+                *name,
+                "InvalidStateError"
+                    | "NotFoundError"
+                    | "NotSupportedError"
+                    | "InvalidAccessError"
+                    | "QuotaExceededError"
+                    | "SecurityError"
+                    | "AbortError"
+                    | "TypeError"
+                    | "Error"
+                    | "UnknownError"
+            ))
+            .unwrap_or("UnknownError"));
+    }
+    Some(event)
+}
+
 fn media_pipeline_event(item: &Value) -> Option<Value> {
     let t_ms = opt_u64(item, "t_ms")?;
     let epoch_ms = opt_u64(item, "epoch_ms")?;
     let kind = item["kind"].as_str()?;
     match kind {
+        #[cfg(feature = "zeus-qa-trace")]
+        "media_lifecycle" => media_lifecycle_event(item, t_ms, epoch_ms),
         "media_element" => {
             let tag = item["tag"].as_str()?;
             let ev = item["ev"].as_str()?;
@@ -3265,6 +3558,71 @@ mod tests {
             trimmed["dropped_range"],
             json!({"from_epoch_ms":11,"to_epoch_ms":11})
         );
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn media_lifecycle_validates_states_and_rebuilds_the_diff() {
+        let mut input = json!({
+            "kind":"media_lifecycle","op":"reinit_src","status":"ok","epoch_ms":1007,"t_ms":7,
+            "media_instance_id":"m1","media_source_id":"ms_2","previous_media_source_id":"ms_1",
+            "playback_session_id":"s3","previous_session_id":"s3",
+            "causal_certainty":"confirmed","causal_basis":"object_url_binding",
+            "caller":"selectMedia:7:10","caller_source":"page_or_scriptlet",
+            "before_state":{"has_src":true,"src_kind":"blob","has_src_object":false,
+                "media_source_id":"ms_1","ready_state":4,"network_state":2,"paused":false,
+                "current_time_ms":1250.25,"playback_session_id":"s3","url":"https://host/path?token=secret"},
+            "after_state":{"has_src":true,"src_kind":"blob","has_src_object":false,
+                "media_source_id":"ms_2","ready_state":0,"network_state":2,"paused":false,
+                "current_time_ms":1250.25,"playback_session_id":"s3"},
+            "state_diff":{"raw":"secret","network_state":3},"error_name":"secret"
+        });
+        let output = media_pipeline(&json!({"events":[input]}), Some((7.0, 7.0)));
+        let clean = &output["events"][0];
+        assert_eq!(
+            clean["state_diff"],
+            json!({"media_source_id":"ms_2","ready_state":0})
+        );
+        assert_eq!(clean["before_state"]["current_time_ms"], 1250.25);
+        for key in [
+            "epoch_ms",
+            "t_ms",
+            "media_instance_id",
+            "media_source_id",
+            "previous_media_source_id",
+            "playback_session_id",
+            "previous_session_id",
+            "causal_certainty",
+            "causal_basis",
+            "caller",
+            "caller_source",
+        ] {
+            assert_eq!(clean[key], input[key]);
+        }
+        assert!(!clean.to_string().contains("secret"));
+        assert!(clean.get("error_name").is_none());
+
+        input["op"] = json!("remove_source_buffer");
+        input["source_buffer_id"] = json!("sb_6");
+        input["status"] = json!("failed");
+        input["caller"] = json!("https://host/path?token=secret:1:2");
+        input["causal_basis"] = json!("secret");
+        input["after_state"]["src_kind"] = json!("secret");
+        input["after_state"]["network_state"] = json!(9);
+        input["previous_session_id"] = json!("s-secret");
+        let failed = media_pipeline_event(&input).unwrap();
+        assert_eq!(failed["source_buffer_id"], "sb_6");
+        assert_eq!(failed["error_name"], "UnknownError");
+        assert_eq!(failed["causal_certainty"], "unknown");
+        assert_eq!(failed["caller_source"], "unknown");
+        assert!(failed["caller"].is_null());
+        assert!(failed["causal_basis"].is_null());
+        assert!(failed["previous_session_id"].is_null());
+        assert!(failed["after_state"]["network_state"].is_null());
+        assert!(failed["after_state"]["src_kind"].is_null());
+        assert!(!failed.to_string().contains("secret"));
+        input["op"] = json!("arbitrary_script");
+        assert!(media_pipeline_event(&input).is_none());
     }
 
     #[test]
