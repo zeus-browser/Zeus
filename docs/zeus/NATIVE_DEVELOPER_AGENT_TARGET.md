@@ -101,8 +101,8 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   signed `clock_skew_ms` estimate from valid page clock samples,
   `observer_overhead_ms`, and counts for dropped requests, responses and
   failures and truncated bodies. `clock_skew_ms` is null when no valid sample
-  is available. The sampler accepts integer and floating-point page timestamps
-  and continues collection when the sample is missing. Work and the owner
+  is available. The sampler accepts whole-millisecond page timestamps encoded
+  as integers or floats and continues collection when the sample is missing. Work and the owner
   bridge preserve `observer_diagnostics.degraded` and `degraded_reasons`,
   including `zero_events_captured` for an empty event sample. Structured
   observation and experiment failures preserve `failure_stage` and
@@ -500,7 +500,8 @@ request IDs observed in the same capture with explicit or uniquely matched
 scriptlet evidence, and recorded timer sends with a unique matching response
 are `direct` with `high` confidence. A timer match uses HTTP method, origin,
 path and a request-start window of −50 to +500 ms from firing, with the
-response or event timestamp used when start time is missing. Media-session
+observed response or occurrence timestamp used when start time is missing.
+Collection time is excluded from the timer window. Media-session
 progression and the first network response and media-pipeline event after
 each SPA transition are `correlated` with `medium` confidence. Scriptlet
 candidate request IDs yield `ambiguous` edges with `low` confidence. Set
@@ -523,10 +524,17 @@ signature fields. The result includes the zero-based first mismatch or
 length difference, field differences and up to five matched pairs before
 that point. It always reports retained event counts and recorded degradation
 for both runs. Equal retained sequences can come from degraded captures.
+Graph nodes and divergence summaries expose both `event_epoch_ms` and
+`collected_epoch_ms` with `timestamp_source` set to `event` or `missing`.
 
 `zeus_data sql` runs one read-only SQLite statement over scoped
 `runs`, `events`, `blobs`, `snapshots`, and `saved_queries`. The
-`v_` views expose the same scoped rows. Results return ordered column
+`v_` views expose the same scoped rows. `v_events` exposes nullable
+`event_epoch_ms` and `collected_epoch_ms`. Its legacy `epoch_ms` column
+uses occurrence time when available and collection time otherwise for new
+rows. Migration retains legacy values and leaves legacy occurrence time
+unknown when it cannot be distinguished from the run's collection time.
+Results return ordered column
 and row arrays with a 500-row and 64 KiB ceiling. `save_query`,
 `list_queries`, and `delete_query` manage up to 64 saved statements per
 scope. `save_snapshot` stores supplied JSON or a retained run.
@@ -667,8 +675,20 @@ their job event payload. Blocker rows currently carry `event_id`. Captured body
 metadata carries `nav_id` and `request_id`, so a request can match both a saved
 network response and its stored body. Scriptlet traces can also appear in
 the same request chain when they carry an explicit ID or one response matches
-their sanitized URL, optional method, and capture time. Ambiguous matches
+their sanitized URL, optional method, and occurrence time. Ambiguous matches
 expose up to six `candidate_request_ids` and leave `request_id` unset.
+Windows QA tracing records `hook_installed` with status `installed` for
+generic filter hooks added during initialization. Subsequent calls to
+wrappable hooks emit `handler_executed` with the call's start time, finish
+time, duration, and a bounded structural comparison of observable state.
+`no_change` means the sampled comparison found no change. Diffs can be
+truncated. When a response provides no observable baseline, the comparison
+is `unknown`. The observer does not read its stream to create a baseline.
+The request URL and method are filled only when directly observed.
+The hook observer returns the original value or promise. In QA, the proxy
+has a distinct function identity, and observing a native promise adds a
+reaction that can affect unhandled-rejection reporting. Native site adapters
+retain their existing instrumentation.
 Both operations return run metadata and
 expand retained network responses, network failures, scriptlet traces, SPA
 transitions (`spa_transition`), and media lifecycle events (`media_pipeline`)
@@ -691,9 +711,12 @@ report `full_load`. SPA detection includes Navigation API `currententrychange`
 change sets `query_changed: true` with query values omitted. Compare these
 fields with media lifecycle rows to follow a full load and subsequent same-page reuse.
 Child rows carry `run_id` and inherit the run's `nav_id` and `parent_run_id`
-when absent. Fractional event timestamps are projected as whole milliseconds.
-Rows without a valid timestamp use the run's `epoch_ms`. Use
-`get_run` for the full retained summary, including observer diagnostics.
+when absent. Whole-millisecond JS values are accepted in either integer or
+floating-point JSON notation. Child rows expose the actual occurrence as
+`event_epoch_ms` and `epoch_ms`, with `null` for an absent or invalid
+occurrence. `collected_epoch_ms` records the run time. Timeline and trace
+ordering and time filters use collection time when occurrence is missing.
+Use `get_run` for the full retained summary, including observer diagnostics.
 List, timeline and trace pages default to 50 items and allow up to 200.
 Timeline and trace `completeness` reports `total_matched`, `returned`,
 `truncated_by_byte_budget` and `layers_queried`. Advance the offset by

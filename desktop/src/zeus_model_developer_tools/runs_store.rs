@@ -5,6 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use zephium_core::time::json_u64_ms;
 use zephium_core::{ids::ProfileId, work::WorkId};
 use zephium_store::zeus_research_db::ZeusResearchDb;
 
@@ -168,7 +169,7 @@ impl RunsStore {
         mut trial: TrialMetadata,
         result: &Value,
     ) {
-        let time = result["epoch_ms"].as_u64().unwrap_or_else(epoch_ms);
+        let time = json_u64_ms(&result["epoch_ms"]).unwrap_or_else(epoch_ms);
         if trial.nav_id.is_none() {
             trial.nav_id = result["nav_id"]
                 .as_str()
@@ -446,7 +447,11 @@ impl RunsStore {
 
 fn run_order(row: &Value) -> (u64, usize, &str) {
     let id = row["run_id"].as_str().unwrap_or_default();
-    (row["epoch_ms"].as_u64().unwrap_or_default(), id.len(), id)
+    (
+        json_u64_ms(&row["epoch_ms"]).unwrap_or_default(),
+        id.len(),
+        id,
+    )
 }
 
 impl Run {
@@ -481,13 +486,19 @@ impl Run {
                 if let Some(tab_id) = &self.metadata.tab_id {
                     fields.insert("tab_id".into(), json!(tab_id));
                 }
-                if !event["epoch_ms"].is_u64() {
-                    let epoch = event["epoch_ms"]
-                        .as_f64()
-                        .filter(|epoch| (0.0..u64::MAX as f64).contains(epoch))
-                        .map_or(self.metadata.epoch_ms, |epoch| epoch as u64);
-                    fields.insert("epoch_ms".into(), json!(epoch));
-                }
+                let occurrence = event.get("event_epoch_ms").unwrap_or(&event["epoch_ms"]);
+                let occurrence = json_u64_ms(occurrence);
+                fields.insert("epoch_ms".into(), json!(occurrence));
+                fields.insert("event_epoch_ms".into(), json!(occurrence));
+                fields.insert("collected_epoch_ms".into(), json!(self.metadata.epoch_ms));
+                fields.insert(
+                    "timestamp_source".into(),
+                    json!(if occurrence.is_some() {
+                        "event"
+                    } else {
+                        "missing"
+                    }),
+                );
                 for (key, inherited) in [
                     ("nav_id", &self.metadata.trial.nav_id),
                     ("parent_run_id", &self.metadata.trial.parent_run_id),
@@ -719,7 +730,10 @@ mod tests {
         assert_eq!(rows[4]["sub_kind"], "network_failure");
         assert_eq!(rows[4]["nav_id"], "nav13");
         assert_eq!(rows[4]["parent_run_id"], "r8");
-        assert_eq!(rows[4]["epoch_ms"], 10);
+        assert_eq!(rows[4]["epoch_ms"], Value::Null);
+        assert_eq!(rows[4]["event_epoch_ms"], Value::Null);
+        assert_eq!(rows[4]["collected_epoch_ms"], 10);
+        assert_eq!(rows[4]["timestamp_source"], "missing");
         assert_eq!(rows[5]["sub_kind"], "scriptlet_trace");
         assert_eq!(rows[5]["epoch_ms"], 12);
         assert!(runs.timeline_items((ProfileId::from(2), None)).is_empty());
@@ -776,6 +790,125 @@ mod tests {
         assert_eq!(run.summary["history_truncated"], true);
         assert!(run.summary["captured_bodies"][0].get("body").is_none());
         assert!(run.summary.to_string().len() <= MAX_SUMMARY_BYTES);
+    }
+
+    #[test]
+    fn zeus_model_async_handler_trace_survives_sqlite_reopen_and_graph_traversal() {
+        use zephium_engine::{correlate_scriptlet_trace_with_network, scriptlet_trace_event};
+
+        const EVENT: u64 = 1_764_812_345_678;
+        const COLLECTED: u64 = 1_764_812_350_000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qa-research.db");
+        let scope = (ProfileId::from(1), None);
+        let key = research_scope_key(scope);
+        let responses = [json!({
+            "event_id":"response","request_id":"123.1","url":"https://example.test/api/item",
+            "method":"GET","epoch_ms":1764812345670.0,"started_epoch_ms":1764812345660.0,
+            "finished_epoch_ms":1764812345670.0
+        })];
+        let raw = json!({
+            "phase":"handler_executed","scriptlet":"fixture","status":"applied","op":"call",
+            "target":"Response.prototype.json","request_url_hint":"https://example.test/api/item",
+            "epoch_ms":1764812345678.0,"t_ms":678.0,"started_epoch_ms":1764812345678.0,
+            "finished_epoch_ms":1764812345683.0,"duration_ms":5.0,
+            "changed_count":1,"diff":[{"op":"replace","path":"$.label",
+                "before":{"type":"string","preview":"before"},"after":{"type":"string","preview":"after"}}]
+        });
+        let mut without_timestamp = raw.clone();
+        without_timestamp
+            .as_object_mut()
+            .unwrap()
+            .remove("epoch_ms");
+        let mut without_hint = raw.clone();
+        without_hint["request_url_hint"] = Value::Null;
+        let mut trace: Vec<_> = [raw, without_timestamp, without_hint]
+            .iter()
+            .map(|item| scriptlet_trace_event(item).unwrap())
+            .collect();
+        correlate_scriptlet_trace_with_network(&mut trace, &responses);
+        assert_eq!(trace[0]["request_id"], "123.1");
+        assert_eq!(trace[0]["correlation_status"], "matched_unique");
+        assert_eq!(trace[0]["epoch_ms"], EVENT);
+        assert_eq!(trace[0]["t_ms"], 678);
+        assert_eq!(trace[0]["started_epoch_ms"], EVENT);
+        assert_eq!(trace[0]["finished_epoch_ms"], EVENT + 5);
+        assert_eq!(trace[0]["duration_ms"], 5);
+        assert_eq!(trace[0]["diff"][0]["path"], "$.label");
+        assert_eq!(trace[1]["correlation_status"], "unmatched");
+        assert_eq!(trace[2]["correlation_status"], "not_applicable");
+        assert!(trace[1..].iter().all(|row| row["request_id"].is_null()));
+        for (row, id) in trace.iter_mut().zip(["matched", "missing", "context-free"]) {
+            row["event_id"] = json!(id);
+        }
+
+        let (left, right) = {
+            let store = RunsStore {
+                test_database: Some(Arc::new(ZeusResearchDb::open(&path).unwrap())),
+                ..RunsStore::default()
+            };
+            let mut capture = json!({
+                "epoch_ms": COLLECTED, "nav_id":"nav1", "network_responses":responses,
+                "scriptlet_trace":trace
+            });
+            let left = store.record(scope, Kind::Observe, &capture);
+            let rows = store.timeline_items(scope);
+            let missing = rows
+                .iter()
+                .find(|row| row["event_id"] == "missing")
+                .unwrap();
+            assert_eq!(missing["event_epoch_ms"], Value::Null);
+            assert_eq!(missing["epoch_ms"], Value::Null);
+            assert_eq!(missing["collected_epoch_ms"], COLLECTED);
+            assert_eq!(missing["timestamp_source"], "missing");
+            capture["scriptlet_trace"][0]["status"] = json!("no_change");
+            capture["scriptlet_trace"][0]["diff"] = json!([]);
+            capture["scriptlet_trace"][0]["changed_count"] = json!(0);
+            (left, store.record(scope, Kind::Observe, &capture))
+        };
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let saved = db.query_sql(&key,
+            "SELECT event_id,epoch_ms,event_epoch_ms,collected_epoch_ms FROM v_events
+             WHERE run_id = (SELECT run_id FROM v_events WHERE event_id='matched' ORDER BY id LIMIT 1)
+             AND event_id IN ('matched','missing') ORDER BY id", 0, 0).unwrap();
+        assert_eq!(
+            saved["rows"],
+            json!([
+                ["matched", EVENT, EVENT, COLLECTED],
+                ["missing", COLLECTED, null, COLLECTED]
+            ])
+        );
+        let graph = db
+            .traverse_event_graph(&key, Some(&left), None, None, None, "both", 2, 20, true)
+            .unwrap();
+        assert!(graph["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["from"] == "response"
+                && edge["to"] == "matched"
+                && edge["basis"] == "request_id"));
+        for (id, occurrence) in [("matched", Some(EVENT)), ("missing", None)] {
+            let node = graph["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|node| node["node_id"] == id)
+                .unwrap();
+            assert_eq!(node["event_epoch_ms"], json!(occurrence));
+            assert_eq!(node["collected_epoch_ms"], COLLECTED);
+        }
+        let compared = db
+            .find_first_divergence(&key, &left, &right, "signature")
+            .unwrap()
+            .unwrap();
+        let first = &compared["first_divergence"];
+        assert_eq!(first["left_event"]["node_id"], "matched");
+        for side in ["left_event", "right_event"] {
+            assert_eq!(first[side]["phase"], "handler_executed");
+            assert_eq!(first[side]["event_epoch_ms"], EVENT);
+            assert_eq!(first[side]["collected_epoch_ms"], COLLECTED);
+        }
     }
 
     #[test]

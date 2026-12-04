@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
 use windows_core::HSTRING;
 use wry::WebViewExtWindows;
+use zephium_core::time::json_u64_ms;
 
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 const MAX_PATH_LENGTH: usize = 512;
@@ -178,12 +179,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         return "unknown";
     };
     if (!window.__zeusQaScriptletTrace) {
-        const phases = new Set(["registered", "invoked", "injected", "started", "applied", "skipped", "error", "mutation", "state_change"]);
-        const statuses = new Set(["registered", "not_executed", "applied", "no_change", "failed", "skipped", "unknown"]);
+        const phases = new Set(["registered", "invoked", "injected", "started", "applied", "skipped", "error", "mutation", "state_change",
+            "hook_installed", "handler_executed"]);
+        const statuses = new Set(["registered", "not_executed", "applied", "no_change", "failed", "skipped", "unknown", "installed"]);
         const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min ? value : null;
         Object.defineProperty(window, "__zeusQaScriptletTrace", {
             value: Object.freeze({
                 diffValues,
+                requestUrlHint: __traceUrl,
                 recordDiff(scriptlet, target, op, beforeVal, afterVal, meta) {
                     let outcome;
                     try { outcome = diffValues(beforeVal, afterVal); }
@@ -212,9 +215,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         if ((item.op !== "add" && !before) || (item.op !== "remove" && !after)) return [];
                         return [Object.freeze({ path, op: item.op, before, after })];
                     })) : null;
+                    const elapsed = __elapsed();
+                    const epoch = integer(entry.epoch_ms);
                     const row = Object.freeze({
-                        epoch_ms: Math.round(__origin + __elapsed()),
-                        t_ms: Math.round(__elapsed()),
+                        epoch_ms: epoch ?? Math.round(__origin + elapsed),
+                        t_ms: epoch === null ? Math.round(elapsed) : integer(Math.round(epoch - __origin)),
                         scriptlet: __traceText(entry.scriptlet, 64) ?? "unknown",
                         phase: entry.phase,
                         execution_order: ++__sOrder,
@@ -325,7 +330,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 get spa_nav_seq() { checkUrl(); return navSeq; },
                 get pre_transition_session_id() { checkUrl(); return lastTransition?.pre_transition_session_id ?? null; },
                 get awaiting_new_session() { checkUrl(); return lastTransition?.awaiting_new_session ?? false; },
-                get events() { checkUrl(); return navTransitions.map(event => ({ ...event })); }
+                get events() { checkUrl(); return navTransitions.map(event => ({ ...event, t_ms: Math.round(event.t_ms) })); }
             })
         });
         for (const method of ["pushState", "replaceState"]) {
@@ -371,7 +376,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const record = (rows, fields) => {
             const t = __elapsed();
             if (rows.length === 40) rows.shift();
-            rows.push(Object.freeze({ ...fields, t_ms:t, epoch_ms:Math.round(__origin + t) }));
+            rows.push(Object.freeze({ ...fields, t_ms:Math.round(t), epoch_ms:Math.round(__origin + t) }));
         };
         const consumptionUrl = rawUrl => {
             const url = new URL(rawUrl);
@@ -395,8 +400,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     let requestBytes = 96 * 1024;
                     return rows.map(timer => {
                         const { triggered_requests, ...row } = timer;
+                        row.t_ms = Math.round(row.t_ms);
                         for (const request of triggered_requests ?? []) {
-                            const bytes = JSON.stringify(request).length + 1;
+                            const bytes = __stringify(request).length + 1;
                             if (bytes > requestBytes) {
                                 row.triggered_requests_truncated = true;
                                 break;
@@ -518,7 +524,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const recordTriggeredRequest = (timer, request, t) => {
             if (request && (timer.triggered_requests?.length ?? 0) < 8) {
                 (timer.triggered_requests ??= []).push({
-                    ...request, t_ms:t, epoch_ms:Math.round(__origin + t)
+                    ...request, t_ms:Math.round(t), epoch_ms:Math.round(__origin + t)
                 });
             }
         };
@@ -798,7 +804,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     if (ev === "playing" && freshSession) {
                         activeMedia = instance;
                         if (lastTransition?.awaiting_new_session) {
-                            firstSinceTransition = t - lastTransition.t_ms;
+                            firstSinceTransition = Math.max(0, Math.round(t - lastTransition.t_ms));
                             lastTransition.first_playing_since_transition_ms = firstSinceTransition;
                             lastTransition.first_playing_session_id = session.id;
                             lastTransition.awaiting_new_session = false;
@@ -822,7 +828,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         state_diff: previous && last ? {
                             prev_session_id: previous.id, prev_ready_state: last.ready,
                             prev_network_state: last.network, prev_error_code: previous.errorCode,
-                            elapsed_since_prev_ms: t - last.t, spa_nav_seq: navSeq
+                            elapsed_since_prev_ms: Math.round(t - last.t), spa_nav_seq: navSeq
                         } : null,
                         ready_state: ready, network_state: network,
                         current_time: finite(v.currentTime), duration: finite(v.duration),
@@ -1047,7 +1053,8 @@ const EXPRESSION: &str = r#"(() => {
     const timeOrigin = performance.timeOrigin;
     const sampled = performance.now();
     const finite = n => Number.isFinite(n) ? n : null;
-    const ms = n => Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+    const rounded = n => Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+    const ms = n => n > 0 ? rounded(n) : null;
     const nav = performance.getEntriesByType("navigation")[0];
     const media = [];
     const videos = document.getElementsByTagName("video");
@@ -1055,7 +1062,7 @@ const EXPRESSION: &str = r#"(() => {
         const v = videos[i];
         const buffered = v.buffered;
         media.push({
-            t_ms: sampled, epoch_ms: Math.round(timeOrigin + sampled),
+            t_ms: Math.round(sampled), epoch_ms: Math.round(timeOrigin + sampled),
             ready_state: v.readyState,
             network_state: v.networkState,
             current_time: finite(v.currentTime),
@@ -1097,9 +1104,9 @@ const EXPRESSION: &str = r#"(() => {
             return [{
                 path: (url.origin + url.pathname).slice(0, 512),
                 initiator: entry.initiatorType.slice(0, 32),
-                t_ms: finite(entry.responseEnd),
+                t_ms: rounded(entry.responseEnd),
                 epoch_ms: Math.round(timeOrigin + entry.responseEnd),
-                duration_ms: finite(entry.duration),
+                duration_ms: rounded(entry.duration),
                 transfer_size: finite(entry.transferSize),
                 status: entry.responseStatus > 0 ? entry.responseStatus : null
             }];
@@ -1137,13 +1144,7 @@ const EXPRESSION: &str = r#"(() => {
 
 // Rebuild a fixed shape before egress. The renderer reply is untrusted.
 fn opt_u64(v: &Value, key: &str) -> Option<u64> {
-    let value = v.get(key)?;
-    value.as_u64().or_else(|| {
-        value
-            .as_f64()
-            .filter(|n| (0.0..=9_007_199_254_740_991.0).contains(n) && n.fract() == 0.0)
-            .map(|n| n as u64)
-    })
+    v.get(key).and_then(json_u64_ms)
 }
 
 fn opt_f64(v: &Value, key: &str) -> Option<f64> {
@@ -1215,12 +1216,7 @@ pub(super) fn epoch_ms() -> u64 {
 
 #[cfg(feature = "zeus-qa-trace")]
 pub(super) fn clock_skew_ms(page_epoch_ms: &Value) -> Option<i64> {
-    let page_epoch_ms = page_epoch_ms.as_i64().or_else(|| {
-        page_epoch_ms
-            .as_f64()
-            .filter(|n| n.is_finite())
-            .map(|n| n.round() as i64)
-    })?;
+    let page_epoch_ms = i64::try_from(json_u64_ms(page_epoch_ms)?).ok()?;
     Some((epoch_ms() as i64).saturating_sub(page_epoch_ms))
 }
 
@@ -1540,18 +1536,18 @@ fn scriptlet_request_id(value: &Value) -> Option<&str> {
     })
 }
 
-pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
+pub fn scriptlet_trace_event(item: &Value) -> Option<Value> {
     let scriptlet: String = scriptlet_preview(&item["scriptlet"])?
         .chars()
         .take(64)
         .collect();
     let phase = match item.get("phase")?.as_str()? {
         p @ ("registered" | "invoked" | "injected" | "started" | "applied" | "skipped"
-        | "error" | "mutation" | "state_change") => p,
+        | "error" | "mutation" | "state_change" | "hook_installed" | "handler_executed") => p,
         _ => return None,
     };
-    let t_ms = item.get("t_ms").and_then(Value::as_u64);
-    let epoch_ms = item.get("epoch_ms").and_then(Value::as_u64);
+    let t_ms = opt_u64(item, "t_ms");
+    let epoch_ms = opt_u64(item, "epoch_ms");
     let target = scriptlet_preview(&item["target"]).map(|s| s.chars().take(96).collect::<String>());
     let op = scriptlet_preview(&item["op"]).map(|s| s.chars().take(32).collect::<String>());
     let reason = scriptlet_preview(&item["reason"]);
@@ -1567,7 +1563,7 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
     let status = match item["status"].as_str() {
         Some(
             status @ ("registered" | "not_executed" | "applied" | "no_change" | "failed"
-            | "skipped" | "unknown"),
+            | "skipped" | "unknown" | "installed"),
         ) => status,
         _ => match phase {
             "registered" => "registered",
@@ -1630,9 +1626,9 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         "execution_order": integer("execution_order", 1),
         "context_kind": context_kind,
         "rule_version": integer("rule_version", 1),
-        "started_epoch_ms": integer("started_epoch_ms", 0),
-        "finished_epoch_ms": integer("finished_epoch_ms", 0),
-        "duration_ms": integer("duration_ms", 0),
+        "started_epoch_ms": opt_u64(item, "started_epoch_ms"),
+        "finished_epoch_ms": opt_u64(item, "finished_epoch_ms"),
+        "duration_ms": opt_u64(item, "duration_ms"),
         "target": target,
         "op": op,
         "fields": fields,
@@ -1652,10 +1648,7 @@ pub(super) fn scriptlet_trace_event(item: &Value) -> Option<Value> {
     }))
 }
 
-pub(super) fn correlate_scriptlet_trace_with_network(
-    events: &mut [Value],
-    network_responses: &[Value],
-) {
+pub fn correlate_scriptlet_trace_with_network(events: &mut [Value], network_responses: &[Value]) {
     let responses: Vec<_> = network_responses
         .iter()
         .filter_map(|row| {
@@ -1667,10 +1660,10 @@ pub(super) fn correlate_scriptlet_trace_with_network(
                 .and_then(|(origin, path)| scriptlet_url_hint(&format!("{origin}{path}")))
                 .or_else(|| row["url"].as_str().and_then(scriptlet_url_hint))?;
             let method = scriptlet_request_method(&row["method"]);
-            let epoch = opt_f64(row, "epoch_ms");
-            let start = opt_f64(row, "started_epoch_ms");
+            let epoch = opt_u64(row, "epoch_ms");
+            let start = opt_u64(row, "started_epoch_ms");
             let end =
-                opt_f64(row, "finished_epoch_ms").or_else(|| opt_f64(row, "response_epoch_ms"));
+                opt_u64(row, "finished_epoch_ms").or_else(|| opt_u64(row, "response_epoch_ms"));
             Some((id, url, method, epoch, start.zip(end)))
         })
         .collect();
@@ -1689,7 +1682,7 @@ pub(super) fn correlate_scriptlet_trace_with_network(
             continue;
         };
         event["correlation_status"] = json!("unmatched");
-        let Some(time) = opt_f64(event, "epoch_ms") else {
+        let Some(time) = opt_u64(event, "epoch_ms") else {
             continue;
         };
         let method = scriptlet_request_method(&event["request_method"]);
@@ -1701,14 +1694,16 @@ pub(super) fn correlate_scriptlet_trace_with_network(
                 }
                 let closest = match *phase {
                     Some((start, end))
-                        if start <= end && (start - 500.0..=end + 2000.0).contains(&time) =>
+                        if start <= end
+                            && (start.saturating_sub(500)..=end.saturating_add(2000))
+                                .contains(&time) =>
                     {
                         end
                     }
                     Some(_) => return None,
-                    None => epoch.filter(|epoch| (time - epoch).abs() <= 2000.0)?,
+                    None => epoch.filter(|epoch| time.abs_diff(*epoch) <= 2000)?,
                 };
-                Some((*id, (time - closest).abs()))
+                Some((*id, time.abs_diff(closest)))
             })
             .collect();
         match matches.as_mut_slice() {
@@ -1718,7 +1713,7 @@ pub(super) fn correlate_scriptlet_trace_with_network(
                 event["correlation_status"] = json!("matched_unique");
             }
             matches => {
-                matches.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
+                matches.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
                 let mut candidates = Vec::new();
                 for (id, _) in matches {
                     if !candidates.contains(id) {
@@ -1835,13 +1830,12 @@ pub(super) fn navigation_transitions(raw: &Value) -> Vec<Value> {
             "navigation_kind":"spa_transition","trigger":trigger,
             "query_changed": from_path == to_path && item["query_changed"] == true,
             "from_path":from_path, "to_path":to_path,
-            "epoch_ms":opt_f64(item,"epoch_ms").filter(|t| *t >= 0.0)?,
-            "t_ms":opt_f64(item,"t_ms").filter(|t| *t >= 0.0)?,
+            "epoch_ms":opt_u64(item,"epoch_ms")?,
+            "t_ms":opt_u64(item,"t_ms")?,
             "pre_transition_session_id":previous_session,
             "awaiting_new_session":item["awaiting_new_session"].as_bool(),
             "first_playing_session_id":first_playing_session,
-            "first_playing_since_transition_ms":opt_f64(item,"first_playing_since_transition_ms")
-                .filter(|t| *t >= 0.0 && first_playing_session.is_some())
+            "first_playing_since_transition_ms":opt_u64(item,"first_playing_since_transition_ms").filter(|_| first_playing_session.is_some())
         }))
     }).collect()
 }
@@ -1890,7 +1884,7 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
                 "prev_ready_state":opt_u64(diff,"prev_ready_state").filter(|state| *state <= 4),
                 "prev_network_state":opt_u64(diff,"prev_network_state").filter(|state| *state <= 3),
                 "prev_error_code":opt_u64(diff,"prev_error_code").filter(|code| (1..=4).contains(code)),
-                "elapsed_since_prev_ms":opt_f64(diff,"elapsed_since_prev_ms").filter(|t| *t >= 0.0),
+                "elapsed_since_prev_ms":opt_u64(diff,"elapsed_since_prev_ms"),
                 "spa_nav_seq":opt_u64(diff,"spa_nav_seq")
             }));
             let mut event = json!({
@@ -1899,8 +1893,8 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
                 "playback_session_id":telemetry_id(&item["playback_session_id"], "s"),
                 "lifecycle_phase":item["lifecycle_phase"].as_str().filter(|v| matches!(*v, "initial" | "reused")),
                 "state_diff":state_diff,"spa_nav_seq":opt_u64(item,"spa_nav_seq"),
-                "first_playing_since_transition_ms":opt_f64(item,"first_playing_since_transition_ms")
-                    .filter(|t| *t >= 0.0 && ev == "playing" && item["stale_pre_transition_session"] != true),
+                "first_playing_since_transition_ms":opt_u64(item,"first_playing_since_transition_ms")
+                    .filter(|_| ev == "playing" && item["stale_pre_transition_session"] != true),
                 "ready_state":opt_u64(item,"ready_state").filter(|state| *state <= 4),
                 "network_state":opt_u64(item,"network_state").filter(|state| *state <= 3),
                 "current_time":opt_f64(item,"current_time"),"duration":opt_f64(item,"duration"),
@@ -1987,9 +1981,8 @@ fn recent_rows(
         .iter()
         .filter(move |item| {
             window_ms.is_none_or(|(since, cutoff)| {
-                item["t_ms"]
-                    .as_f64()
-                    .is_some_and(|t| t >= since && t <= cutoff)
+                opt_u64(item, "t_ms")
+                    .is_some_and(|t| (since.round()..=cutoff.round()).contains(&(t as f64)))
             })
         })
 }
@@ -2160,7 +2153,7 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
             let mut row = json!({
                 "timer_id":opt_u64(item, "timer_id").filter(|id| (1..=i32::MAX as u64).contains(id))?,
                 "epoch_ms":scheduled, "scheduled_epoch_ms":scheduled,
-                "t_ms":opt_f64(item, "t_ms").filter(|n| *n >= 0.0)?,
+                "t_ms":opt_u64(item, "t_ms")?,
                 "delay_ms":opt_u64(item, "delay_ms").filter(|delay| (250..=i32::MAX as u64).contains(delay))?,
                 "caller":caller, "status":status, "fired_epoch_ms":fired,
                 "actual_delay_ms":actual_delay, "cleared_epoch_ms":cleared
@@ -2175,7 +2168,7 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
                         "method":diagnostic_method(request["method"].as_str()?)?,
                         "url":diagnostic_origin_path(request["url"].as_str()?)?,
                         "epoch_ms":opt_u64(request, "epoch_ms").filter(|epoch| fired.is_some_and(|fired| *epoch >= fired))?,
-                        "t_ms":opt_f64(request, "t_ms").filter(|n| *n >= 0.0)?
+                        "t_ms":opt_u64(request, "t_ms")?
                     }))
                 })
                 .collect();
@@ -2195,7 +2188,7 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
             }
             let mut row = json!({
                 "epoch_ms":opt_u64(item, "epoch_ms")?,
-                "t_ms":opt_f64(item, "t_ms").filter(|n| *n >= 0.0)?,
+                "t_ms":opt_u64(item, "t_ms")?,
                 "kind":kind,
                 "url":diagnostic_origin_path(item["url"].as_str()?)?,
                 "byte_length":opt_u64(item, "byte_length").filter(|n| *n < (1 << 53))?
@@ -2338,7 +2331,7 @@ fn read_reply(reply: &str) -> Option<Value> {
         media.push(json!({
             "ready_state": ready_state,
             "network_state": network_state,
-            "t_ms": opt_f64(item, "t_ms"),
+            "t_ms": opt_u64(item, "t_ms"),
             "epoch_ms": opt_u64(item, "epoch_ms"),
             "current_time": opt_f64(item, "current_time"),
             "duration": opt_f64(item, "duration"),
@@ -2381,9 +2374,9 @@ fn read_reply(reply: &str) -> Option<Value> {
         slow_resources.push(json!({
             "path": path,
             "initiator": initiator,
-            "duration_ms": opt_f64(entry, "duration_ms"),
+            "duration_ms": opt_u64(entry, "duration_ms"),
             "transfer_size": opt_u64(entry, "transfer_size"),
-            "t_ms": opt_f64(entry, "t_ms"),
+            "t_ms": opt_u64(entry, "t_ms"),
             "epoch_ms": opt_u64(entry, "epoch_ms"),
             "status": status,
         }));
@@ -2466,9 +2459,10 @@ mod tests {
     #[test]
     fn clock_skew_is_populated_for_a_page_epoch() {
         assert!(clock_skew_ms(&json!(epoch_ms())).is_some());
-        assert_eq!(clock_skew_ms(&json!(i64::MIN)), Some(i64::MAX));
-        assert_eq!(clock_skew_ms(&json!(i64::MIN as f64)), Some(i64::MAX));
-        assert!(clock_skew_ms(&json!(epoch_ms() as f64 + 0.25)).is_some());
+        assert_eq!(clock_skew_ms(&json!(i64::MIN)), None);
+        assert_eq!(clock_skew_ms(&json!(i64::MIN as f64)), None);
+        assert!(clock_skew_ms(&json!(epoch_ms() as f64)).is_some());
+        assert_eq!(clock_skew_ms(&json!(epoch_ms() as f64 + 0.25)), None);
         assert_eq!(clock_skew_ms(&Value::Null), None);
     }
 
@@ -2476,11 +2470,11 @@ mod tests {
     #[test]
     fn spa_transition_paths_and_media_reuse_fields_are_sanitized() {
         let item = json!({
-            "seq":1,"trigger":"pushState", "epoch_ms":100.0,"t_ms":5.25,
+            "seq":1,"trigger":"pushState", "epoch_ms":100.0,"t_ms":5.0,
             "from_path":"https://u:secret@example.test/start?key=secret#secret",
             "to_path":"https://example.test/token/secret",
             "pre_transition_session_id":"s1", "first_playing_session_id":"s2",
-            "awaiting_new_session":false, "first_playing_since_transition_ms":2.5
+            "awaiting_new_session":false, "first_playing_since_transition_ms":2.0
         });
         let mut events = vec![item; 61];
         events[0]["seq"] = json!(9);
@@ -2493,7 +2487,7 @@ mod tests {
             transitions[0]["to_path"],
             "https://example.test/token/[redacted]"
         );
-        assert_eq!(transitions[0]["first_playing_since_transition_ms"], 2.5);
+        assert_eq!(transitions[0]["first_playing_since_transition_ms"], 2);
         let mut stale = transitions[0].clone();
         stale["first_playing_session_id"] = json!("s1");
         let stale = navigation_transitions(&json!({"events":[stale]}));
@@ -2512,7 +2506,7 @@ mod tests {
             media["state_diff"],
             json!({
                 "prev_session_id":"s1","prev_ready_state":4,"prev_network_state":2,
-                "prev_error_code":null,"elapsed_since_prev_ms":0.5,"spa_nav_seq":1
+                "prev_error_code":null,"elapsed_since_prev_ms":null,"spa_nav_seq":1
             })
         );
     }
@@ -2556,19 +2550,19 @@ mod tests {
         assert_eq!(
             rows["long_timers"],
             json!([
-                {"timer_id":2,"t_ms":20.0,"epoch_ms":120,"scheduled_epoch_ms":120,"delay_ms":250,"caller":"unknown",
+                {"timer_id":2,"t_ms":20,"epoch_ms":120,"scheduled_epoch_ms":120,"delay_ms":250,"caller":"unknown",
                     "status":"fired","fired_epoch_ms":380,"actual_delay_ms":260,"cleared_epoch_ms":null,
-                    "triggered_requests":[{"method":"POST","url":"https://example.test/api","epoch_ms":381,"t_ms":281.0}]},
-                {"timer_id":4,"t_ms":22.0,"epoch_ms":122,"scheduled_epoch_ms":122,"delay_ms":600,"caller":"tick:12:9",
+                    "triggered_requests":[{"method":"POST","url":"https://example.test/api","epoch_ms":381,"t_ms":281}]},
+                {"timer_id":4,"t_ms":22,"epoch_ms":122,"scheduled_epoch_ms":122,"delay_ms":600,"caller":"tick:12:9",
                     "status":"cleared","fired_epoch_ms":null,"actual_delay_ms":null,"cleared_epoch_ms":123}
             ])
         );
         assert_eq!(
             rows["data_consumptions"],
             json!([{
-                "t_ms":21.0,"epoch_ms":121,"kind":"xhr_binary","url":"https://example.test/api","byte_length":2048
+                "t_ms":21,"epoch_ms":121,"kind":"xhr_binary","url":"https://example.test/api","byte_length":2048
             }, {
-                "t_ms":22.0,"epoch_ms":122,"kind":"stream_read","url":"https://example.test/stream",
+                "t_ms":22,"epoch_ms":122,"kind":"stream_read","url":"https://example.test/stream",
                 "byte_length":10,"chunk_count":2,"first_epoch_ms":120,"last_epoch_ms":122
             }])
         );
@@ -2764,6 +2758,20 @@ mod tests {
         assert_eq!(row["started_epoch_ms"], 1000);
         assert_eq!(row["finished_epoch_ms"], 1001);
         assert_eq!(row["duration_ms"], 1);
+
+        let installed = scriptlet_trace_event(&json!({
+            "scriptlet": "fixture", "phase": "hook_installed", "status": "installed",
+            "epoch_ms": 1764812345678.0, "t_ms": 678.0, "started_epoch_ms": 1764812345677.0,
+            "finished_epoch_ms": 1764812345678.0, "duration_ms": 1.0,
+        }))
+        .unwrap();
+        assert_eq!(installed["phase"], "hook_installed");
+        assert_eq!(installed["status"], "installed");
+        assert_eq!(installed["epoch_ms"], 1_764_812_345_678u64);
+        assert_eq!(installed["t_ms"], 678);
+        assert_eq!(installed["started_epoch_ms"], 1_764_812_345_677u64);
+        assert_eq!(installed["finished_epoch_ms"], 1_764_812_345_678u64);
+        assert_eq!(installed["duration_ms"], 1);
 
         let invalid = scriptlet_trace_event(&json!({
             "scriptlet": "prime", "phase": "invoked", "status": "not_executed",

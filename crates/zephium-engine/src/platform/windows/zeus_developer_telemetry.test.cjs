@@ -114,8 +114,8 @@ if (process.env.ZEUS_TEST_GENERATED_SCRIPTLETS) {
         assert.deepEqual(events.map(row => row.execution_order), events.map((_, i) => i + 1));
         assert.ok(events.every(row => row.rule_version === 42 && row.context_kind === "top_frame"));
         const calls = events.filter(row => row.scriptlet === "zephiumSetConstant");
-        assert.deepEqual(calls.map(row => [row.phase, row.status]), [
-            ["registered", "registered"], ["mutation", "applied"], ["invoked", "applied"],
+        assert.deepEqual(calls.filter(row => row.phase !== "handler_executed").map(row => [row.phase, row.status]), [
+            ["registered", "registered"], ["hook_installed", "installed"], ["invoked", "applied"],
             ["invoked", "failed"], ["invoked", "no_change"],
         ]);
         for (const row of calls.filter(row => row.phase === "invoked")) {
@@ -271,6 +271,130 @@ test("legacy scriptlet wrappers emit structured preview diffs and forward explic
     assert.equal(skipped.request_method, "GET");
     assert.equal(skipped.request_id, "1.2");
     assert.equal(skipped.reason, "sample");
+});
+
+test("generic hook installation and asynchronous outcomes have distinct timestamps", async () => {
+    const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
+    const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
+    async function run(observed) {
+        const { page, at } = installProbe();
+        runInNewContext(String.raw`
+            class Response {
+                get url() { return "https://example.test/api/item?private=ignored"; }
+                json() { return Promise.resolve(this.payload); }
+            }
+        `, page);
+        const install = String.raw`(() => {
+            const original = Response.prototype.json;
+            window.expectedError = new Error("fixture");
+            let calls = 0;
+            Response.prototype.json = function (...args) {
+                const index = ++calls;
+                return window.returnedPromise = Reflect.apply(original, this, args).then(payload => {
+                    if (index === 1) payload.label = "updated";
+                    if (index === 3) throw window.expectedError;
+                    return payload;
+                });
+            };
+            const parse = JSON.parse;
+            JSON.parse = function (...args) {
+                const value = Reflect.apply(parse, this, args);
+                if (value.label === "original") value.label = "updated";
+                return value;
+            };
+        })`;
+        at(5);
+        runInNewContext(observed
+            ? "const __qaVersion = 42;\n" + wrappers + "\n__qaInvoke('fixture', " + install + ");"
+            : install + "();", page);
+        const outcomes = [];
+        for (let index = 0; index < 3; index++) {
+            at(20 + index * 10);
+            const promise = runInNewContext(String.raw`
+                (() => {
+                    const response = new Response();
+                    response.payload = { label: "original" };
+                    return response.json();
+                })()
+            `, page);
+            assert.equal(promise, page.returnedPromise);
+            at(25 + index * 10);
+            try { outcomes.push((await promise).label); }
+            catch (error) {
+                assert.equal(error, page.expectedError);
+                outcomes.push("failed");
+            }
+        }
+        at(60);
+        outcomes.push(runInNewContext('JSON.parse(\'{"label":"original"}\').label', page));
+        return { outcomes, events: Array.from(page.__zeusQaScriptletTrace.events) };
+    }
+    const { outcomes, events } = await run(true);
+    assert.deepEqual(outcomes, ["updated", "original", "failed", "updated"]);
+    assert.deepEqual(outcomes, (await run(false)).outcomes);
+    const installs = events.filter(row => row.phase === "hook_installed");
+    assert.deepEqual(installs.map(row => row.target), ["JSON.parse", "Response.prototype.json"]);
+    assert.ok(installs.every(row => row.status === "installed" && row.op === "install_hook"
+        && row.started_epoch_ms === 1005 && row.finished_epoch_ms === 1005 && row.rule_version === 42));
+    assert.equal(events.some(row => row.phase === "mutation"), false);
+    const handlers = events.filter(row => row.phase === "handler_executed");
+    assert.deepEqual(handlers.map(row => row.status), ["applied", "no_change", "failed", "applied"]);
+    assert.deepEqual(handlers.map(row => row.epoch_ms), [1020, 1030, 1040, 1060]);
+    assert.deepEqual(handlers.map(row => row.finished_epoch_ms), [1025, 1035, 1045, 1060]);
+    assert.deepEqual(handlers.map(row => row.duration_ms), [5, 5, 5, 0]);
+    assert.ok(handlers.slice(0, 3).every(row => row.request_url_hint === "https://example.test/api/item"));
+    assert.equal(handlers[0].diff[0].path, "$.payload.label");
+    assert.equal(handlers[0].diff[0].after.preview, "updated");
+    assert.equal(handlers[1].changed_count, 0);
+    assert.equal(handlers[3].diff[0].path, "$.label");
+    assert.equal(handlers[3].request_url_hint, null);
+    assert.ok(handlers.every(row => row.request_id === null));
+});
+
+test("generic hooks preserve setter and network calls while reporting only observed request hints", () => {
+    const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
+    const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
+    const { page } = installProbe();
+    runInNewContext(String.raw`
+        class XMLHttpRequest {
+            open(method, url) { this.opened = [method, url]; }
+            send(body) { return body; }
+        }
+        window.fetch = function (input, init) { return [this, input, init]; };
+    `, page);
+    const effects = runInNewContext("const __qaVersion = 7;\n" + wrappers + String.raw`
+        __qaInvoke("fixture", () => {
+            const fetch = window.fetch;
+            window.fetch = function (...args) { return Reflect.apply(fetch, this, args); };
+            const send = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.send = function (...args) { return Reflect.apply(send, this, args); };
+            Object.defineProperty(window, "sample", {
+                configurable: true,
+                set(value) { this.setterValue = value; }
+            });
+        }, "sample");
+        (() => {
+            const xhr = new XMLHttpRequest();
+            const value = { label: "marker" };
+            window.sample = value;
+            xhr.open("PATCH", "/api/item?ignore=1");
+            const url = new URL("https://example.test/fetch?ignore=1");
+            const init = { method: "PUT" };
+            const [receiver, input, options] = window.fetch(url, init);
+            return [window.setterValue === value, xhr.send(value) === value,
+                new XMLHttpRequest().send(value) === value,
+                receiver === window && input === url && options === init];
+        })();
+    `, page);
+    assert.deepEqual(Array.from(effects), [true, true, true, true]);
+    const calls = Array.from(page.__zeusQaScriptletTrace.events).filter(row => row.phase === "handler_executed");
+    assert.deepEqual(calls.map(row => [row.target, row.op, row.request_url_hint, row.request_method]), [
+        ["window.sample", "set", null, null],
+        ["fetch", "call", "https://example.test/fetch", "PUT"],
+        ["XMLHttpRequest.prototype.send", "call", "https://example.test/api/item", "PATCH"],
+        ["XMLHttpRequest.prototype.send", "call", null, null],
+    ]);
+    assert.ok(calls.every(row => row.request_id === null));
 });
 
 test("SPA playing requires a session loaded after the transition", () => {

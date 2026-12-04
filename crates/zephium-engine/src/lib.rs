@@ -59,6 +59,11 @@ pub use haptics::{haptic, Haptic};
 pub use host::zeus_scroll::{ZeusScrollResult, ZeusScrollTarget};
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 pub use platform::windows::zeus_developer_actions::experiment::ZeusReloadWitness;
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+#[doc(hidden)]
+pub use platform::windows::zeus_developer_telemetry::{
+    correlate_scriptlet_trace_with_network, scriptlet_trace_event,
+};
 
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

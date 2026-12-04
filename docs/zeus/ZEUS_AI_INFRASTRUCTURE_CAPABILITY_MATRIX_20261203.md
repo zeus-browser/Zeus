@@ -107,6 +107,12 @@ its run and inherits available navigation and parent-run IDs. A `trace_chain`
 query by `nav_id` can show the run header, captured body metadata, and the
 network response, data consumption, buffer append, and playback sequence in
 timestamp order, alongside long timers.
+Expanded rows keep nullable occurrence time in `event_epoch_ms` and
+`epoch_ms`, separate from the run's `collected_epoch_ms`. Whole JS
+millisecond values remain exact when JSON encodes them as floats. Timeline
+ordering falls back to collection time when `timestamp_source` is `missing`.
+`v_events`, `event_graph`, and `first_divergence` expose both timestamps.
+The graph uses observed times for timer-to-request windows.
 Scriptlet trace rows distinguish `registered`, `invoked`, and `mutation`
 for native adapter dispatch and the real host-selected filter program.
 They carry per-document `execution_order`, `context_kind`, and applied
@@ -116,6 +122,12 @@ reason and absent timing. Invocation outcomes describe synchronous
 evidence from watched property descriptors and existing mutation hooks.
 Mutation rows can include bounded redacted `target`, `op`, previews,
 and a structured `diff`. Work reads the top document's trace ring.
+QA-only generic filter instrumentation adds `hook_installed` (status
+`installed`) and `handler_executed` (observed `applied`, `no_change`, or
+`failed`, with `unknown` when comparison is unavailable). Handler rows use
+the actual call start as occurrence time and record finish, duration, bounded
+diff evidence, and directly observed request hints. Native site adapters
+continue using their existing traces.
 A request chain includes scriptlet rows with an explicit
 `request_id` or a unique match from the same capture. Ambiguous rows carry
 `candidate_request_ids`. The generic `media_pipeline` probe
@@ -195,7 +207,7 @@ and validation details.
 | 1 | SQLite archive, read-only SQL, saved queries, blob paging, snapshots and diffs, versioned bundle export/import | Profile and Work/owner-scoped data. Live body IDs are separate from archived blob IDs. |
 | 2 | Root and attached CDP sessions, dynamic domain discovery, frame and target inspection | Runtime-reported support and per-event session attribution. Live multi-context verification remains pending. |
 | 3 | Unified archived event graph and `first_divergence` | Distinguishes direct, correlated, and ambiguous edges. Compares structural signatures or sub-kinds and reports capture completeness. |
-| 4 | Real generated filter program and native adapter scriptlet traces | Registration, invocation, guard skips, mutation evidence, execution order, timing and rule version. Capture remains bounded and redacted. |
+| 4 | Real generated filter program and native adapter scriptlet traces | Registration, invocation, guard skips, mutation evidence, generic hook installation and later execution, execution order, timing and rule version. Capture remains bounded and redacted. |
 | 5 | Versioned probe presets, composition, parameter overrides, bundles and execution history | Scoped preset visibility and execution history in memory and the SQLite `probes` layer when available. |
 | 6 | A/B/n experiments with pause/resume, seeded random order, Cartesian sweeps and adaptive stopping | Live status and persistent archives linked to trial runs. Pause waits between trials after restoration. |
 | 7 | Native self-profiling, process counters, dispatch spans and SQLite timeline rows | Windows QA only. A process-wide 512-span ring reports scoped distributions and recent rows. Process totals and provenance are visible in capabilities. Scoped events are queryable with `WHERE layer = 'native_telemetry'` in `v_events`. |

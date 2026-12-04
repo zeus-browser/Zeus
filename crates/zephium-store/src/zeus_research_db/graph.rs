@@ -5,16 +5,19 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rusqlite::{params, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 use url::Url;
+use zephium_core::time::json_u64_ms;
 
 use super::{db_error, read_text_json, snapshot_diff, ZeusResearchDb};
 
 const EVENT_COLUMNS: &str = "e.id,e.event_id,e.parent_event_id,e.run_id,e.layer,e.sub_kind,
-    e.epoch_ms,e.nav_id,e.request_id,e.media_session_id,e.tab_id,e.context_id,e.payload_json";
+    e.epoch_ms,e.nav_id,e.request_id,e.media_session_id,e.tab_id,e.context_id,e.payload_json,
+    e.event_epoch_ms,e.collected_epoch_ms";
 const MAX_NEIGHBORHOOD: usize = 4096;
 // Leave room for the owner bridge envelope and graph metadata.
 const MAX_GRAPH_BYTES: usize = 384 * 1024;
 const SIGNATURE_FIELDS: &[&str] = &[
     "status",
+    "phase",
     "media_role",
     "failure_source",
     "ev",
@@ -35,6 +38,8 @@ struct Event {
     layer: String,
     sub_kind: Option<String>,
     epoch_ms: i64,
+    event_epoch_ms: Option<i64>,
+    collected_epoch_ms: Option<i64>,
     nav_id: Option<String>,
     request_id: Option<String>,
     media_session_id: Option<String>,
@@ -63,6 +68,8 @@ fn event_row(row: &Row<'_>) -> rusqlite::Result<Event> {
         tab_id: id(10)?,
         context_id: id(11)?,
         payload: read_text_json(row, 12)?,
+        event_epoch_ms: row.get(13)?,
+        collected_epoch_ms: row.get(14)?,
     })
 }
 
@@ -112,7 +119,17 @@ impl Event {
             ("event_id", json!(self.event_id)),
             ("parent_event_id", json!(self.parent_event_id)),
             ("run_id", json!(self.run_id)),
-            ("epoch_ms", json!(self.epoch_ms)),
+            ("epoch_ms", json!(self.event_epoch_ms)),
+            ("event_epoch_ms", json!(self.event_epoch_ms)),
+            ("collected_epoch_ms", json!(self.collected_epoch_ms)),
+            (
+                "timestamp_source",
+                json!(if self.event_epoch_ms.is_some() {
+                    "event"
+                } else {
+                    "missing"
+                }),
+            ),
             ("nav_id", json!(self.nav_id)),
             ("request_id", json!(self.request_id)),
             ("media_session_id", json!(self.media_session())),
@@ -238,17 +255,20 @@ fn observed_edges(
 ) -> Vec<Vec<(usize, Basis)>> {
     let mut edges = vec![Vec::new(); events.len()];
     let mut by_event = HashMap::<&str, Vec<usize>>::new();
-    let mut by_route = HashMap::<_, Vec<(i64, usize)>>::new();
+    let mut by_route = HashMap::<_, Vec<(u64, usize)>>::new();
     for (index, event) in events.iter().enumerate() {
         if let Some(event_id) = event.event_id.as_deref() {
             by_event.entry(event_id).or_default().push(index);
         }
         if complete && event.kind() == "network_response" {
-            if let Some(route) = request_route(&event.payload) {
-                let started = event.payload["started_epoch_ms"]
-                    .as_i64()
-                    .or_else(|| event.payload["response_epoch_ms"].as_i64())
-                    .unwrap_or(event.epoch_ms);
+            let started = json_u64_ms(&event.payload["started_epoch_ms"])
+                .or_else(|| json_u64_ms(&event.payload["response_epoch_ms"]))
+                .or_else(|| {
+                    event
+                        .event_epoch_ms
+                        .and_then(|epoch| u64::try_from(epoch).ok())
+                });
+            if let Some((route, started)) = request_route(&event.payload).zip(started) {
                 by_route.entry(route).or_default().push((started, index));
             }
         }
@@ -279,7 +299,7 @@ fn observed_edges(
         if !complete || event.kind() != "long_timer" {
             continue;
         }
-        let Some(fired) = event.payload["fired_epoch_ms"].as_i64() else {
+        let Some(fired) = json_u64_ms(&event.payload["fired_epoch_ms"]) else {
             continue;
         };
         for request in event.payload["triggered_requests"]
@@ -313,7 +333,7 @@ fn add_sequence_edges(events: &[Event], edges: &mut [Vec<(usize, Basis)>]) {
     let mut media = HashMap::<_, [Option<usize>; 4]>::new();
     let mut navigation = HashMap::<_, (usize, [bool; 2])>::new();
     for (target, event) in events.iter().enumerate() {
-        let Some(nav_id) = event.nav_id.as_deref() else {
+        let Some((nav_id, _)) = event.nav_id.as_deref().zip(event.event_epoch_ms) else {
             continue;
         };
         let stage = match event.kind() {
@@ -412,7 +432,7 @@ impl ZeusResearchDb {
                     UNION SELECT e.id FROM (SELECT DISTINCT request_id FROM seeds) s
                         JOIN events e ON e.scope_key=?1 AND e.request_id=s.request_id AND s.request_id<>''
                 )
-                SELECT {EVENT_COLUMNS},s.id IS NOT NULL AS is_seed,count(*) OVER ()
+                SELECT {EVENT_COLUMNS},s.id IS NOT NULL AS is_seed,count(*) OVER () AS neighborhood_size
                 FROM neighborhood n JOIN events e ON e.id=n.id LEFT JOIN seeds s ON s.id=e.id
                 ORDER BY is_seed DESC,e.epoch_ms,e.id LIMIT ?7"
             );
@@ -431,10 +451,10 @@ impl ZeusResearchDb {
             let mut events = Vec::new();
             let mut total = 0;
             while let Some(row) = rows.next().map_err(db_error)? {
-                total = row.get(14).map_err(db_error)?;
+                total = row.get("neighborhood_size").map_err(db_error)?;
                 events.push((
                     event_row(row).map_err(db_error)?,
-                    row.get::<_, bool>(13).map_err(db_error)?,
+                    row.get::<_, bool>("is_seed").map_err(db_error)?,
                 ));
             }
             events.sort_unstable_by_key(|(event, _)| (event.epoch_ms, event.row_id));

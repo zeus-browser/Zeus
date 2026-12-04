@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
+use zephium_core::time::json_u64_ms;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs (
@@ -77,6 +78,11 @@ fn now_ms() -> i64 {
         .map_or(0, |duration| {
             i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
         })
+}
+
+fn event_epoch_ms(event: &Value) -> Option<i64> {
+    json_u64_ms(event.get("event_epoch_ms").unwrap_or(&event["epoch_ms"]))
+        .and_then(|epoch| i64::try_from(epoch).ok())
 }
 
 fn read_text_json(row: &Row<'_>, index: usize) -> rusqlite::Result<Value> {
@@ -155,6 +161,36 @@ impl ZeusResearchDb {
             1 => {}
             _ => return Err("Unsupported research SQLite schema version.".into()),
         }
+        let columns = {
+            let mut stmt = tx.prepare("PRAGMA table_info(events)").map_err(db_error)?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(db_error)?;
+            names
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(db_error)?
+        };
+        if !columns.iter().any(|name| name == "collected_epoch_ms") {
+            tx.execute_batch(
+                "ALTER TABLE events ADD COLUMN collected_epoch_ms INTEGER;
+                 UPDATE events SET collected_epoch_ms = (
+                    SELECT runs.epoch_ms FROM runs
+                    WHERE runs.scope_key = events.scope_key AND runs.run_id = events.run_id
+                 );",
+            )
+            .map_err(db_error)?;
+        }
+        if !columns.iter().any(|name| name == "event_epoch_ms") {
+            // Legacy expanded rows used the run time as a fallback. Equality
+            // with that time leaves occurrence indistinguishable from collection.
+            tx.execute_batch(
+                "ALTER TABLE events ADD COLUMN event_epoch_ms INTEGER;
+                 UPDATE events SET event_epoch_ms = epoch_ms
+                 WHERE (run_id IS NULL AND epoch_ms >= 0) OR
+                    (collected_epoch_ms IS NOT NULL AND epoch_ms >= 0 AND epoch_ms != collected_epoch_ms);",
+            )
+            .map_err(db_error)?;
+        }
         tx.commit().map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -223,8 +259,9 @@ impl ZeusResearchDb {
                 .prepare(
                     "INSERT INTO events
                 (scope_key, run_id, event_id, parent_event_id, layer, sub_kind, epoch_ms, nav_id,
-                 request_id, tab_id, context_id, media_session_id, evidence_kind, payload_json)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                 request_id, tab_id, context_id, media_session_id, evidence_kind, payload_json,
+                 event_epoch_ms, collected_epoch_ms)
+                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 )
                 .map_err(db_error)?;
             for event in expanded_events {
@@ -236,6 +273,7 @@ impl ZeusResearchDb {
                         _ => None,
                     })
                 };
+                let occurrence = event_epoch_ms(event);
                 insert
                     .execute(params![
                         scope_key,
@@ -244,14 +282,16 @@ impl ZeusResearchDb {
                         id("parent_event_id"),
                         string("layer").unwrap_or("unknown"),
                         string("sub_kind").or_else(|| string("kind")),
-                        event["epoch_ms"].as_i64().unwrap_or(epoch_ms),
+                        occurrence.unwrap_or(epoch_ms),
                         string("nav_id").or(nav_id),
                         string("request_id"),
                         string("tab_id").or(tab_id),
                         string("context_id"),
                         string("media_session_id"),
                         string("evidence_kind"),
-                        event.to_string()
+                        event.to_string(),
+                        occurrence,
+                        epoch_ms
                     ])
                     .map_err(db_error)?;
             }
@@ -269,14 +309,18 @@ impl ZeusResearchDb {
         let layer = event["layer"]
             .as_str()
             .ok_or("Missing research event layer.")?;
-        let epoch_ms = event["epoch_ms"]
-            .as_i64()
+        let occurrence = event_epoch_ms(event);
+        let collected =
+            json_u64_ms(&event["collected_epoch_ms"]).and_then(|epoch| i64::try_from(epoch).ok());
+        let epoch_ms = occurrence
+            .or(collected)
             .ok_or("Missing research event timestamp.")?;
         self.connection()?
             .execute(
                 "INSERT INTO events
-                 (scope_key,run_id,layer,sub_kind,epoch_ms,tab_id,nav_id,request_id,payload_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                 (scope_key,run_id,layer,sub_kind,epoch_ms,tab_id,nav_id,request_id,payload_json,
+                  event_epoch_ms,collected_epoch_ms)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                 params![
                     scope_key,
                     run_id,
@@ -286,7 +330,9 @@ impl ZeusResearchDb {
                     event["tab_id"].as_str(),
                     event["nav_id"].as_str(),
                     event["request_id"].as_str(),
-                    event.to_string()
+                    event.to_string(),
+                    occurrence,
+                    collected.unwrap_or_else(now_ms)
                 ],
             )
             .map_err(db_error)?;
@@ -767,6 +813,41 @@ mod tests {
 
     fn id<'a>(row: &'a Value, field: &str) -> &'a str {
         row[field].as_str().unwrap()
+    }
+
+    #[test]
+    fn migrates_legacy_event_times_and_never_matches_a_timer_to_collection_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qa-research.db");
+        let legacy = Connection::open(&path).unwrap();
+        legacy.execute_batch(SCHEMA).unwrap();
+        legacy.execute_batch(
+            r#"PRAGMA user_version=1;
+             INSERT INTO runs (scope_key,run_id,kind,epoch_ms,summary_json,detail_bytes)
+             VALUES ('scope','r1','observe',1000,'{}',2);
+             INSERT INTO events (scope_key,run_id,layer,event_id,sub_kind,epoch_ms,payload_json)
+             VALUES ('scope','r1','runs','timer','long_timer',700,
+                       '{"fired_epoch_ms":990.0,"triggered_requests":[{"method":"GET","url":"https://example.test/api/item"}]}'),
+                    ('scope','r1','runs','response','network_response',1000,
+                       '{"method":"GET","url":"https://example.test/api/item"}');"#
+        ).unwrap();
+        drop(legacy);
+
+        for _ in 0..2 {
+            let db = ZeusResearchDb::open(&path).unwrap();
+            let rows = db.query_sql(
+                "scope", "SELECT event_id,epoch_ms,event_epoch_ms,collected_epoch_ms FROM v_events ORDER BY id", 0, 0
+            ).unwrap();
+            assert_eq!(
+                rows["rows"],
+                json!([["timer", 700, 700, 1000], ["response", 1000, null, 1000]])
+            );
+            let graph = db
+                .traverse_event_graph("scope", Some("r1"), None, None, None, "both", 2, 20, true)
+                .unwrap();
+            assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
+            assert_eq!(graph["edges"], json!([]));
+        }
     }
 
     #[test]

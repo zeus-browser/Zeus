@@ -11,6 +11,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::ProfileId;
 
+/// Read a whole-millisecond JSON value, including integers encoded as JS floats.
+pub fn json_u64_ms(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        let number = value.as_f64()?;
+        let rounded = number.round();
+        (number.is_finite()
+            && (0.0..=9_007_199_254_740_991.0).contains(&number)
+            && (number - rounded).abs() < 1e-6)
+            .then_some(rounded as u64)
+    })
+}
+
 pub const HOUR_MS: i64 = 3_600_000;
 const MINUTE_MS: i64 = 60_000;
 /// A DNS name is at most 253 bytes.

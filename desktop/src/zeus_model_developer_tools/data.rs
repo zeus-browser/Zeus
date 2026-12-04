@@ -265,7 +265,7 @@ struct TimelineItem {
 
 impl TimelineItem {
     fn new(layer: Layer, data: Value) -> Option<Self> {
-        let epoch_ms = data["epoch_ms"].as_u64()?;
+        let epoch_ms = timeline_sort_epoch(&data)?;
         Some(Self {
             layer,
             epoch_ms,
@@ -283,6 +283,14 @@ impl TimelineItem {
 
     fn into_json(self, include_missing_ids: bool) -> Value {
         let mut row = json!({"layer":self.layer,"epoch_ms":self.epoch_ms});
+        for key in ["event_epoch_ms", "collected_epoch_ms", "timestamp_source"] {
+            if let Some(value) = self.data.get(key) {
+                row[key] = value.clone();
+            }
+        }
+        if let Some(event_epoch_ms) = self.data.get("event_epoch_ms") {
+            row["epoch_ms"] = event_epoch_ms.clone();
+        }
         for key in ["event_id", "nav_id", "request_id"] {
             let id = self.causal_id(key);
             if include_missing_ids || id.is_some() {
@@ -292,6 +300,12 @@ impl TimelineItem {
         row["data"] = self.data;
         row
     }
+}
+
+fn timeline_sort_epoch(row: &Value) -> Option<u64> {
+    use zephium_core::time::json_u64_ms;
+    json_u64_ms(row.get("event_epoch_ms").unwrap_or(&row["epoch_ms"]))
+        .or_else(|| json_u64_ms(&row["collected_epoch_ms"]))
 }
 
 fn matches_query(data: &Value, query: Option<&str>) -> bool {
@@ -397,7 +411,7 @@ impl AggregateQuery {
         let mut total_matched = 0;
         for row in rows {
             if (self.since_epoch_ms.is_some() || self.until_epoch_ms.is_some())
-                && !row["epoch_ms"].as_u64().is_some_and(|epoch_ms| {
+                && !timeline_sort_epoch(&row).is_some_and(|epoch_ms| {
                     matches_time(epoch_ms, self.since_epoch_ms, self.until_epoch_ms)
                 })
             {
@@ -1792,10 +1806,11 @@ mod tests {
             &json!({
                 "epoch_ms":40,"parent_run_id":"r9","nav_id":"nav2",
                 "navigation_kind":"spa_transition","page_session_id":"ps-original",
-                "spa_transitions":[{"epoch_ms":20.5,"navigation_kind":"spa_transition","seq":1}],
-                "media_pipeline":{"events":[{"epoch_ms":30.5,"media_instance_id":"m1",
+                "spa_transitions":[{"epoch_ms":20.0,"navigation_kind":"spa_transition","seq":1}],
+                "media_pipeline":{"events":[{"epoch_ms":30.0,"media_instance_id":"m1",
                     "playback_session_id":"s2","lifecycle_phase":"reused",
-                    "state_diff":{"prev_session_id":"s1","prev_ready_state":4,"spa_nav_seq":1}}]}
+                    "state_diff":{"prev_session_id":"s1","prev_ready_state":4,"spa_nav_seq":1}}]},
+                "scriptlet_trace":[{"epoch_ms":25.5,"phase":"handler_executed"}]
             }),
         );
         for args in [
@@ -1812,10 +1827,14 @@ mod tests {
                 _ => Vec::new(),
             });
             let rows = result["items"].as_array().unwrap();
-            assert_eq!(rows.len(), 4);
+            assert_eq!(rows.len(), 5);
             assert_eq!(rows[0]["data"]["run_id"], full);
             assert_eq!(rows[0]["data"]["navigation_kind"], "full_load");
             assert_eq!(rows[3]["data"]["navigation_kind"], "spa_transition");
+            assert_eq!(rows[4]["epoch_ms"], Value::Null);
+            assert_eq!(rows[4]["event_epoch_ms"], Value::Null);
+            assert_eq!(rows[4]["collected_epoch_ms"], 40);
+            assert_eq!(rows[4]["timestamp_source"], "missing");
             assert_eq!(
                 rows[0]["data"]["page_session_id"],
                 rows[3]["data"]["page_session_id"]
@@ -2458,6 +2477,9 @@ mod tests {
         expected_playing["run_id"] = json!(run_id);
         expected_playing["nav_id"] = json!("nav15");
         expected_playing["parent_run_id"] = json!("r99");
+        expected_playing["event_epoch_ms"] = json!(60);
+        expected_playing["collected_epoch_ms"] = json!(80);
+        expected_playing["timestamp_source"] = json!("event");
         assert_eq!(rows[5]["data"], expected_playing);
         assert!(rows[6]["data"]["delay_ms"].as_u64().unwrap() >= 500);
 
@@ -2556,6 +2578,9 @@ mod tests {
         assert_eq!(rows.len(), expected.len() + 1);
         for (row, (sub_kind, mut event)) in rows.iter().zip(expected) {
             assert_eq!(row["epoch_ms"], event["epoch_ms"]);
+            event["event_epoch_ms"] = event["epoch_ms"].clone();
+            event["collected_epoch_ms"] = json!(400);
+            event["timestamp_source"] = json!("event");
             event["sub_kind"] = json!(sub_kind);
             event["run_id"] = json!(run_id);
             event["nav_id"] = json!("nav16");

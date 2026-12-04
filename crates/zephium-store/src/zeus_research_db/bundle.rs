@@ -43,6 +43,8 @@ const TABLES: [(&str, &[&str]); 5] = [
             "media_session_id",
             "evidence_kind",
             "payload_json",
+            "event_epoch_ms",
+            "collected_epoch_ms",
         ],
     ),
     (
@@ -237,6 +239,12 @@ impl ZeusResearchDb {
                 for key in columns {
                     let value = record
                         .get(*key)
+                        .or_else(|| match (table, *key) {
+                            ("events", "event_epoch_ms" | "collected_epoch_ms") => {
+                                Some(&Value::Null)
+                            }
+                            _ => None,
+                        })
                         .ok_or_else(|| format!("Missing research bundle {table}.{key}."))?;
                     values.push(match value {
                         Value::String(s) if *key == "content" => SqlValue::Blob(decode_base64(s)?),
