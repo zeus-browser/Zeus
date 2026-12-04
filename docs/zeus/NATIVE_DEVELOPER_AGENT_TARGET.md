@@ -107,6 +107,14 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   including `zero_events_captured` for an empty event sample. Structured
   observation and experiment failures preserve `failure_stage` and
   `failure_reason` while the caller's scope and permissions remain valid.
+  Observation, experiment and CDP subscription receipts expose
+  `observer_diagnostics.cleanup_ok` and `cleanup_failures`. A clean receipt
+  has `true` and an empty array. Each of up to 16 failures carries a fixed
+  `target`, signed `hresult` (null when CDP supplies no HRESULT), and fixed
+  `message`. The receipt marks `degraded: true` and appends
+  `cleanup_unregister_failed` to `degraded_reasons` on failure. The STA
+  consumes each receiver token, navigation token or preload ID before
+  dispatching its removal. Late callbacks cannot resume a retired collection.
   The `zeus-qa-trace` bundle records `registered` when it loads in a
   document and `invoked` for each selected filter call and native adapter.
   Registration and invocation use the applied generation as `rule_version`.
@@ -216,7 +224,9 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   `reload_benchmark` mode and `zeus_ab_experiment` accept `transition_mode`.
   It defaults to `reload`. Set it to `spa_navigate` with a nonempty guarded
   `transition_script` of at most 8192 bytes to trigger a transition within
-  the witnessed document. SPA preload runs in the current document.
+  the witnessed document. SPA preload runs in the current document. Full
+  reload registers document-start preload through the override setup. The
+  current reload path skips that setup when preload is the sole option.
   Network evidence is armed before the transition script. Response and body
   phases use request start relative to script invocation. Missing start
   evidence is classified as pre-transition. The sequence reflects SPA
@@ -758,7 +768,12 @@ frame, filtered observer frames, or unknown attribution. Caller capture uses
 the native stack getter saved at document start. A defined `Error.prepareStackTrace`,
 an accessor or nonnumeric `Error.stackTraceLimit`, a replaced
 `Error.prototype.stack` getter, setter, or value, or an unavailable native
-getter yields unknown attribution.
+getter yields unknown attribution. The Windows QA preload captures its JS
+intrinsics and URL getters at document start. Timer and media observers and
+scriptlet trace wrappers reuse the captured references throughout the
+document. Synthetic ON/OFF tests patch page built-ins after installation
+and compare invocation counts, timer IDs and callback order, media state,
+returns, and exception identity. Live WebView2 parity remains to be verified.
 
 Scriptlet traces, `media_pipeline.events` lifecycle rows and
 `runtime_diagnostics.long_timers` carry `caller_stack` and `primary_caller`.

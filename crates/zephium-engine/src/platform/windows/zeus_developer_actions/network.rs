@@ -4,7 +4,7 @@ use super::super::zeus_developer_telemetry::{
     classification_field, classify_diagnostic_query, diagnostic_method, diagnostic_request_key,
     epoch_ms, include_dropped_epoch, next_event_id, next_nav_id,
 };
-use super::Receiver;
+use super::{CleanupDiagnostics, Receiver};
 
 fn origin_path(raw: &str) -> Option<String> {
     let url = url::Url::parse(raw).ok()?;
@@ -49,6 +49,7 @@ pub(super) fn event(
 pub(super) fn listen(
     core: &ICoreWebView2,
     name: &'static str,
+    cleanup: &CleanupDiagnostics,
     handler: impl Fn(Option<ICoreWebView2DevToolsProtocolEventReceivedEventArgs>) + 'static,
 ) -> Option<Receiver> {
     let receiver = unsafe { core.GetDevToolsProtocolEventReceiver(&HSTRING::from(name)) }.ok()?;
@@ -58,7 +59,7 @@ pub(super) fn listen(
     }));
     let mut token = 0;
     unsafe { receiver.add_DevToolsProtocolEventReceived(&callback, &mut token) }.ok()?;
-    Some(Receiver { receiver, token })
+    Some(Receiver::new(receiver, token, cleanup))
 }
 
 #[derive(Default)]

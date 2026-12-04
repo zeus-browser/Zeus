@@ -9,7 +9,7 @@ use super::{
     add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
     http_url, mark_zero_events, network, redact_sensitive_json, runtime_evaluation, sample_failure,
     script_evaluation, scriptlet_trace_event, unavailable, youtube_timeline_event, BodyCaptures,
-    Receiver, Target,
+    CleanupDiagnostics, Receiver, Target,
 };
 use crate::navigation_epoch::NavigationEpochTracker;
 use crate::ZeusPageExperiment;
@@ -200,6 +200,7 @@ struct BlockRules {
     pending_clears: Cell<u8>,
     clear_failed: Cell<bool>,
     cleanup_replies: RefCell<Vec<CleanupReply>>,
+    cleanup_diagnostics: CleanupDiagnostics,
     has_blocks: bool,
     disable_cache: bool,
     network: Option<super::NetworkLease>,
@@ -220,7 +221,7 @@ impl BlockRules {
         target: Target,
         attempt: Arc<AtomicBool>,
         lifetime: Duration,
-        experiment: ZeusPageExperiment,
+        (experiment, cleanup_diagnostics): (ZeusPageExperiment, CleanupDiagnostics),
         done: impl FnOnce(bool) + 'static,
     ) {
         if !target.active() || Self::occupied(&target.core) {
@@ -247,6 +248,7 @@ impl BlockRules {
             pending_clears: Cell::new(0),
             clear_failed: Cell::new(false),
             cleanup_replies: RefCell::default(),
+            cleanup_diagnostics,
             has_blocks,
             disable_cache,
             network: needs_network.then(|| super::NetworkLease::acquire(&target.core, buffers)),
@@ -396,20 +398,30 @@ impl BlockRules {
             );
         }
         if let Some(identifier) = preload_id {
-            let rules = self.clone();
-            Target::command_on(
-                &self.core,
-                "Page.removeScriptToEvaluateOnNewDocument",
-                json!({"identifier": identifier}),
-                move |reply| {
-                    if reply.is_none() {
-                        eprintln!("Zeus QA temporary preload script cleanup was not acknowledged");
-                    }
-                    rules.clear_done(reply.is_some());
-                },
-            );
+            self.remove_preload(identifier, || {});
         }
         self.retire_if_cleared();
+    }
+
+    fn remove_preload(self: &Rc<Self>, identifier: String, done: impl FnOnce() + 'static) {
+        let rules = self.clone();
+        Target::command_raw(
+            &self.core,
+            "Page.removeScriptToEvaluateOnNewDocument",
+            json!({"identifier": identifier}),
+            move |reply| {
+                let (ok, hresult) = preload_removal_result(reply);
+                if !ok {
+                    rules.cleanup_diagnostics.record(
+                        "Page.removeScriptToEvaluateOnNewDocument",
+                        hresult,
+                        "CDP preload unregistration failed",
+                    );
+                }
+                rules.clear_done(ok);
+                done();
+            },
+        );
     }
 
     fn clear_done(self: &Rc<Self>, ok: bool) {
@@ -428,6 +440,39 @@ impl BlockRules {
             reply(!self.clear_failed.get());
         }
     }
+}
+
+fn preload_removal_result(reply: super::RawReply) -> (bool, Option<i32>) {
+    match reply {
+        Err(error) | Ok((Some(error), _)) => (false, Some(error.code().0)),
+        Ok((None, data)) => (
+            data.len() <= super::MAX_REPLY_BYTES
+                && serde_json::from_str::<Value>(&data)
+                    .is_ok_and(|value| value.is_object() && value.get("error").is_none()),
+            None,
+        ),
+    }
+}
+
+// Retire the preload before delivering the receipt so its asynchronous error
+// can be included. The existing attempt cleanup still owns cache and URL rules.
+fn retire_preload(attempt: &Arc<AtomicBool>, done: impl FnOnce() + 'static) {
+    if let Some(rules) = active_rules(attempt) {
+        if rules.phase.get() != BlockPhase::Active {
+            rules
+                .cleanup_replies
+                .borrow_mut()
+                .push(Box::new(|_| done()));
+            return;
+        }
+        let identifier = rules.preload_id.take();
+        if let Some(identifier) = identifier {
+            rules.pending_clears.set(rules.pending_clears.get() + 1);
+            rules.remove_preload(identifier, done);
+            return;
+        }
+    }
+    done();
 }
 
 fn apply_network_settings(
@@ -449,14 +494,17 @@ fn apply_network_settings(
     });
 }
 
-pub(crate) fn cleanup(attempt: &Arc<AtomicBool>, done: CleanupReply) {
-    let rules = BLOCK_RULES.with_borrow(|active| {
+fn active_rules(attempt: &Arc<AtomicBool>) -> Option<Rc<BlockRules>> {
+    BLOCK_RULES.with_borrow(|active| {
         active
             .iter()
             .find(|rules| Arc::ptr_eq(attempt, &rules.attempt))
             .cloned()
-    });
-    if let Some(rules) = rules {
+    })
+}
+
+pub(crate) fn cleanup(attempt: &Arc<AtomicBool>, done: CleanupReply) {
+    if let Some(rules) = active_rules(attempt) {
         rules.cleanup_replies.borrow_mut().push(done);
         rules.cleanup();
     } else {
@@ -473,6 +521,8 @@ pub struct ZeusReloadWitness {
     finished: Arc<AtomicBool>,
     bodies: Arc<Mutex<BodyCaptures>>,
     body_scope: body_store::Scope,
+    cleanup: CleanupDiagnostics,
+    attempt: Arc<AtomicBool>,
 }
 
 impl Drop for ZeusReloadWitness {
@@ -523,18 +573,33 @@ struct ReloadNetwork {
     started: Rc<Cell<Option<Instant>>>,
     window: Duration,
     revoked: Arc<AtomicBool>,
-    _receivers: Vec<Receiver>,
+    receivers: RefCell<Vec<Receiver>>,
     navigation_listener: RefCell<Option<NavigationListener>>,
     domain: super::NetworkLease,
 }
 
+thread_local! {
+    // The witness is Send, while the receiver and navigation tokens belong to this STA.
+    static RELOAD_COLLECTORS: RefCell<Vec<std::rc::Weak<ReloadNetwork>>> = const { RefCell::new(Vec::new()) };
+}
+
 impl ReloadNetwork {
+    fn for_witness(witness: &ZeusReloadWitness) -> Option<Rc<Self>> {
+        RELOAD_COLLECTORS.with_borrow(|collectors| {
+            collectors
+                .iter()
+                .filter_map(std::rc::Weak::upgrade)
+                .find(|collector| Arc::ptr_eq(&collector.finished, &witness.finished))
+        })
+    }
+
     fn install(
         core: &ICoreWebView2,
         scope: super::super::content_filter::AdblockViewScope,
         window: Duration,
         revoked: Arc<AtomicBool>,
         (patterns, document, limits): (Vec<String>, NetworkDocument, crate::ZeusBodyCaptureLimits),
+        cleanup: &CleanupDiagnostics,
     ) -> Option<Rc<Self>> {
         let trace = Arc::new(Mutex::new(network::Trace::for_scope(scope)));
         let finished = Arc::new(AtomicBool::new(false));
@@ -580,7 +645,7 @@ impl ReloadNetwork {
             let capture = capture.clone();
             let bodies = bodies.clone();
             let live = live.clone();
-            receivers.push(network::listen(core, method, move |args| {
+            receivers.push(network::listen(core, method, cleanup, move |args| {
                 if !active() {
                     if method == network::FAILED && live() {
                         if let Some(id) =
@@ -621,60 +686,65 @@ impl ReloadNetwork {
             let finish_trace = trace.clone();
             let finished = finished.clone();
             let revoked = revoked.clone();
-            receivers.push(network::listen(core, network::FINISHED, move |args| {
-                if !live() {
-                    return;
-                }
-                let started = Instant::now();
-                let Some(item) = network::event(args) else {
-                    return;
-                };
-                let Some(id) = network::request_id(&item).map(str::to_owned) else {
-                    return;
-                };
-                let fetch = if let Ok(mut trace) = finish_trace.lock() {
-                    let fetch = all_bodies
-                        .lock()
-                        .is_ok_and(|mut bodies| bodies.begin(&item, &trace));
-                    if active() || fetch {
-                        trace.finish_request(&item);
-                        trace.overhead += started.elapsed();
+            receivers.push(network::listen(
+                core,
+                network::FINISHED,
+                cleanup,
+                move |args| {
+                    if !live() {
+                        return;
                     }
-                    fetch
-                } else {
-                    false
-                };
-                if !fetch {
-                    return;
-                }
-                let bodies = all_bodies.clone();
-                let finished = finished.clone();
-                let revoked = revoked.clone();
-                let capture = capture.clone();
-                Target::command_raw(
-                    &core_for_body,
-                    "Network.getResponseBody",
-                    json!({"requestId":id}),
-                    move |reply| {
-                        if !finished.load(Ordering::Acquire) {
-                            let current = !revoked.load(Ordering::Acquire)
-                                && match capture.1.as_ref() {
-                                    NetworkDocument::Reload { start, .. } => {
-                                        matches!(start.get(), ReloadStart::Started(..))
-                                    }
-                                    NetworkDocument::Spa { target, .. } => (target.current)(),
-                                };
-                            if let Ok(mut bodies) = bodies.lock() {
-                                bodies.complete(
-                                    id,
-                                    super::epoch_ms(),
-                                    super::body_reply(reply, current),
-                                );
-                            }
+                    let started = Instant::now();
+                    let Some(item) = network::event(args) else {
+                        return;
+                    };
+                    let Some(id) = network::request_id(&item).map(str::to_owned) else {
+                        return;
+                    };
+                    let fetch = if let Ok(mut trace) = finish_trace.lock() {
+                        let fetch = all_bodies
+                            .lock()
+                            .is_ok_and(|mut bodies| bodies.begin(&item, &trace));
+                        if active() || fetch {
+                            trace.finish_request(&item);
+                            trace.overhead += started.elapsed();
                         }
-                    },
-                );
-            })?);
+                        fetch
+                    } else {
+                        false
+                    };
+                    if !fetch {
+                        return;
+                    }
+                    let bodies = all_bodies.clone();
+                    let finished = finished.clone();
+                    let revoked = revoked.clone();
+                    let capture = capture.clone();
+                    Target::command_raw(
+                        &core_for_body,
+                        "Network.getResponseBody",
+                        json!({"requestId":id}),
+                        move |reply| {
+                            if !finished.load(Ordering::Acquire) {
+                                let current = !revoked.load(Ordering::Acquire)
+                                    && match capture.1.as_ref() {
+                                        NetworkDocument::Reload { start, .. } => {
+                                            matches!(start.get(), ReloadStart::Started(..))
+                                        }
+                                        NetworkDocument::Spa { target, .. } => (target.current)(),
+                                    };
+                                if let Ok(mut bodies) = bodies.lock() {
+                                    bodies.complete(
+                                        id,
+                                        super::epoch_ms(),
+                                        super::body_reply(reply, current),
+                                    );
+                                }
+                            }
+                        },
+                    );
+                },
+            )?);
         }
         Some(Rc::new(Self {
             trace,
@@ -683,14 +753,25 @@ impl ReloadNetwork {
             started,
             window,
             revoked,
-            _receivers: receivers,
+            receivers: RefCell::new(receivers),
             navigation_listener: RefCell::new(None),
             domain: super::NetworkLease::acquire(core, buffers),
         }))
     }
 
+    fn stop(&self) {
+        self.finished.store(true, Ordering::Release);
+        RELOAD_COLLECTORS.with_borrow_mut(|collectors| {
+            collectors
+                .retain(|collector| collector.as_ptr() != self && collector.strong_count() != 0);
+        });
+        drop(self.navigation_listener.take());
+        drop(self.receivers.take());
+    }
+
     fn watch(self: Rc<Self>, deadline: Instant) -> bool {
         if self.revoked.load(Ordering::Acquire) || self.finished.load(Ordering::Acquire) {
+            self.stop();
             return true;
         }
         if let Some(start) = self.started.get() {
@@ -715,11 +796,12 @@ impl ReloadNetwork {
                     }
                 });
                 if done {
-                    self.finished.store(true, Ordering::Release);
+                    self.stop();
                     return true;
                 }
             }
         } else if Instant::now() >= deadline {
+            self.stop();
             return true;
         }
         let timer = Rc::new(Cell::new(None));
@@ -730,7 +812,7 @@ impl ReloadNetwork {
                 if let Ok(mut bodies) = self.bodies.lock() {
                     bodies.drain_timer_failed = true;
                 }
-                self.finished.store(true, Ordering::Release);
+                self.stop();
             }
         });
         let installed = handle.is_some();
@@ -739,12 +821,21 @@ impl ReloadNetwork {
     }
 }
 
-struct NavigationListener(ICoreWebView2, i64);
+struct NavigationListener {
+    core: ICoreWebView2,
+    token: Option<i64>,
+    listening: Rc<Cell<bool>>,
+    cleanup: CleanupDiagnostics,
+}
 
 impl Drop for NavigationListener {
     fn drop(&mut self) {
+        self.listening.set(false);
         // SAFETY: the registration and removal are confined to this WebView2 STA.
-        let _ = unsafe { self.0.remove_NavigationStarting(self.1) };
+        self.cleanup
+            .unregister(&mut self.token, "NavigationStarting", |token| unsafe {
+                self.core.remove_NavigationStarting(token)
+            });
     }
 }
 
@@ -783,6 +874,7 @@ struct PendingReload {
     target: Target,
     ack: Rc<Cell<Option<bool>>>,
     network: Rc<ReloadNetwork>,
+    cleanup: CleanupDiagnostics,
     start: Rc<Cell<ReloadStart>>,
     original: NavigationEpochTracker,
     url: url::Url,
@@ -833,6 +925,8 @@ impl PendingReload {
                     finished: self.network.finished.clone(),
                     bodies: self.network.bodies.clone(),
                     body_scope: self.body_scope,
+                    cleanup: self.cleanup.clone(),
+                    attempt: self.revoked.clone(),
                 }));
             }
             _ => {
@@ -919,7 +1013,7 @@ pub(super) const STARTUP_TIMELINE: &str = r#"(() => {
         events: qa?.events,
         startup: qa?.startup,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
-                     events:nav?.events?.slice(-60)},
+                     events:nav?.events},
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
                               dropped_long_timers:runtime?.dropped_long_timers,
                               dropped_long_timers_range:runtime?.dropped_long_timers_range,
@@ -1499,8 +1593,39 @@ pub(crate) fn sample(
         });
         return;
     }
+    let current = target.current.clone();
+    let (diagnostics, attempt) = reload.as_ref().map_or_else(
+        || (CleanupDiagnostics::default(), None),
+        |witness| (witness.cleanup.clone(), Some(witness.attempt.clone())),
+    );
+    let collector = reload.as_ref().and_then(ReloadNetwork::for_witness);
+    let done = Box::new(move |result| {
+        if let Some(collector) = collector {
+            collector.stop();
+        }
+        let deliver = move || {
+            let result = if current() {
+                result
+            } else {
+                failure("scope_changed", "document_or_permission_changed")
+            };
+            done(with_cleanup(result, &diagnostics));
+        };
+        if let Some(attempt) = attempt {
+            retire_preload(&attempt, deliver);
+        } else {
+            deliver();
+        }
+    });
     let trial = reload.map_or(Trial::Measure, Trial::Reload);
     sample_window((target, adblock), experiment, trial, is_youtube, done);
+}
+
+fn with_cleanup(mut result: Option<Value>, cleanup: &CleanupDiagnostics) -> Option<Value> {
+    if let Some(payload) = &mut result {
+        cleanup.report(&mut payload["observer_diagnostics"]);
+    }
+    result
 }
 
 fn sample_window(
@@ -1634,22 +1759,26 @@ fn start_spa(
     let installed_target = target.clone();
     let attempt = Arc::new(AtomicBool::new(false));
     let cleanup_attempt = attempt.clone();
+    let diagnostics = CleanupDiagnostics::default();
+    let reply_diagnostics = diagnostics.clone();
     let current_after_cleanup = target.current.clone();
     let done: super::Done = Box::new(move |result| {
         cleanup(
             &cleanup_attempt,
             Box::new(move |restored| {
-                if !restored {
-                    done(failure("cleanup", "overrides_not_restored"));
+                let result = if !restored {
+                    failure("cleanup", "overrides_not_restored")
                 } else if !(current_after_cleanup)() {
-                    done(failure("scope_changed", "document_or_permission_changed"));
+                    failure("scope_changed", "document_or_permission_changed")
                 } else {
-                    done(result);
-                }
+                    result
+                };
+                done(with_cleanup(result, &reply_diagnostics));
             }),
         );
     });
     let capture_attempt = attempt.clone();
+    let capture_diagnostics = diagnostics.clone();
     let after_install = move |installed: bool| {
         let target = installed_target;
         if !installed || !target.active() {
@@ -1673,12 +1802,20 @@ fn start_spa(
                 },
                 experiment.body_capture_limits,
             ),
+            &capture_diagnostics,
         ) else {
             done(failure("cdp_enable", "network_receivers_unavailable"));
             return;
         };
         let ready = target.clone();
         let installing = network.clone();
+        let collector = Rc::downgrade(&network);
+        let done: super::Done = Box::new(move |result| {
+            if let Some(collector) = collector.upgrade() {
+                collector.stop();
+            }
+            done(result);
+        });
         installing.domain.enable(move |enabled| {
             if !enabled || !ready.active() {
                 done(sample_failure(
@@ -1776,7 +1913,13 @@ fn start_spa(
     } else if overrides.has_block_url_patterns() || overrides.clear_cache || overrides.disable_cache
     {
         let lifetime = target.deadline.saturating_duration_since(Instant::now());
-        BlockRules::install(target, attempt, lifetime, overrides, after_install);
+        BlockRules::install(
+            target,
+            attempt,
+            lifetime,
+            (overrides, diagnostics),
+            after_install,
+        );
     } else {
         after_install(true);
     }
@@ -1853,11 +1996,13 @@ fn collect_sample(
     let trace = match &trial {
         Trial::Measure => None,
         Trial::Reload(witness) => {
-            witness.finished.store(true, Ordering::Release);
+            if let Some(collector) = ReloadNetwork::for_witness(witness) {
+                collector.stop();
+            }
             Some(&witness.network)
         }
         Trial::Spa(spa) => {
-            spa.network.finished.store(true, Ordering::Release);
+            spa.network.stop();
             Some(&spa.network.trace)
         }
     };
@@ -2057,7 +2202,7 @@ fn collect_sample(
                 "media_pipeline",
                 "early_network_events",
             ],
-            super::MAX_CAPTURE_BYTES,
+            super::MAX_CAPTURE_BYTES - super::CLEANUP_REPORT_RESERVE,
         ));
     });
     let (since, cutoff) = window;
@@ -2259,10 +2404,21 @@ pub(crate) fn start_reload(
     let scope = super::super::content_filter::AdblockViewScope::new(view);
     let patterns = experiment.capture_body_url_patterns.clone();
     let limits = experiment.body_capture_limits;
+    let diagnostics = CleanupDiagnostics::default();
     let reload = {
         let target = target.clone();
         let revoked = revoked.clone();
+        let diagnostics = diagnostics.clone();
         move |installed: bool| {
+            let attempt = revoked.clone();
+            let reply_diagnostics = diagnostics.clone();
+            let done = move |result: ReloadResult| match result {
+                Ok(witness) => done(Ok(witness)),
+                Err(mut failure) => retire_preload(&attempt, move || {
+                    reply_diagnostics.report(&mut failure["observer_diagnostics"]);
+                    done(Err(failure));
+                }),
+            };
             if !installed {
                 done(Err(super::failure_payload(
                     "cdp_enable",
@@ -2276,7 +2432,7 @@ pub(crate) fn start_reload(
                 url,
                 original,
                 (ignore_cache, window),
-                (patterns, revoked, limits),
+                (patterns, revoked, limits, diagnostics),
                 done,
             );
         }
@@ -2287,7 +2443,7 @@ pub(crate) fn start_reload(
     } else {
         let lifetime =
             deadline.saturating_duration_since(Instant::now()) + window + Duration::from_secs(10);
-        BlockRules::install(target, revoked, lifetime, experiment, reload);
+        BlockRules::install(target, revoked, lifetime, (experiment, diagnostics), reload);
     }
 }
 
@@ -2300,7 +2456,12 @@ fn reload_document(
     url: url::Url,
     original: NavigationEpochTracker,
     (ignore_cache, window): (bool, Duration),
-    (patterns, revoked, limits): (Vec<String>, Arc<AtomicBool>, crate::ZeusBodyCaptureLimits),
+    (patterns, revoked, limits, diagnostics): (
+        Vec<String>,
+        Arc<AtomicBool>,
+        crate::ZeusBodyCaptureLimits,
+        CleanupDiagnostics,
+    ),
     done: impl FnOnce(ReloadResult) + 'static,
 ) {
     let setup_started = Instant::now();
@@ -2317,8 +2478,13 @@ fn reload_document(
             };
             let start = Rc::new(Cell::new(ReloadStart::Pending));
             let observe = start.clone();
+            let listening = Rc::new(Cell::new(true));
+            let accepts_events = listening.clone();
             let expected = url.clone();
             let handler = NavigationStartingEventHandler::create(Box::new(move |_, event| {
+                if !accepts_events.get() {
+                    return Ok(());
+                }
                 let id = event.as_ref().and_then(|event| reload_id(event, &expected));
                 match (observe.get(), id) {
                     (ReloadStart::Pending, Some(id)) => {
@@ -2338,7 +2504,12 @@ fn reload_document(
                 )));
                 return;
             }
-            let listener = NavigationListener(reload.core.clone(), token);
+            let listener = NavigationListener {
+                core: reload.core.clone(),
+                token: Some(token),
+                listening,
+                cleanup: diagnostics.clone(),
+            };
             let Some(network) = ReloadNetwork::install(
                 &reload.core,
                 scope,
@@ -2352,7 +2523,9 @@ fn reload_document(
                     },
                     limits,
                 ),
+                &diagnostics,
             ) else {
+                drop(listener);
                 done(Err(super::failure_payload(
                     "cdp_enable",
                     "network_receivers_unavailable",
@@ -2360,11 +2533,14 @@ fn reload_document(
                 return;
             };
             *network.navigation_listener.borrow_mut() = Some(listener);
+            RELOAD_COLLECTORS
+                .with_borrow_mut(|collectors| collectors.push(Rc::downgrade(&network)));
             let ack = Rc::new(Cell::new(None));
             let pending = PendingReload {
                 target: reload.clone(),
                 ack: ack.clone(),
                 network,
+                cleanup: diagnostics,
                 start,
                 original,
                 url,
@@ -2373,6 +2549,15 @@ fn reload_document(
             };
             let ready = reload.clone();
             let installing = pending.network.clone();
+            let collector = Rc::downgrade(&installing);
+            let done = move |result: ReloadResult| {
+                if result.is_err() {
+                    if let Some(collector) = collector.upgrade() {
+                        collector.stop();
+                    }
+                }
+                done(result);
+            };
             installing.domain.enable(move |enabled| {
                 if !enabled || !ready.active() || !pending.network.clone().watch(ready.deadline) {
                     done(Err(super::failure_payload(
@@ -2394,6 +2579,35 @@ fn reload_document(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn preload_cleanup_distinguishes_transport_hresult_and_protocol_failure() {
+        let denied = windows_core::HRESULT(0x80070005_u32 as i32);
+        assert_eq!(
+            preload_removal_result(Ok((None, "{}".into()))),
+            (true, None)
+        );
+        assert_eq!(
+            preload_removal_result(Err(denied.into())),
+            (false, Some(denied.0))
+        );
+        assert_eq!(
+            preload_removal_result(Ok((Some(denied.into()), String::new()))),
+            (false, Some(denied.0))
+        );
+        assert_eq!(
+            preload_removal_result(Ok((
+                None,
+                json!({"error":{"message":"private"}}).to_string()
+            ))),
+            (false, None)
+        );
+    }
 }
 
 #[cfg(test)]

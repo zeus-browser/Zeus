@@ -11,7 +11,7 @@
 |---|---|---|
 | `zeus_page_action` | `full` (mutations/tabs/eval/screenshot/batch require `confirm`) | `ax_snapshot` (up to 150 visible interactive refs `e1`..`e150`), `query_dom` (up to 100, with expanded structural CSS attribute selectors like `data-*`/`aria-*` while blocking `value` and secret-named attrs), `click`/`type` (selector, coordinates, or `ref`), `navigate`, `reload`, `wait`, `wait_for_selector` (0ms MutationObserver), `batch` (up to 12 steps sharing one isolated world + `after` state), `eval_js` (redacted), `screenshot` (JPEG 65 default / PNG, viewport or selector clip), `adblock_log`, `runtime_config`, `open_tab`, `list_tabs` (includes lazy tabs and reports `webview_ready` / `committed`), `focus_tab` (selects a same-profile tab and requests a WebView for a lazy tab with a saved URL). |
 | `zeus_page_cdp_observe` | `full` (`tab_id` requires `confirm`) | 500–60,000 ms live sampling of network phases, initiators and bounded `initiator_stack`, `failure_source`, `response_origin`, long tasks, classified console, `youtube_timeline`, `scriptlet_trace` and blocker rule provenance. Structural media diagnostics include `media_role` (including `ump_stream`), `query_class.media_role_reason` and `query_class.ad_signals`. Includes scoped body capture with configurable limits, collection `completeness`, `tab_id` and `epoch_ms`. |
-| `zeus_page_experiment` | `full` (`reload_benchmark` & `script` require `confirm`) | `measure_now` and `reload_benchmark` (1.5–60s). A benchmark accepts `transition_mode` with `reload` (default) or `spa_navigate`. SPA requires a nonempty guarded `transition_script` of up to 8192 bytes. Both modes support scoped `capture_body_url_patterns`, 1–16 sequential `steps`, and `probe_name` presets. Full reload supports document-start preload. SPA applies preload to the current document and reports `spa_transition_to_playing_ms` when observed. Both support temporary blocking, diagnostic scripts (with redacted `script_errors` and structured `custom_metrics` up to 64 keys / depth 3 / 16 KiB) and cache controls. |
+| `zeus_page_experiment` | `full` (`reload_benchmark` & `script` require `confirm`) | `measure_now` and `reload_benchmark` (1.5–60s). A benchmark accepts `transition_mode` with `reload` (default) or `spa_navigate`. SPA requires a nonempty guarded `transition_script` of up to 8192 bytes. Both modes support scoped `capture_body_url_patterns`, 1–16 sequential `steps`, and `probe_name` presets. Full reload registers document-start preload when temporary URL blocking, cache clearing or temporary cache disabling activates override setup. SPA applies preload to the current document and reports `spa_transition_to_playing_ms` when observed. Both support temporary blocking, diagnostic scripts (with redacted `script_errors` and structured `custom_metrics` up to 64 keys / depth 3 / 16 KiB) and cache controls. |
 | `zeus_observe_job` | `full` (`tab_id` requires `confirm`) | Async long-running observation (5–120s) resilient across reloads & navigations, local in-memory ring store (8 jobs), filtering by `kind`/`query` and pagination (`offset`/`limit`) |
 | `zeus_cdp` | `full` + `confirm` | Root and attached-session CDP calls, up to 12 sequential batch commands, and up to 16 subscribed events for 500 to 60,000 ms. Batch items can override the top-level session. Structured call status, redacted protocol errors, and per-event session attribution. `discover_domains` probes the live session and root browser version. `list_contexts` reports the frame tree and linked targets with sanitized URLs and independent query statuses. `inspect_targets` and `runtime_metrics` remain available. The root Network subscription shares an engine lease. Direct Network lifecycle, cookie and browser shutdown methods are blocked on both routes. Call, batch, and discovery results above 48 KiB return scoped blob receipts. Live WebView2 multi-context verification is pending. |
 | `zeus_native_control` | `full` + `confirm` | Profile-scoped temporary QA overrides with TTL auto-expiry and a WebView2 scriptlet refresh acknowledgement. `raw_mode` (disables network blocking + scriptlets + cosmetics for pure WebView2 comparison), `disable_network_blocking`, `disable_scriptlets`, `disabled_scriptlets` (named scriptlets), `disable_cosmetics`, `bypass_hosts`, and immediate `reset`. Read operations are `diagnostics` and `telemetry` (process counters, build provenance and scoped spans, with a flat `limit` of 1–200, default 50). |
@@ -189,14 +189,25 @@ state, changed fields, `causal_certainty`, `causal_basis`, and `status`.
 Failed calls preserve the original exception and expose its sanitized name.
 Unbound source operations have null element snapshots. Graph nodes keep the
 causal fields, and `first_divergence` compares operation, status and causal
-evidence alongside the existing structural fields. Synthetic ON/OFF playback
-equivalence covers the fixture scenario. Native parity is pending.
+evidence alongside the existing structural fields. The document-start QA
+observer captures its built-in references, including URL getters. Synthetic
+ON/OFF fixtures compare page hook counts, media state, return values and
+exception identity after the page replaces built-ins. The timer fixture
+also compares timer IDs, cancellation and callback order and arguments.
+Live WebView2 parity is pending.
 `media_pipeline.dropped_range` spans evictions from both event lists, with
 separate counts in `dropped` and `buffer_appends_dropped`. Network overflow
 beyond 512 retained responses reports `dropped_responses` and
 `dropped_responses_range` in `observer_diagnostics`.
 `response_details_truncated` marks response rows shortened to meet the 1 MiB
 capture budget while keeping their causal IDs.
+Observe, experiment and CDP subscription receipts expose
+`observer_diagnostics.cleanup_ok` and `cleanup_failures` for receiver,
+navigation listener and experiment preload removal. Failures include up to
+16 redacted `{target, hresult, message}` entries and add
+`cleanup_unregister_failed` to `degraded_reasons`. An HRESULT is null for
+a CDP failure with no transport HRESULT. Live WebView2 failure injection is
+pending.
 `runtime_diagnostics.data_consumptions` includes `xhr_binary` with
 `byte_length`, Fetch `arrayBuffer()` calls, and `stream_read` with
 `read_count`, `first_epoch_ms`, and `last_epoch_ms`. Fetch and stream

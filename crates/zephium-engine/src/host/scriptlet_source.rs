@@ -172,7 +172,7 @@ const __qaRecord = (entry) => {
     try { __qaTrace?.record(entry, __qaVersion); } catch {}
 };
 const __qaAdapters = ['prime', 'zeta', 'twitch', 'abema', 'tver', 'spotify', 'youtube-midroll'];
-const __qaVisited = new Set();
+const __qaVisited = { __proto__: null };
 let __qaPastPause = false;
 let __qaFilterEntered = false;
 let __qaActive;
@@ -181,18 +181,21 @@ const __zt = (scriptlet, phase, reason) => {
     const status = phase === 'error' ? 'failed' : phase === 'skipped' ? 'skipped' : phase;
     __qaRecord({ scriptlet, phase, reason, target: scriptlet, op: 'register', status });
     if (phase === 'skipped') {
-        __qaVisited.add(scriptlet);
+        __qaVisited[scriptlet] = true;
         __qaRecord({ scriptlet, phase: 'invoked', status: 'not_executed', reason });
     }
 };
 const __qaSlots = ['fetch', 'XMLHttpRequest', 'DOMParser', 'Audio', 'Worker', 'setTimeout',
     'setInterval', 'ytcfg', '__LiminalTverMainV0712',
     '__zeusMidrollFallbackV1'];
-const __qaDescriptor = Object.getOwnPropertyDescriptor;
-const __qaHasOwn = Object.hasOwn;
-const __qaSame = Object.is;
+const __qaBuiltins = __qaTrace?.hookIntrinsics;
+const __qaDescriptor = __qaBuiltins?.descriptor;
+const __qaHasOwn = __qaBuiltins?.hasOwn;
+const __qaSame = __qaBuiltins?.same;
+const __qaHookFields = ['value', 'get', 'set'];
+const __qaDescriptorFields = ['configurable', 'enumerable', 'writable', 'value', 'get', 'set'];
 const __qaDescribeHook = (scriptlet, target, before, after, started_epoch_ms, finished_epoch_ms) => {
-    if (!after || !['value', 'get', 'set'].some(field =>
+    if (!after || !__qaBuiltins.some(__qaHookFields, field =>
         __qaHasOwn(after, field) && typeof after[field] === 'function' &&
         (!before || !__qaHasOwn(before, field) || after[field] !== before[field]))) return false;
     // Replacing even a configurable function changes aliases and strict identity.
@@ -203,17 +206,18 @@ const __qaDescribeHook = (scriptlet, target, before, after, started_epoch_ms, fi
     return true;
 };
 const __qaInvoke = (scriptlet, fn, key, generic = true) => __qaMeasure(() => {
-    __qaVisited.add(scriptlet);
+    __qaVisited[scriptlet] = true;
     const run = { scriptlet, changed: false };
     const previous = __qaActive;
     __qaActive = run;
     let slots, before;
     try {
         if (__qaTrace) {
-            slots = __qaSlots.map(key => [window, key, key]);
-            if (key && !__qaSlots.includes(key)) slots.push([window, key, 'window.' + key]);
-            if (generic) slots.push(...__qaTrace.hookTargets());
-            before = slots.map(([owner, key]) => __qaDescriptor(owner, key));
+            slots = __qaBuiltins.map(__qaSlots, key => [window, key, key]);
+            if (key && !__qaBuiltins.includes(__qaSlots, key))
+                __qaBuiltins.push(slots, [window, key, 'window.' + key]);
+            if (generic) slots = __qaBuiltins.concat(slots, __qaTrace.hookTargets());
+            before = __qaBuiltins.map(slots, slot => __qaDescriptor(slot[0], slot[1]));
         }
     } catch {}
     const started_epoch_ms = __qaTrace?.now();
@@ -234,10 +238,9 @@ const __qaInvoke = (scriptlet, fn, key, generic = true) => __qaMeasure(() => {
         const finished_epoch_ms = __qaTrace?.now();
         try {
             if (before) for (let i = 0; i < slots.length; i++) {
-                const [owner, key, target] = slots[i];
+                const slot = slots[i], owner = slot[0], key = slot[1], target = slot[2];
                 const a = before[i], b = __qaDescriptor(owner, key);
-                if ((!a && !b) || (a && b && ['configurable', 'enumerable', 'writable', 'value', 'get', 'set']
-                    .every(field => __qaHasOwn(a, field) === __qaHasOwn(b, field) &&
+                if ((!a && !b) || (a && b && __qaBuiltins.every(__qaDescriptorFields, field => __qaHasOwn(a, field) === __qaHasOwn(b, field) &&
                         (!__qaHasOwn(a, field) || __qaSame(a[field], b[field]))))) continue;
                 run.changed = true;
                 if (generic && __qaDescribeHook(scriptlet, target, a, b,
@@ -256,7 +259,7 @@ const __qaInvoke = (scriptlet, fn, key, generic = true) => __qaMeasure(() => {
             reason: failed ? 'execution_failed' : !run.changed && before ? 'no_observed_sync_mutation' : undefined,
             started_epoch_ms, finished_epoch_ms,
             duration_ms: started_epoch_ms == null || finished_epoch_ms == null
-                ? undefined : Math.max(0, finished_epoch_ms - started_epoch_ms)
+                ? undefined : __qaBuiltins.max(0, finished_epoch_ms - started_epoch_ms)
         });
     }
 });
@@ -275,7 +278,7 @@ const __ztMutation = (scriptlet, target, op, before_preview, after_preview, meta
                     before: { type: 'preview', preview: before_preview },
                     after: { type: 'preview', preview: after_preview }
                 }] : [],
-                diff_truncated: false, changed_count: Number(changed)
+                diff_truncated: false, changed_count: +changed
             };
         }
         if (__qaActive?.scriptlet === scriptlet && details?.status === 'applied') __qaActive.changed = true;
@@ -386,16 +389,17 @@ __zt('filter_scriptlets','applied');
             "(function __qaProgram() {{
 const __qaVersion = {generation};
 {trace_fn}
-for (const name of __qaAdapters) __zt(name,'registered');
+for (let i = 0; i < __qaAdapters.length; i++) __zt(__qaAdapters[i],'registered');
 __zt('filter_scriptlets','registered');
 {program}
-for (const scriptlet of __qaAdapters) {{
-    if (!__qaVisited.has(scriptlet)) __qaRecord({{
+for (let i = 0; i < __qaAdapters.length; i++) {{
+    const scriptlet = __qaAdapters[i];
+    if (!__qaVisited[scriptlet]) __qaRecord({{
         scriptlet, phase:'invoked', status:'not_executed',
         reason: __qaPastPause ? 'host_or_route_guard' : 'pause_gate'
     }});
 }}
-if (!__qaFilterEntered && !__qaVisited.has('filter_scriptlets')) __qaRecord({{
+if (!__qaFilterEntered && !__qaVisited.filter_scriptlets) __qaRecord({{
     scriptlet:'filter_scriptlets', phase:'invoked', status:'not_executed',
     reason: !__qaPastPause ? 'pause_gate' : {filter_reason}
 }});

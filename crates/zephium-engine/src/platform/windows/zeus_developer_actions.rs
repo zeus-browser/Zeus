@@ -1,6 +1,7 @@
 //! QA-only CDP recipes with fixed protocol methods and explicitly gated diagnostic JavaScript.
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -36,6 +37,7 @@ const MAX_REPLY_BYTES: usize = 512 * 1024;
 const MAX_RUNTIME_REPLY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 96 * 1024;
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+const CLEANUP_REPORT_RESERVE: usize = 4 * 1024;
 const MAX_BATCH_STEPS: usize = 12;
 const MAX_SELECTOR_BYTES: usize = 1024;
 const MAX_SCRIPT_CHARS: usize = 16_384;
@@ -1715,20 +1717,7 @@ async duration => {
 "#;
 
 const TIMELINE: &str = r#"(() => {
-    const events = window.__zeusQaYtTimeline?.events;
-    const yt = Array.isArray(events) ? events.slice(-200).map(e => ({
-        kind: typeof e?.kind === 'string' ? e.kind.slice(0,32) : null,
-        t_ms: typeof e?.t_ms === 'number' ? e.t_ms : null,
-        epoch_ms: typeof e?.epoch_ms === 'number' ? e.epoch_ms : null,
-        ev: typeof e?.ev === 'string' ? e.ev.slice(0,32) : null,
-        path: typeof e?.path === 'string' ? e.path.slice(0,64) : null,
-        rs: typeof e?.rs === 'number' ? e.rs : null,
-        ns: typeof e?.ns === 'number' ? e.ns : null,
-        ct: typeof e?.ct === 'number' ? e.ct : null,
-        ad_showing: e?.ad_showing === true, ad_interrupting: e?.ad_interrupting === true,
-        dur_ms: typeof e?.dur_ms === 'number' ? e.dur_ms : null,
-        status: typeof e?.status === 'number' ? e.status : null
-    })) : null;
+    const yt = window.__zeusQaYtTimeline?.events;
     const st = window.__zeusQaScriptletTrace;
     const scriptlet = st?.events;
     const pipeline = window.__zeusQaMediaPipeline;
@@ -1737,7 +1726,7 @@ const TIMELINE: &str = r#"(() => {
     return { yt, scriptlet, scriptlet_dropped: st?.dropped, scriptlet_dropped_range: st?.droppedRange,
         scriptlet_observer_overhead: st?.overhead,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
-                     events:nav?.events?.slice(-60)},
+                     events:nav?.events},
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
                               dropped_long_timers:runtime?.dropped_long_timers,
                               dropped_long_timers_range:runtime?.dropped_long_timers_range,
@@ -1809,18 +1798,111 @@ fn observation_payload(raw: Value, requested_ms: u64) -> Option<Value> {
     }))
 }
 
+/// Shared with the reload witness, which can cross threads. Only the STA
+/// registration owner performs removal. Reports never expose COM error text.
+#[derive(Clone, Default)]
+struct CleanupDiagnostics(Arc<Mutex<Vec<CleanupFailure>>>);
+
+struct CleanupFailure {
+    target: &'static str,
+    hresult: Option<i32>,
+    message: &'static str,
+}
+
+impl CleanupDiagnostics {
+    fn record(&self, target: &'static str, hresult: Option<i32>, message: &'static str) {
+        let mut failures = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failures.len() < 16 {
+            failures.push(CleanupFailure {
+                target,
+                hresult,
+                message,
+            });
+        }
+    }
+
+    fn unregister(
+        &self,
+        token: &mut Option<i64>,
+        target: &'static str,
+        remove: impl FnOnce(i64) -> windows_core::Result<()>,
+    ) {
+        if let Some(token) = token.take() {
+            if let Err(error) = remove(token) {
+                self.record(
+                    target,
+                    Some(error.code().0),
+                    "WebView2 unregistration failed",
+                );
+            }
+        }
+    }
+
+    fn report(&self, diagnostics: &mut Value) {
+        let failures = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        diagnostics["cleanup_ok"] = json!(failures.is_empty());
+        diagnostics["cleanup_failures"] = Value::Array(
+            failures
+                .iter()
+                .map(|failure| {
+                    json!({
+                        "target": failure.target,
+                        "hresult": failure.hresult,
+                        "message": failure.message,
+                    })
+                })
+                .collect(),
+        );
+        if failures.is_empty() {
+            return;
+        }
+        diagnostics["degraded"] = json!(true);
+        let reason = json!("cleanup_unregister_failed");
+        if !diagnostics["degraded_reasons"].is_array() {
+            diagnostics["degraded_reasons"] = json!([]);
+        }
+        if let Some(reasons) = diagnostics["degraded_reasons"].as_array_mut() {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+    }
+}
+
 struct Receiver {
     receiver: ICoreWebView2DevToolsProtocolEventReceiver,
-    token: i64,
+    token: Option<i64>,
+    cleanup: CleanupDiagnostics,
+}
+
+impl Receiver {
+    fn new(
+        receiver: ICoreWebView2DevToolsProtocolEventReceiver,
+        token: i64,
+        cleanup: &CleanupDiagnostics,
+    ) -> Self {
+        Self {
+            receiver,
+            token: Some(token),
+            cleanup: cleanup.clone(),
+        }
+    }
 }
 
 impl Drop for Receiver {
     fn drop(&mut self) {
         // SAFETY: registration and removal are both on the WebView2 STA.
-        let _ = unsafe {
-            self.receiver
-                .remove_DevToolsProtocolEventReceived(self.token)
-        };
+        self.cleanup.unregister(
+            &mut self.token,
+            "DevToolsProtocolEventReceived",
+            |token| unsafe { self.receiver.remove_DevToolsProtocolEventReceived(token) },
+        );
     }
 }
 
@@ -1870,6 +1952,7 @@ struct Observation {
     done: Completion,
     console: RefCell<Vec<Value>>,
     receivers: RefCell<Vec<Receiver>>,
+    cleanup: CleanupDiagnostics,
     window_start: Cell<Option<f64>>,
     setup_started: Instant,
     overhead: Cell<Duration>,
@@ -1893,9 +1976,13 @@ impl Observation {
         self.settle(sample_failure(&self.target, stage, reason));
     }
 
-    fn settle(&self, result: Option<Value>) {
+    fn settle(&self, mut result: Option<Value>) {
         self.timer.borrow_mut().take();
-        self.receivers.borrow_mut().clear();
+        self.window_start.take();
+        drop(self.receivers.take());
+        if let Some(payload) = &mut result {
+            self.cleanup.report(&mut payload["observer_diagnostics"]);
+        }
         self.bodies.take();
         self.network.take();
         let domains = self.domains.take();
@@ -1958,7 +2045,7 @@ impl Observation {
         }
         self.receivers
             .borrow_mut()
-            .push(Receiver { receiver, token });
+            .push(Receiver::new(receiver, token, &self.cleanup));
         true
     }
 
@@ -2259,7 +2346,7 @@ impl Observation {
                             "media_pipeline",
                             "network_events",
                         ],
-                        MAX_CAPTURE_BYTES,
+                        MAX_CAPTURE_BYTES - CLEANUP_REPORT_RESERVE,
                     )
                 })
                 .flatten()
@@ -2947,6 +3034,7 @@ pub(crate) fn observe(
         done: Rc::new(RefCell::new(Some(done))),
         console: RefCell::new(Vec::with_capacity(25)),
         receivers: RefCell::new(Vec::with_capacity(4)),
+        cleanup: CleanupDiagnostics::default(),
         window_start: Cell::new(None),
         setup_started,
         overhead: Cell::new(Duration::ZERO),
@@ -3503,6 +3591,8 @@ pub(crate) fn cdp_subscribe(
     let receivers: Rc<RefCell<Vec<Receiver>>> = Rc::new(RefCell::new(Vec::new()));
     let timer_slot: Rc<RefCell<Option<super::ContentPolicyTimeout>>> = Rc::new(RefCell::new(None));
 
+    let cleanup = CleanupDiagnostics::default();
+    let collecting = Rc::new(Cell::new(true));
     let mut registered = Vec::new();
     for ev_name in &event_names {
         let Ok(receiver) = (unsafe {
@@ -3517,9 +3607,10 @@ pub(crate) fn cdp_subscribe(
         let truncated_ref = truncated.clone();
         let target_ref = target.clone();
         let subscribed_session = session_id.clone();
+        let collecting_events = collecting.clone();
         let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
             move |_, args| {
-                if !target_ref.active() {
+                if !collecting_events.get() || !target_ref.active() {
                     return Ok(());
                 }
                 let Some(args) = args else {
@@ -3562,7 +3653,9 @@ pub(crate) fn cdp_subscribe(
         let mut token = 0;
         if unsafe { receiver.add_DevToolsProtocolEventReceived(&handler, &mut token) }.is_ok() {
             registered.push(ev_name.clone());
-            receivers.borrow_mut().push(Receiver { receiver, token });
+            receivers
+                .borrow_mut()
+                .push(Receiver::new(receiver, token, &cleanup));
         }
     }
 
@@ -3614,9 +3707,12 @@ pub(crate) fn cdp_subscribe(
     let finish_receivers = receivers.clone();
     let finish_timer = timer_slot.clone();
     let finish_target = target.clone();
+    let finish_cleanup = cleanup.clone();
+    let finish_collecting = collecting.clone();
     let timeout = super::schedule_browser_timeout(Duration::from_millis(duration_ms), move || {
         finish_timer.borrow_mut().take();
-        finish_receivers.borrow_mut().clear();
+        finish_collecting.set(false);
+        drop(finish_receivers.take());
         drop(network);
         if !finish_target.active() {
             settle(&finish_done, None);
@@ -3636,6 +3732,7 @@ pub(crate) fn cdp_subscribe(
             "truncated": was_truncated,
             "events": list
         });
+        finish_cleanup.report(&mut out["observer_diagnostics"]);
         while out.to_string().len() > MAX_CDP_OUTPUT_BYTES {
             if out["events"].as_array_mut().and_then(Vec::pop).is_none() {
                 break;
@@ -3648,8 +3745,79 @@ pub(crate) fn cdp_subscribe(
     if let Some(t) = timeout {
         *timer_slot.borrow_mut() = Some(t);
     } else {
-        receivers.borrow_mut().clear();
-        settle(&done, None);
+        collecting.set(false);
+        drop(receivers.take());
+        let mut out = failure_payload("subscribe_timer", "timer_registration_failed");
+        cleanup.report(&mut out["observer_diagnostics"]);
+        settle(&done, Some(out));
+    }
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_diagnostics_report_success_and_idempotent_failure() {
+        let cleanup = CleanupDiagnostics::default();
+        let mut diagnostics = json!({"degraded": false});
+        let mut token = Some(42);
+        cleanup.unregister(&mut token, "NavigationStarting", |token| {
+            assert_eq!(token, 42);
+            Ok(())
+        });
+        cleanup.report(&mut diagnostics);
+        assert_eq!(
+            diagnostics,
+            json!({
+                "degraded": false, "cleanup_ok": true, "cleanup_failures": []
+            })
+        );
+
+        let hresult = windows_core::HRESULT(0x80004005_u32 as i32);
+        let mut token = Some(43);
+        cleanup.unregister(&mut token, "DevToolsProtocolEventReceived", |_| {
+            Err(windows_core::Error::new(
+                hresult,
+                "https://fixture.test/?token=private",
+            ))
+        });
+        assert!(token.is_none());
+        cleanup.unregister(&mut token, "DevToolsProtocolEventReceived", |_| {
+            panic!("unregistration retried")
+        });
+        cleanup.report(&mut diagnostics);
+        assert_eq!(
+            diagnostics["cleanup_failures"],
+            json!([{
+                "target": "DevToolsProtocolEventReceived",
+                "hresult": hresult.0,
+                "message": "WebView2 unregistration failed"
+            }])
+        );
+        assert_eq!(diagnostics["cleanup_ok"], false);
+        assert_eq!(diagnostics["degraded"], true);
+        assert_eq!(
+            diagnostics["degraded_reasons"],
+            json!(["cleanup_unregister_failed"])
+        );
+
+        for _ in 0..32 {
+            let mut token = Some(43);
+            cleanup.unregister(&mut token, "NavigationStarting", |_| Err(hresult.into()));
+        }
+        diagnostics["degraded_reasons"] = json!(["zero_events_captured"]);
+        cleanup.report(&mut diagnostics);
+        cleanup.report(&mut diagnostics);
+        assert_eq!(
+            diagnostics["cleanup_failures"].as_array().unwrap().len(),
+            16
+        );
+        assert_eq!(
+            diagnostics["degraded_reasons"],
+            json!(["zero_events_captured", "cleanup_unregister_failed"])
+        );
+        assert!(!diagnostics.to_string().contains("private"));
     }
 }
 

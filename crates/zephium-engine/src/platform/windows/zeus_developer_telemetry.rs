@@ -28,73 +28,209 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     let contextKind = "unknown";
     try { contextKind = window === window.top ? "top_frame" : "subframe"; } catch {}
 
-    const __snap = Array.from.bind(Array);
-    const __stringify = JSON.stringify.bind(JSON);
+    // Capture the observer's intrinsics before page scripts can replace them.
+    const __uncurry = fn => Function.prototype.call.bind(fn);
+    const __traceApply = Reflect.apply;
+    const __traceDescriptor = Object.getOwnPropertyDescriptor;
+    const __traceDefine = Object.defineProperty;
+    const __traceHasOwn = Object.hasOwn;
+    const __traceFreeze = Object.freeze;
+    const __getPrototype = Object.getPrototypeOf;
+    const __keys = Object.keys;
+    const __same = Object.is;
+    const __Object = Object;
+    const __Array = Array;
+    const __isArray = Array.isArray;
+    const __Proxy = Proxy;
+    const __String = String;
+    const __Number = Number;
+    const __finite = Number.isFinite;
+    const __safeInteger = Number.isSafeInteger;
+    const __round = Math.round;
+    const __min = Math.min;
+    const __max = Math.max;
+    const __random = Math.random;
+    const __numberString = __uncurry(Number.prototype.toString);
+    const __arrayPush = __uncurry(Array.prototype.push);
+    const __arrayJoin = __uncurry(Array.prototype.join);
+    const __arrayIndexOf = __uncurry(Array.prototype.indexOf);
+    const __arrayIncludes = __uncurry(Array.prototype.includes);
+    const __arrayShift = __uncurry(Array.prototype.shift);
+    const __arraySort = __uncurry(Array.prototype.sort);
+    const __arraySome = __uncurry(Array.prototype.some);
+    const __arrayEvery = __uncurry(Array.prototype.every);
+    const __slice = __uncurry(String.prototype.slice);
+    const __stringIndexOf = __uncurry(String.prototype.indexOf);
+    // All separators are literal and nonempty. Avoid split's @@split lookup.
+    const __split = (value, separator, limit = Infinity) => {
+        const parts = [];
+        let start = 0;
+        while (parts.length < limit) {
+            const end = __stringIndexOf(value, separator, start);
+            __arrayPush(parts, end === -1 ? __slice(value, start) : __slice(value, start, end));
+            if (end === -1) break;
+            start = end + separator.length;
+        }
+        return parts;
+    };
+    const __upper = __uncurry(String.prototype.toUpperCase);
+    const __lower = __uncurry(String.prototype.toLowerCase);
+    const __startsWith = __uncurry(String.prototype.startsWith);
+    const __exec = __uncurry(RegExp.prototype.exec);
+    const __global = __uncurry(__traceDescriptor(RegExp.prototype, "global").get);
+    const __test = (pattern, value) => __exec(pattern, value) !== null;
+    // Observer replacements are literal and their global patterns consume characters.
+    // Calling native String#replace with a RegExp would look up @@replace and exec.
+    const __replace = (value, pattern, replacement) => {
+        let result = "", end = 0;
+        const global = __global(pattern);
+        for (let match; (match = __exec(pattern, value));) {
+            result += __slice(value, end, match.index) + replacement;
+            end = match.index + match[0].length;
+            if (!global) break;
+        }
+        return result + __slice(value, end);
+    };
+    const __Map = Map;
+    const __Set = Set;
+    const __WeakMap = WeakMap;
+    const __WeakSet = WeakSet;
+    const __traceMapGet = __uncurry(Map.prototype.get);
+    const __traceMapSet = __uncurry(Map.prototype.set);
+    const __traceMapHas = __uncurry(Map.prototype.has);
+    const __traceMapDelete = __uncurry(Map.prototype.delete);
+    const __mapKeys = __uncurry(Map.prototype.keys);
+    const __mapNext = __uncurry(__getPrototype(__mapKeys(new __Map())).next);
+    const __mapSize = __uncurry(__traceDescriptor(Map.prototype, "size").get);
+    const __mapForEach = __uncurry(Map.prototype.forEach);
+    const __traceSetHas = __uncurry(Set.prototype.has);
+    const __traceWeakGet = __uncurry(WeakMap.prototype.get);
+    const __traceWeakHas = __uncurry(WeakMap.prototype.has);
+    const __traceWeakSet = __uncurry(WeakMap.prototype.set);
+    const __traceWeakDelete = __uncurry(WeakMap.prototype.delete);
+    const __traceWeakSetAdd = __uncurry(WeakSet.prototype.add);
+    const __traceWeakSetHas = __uncurry(WeakSet.prototype.has);
+    // Array copying methods can consult a page-defined constructor/@@species even
+    // when called through a pristine reference. These inputs use indexed traversal.
+    const __arraySlice = (rows, start = 0, end = rows.length) =>
+        __snap({ length: __max(0, __min(end, rows.length) - start) }, (_, i) => rows[start + i]);
+    const __arrayMap = (rows, fn) => __snap({ length: rows.length }, (_, i) => fn(rows[i], i));
+    const __arrayFlatMap = (rows, fn) => {
+        const result = [];
+        for (let i = 0; i < rows.length; i++) {
+            const items = fn(rows[i]);
+            for (let j = 0; j < items.length; j++) __arrayPush(result, items[j]);
+        }
+        return result;
+    };
+    const __arrayFilter = (rows, fn) => __arrayFlatMap(rows, item => fn(item) ? [item] : []);
+    const __removeAt = (rows, at) => {
+        for (let i = at + 1; i < rows.length; i++) rows[i - 1] = rows[i];
+        rows.length--;
+    };
+    const __mapRows = (map, fn) => {
+        const rows = [];
+        __mapForEach(map, (value, key) => __arrayPush(rows, fn(value, key)));
+        return rows;
+    };
+    const __concat = (...lists) => __arrayFlatMap(lists, rows => rows);
+    const __snap = ({ length }, fn) => {
+        const rows = [];
+        for (let i = 0; i < length; i++) __arrayPush(rows, fn(undefined, i));
+        return rows;
+    };
+    const __json = JSON.stringify;
+    const __setPrototype = Object.setPrototypeOf;
+    // Budget accounting serializes observer-owned data. A prototype-free copy
+    // also keeps JSON.stringify from consulting page-installed toJSON methods.
+    const __jsonData = value => {
+        if (value === null || typeof value !== "object") return value;
+        const copy = __isArray(value) ? __setPrototype([], null) : { __proto__: null };
+        const keys = __keys(value);
+        for (let i = 0; i < keys.length; i++) {
+            const key = keys[i];
+            copy[key] = __jsonData(value[key]);
+        }
+        return copy;
+    };
+    const __stringify = value => __json(__jsonData(value));
     const __elapsed = performance.now.bind(performance);
     const __origin = performance.timeOrigin;
     const includeDroppedEpoch = (range, epoch) => {
         if (!range) return { from_epoch_ms:epoch, to_epoch_ms:epoch };
-        range.from_epoch_ms = Math.min(range.from_epoch_ms, epoch);
-        range.to_epoch_ms = Math.max(range.to_epoch_ms, epoch);
+        range.from_epoch_ms = __min(range.from_epoch_ms, epoch);
+        range.to_epoch_ms = __max(range.to_epoch_ms, epoch);
         return range;
+    };
+    const __traceUrlConstructor = URL;
+    const __getter = (prototype, key) => {
+        for (let owner = prototype; owner; owner = __getPrototype(owner)) {
+            const descriptor = __traceDescriptor(owner, key);
+            if (descriptor) return descriptor.get;
+        }
+    };
+    const __traceUrlGetter = key => __getter(__traceUrlConstructor.prototype, key);
+    const __isPrototypeOf = __uncurry(Object.prototype.isPrototypeOf);
+    const __readGetter = (get, object, key) => get
+        ? __traceApply(get, object, []) : __traceDescriptor(object, key)?.value;
+    const __traceUrlProtocol = __traceUrlGetter("protocol");
+    const __traceUrlHost = __traceUrlGetter("host");
+    const __traceUrlPathname = __traceUrlGetter("pathname");
+    const __traceUrlOrigin = __traceUrlGetter("origin");
+    const __traceUrlHref = __traceUrlGetter("href");
+    const __isHttpUrl = url => {
+        const protocol = __traceApply(__traceUrlProtocol, url, []);
+        return protocol === "http:" || protocol === "https:";
     };
     const __stackError = Error;
     const __stackFunctionPrototype = Function.prototype;
     const __stackObjectPrototype = Object.prototype;
     const __traceSecretKey = /cookie|token|auth|secret|password|passwd|session|bearer|api[_ -]?key|credential/i;
     const __traceCredentials = /[:][/][/]|[?#]|eyJ[\w-]+\.[\w-]+\.|sapisid|(?:^|\W)(?:h|s)sid\s*=|bearer\s+\S|(?:auth\w*|session)\s*[:=]/i;
-    const __traceClean = (value, limit) => value.slice(0, limit).replace(/[\x00-\x1f\x7f]/g, " ")
-        .replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+    const __traceClean = (value, limit) => __replace(__replace(__slice(value, 0, limit), /[\x00-\x1f\x7f]/g, " "), /[\uD800-\uDFFF]/gu, "\uFFFD");
     const __traceText = (value, limit = 120) => {
         if (typeof value !== "string") return null;
-        if (/cookie|token|passw(?:ord|d)|secret|credential|authorization|bearer|session[_-]?id|api[_ -]?key|eyJ[\w-]+\.[\w-]+\./i.test(value)
-            || __traceCredentials.test(value)) return "[redacted]";
+        if (__test(/cookie|token|passw(?:ord|d)|secret|credential|authorization|bearer|session[_-]?id|api[_ -]?key|eyJ[\w-]+\.[\w-]+\./i, value)
+            || __test(__traceCredentials, value)) return "[redacted]";
         return __traceClean(value, limit);
     };
-    const __tracePath = path => __traceCredentials.test(path) || (__traceSecretKey.test(path) && /[=:]/.test(path))
+    const __tracePath = path => __test(__traceCredentials, path) || (__test(__traceSecretKey, path) && __test(/[=:]/, path))
         ? "[redacted]" : __traceClean(path, 128);
-    const __traceId = value => typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value)
+    const __traceId = value => typeof value === "string" && __test(/^[A-Za-z0-9._:-]{1,128}$/, value)
         && __traceText(value) !== "[redacted]" ? value : null;
-    const __traceMethod = value => typeof value === "string" && /^[A-Za-z0-9!#$%&'*+.^_\x60|~-]{1,16}$/.test(value)
-        ? value.toUpperCase() : null;
-    const __traceUrlPath = ({ pathname }) => {
+    const __traceMethod = value => typeof value === "string" && __test(/^[A-Za-z0-9!#$%&'*+.^_\x60|~-]{1,16}$/, value)
+        ? __upper(value) : null;
+    const __traceUrlPath = pathname => {
         let privateTail = false;
-        return pathname.split("/").map(segment => {
-            const part = segment.split(";", 1)[0];
+        return __arrayJoin(__arrayMap(__split(pathname, "/"), segment => {
+            const part = __split(segment, ";", 1)[0];
             if (privateTail) return "[redacted]";
-            privateTail = /^(tokens?|access_token|refresh_token|id_token|api-key|apikey|password|reset-password|authorization)$/i.test(part);
-            return /^eyJ[^.]*\.[^.]*\./.test(part) ? "[redacted]" : part;
-        }).join("/");
+            privateTail = __test(/^(tokens?|access_token|refresh_token|id_token|api-key|apikey|password|reset-password|authorization)$/i, part);
+            return __test(/^eyJ[^.]*\.[^.]*\./, part) ? "[redacted]" : part;
+        }), "/");
     };
     const __traceUrl = value => {
         if (typeof value !== "string") return null;
         try {
-            const url = new URL(value);
-            if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-            const hint = url.origin + __traceUrlPath(url);
+            const url = new __traceUrlConstructor(value);
+            if (!__isHttpUrl(url)) return null;
+            const hint = __traceApply(__traceUrlOrigin, url, []) + __traceUrlPath(__traceApply(__traceUrlPathname, url, []));
             return hint.length <= 160 ? hint : null;
         } catch { return null; }
     };
-    const __traceType = value => value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+    const __traceType = value => value === null ? "null" : __isArray(value) ? "array" : typeof value;
     const __traceSummary = (value, secret) => {
         if (typeof value?.type !== "string"
-            || !/^(?:null|array|object|string|number|boolean|undefined|bigint|symbol|function|preview)$/.test(value.type)) return null;
+            || !__test(/^(?:null|array|object|string|number|boolean|undefined|bigint|symbol|function|preview)$/, value.type)) return null;
         const summary = { type: value.type };
-        if (Number.isSafeInteger(value.len) && value.len >= 0) summary.len = value.len;
+        if (__safeInteger(value.len) && value.len >= 0) summary.len = value.len;
         if (secret) summary.preview = "[redacted]";
         else if (typeof value.preview === "string") summary.preview = __traceText(value.preview, 80);
-        return Object.freeze(summary);
+        return __traceFreeze(summary);
     };
     const __traceUnobserved = Symbol("unobserved");
-    const __traceIncompleteObjects = new WeakSet();
-    const __traceSnapshots = new WeakMap();
-    const __traceDescriptor = Object.getOwnPropertyDescriptor;
-    const __traceHasOwn = Object.hasOwn;
-    const __traceApply = Reflect.apply;
-    const __traceDefine = Object.defineProperty;
-    const __traceWeakGet = Function.call.bind(WeakMap.prototype.get);
-    const __traceWeakHas = Function.call.bind(WeakMap.prototype.has);
-    const __traceWeakSet = Function.call.bind(WeakMap.prototype.set);
+    const __traceIncompleteObjects = new __WeakSet();
+    const __traceSnapshots = new __WeakMap();
     const __traceReference = value => value !== null && (typeof value === "object" || typeof value === "function");
     const __traceOpaque = "proxy_or_exotic_unobservable";
 
@@ -106,7 +242,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     const __traceCharge = now => {
         if (!current) return;
         const ms = now - current.since;
-        if (Number.isFinite(ms) && ms >= 0) {
+        if (__finite(ms) && ms >= 0) {
             current.cost.ms += ms;
             current.root.ms += ms;
         }
@@ -126,7 +262,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             __traceCharge(end);
             current = previous;
             if (previous) previous.since = end;
-            else maxCallMs = Math.max(maxCallMs, scope.root.ms);
+            else maxCallMs = __max(maxCallMs, scope.root.ms);
         }
     };
     // Exclude the original page/scriptlet call. Reentrant observer calls still
@@ -158,19 +294,19 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         if (ownedArray) {
             copy = [];
             copy.length = value.length;
-            for (let i = 0; i < Math.min(value.length, 96); i++) {
+            for (let i = 0; i < __min(value.length, 96); i++) {
                 const desc = __traceDescriptor(value, i);
                 if (!desc) continue;
                 const item = __traceHasOwn(desc, "value")
                     ? leaf(desc.value) : omit("accessor_or_proxy_skipped");
-                __traceDefine(copy, i, { value: item, enumerable: true });
+                __traceDefine(copy, i, { __proto__: null, value: item, enumerable: true });
             }
             if (value.length > 96) {
                 omit("entry_limit_reached");
-                __traceIncompleteObjects.add(copy);
+                __traceWeakSetAdd(__traceIncompleteObjects, copy);
             }
         } else copy = leaf(value);
-        const snapshot = Object.freeze({ reason });
+        const snapshot = __traceFreeze({ reason });
         __traceWeakSet(__traceSnapshots, snapshot, copy);
         return snapshot;
     });
@@ -193,7 +329,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     };
     const __traceDiffValues = (before, after, maxEntries = 24, coverage, root) => {
         const diff = [];
-        const limit = Number.isSafeInteger(maxEntries) ? Math.max(0, Math.min(24, maxEntries)) : 24;
+        const limit = __safeInteger(maxEntries) ? __max(0, __min(24, maxEntries)) : 24;
         const absent = Symbol("absent");
         let changedCount = 0;
         const summarize = (value, secret) => {
@@ -201,18 +337,18 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const type = __traceType(value);
             const summary = { type };
             if (type === "array" || type === "string") summary.len = value.length;
-            if (["string", "number", "boolean", "bigint"].includes(type)) summary.preview = String(value);
+            if (__arrayIncludes(["string", "number", "boolean", "bigint"], type)) summary.preview = __String(value);
             return __traceSummary(summary, secret);
         };
         const compare = (left, right, path) => {
             if (left === __traceUnobserved || right === __traceUnobserved) return;
             coverage.comparable = true;
-            if (Object.is(left, right)) return;
+            if (__same(left, right)) return;
             changedCount++;
             if (diff.length >= limit) return;
             const safePath = __tracePath(path);
-            const secret = __traceSecretKey.test(path) || safePath === "[redacted]";
-            diff.push({
+            const secret = __test(__traceSecretKey, path) || safePath === "[redacted]";
+            __arrayPush(diff, {
                 path: safePath,
                 op: left === absent ? "add" : right === absent ? "remove" : "replace",
                 before: summarize(left, secret),
@@ -220,16 +356,19 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             });
         };
         // Snapshot values are primitives or internal arrays of primitive slots.
-        if (Array.isArray(before) && Array.isArray(after)) {
+        if (__isArray(before) && __isArray(after)) {
             coverage.comparable = true;
             if (before.length !== after.length) {
                 const longer = before.length > after.length ? before : after;
                 if (!__traceDescriptor(longer, longer.length - 1)) compare(before.length, after.length, root + ".length");
             }
-            for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+            const beforeKeys = __keys(before);
+            const keys = __concat(beforeKeys, __arrayFilter(__keys(after), key => !__traceHasOwn(before, key)));
+            for (let i = 0; i < keys.length; i++) {
+                const key = keys[i];
                 const a = __traceDescriptor(before, key);
                 const b = __traceDescriptor(after, key);
-                if ((!a && __traceIncompleteObjects.has(before)) || (!b && __traceIncompleteObjects.has(after))) continue;
+                if ((!a && __traceWeakSetHas(__traceIncompleteObjects, before)) || (!b && __traceWeakSetHas(__traceIncompleteObjects, after))) continue;
                 compare(a ? a.value : absent, b ? b.value : absent, root + "[" + key + "]");
             }
         } else compare(before, after, root);
@@ -238,42 +377,31 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     const __traceObserverFrame = /(?:^|\.)(?:__qa\w*|__trace\w*|__zt\w*|__run|record|recordDiff|recordLongTimer|traceMutation)$/;
     const __traceWrapperFrame = /^(?:bound\s+|(?:Proxy|Reflect|Object|Function(?:\.prototype)?)\.(?:apply|construct)$|(?:apply|construct|(?:scriptlet|adapter)(?:Wrapper|Trampoline))$)/;
     const __traceFunctionLabel = /^[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)*$/;
-    const __traceFreeze = Object.freeze;
-    const __traceUrlConstructor = URL;
-    const __traceUrlGetter = key => {
-        for (let owner = URL.prototype; owner; owner = Object.getPrototypeOf(owner)) {
-            const descriptor = __traceDescriptor(owner, key);
-            if (descriptor) return descriptor.get;
-        }
-    };
-    const __traceUrlProtocol = __traceUrlGetter("protocol");
-    const __traceUrlHost = __traceUrlGetter("host");
-    const __traceUrlPathname = __traceUrlGetter("pathname");
     const __tracePageOrigin = location.origin;
     const __traceDecode = decodeURIComponent;
     const __traceFrameLocation = location => {
         let origin = null, path = null, script_origin_kind = "unknown";
-        if (/^(?:blob|data|zeus):/i.test(location)) {
+        if (__test(/^(?:blob|data|zeus):/i, location)) {
             script_origin_kind = "extension_or_internal";
-        } else if (/^(?:eval\b|<anonymous>$|VM\d*\b|about:blank(?:[?#]|$)|evalmachine\.<anonymous>$|$)/i.test(location)) {
+        } else if (__test(/^(?:eval\b|<anonymous>$|VM\d*\b|about:blank(?:[?#]|$)|evalmachine\.<anonymous>$|$)/i, location)) {
             script_origin_kind = "injected_or_eval";
-        } else if (/^(?:https?|chrome-extension|edge-extension):\/\//i.test(location)) {
+        } else if (__test(/^(?:https?|chrome-extension|edge-extension):\/\//i, location)) {
             try {
                 const url = new __traceUrlConstructor(location);
                 const protocol = __traceApply(__traceUrlProtocol, url, []);
                 const host = __traceApply(__traceUrlHost, url, []);
-                if (host && host.length <= 253 && /^[a-z0-9.\-:\[\]]+$/i.test(host)) {
+                if (host && host.length <= 253 && __test(/^[a-z0-9.\-:\[\]]+$/i, host)) {
                     const web = protocol === "http:" || protocol === "https:";
                     const candidate = protocol + "//" + host;
                     script_origin_kind = web ? (candidate === __tracePageOrigin ? "same_origin_page" : "third_party_script")
                         : "extension_or_internal";
                     origin = candidate;
                     const pathname = __traceApply(__traceUrlPathname, url, []);
-                    if (pathname && !pathname.startsWith("//")) {
-                        const safe = __traceUrlPath({ pathname });
+                    if (pathname && !__startsWith(pathname, "//")) {
+                        const safe = __traceUrlPath(pathname);
                         const decoded = __traceDecode(safe);
-                        path = /[@\\\x00-\x1f\x7f]/.test(decoded) || __traceText(decoded) === "[redacted]"
-                            ? "/[redacted]" : safe.slice(0, 128).replace(/%(?:[0-9a-f])?$/i, "");
+                        path = __test(/[@\\\x00-\x1f\x7f]/, decoded) || __traceText(decoded) === "[redacted]"
+                            ? "/[redacted]" : __replace(__slice(safe, 0, 128), /%(?:[0-9a-f])?$/i, "");
                     }
                 }
             } catch {}
@@ -281,24 +409,25 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         return { origin, path, script_origin_kind };
     };
     const __stackPrototype = __stackError.prototype;
-    const __stackGetPrototype = Object.getPrototypeOf;
+    const __stackGetPrototype = __getPrototype;
     const __stackOwners = [__stackError, __stackFunctionPrototype, __stackObjectPrototype];
     const __stackProperties = ["stack", "name", "message"];
-    const __stackOriginal = __stackProperties.map(key => __traceDescriptor(__stackPrototype, key));
+    const __stackOriginal = __arrayMap(__stackProperties, key => __traceDescriptor(__stackPrototype, key));
     const __stackDescriptorMatches = (current, original) => current === original ||
-        (!!current && !!original && ["get", "set", "value"].every(key =>
+        (!!current && !!original && __arrayEvery(["get", "set", "value"], key =>
             __traceHasOwn(current, key) ? __traceHasOwn(original, key) && current[key] === original[key]
                 : !__traceHasOwn(original, key)));
     const __stackSafe = () => {
         if (__stackGetPrototype(__stackError) !== __stackFunctionPrototype
             || __stackGetPrototype(__stackFunctionPrototype) !== __stackObjectPrototype
             || __stackGetPrototype(__stackPrototype) !== __stackObjectPrototype) return false;
-        for (const owner of __stackOwners) {
+        for (let i = 0; i < __stackOwners.length; i++) {
+            const owner = __stackOwners[i];
             if (__traceDescriptor(owner, "prepareStackTrace")) return false;
             const limit = __traceDescriptor(owner, "stackTraceLimit");
             if (limit && (!__traceHasOwn(limit, "value") || typeof limit.value !== "number")) return false;
         }
-        return __stackProperties.every((key, index) =>
+        return __arrayEvery(__stackProperties, (key, index) =>
             __stackDescriptorMatches(__traceDescriptor(__stackPrototype, key), __stackOriginal[index]));
     };
     let __stackGet;
@@ -317,26 +446,28 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 const stack = __traceApply(__stackGet, new __stackError(), []);
                 const caller_stack = [];
                 let primary_caller = null;
-                for (const frame of typeof stack === "string" ? stack.slice(0, 8192).split("\n").slice(1, 65) : []) {
-                    const body = /^\s*at\s+(.*)$/.exec(frame)?.[1];
+                const frames = typeof stack === "string" ? __split(__slice(stack, 0, 8192), "\n") : [];
+                for (let i = 1; i < __min(frames.length, 65); i++) {
+                    const frame = frames[i];
+                    const body = __exec(/^\s*at\s+(.*)$/, frame)?.[1];
                     if (!body) continue;
-                    const named = /^([^()]+?) \((.*)\)$/.exec(body);
-                    const name = (named?.[1] ?? "<anonymous>").replace(/^(?:async |new )+/, "").replace(/ \[as [\w$]+\]$/, "");
-                    if (__traceObserverFrame.test(name)) {
+                    const named = __exec(/^([^()]+?) \((.*)\)$/, body);
+                    const name = __replace(__replace((named?.[1] ?? "<anonymous>"), /^(?:async |new )+/, ""), / \[as [\w$]+\]$/, "");
+                    if (__test(__traceObserverFrame, name)) {
                         filtered = true;
-                        if (/(?:^|\.)__qa(?:Program|Dispatch)$/.test(name)) break;
+                        if (__test(/(?:^|\.)__qa(?:Program|Dispatch)$/, name)) break;
                         continue;
                     }
-                    const wrapper = __traceWrapperFrame.test(name);
-                    const source = named?.[2] ?? body.replace(/^async /, "");
-                    const coords = /^(.*):(\d{1,9}):(\d{1,9})$/.exec(source);
+                    const wrapper = __test(__traceWrapperFrame, name);
+                    const source = named?.[2] ?? __replace(body, /^async /, "");
+                    const coords = __exec(/^(.*):(\d{1,9}):(\d{1,9})$/, source);
                     if ((!coords && !(wrapper && (source === "native" || source === "<anonymous>")))
-                        || source.startsWith("node:")) continue;
-                    const label = name.replace(/^bound\s+/, "");
-                    const fn_name = label.length <= 80 && __traceFunctionLabel.test(label) && __traceText(label) !== "[redacted]"
+                        || __startsWith(source, "node:")) continue;
+                    const label = __replace(name, /^bound\s+/, "");
+                    const fn_name = label.length <= 80 && __test(__traceFunctionLabel, label) && __traceText(label) !== "[redacted]"
                         ? label : "<anonymous>";
                     const details = { fn_name, ...__traceFrameLocation(coords?.[1] ?? ""), line: +(coords?.[2] ?? 0), col: +(coords?.[3] ?? 0) };
-                    caller_stack.push(__traceFreeze({ ...details, role: wrapper ? "wrapper" : "subject" }));
+                    __arrayPush(caller_stack, __traceFreeze({ ...details, role: wrapper ? "wrapper" : "subject" }));
                     if (!wrapper && primary_caller === null) primary_caller = __traceFreeze(details);
                     if (caller_stack.length === 8) break;
                 }
@@ -368,17 +499,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             for (const [name, keys] of [["Response", ["json", "text"]], ["XMLHttpRequest", ["open", "send"]]]) {
                 const constructor = __traceDescriptor(window, name)?.value;
                 const prototype = constructor && __traceDescriptor(constructor, "prototype")?.value;
-                if (prototype) for (const key of keys) owners.push([prototype, key, name + ".prototype." + key]);
+                if (prototype) for (const key of keys) __arrayPush(owners, [prototype, key, name + ".prototype." + key]);
             }
             return owners;
         });
-        const phases = new Set(["registered", "invoked", "injected", "started", "applied", "skipped", "error", "mutation", "state_change",
+        const phases = new __Set(["registered", "invoked", "injected", "started", "applied", "skipped", "error", "mutation", "state_change",
             "hook_installed", "handler_executed"]);
-        const statuses = new Set(["registered", "not_executed", "applied", "no_change", "partial", "failed", "skipped", "unknown", "installed"]);
-        const scopes = new Set(["argument", "target_object", "return_value", "async_return_value", "multiple", "unobservable"]);
-        const callerSources = new Set(["page_or_scriptlet", "observer_filtered_out", "unknown"]);
-        const routineStatuses = new Set(["no_change", "not_executed", "skipped", "partial", "unknown"]);
-        const bucket = (cap, byteLimit) => ({ rows: new Map(), cap, byteLimit, bytes: 0 });
+        const statuses = new __Set(["registered", "not_executed", "applied", "no_change", "partial", "failed", "skipped", "unknown", "installed"]);
+        const scopes = new __Set(["argument", "target_object", "return_value", "async_return_value", "multiple", "unobservable"]);
+        const callerSources = new __Set(["page_or_scriptlet", "observer_filtered_out", "unknown"]);
+        const routineStatuses = new __Set(["no_change", "not_executed", "skipped", "partial", "unknown"]);
+        const bucket = (cap, byteLimit) => ({ rows: new __Map(), cap, byteLimit, bytes: 0 });
         // Separate byte limits keep large diffs from taking space from another protected tier.
         const init = bucket(32, 24 * 1024);
         const change = bucket(48, 40 * 1024);
@@ -389,9 +520,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const encode = encoder.encode.bind(encoder);
         let dropped = 0, droppedRange = null, order = 0;
         const evict = tier => {
-            const key = tier.rows.keys().next().value;
-            const item = tier.rows.get(key);
-            tier.rows.delete(key);
+            const key = __mapNext(__mapKeys(tier.rows)).value;
+            const item = __traceMapGet(tier.rows, key);
+            __traceMapDelete(tier.rows, key);
             tier.bytes -= item.bytes;
             dropped += item.repeat_count ?? 1;
             droppedRange = includeDroppedEpoch(droppedRange, item.first_epoch_ms ?? item.row.epoch_ms);
@@ -399,40 +530,41 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         const enforceBudget = tier => {
             while (tier.bytes > tier.byteLimit) evict(tier);
-            while (routine.bytes + tail.bytes + 2 > 64 * 1024) evict(tail.rows.size ? tail : routine);
+            while (routine.bytes + tail.bytes + 2 > 64 * 1024) evict(__mapSize(tail.rows) ? tail : routine);
         };
         const retain = (tier, key, row) => {
-            if (tier.rows.size === tier.cap) evict(tier);
+            if (__mapSize(tier.rows) === tier.cap) evict(tier);
             const { caller_stack, primary_caller, ...base } = row;
             const bytes = encode(__stringify(base)).length + 1;
             const { repeat_count, first_epoch_ms, last_epoch_ms } = row;
-            tier.rows.set(key, { row: Object.freeze(row), bytes, repeat_count, first_epoch_ms, last_epoch_ms });
+            __traceMapSet(tier.rows, key, { row: __traceFreeze(row), bytes, repeat_count, first_epoch_ms, last_epoch_ms });
             tier.bytes += bytes;
             enforceBudget(tier);
         };
         const byOccurrence = (a, b) => a.epoch_ms - b.epoch_ms || a.execution_order - b.execution_order;
         const exportTiers = (tiers, callerBytes) => __traceBudgetCallers(
-            tiers.flatMap(tier => [...tier.rows.values()])
-                .map(({ row, repeat_count, first_epoch_ms, last_epoch_ms }) => repeat_count > 1
-                    ? Object.freeze({ ...row, repeat_count, first_epoch_ms, last_epoch_ms }) : row)
-                .sort(byOccurrence), callerBytes);
-        const events = () => [
-            ...exportTiers([init], 8 * 1024),
-            ...exportTiers([change], 16 * 1024),
-            ...exportTiers([error], 8 * 1024),
-            ...exportTiers([routine, tail], 16 * 1024)
-        ].sort(byOccurrence);
-        const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min ? value : null;
+            __arraySort(__arrayMap(__arrayFlatMap(tiers, tier => __mapRows(tier.rows, item => item)), ({ row, repeat_count, first_epoch_ms, last_epoch_ms }) => repeat_count > 1
+                    ? __traceFreeze({ ...row, repeat_count, first_epoch_ms, last_epoch_ms }) : row), byOccurrence), callerBytes);
+        const events = () => __arraySort(__concat(
+            exportTiers([init], 8 * 1024), exportTiers([change], 16 * 1024),
+            exportTiers([error], 8 * 1024), exportTiers([routine, tail], 16 * 1024)
+        ), byOccurrence);
+        const integer = (value, min = 0) => __safeInteger(value) && value >= min ? value : null;
         const boolean = value => typeof value === "boolean" ? value : null;
-        Object.defineProperty(window, "__zeusQaScriptletTrace", {
-            value: Object.freeze({
+        __traceDefine(window, "__zeusQaScriptletTrace", {
+            value: __traceFreeze({
                 diffValues,
                 snapshotArguments: (...args) => __traceSnapshot(args, true),
                 measure: __traceMeasure,
                 delegate: __traceDelegate,
-                now: () => Math.round(__origin + __elapsed()),
+                now: () => __round(__origin + __elapsed()),
                 compareSnapshots: __traceCompare,
-                hookTargets: () => hookOwners.map(row => [...row]),
+                hookIntrinsics: __traceFreeze({
+                    descriptor: __traceDescriptor, hasOwn: __traceHasOwn, same: __same,
+                    map: __arrayMap, push: __arrayPush, concat: __concat, includes: __arrayIncludes,
+                    every: __arrayEvery, some: __arraySome, max: __max
+                }),
+                hookTargets: () => __arrayMap(hookOwners, row => __arraySlice(row)),
                 recordDiff(scriptlet, target, op, beforeVal, afterVal, meta) {
                     let outcome;
                     try { outcome = diffValues(beforeVal, afterVal); }
@@ -463,21 +595,21 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         });
         function __tracePreviews(entry, target) {
             const secretTarget = target === "[redacted]" ||
-                (typeof entry.target === "string" && __traceSecretKey.test(entry.target));
+                (typeof entry.target === "string" && __test(__traceSecretKey, entry.target));
             const preview = value => secretTarget && typeof value === "string" ? "[redacted]" : __traceText(value);
             return { secretTarget, before_preview: preview(entry.before_preview), after_preview: preview(entry.after_preview) };
         }
         function __traceRecord(entry, elapsed, ruleVersion) {
             if (!entry || typeof entry !== "object") return;
-            if (!phases.has(entry.phase)) return;
+            if (!__traceSetHas(phases, entry.phase)) return;
             const target = __traceText(entry.target, 96);
             const scriptlet = __traceText(entry.scriptlet, 64) ?? "unknown";
             const op = __traceText(entry.op, 32);
             const request_url_hint = __traceUrl(entry.request_url_hint);
-            const observation_scope = scopes.has(entry.observation_scope) ? entry.observation_scope : null;
+            const observation_scope = __traceSetHas(scopes, entry.observation_scope) ? entry.observation_scope : null;
             const observability_reason = __traceText(entry.observability_reason);
             const changed_count = integer(entry.changed_count);
-            let status = statuses.has(entry.status) ? entry.status
+            let status = __traceSetHas(statuses, entry.status) ? entry.status
                 : entry.phase === "error" ? "failed"
                 : entry.phase === "skipped" ? "skipped"
                 : entry.phase === "registered" ? "registered"
@@ -485,7 +617,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 : (entry.phase === "invoked" || entry.phase === "handler_executed") && changed_count > 0 ? "applied"
                 : null;
             let previews;
-            if (status === null && ["applied", "mutation", "state_change"].includes(entry.phase)) {
+            if (status === null && __arrayIncludes(["applied", "mutation", "state_change"], entry.phase)) {
                 previews = __tracePreviews(entry, target);
                 const { before_preview, after_preview } = previews;
                 const comparable = before_preview !== null && after_preview !== null &&
@@ -494,7 +626,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     : comparable ? (entry.before_preview === entry.after_preview ? "no_change" : "applied") : "unknown";
             }
             const epoch = integer(entry.epoch_ms);
-            const epoch_ms = epoch ?? Math.round(__origin + elapsed);
+            const epoch_ms = epoch ?? __round(__origin + elapsed);
             const execution_order = ++order;
             let protectedTier = null;
             if (status !== "partial" && status !== "unknown") {
@@ -503,25 +635,25 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 else if (entry.phase === "mutation" || ((entry.phase === "handler_executed" || entry.phase === "invoked") &&
                     (status === "applied" || changed_count > 0))) protectedTier = change;
             }
-            const routineKey = !protectedTier && routineStatuses.has(status)
+            const routineKey = !protectedTier && __traceSetHas(routineStatuses, status)
                 ? __stringify([scriptlet, entry.phase, target, op, status, observation_scope, observability_reason, request_url_hint])
                 : null;
-            const previous = routine.rows.get(routineKey);
+            const previous = __traceMapGet(routine.rows, routineKey);
             if (previous) {
-                const first = Math.min(previous.first_epoch_ms, epoch_ms);
-                const last = Math.max(previous.last_epoch_ms, epoch_ms);
+                const first = __min(previous.first_epoch_ms, epoch_ms);
+                const last = __max(previous.last_epoch_ms, epoch_ms);
                 const count = previous.repeat_count + 1;
                 // These three integers are the only serialized fields that change.
-                const bytes = String(first).length + String(last).length + String(count).length
-                    - String(previous.first_epoch_ms).length - String(previous.last_epoch_ms).length
-                    - String(previous.repeat_count).length;
+                const bytes = __String(first).length + __String(last).length + __String(count).length
+                    - __String(previous.first_epoch_ms).length - __String(previous.last_epoch_ms).length
+                    - __String(previous.repeat_count).length;
                 previous.first_epoch_ms = first;
                 previous.last_epoch_ms = last;
                 previous.repeat_count = count;
                 previous.bytes += bytes;
                 routine.bytes += bytes;
-                routine.rows.delete(routineKey);
-                routine.rows.set(routineKey, previous);
+                __traceMapDelete(routine.rows, routineKey);
+                __traceMapSet(routine.rows, routineKey, previous);
                 aggregatedHits++;
                 enforceBudget(routine);
                 return;
@@ -529,25 +661,25 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const { secretTarget, before_preview, after_preview } = previews ?? __tracePreviews(entry, target);
             const observation_certainty = status === "partial" || status === "unknown" ? status
                 : status === null ? "unknown" : "observed";
-            const diff = Array.isArray(entry.diff) ? Object.freeze(entry.diff.slice(0, 24).flatMap(item => {
-                if (typeof item?.path !== "string" || !item.path || !["add", "remove", "replace"].includes(item.op)) return [];
+            const diff = __isArray(entry.diff) ? __traceFreeze(__arrayFlatMap(__arraySlice(entry.diff, 0, 24), item => {
+                if (typeof item?.path !== "string" || !item.path || !__arrayIncludes(["add", "remove", "replace"], item.op)) return [];
                 const path = __tracePath(item.path);
-                const secret = secretTarget || __traceSecretKey.test(item.path) || path === "[redacted]";
+                const secret = secretTarget || __test(__traceSecretKey, item.path) || path === "[redacted]";
                 const before = item.op === "add" ? null : __traceSummary(item.before, secret);
                 const after = item.op === "remove" ? null : __traceSummary(item.after, secret);
                 if ((item.op !== "add" && !before) || (item.op !== "remove" && !after)) return [];
-                return [Object.freeze({ path, op: item.op, before, after })];
+                return [__traceFreeze({ path, op: item.op, before, after })];
             })) : null;
             const suppliedObserver = typeof entry.caller === "string" &&
-                __traceObserverFrame.test(entry.caller.replace(/:\d+:\d+$/, ""));
+                __test(__traceObserverFrame, __replace(entry.caller, /:\d+:\d+$/, ""));
             const caller = __traceText(entry.caller);
             const attribution = suppliedObserver ? { caller: null, caller_source: "observer_filtered_out" }
-                : callerSources.has(entry.caller_source)
+                : __traceSetHas(callerSources, entry.caller_source)
                 ? { caller: entry.caller_source === "page_or_scriptlet" ? caller : null, caller_source: entry.caller_source }
                 : caller ? { caller, caller_source: "unknown" } : __traceCaller();
             const row = {
                 epoch_ms,
-                t_ms: epoch === null ? Math.round(elapsed) : integer(Math.round(epoch - __origin)),
+                t_ms: epoch === null ? __round(elapsed) : integer(__round(epoch - __origin)),
                 scriptlet,
                 phase: entry.phase,
                 execution_order,
@@ -558,7 +690,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 duration_ms: integer(entry.duration_ms),
                 target,
                 op,
-                fields: Array.isArray(entry.fields) ? Object.freeze(entry.fields.slice(0, 12).filter(f => typeof f === "string").map(f => __traceText(f, 48))) : null,
+                fields: __isArray(entry.fields) ? __traceFreeze(__arrayMap(__arrayFilter(__arraySlice(entry.fields, 0, 12), f => typeof f === "string"), f => __traceText(f, 48))) : null,
                 reason: __traceText(entry.reason),
                 before_preview,
                 after_preview,
@@ -584,12 +716,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     }
 
     if (contextKind !== "top_frame") return;
-    const apply = Reflect.apply;
+    const apply = __traceApply;
+    const eventTarget = __getter(window.Event?.prototype, "target");
+    const targetOf = event => __readGetter(eventTarget, event, "target");
     const wrap = (target, op, observe, failed) => {
         try {
             const original = target?.[op];
             if (typeof original !== "function") return;
-            target[op] = new Proxy(original, {
+            target[op] = new __Proxy(original, {
                 apply: function __traceObserveApply(native, receiver, args) {
                     let result;
                     try {
@@ -605,7 +739,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         } catch {}
     };
 
-    const pageSessionId = "pg_" + Math.round(__origin) + "_" + Math.random().toString(36).slice(2);
+    const pageSessionId = "pg_" + __round(__origin) + "_" + __slice(__numberString(__random(), 36), 2);
     const navTransitions = [];
     let navSeq = 0;
     let lastTransition = null;
@@ -626,9 +760,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const query = location.search;
             lastTransition = {
                 seq: ++navSeq, navigation_kind: "spa_transition", trigger,
-                from_path: previousPath.slice(0, 512), to_path: toPath.slice(0, 512),
+                from_path: __slice(previousPath, 0, 512), to_path: __slice(toPath, 0, 512),
                 query_changed: previousPath === toPath && previousQuery !== query,
-                epoch_ms: Math.round(__origin + t), t_ms: t,
+                epoch_ms: __round(__origin + t), t_ms: t,
                 pre_transition_session_id: lastSpaPlayback?.session?.id ?? null,
                 awaiting_new_session: true,
                 first_playing_session_id: null,
@@ -637,22 +771,22 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             previousHref = href;
             previousPath = toPath;
             previousQuery = query;
-            if (navTransitions.length === 60) navTransitions.shift();
-            navTransitions.push(lastTransition);
+            if (navTransitions.length === 60) __arrayShift(navTransitions);
+            __arrayPush(navTransitions, lastTransition);
         };
         checkUrl = () => { try { recordTransition("url_change"); } catch {} };
-        Object.defineProperty(window, "__zeusQaNavTransitions", {
-            value: Object.freeze({
+        __traceDefine(window, "__zeusQaNavTransitions", {
+            value: __traceFreeze({
                 page_session_id: pageSessionId,
                 get spa_nav_seq() { checkUrl(); return navSeq; },
                 get pre_transition_session_id() { checkUrl(); return lastTransition?.pre_transition_session_id ?? null; },
                 get awaiting_new_session() { checkUrl(); return lastTransition?.awaiting_new_session ?? false; },
-                get events() { checkUrl(); return navTransitions.map(event => ({ ...event, t_ms: Math.round(event.t_ms) })); }
+                get events() { checkUrl(); return __arrayMap(navTransitions, event => ({ ...event, t_ms: __round(event.t_ms) })); }
             })
         });
         for (const method of ["pushState", "replaceState"]) {
             try {
-                pageHistory[method] = new Proxy(pageHistory[method], {
+                pageHistory[method] = new __Proxy(pageHistory[method], {
                     apply: function __traceHistoryApply(native, receiver, args) {
                         const result = apply(native, receiver, args);
                         try { if (receiver === pageHistory) recordTransition(method); } catch {}
@@ -679,52 +813,53 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const PINNED_TIMERS = 128;
         const TAIL_TIMERS = 872;
         const initialTimers = [];
-        const recentTimers = new Array(TAIL_TIMERS);
+        const recentTimers = new __Array(TAIL_TIMERS);
         let nextTimer = 0;
         let recentTimerCount = 0;
         let droppedLongTimers = 0;
         let droppedLongTimersRange = null;
         let activeTimerId = null;
-        const timersById = new Map();
-        const timerCallerCache = new WeakMap();
+        const timersById = new __Map();
+        const timerCallerCache = new __WeakMap();
         const dataConsumptions = [];
         const listen = EventTarget.prototype.addEventListener;
         let totalLongTimers = 0;
         const record = (rows, fields) => {
             const t = __elapsed();
-            if (rows.length === 40) rows.shift();
-            rows.push(Object.freeze({ ...fields, t_ms:Math.round(t), epoch_ms:Math.round(__origin + t) }));
+            if (rows.length === 40) __arrayShift(rows);
+            __arrayPush(rows, __traceFreeze({ ...fields, t_ms:__round(t), epoch_ms:__round(__origin + t) }));
         };
         const consumptionUrl = rawUrl => {
             try {
-                const url = new URL(rawUrl);
-                const path = url.origin + __traceUrlPath(url);
-                if ((url.protocol === "http:" || url.protocol === "https:") &&
+                const url = new __traceUrlConstructor(rawUrl);
+                const path = __traceApply(__traceUrlOrigin, url, []) + __traceUrlPath(__traceApply(__traceUrlPathname, url, []));
+                if (__isHttpUrl(url) &&
                     path.length < 512) return path;
             } catch {}
             return null;
         };
-        Object.defineProperty(window, "__zeusQaRuntimeDiag", {
-            value: Object.freeze({
+        __traceDefine(window, "__zeusQaRuntimeDiag", {
+            value: __traceFreeze({
                 get long_timers() {
-                    const rows = initialTimers.slice();
+                    const rows = __arraySlice(initialTimers);
                     const start = (nextTimer + recentTimers.length - recentTimerCount) % recentTimers.length;
                     for (let i = 0; i < recentTimerCount; i++) {
-                        rows.push(recentTimers[(start + i) % recentTimers.length]);
+                        __arrayPush(rows, recentTimers[(start + i) % recentTimers.length]);
                     }
                     // Bound supplemental request details independently of timer retention.
                     let requestBytes = 96 * 1024;
-                    return __traceBudgetCallers(rows.map(timer => {
+                    return __traceBudgetCallers(__arrayMap(rows, timer => {
                         const { triggered_requests, ...row } = timer;
-                        row.t_ms = Math.round(row.t_ms);
-                        for (const request of triggered_requests ?? []) {
+                        row.t_ms = __round(row.t_ms);
+                        for (let i = 0; i < (triggered_requests?.length ?? 0); i++) {
+                            const request = triggered_requests[i];
                             const bytes = __stringify(request).length + 1;
                             if (bytes > requestBytes) {
                                 row.triggered_requests_truncated = true;
                                 break;
                             }
                             requestBytes -= bytes;
-                            (row.triggered_requests ??= []).push({ ...request });
+                            __arrayPush((row.triggered_requests ??= []), { ...request });
                         }
                         return row;
                     }), 32 * 1024);
@@ -732,11 +867,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 get total_long_timers() { return totalLongTimers; },
                 get dropped_long_timers() { return droppedLongTimers; },
                 get dropped_long_timers_range() { return droppedLongTimersRange && { ...droppedLongTimersRange }; },
-                get data_consumptions() { return dataConsumptions.map(row => ({ ...row })); }
+                get data_consumptions() { return __arrayMap(dataConsumptions, row => ({ ...row })); }
             })
         });
         try {
-            window.setTimeout = new Proxy(window.setTimeout, {
+            window.setTimeout = new __Proxy(window.setTimeout, {
                 apply: function __traceTimerApply(native, receiver, args) {
                     const callback = args[0];
                     const delay = args[1];
@@ -750,22 +885,22 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     let scheduled, attribution, wrapped, id;
                     try {
                         scheduled = __elapsed();
-                        if (timerCallerCache.has(callback)) {
-                            attribution = timerCallerCache.get(callback);
+                        if (__traceWeakHas(timerCallerCache, callback)) {
+                            attribution = __traceWeakGet(timerCallerCache, callback);
                         } else {
                             attribution = __traceCaller();
-                            timerCallerCache.set(callback, attribution);
+                            __traceWeakSet(timerCallerCache, callback, attribution);
                         }
                         wrapped = function __traceTimerCallback(...params) {
                             const prev = activeTimerId;
                             activeTimerId = null;
                             try {
-                                const row = timersById.get(id);
+                                const row = __traceMapGet(timersById, id);
                                 if (row?.t_ms === scheduled && row.status === "pending") {
                                     const now = __elapsed();
                                     row.status = "fired";
-                                    row.fired_epoch_ms = Math.round(__origin + now);
-                                    row.actual_delay_ms = Math.round(now - scheduled);
+                                    row.fired_epoch_ms = __round(__origin + now);
+                                    row.actual_delay_ms = __round(now - scheduled);
                                     activeTimerId = id;
                                 }
                             } catch {}
@@ -781,17 +916,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     try {
                         if (wrapped) {
                             const row = {
-                                timer_id:id, scheduled_epoch_ms:Math.round(__origin + scheduled),
+                                timer_id:id, scheduled_epoch_ms:__round(__origin + scheduled),
                                 t_ms:scheduled, delay_ms:delayMs, caller:attribution.caller ?? "unknown",
                                 caller_stack:attribution.caller_stack, primary_caller:attribution.primary_caller, status:"pending",
                                 fired_epoch_ms:null, actual_delay_ms:null, cleared_epoch_ms:null
                             };
                             if (initialTimers.length < PINNED_TIMERS) {
-                                initialTimers.push(row);
+                                __arrayPush(initialTimers, row);
                             } else {
                                 const oldest = recentTimers[nextTimer];
                                 if (oldest) {
-                                    if (timersById.get(oldest.timer_id) === oldest) timersById.delete(oldest.timer_id);
+                                    if (__traceMapGet(timersById, oldest.timer_id) === oldest) __traceMapDelete(timersById, oldest.timer_id);
                                     droppedLongTimers++;
                                     droppedLongTimersRange = includeDroppedEpoch(
                                         droppedLongTimersRange, oldest.scheduled_epoch_ms);
@@ -801,7 +936,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                                 recentTimers[nextTimer] = row;
                                 nextTimer = (nextTimer + 1) % recentTimers.length;
                             }
-                            timersById.set(id, row);
+                            __traceMapSet(timersById, id, row);
                             totalLongTimers++;
                         }
                     } catch {}
@@ -811,41 +946,42 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         } catch {}
         // Both native clear methods accept IDs returned by setTimeout.
         for (const method of ["clearTimeout", "clearInterval"]) {
-            wrap(window, method, (_, [id]) => {
+            wrap(window, method, (_, args) => {
+                const id = args[0];
                 if (typeof id !== "number" && typeof id !== "string") return;
-                const row = timersById.get(Number(id) | 0);
+                const row = __traceMapGet(timersById, __Number(id) | 0);
                 if (row?.status === "pending") {
                     row.status = "cleared";
-                    row.cleared_epoch_ms = Math.round(__origin + __elapsed());
+                    row.cleared_epoch_ms = __round(__origin + __elapsed());
                 }
             });
         }
 
         const requestPrototype = window.Request?.prototype;
-        const requestUrl = requestPrototype && Object.getOwnPropertyDescriptor(requestPrototype, "url")?.get;
-        const requestMethod = requestPrototype && Object.getOwnPropertyDescriptor(requestPrototype, "method")?.get;
-        const urlHref = Object.getOwnPropertyDescriptor(URL.prototype, "href")?.get;
+        const requestUrl = requestPrototype && __traceDescriptor(requestPrototype, "url")?.get;
+        const requestMethod = requestPrototype && __traceDescriptor(requestPrototype, "method")?.get;
         const requestMetadata = (method, input) => {
             if (typeof method !== "string" || method.length > 7) return null;
-            method = method.toUpperCase();
-            if (!/^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE)$/.test(method)) return null;
-            const href = typeof input === "string" ? input : apply(urlHref, input, []);
-            const url = new URL(href, document.baseURI || location.href);
-            if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-            return { method, url: (url.origin + __traceUrlPath(url)).slice(0, 512) };
+            method = __upper(method);
+            if (!__test(/^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE)$/, method)) return null;
+            const href = typeof input === "string" ? input : apply(__traceUrlHref, input, []);
+            const url = new __traceUrlConstructor(href, document.baseURI || location.href);
+            if (!__isHttpUrl(url)) return null;
+            return { method, url: __slice((__traceApply(__traceUrlOrigin, url, []) + __traceUrlPath(__traceApply(__traceUrlPathname, url, []))), 0, 512) };
         };
         const activeTimer = () => {
-            const timer = activeTimerId === null ? null : timersById.get(activeTimerId);
+            const timer = activeTimerId === null ? null : __traceMapGet(timersById, activeTimerId);
             if (timer && (timer.triggered_requests?.length ?? 0) < 8) return timer;
         };
         const recordTriggeredRequest = (timer, request, t) => {
             if (request && (timer.triggered_requests?.length ?? 0) < 8) {
-                (timer.triggered_requests ??= []).push({
-                    ...request, t_ms:Math.round(t), epoch_ms:Math.round(__origin + t)
+                __arrayPush((timer.triggered_requests ??= []), {
+                    ...request, t_ms:__round(t), epoch_ms:__round(__origin + t)
                 });
             }
         };
-        wrap(window, "fetch", (_, [input, init]) => {
+        wrap(window, "fetch", (_, args) => {
+            const input = args[0], init = args[1];
             const timer = activeTimer();
             if (!timer) return;
             let method = "GET";
@@ -858,11 +994,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             }
             if (init != null) {
                 // Avoid invoking accessors or repeating the browser's argument coercion.
-                const descriptor = Object.getOwnPropertyDescriptor(init, "method");
+                const descriptor = __traceDescriptor(init, "method");
                 if (descriptor) {
                     if (!("value" in descriptor)) return;
                     if (descriptor.value !== undefined) method = descriptor.value;
-                } else if ("method" in Object(init)) {
+                } else if ("method" in __Object(init)) {
                     return;
                 }
             }
@@ -870,20 +1006,20 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         });
 
         const responsePrototype = window.Response?.prototype;
-        const responseUrl = responsePrototype && Object.getOwnPropertyDescriptor(responsePrototype, "url")?.get;
-        const streams = new WeakMap();
-        const readers = new WeakMap();
+        const responseUrl = responsePrototype && __traceDescriptor(responsePrototype, "url")?.get;
+        const streams = new __WeakMap();
+        const readers = new __WeakMap();
         try {
-            const descriptor = Object.getOwnPropertyDescriptor(responsePrototype, "body");
-            Object.defineProperty(responsePrototype, "body", {
+            const descriptor = __traceDescriptor(responsePrototype, "body");
+            __traceDefine(responsePrototype, "body", {
                 ...descriptor,
-                get: new Proxy(descriptor.get, {
+                get: new __Proxy(descriptor.get, {
                     apply: function __traceResponseBodyApply(native, response, args) {
                         const stream = apply(native, response, args);
                         try {
-                            if (stream && !streams.has(stream)) {
+                            if (stream && !__traceWeakHas(streams, stream)) {
                                 const url = consumptionUrl(apply(responseUrl, response, []));
-                                streams.set(stream, { kind:"stream_read", url,
+                                __traceWeakSet(streams, stream, { kind:"stream_read", url,
                                     outcome_status:"unobserved", read_count:0 });
                             }
                         } catch {}
@@ -893,41 +1029,46 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             });
         } catch {}
         wrap(window.ReadableStream?.prototype, "getReader", (stream, _, reader) => {
-            const row = streams.get(stream);
-            if (row) readers.set(reader, row);
+            const row = __traceWeakGet(streams, stream);
+            if (row) __traceWeakSet(readers, reader, row);
         });
         // Reactions would change which Promise the host reports as unhandled,
         // or when it reports it. Observe calls and return the native Promise verbatim.
         wrap(window.ReadableStreamDefaultReader?.prototype, "read", reader => {
-            const row = readers.get(reader);
+            const row = __traceWeakGet(readers, reader);
             if (!row) return;
             const t = __elapsed();
-            const epoch = Math.round(__origin + t);
+            const epoch = __round(__origin + t);
             row.first_epoch_ms ??= epoch;
             row.last_epoch_ms = epoch;
             row.epoch_ms = epoch;
-            row.t_ms = Math.round(t);
+            row.t_ms = __round(t);
             row.read_count++;
-            const previous = dataConsumptions.indexOf(row);
-            if (previous >= 0) dataConsumptions.splice(previous, 1);
-            else if (dataConsumptions.length === 40) dataConsumptions.shift();
-            dataConsumptions.push(row);
+            const previous = __arrayIndexOf(dataConsumptions, row);
+            if (previous >= 0) __removeAt(dataConsumptions, previous);
+            else if (dataConsumptions.length === 40) __arrayShift(dataConsumptions);
+            __arrayPush(dataConsumptions, row);
         });
         wrap(responsePrototype, "arrayBuffer", response => {
             record(dataConsumptions, { kind:"fetch_arraybuffer",
                 url:consumptionUrl(apply(responseUrl, response, [])), outcome_status:"unobserved" });
         });
-        const xhrs = new WeakSet();
+        const xhrs = new __WeakSet();
         const xhrPrototype = window.XMLHttpRequest?.prototype;
-        const xhrRequests = new WeakMap();
+        const xhrRequests = new __WeakMap();
+        const xhrResponseType = __getter(xhrPrototype, "responseType");
+        const xhrResponse = __getter(xhrPrototype, "response");
+        const xhrResponseUrl = __getter(xhrPrototype, "responseURL");
+        const blobSize = __getter(window.Blob?.prototype, "size");
+        const arrayBufferSize = __getter(ArrayBuffer.prototype, "byteLength");
         try {
-            xhrPrototype.open = new Proxy(xhrPrototype.open, {
+            xhrPrototype.open = new __Proxy(xhrPrototype.open, {
                 apply: function __traceXhrOpenApply(native, xhr, args) {
                     let previous, entry;
                     try {
-                        previous = xhrRequests.get(xhr);
+                        previous = __traceWeakGet(xhrRequests, xhr);
                         entry = {};
-                        xhrRequests.set(xhr, entry);
+                        __traceWeakSet(xhrRequests, xhr, entry);
                         // open can synchronously call a ready-state handler that sends the request.
                         entry.request = requestMetadata(args[0], args[1]);
                     } catch {}
@@ -935,9 +1076,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         return apply(native, xhr, args);
                     } catch (error) {
                         try {
-                            if (entry && xhrRequests.get(xhr) === entry) {
-                                if (previous) xhrRequests.set(xhr, previous);
-                                else xhrRequests.delete(xhr);
+                            if (entry && __traceWeakGet(xhrRequests, xhr) === entry) {
+                                if (previous) __traceWeakSet(xhrRequests, xhr, previous);
+                                else __traceWeakDelete(xhrRequests, xhr);
                             }
                         } catch {}
                         throw error;
@@ -946,24 +1087,25 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             });
         } catch {}
         const watchXhr = xhr => {
-            if (xhrs.has(xhr)) return;
+            if (__traceWeakSetHas(xhrs, xhr)) return;
             apply(listen, xhr, ["load", event => {
                 try {
                     if (!event.isTrusted) return;
-                    const type = xhr.responseType;
+                    const type = __readGetter(xhrResponseType, xhr, "responseType");
                     if (type !== "arraybuffer" && type !== "blob") return;
-                    const binary = xhr.response;
+                    const binary = __readGetter(xhrResponse, xhr, "response");
                     if (!binary) return;
-                    const byteLength = type === "blob" ? binary.size : binary.byteLength;
-                    if (!Number.isSafeInteger(byteLength) || byteLength < 0) return;
-                    record(dataConsumptions, { kind:"xhr_binary", url:consumptionUrl(xhr.responseURL),
-                        byte_length:byteLength, first_epoch_ms:xhrRequests.get(xhr)?.sent_epoch_ms });
+                    const byteLength = type === "blob" ? __readGetter(blobSize, binary, "size")
+                        : __readGetter(arrayBufferSize, binary, "byteLength");
+                    if (!__safeInteger(byteLength) || byteLength < 0) return;
+                    record(dataConsumptions, { kind:"xhr_binary", url:consumptionUrl(__readGetter(xhrResponseUrl, xhr, "responseURL")),
+                        byte_length:byteLength, first_epoch_ms:__traceWeakGet(xhrRequests, xhr)?.sent_epoch_ms });
                 } catch {}
             }, { capture:true, passive:true }]);
-            xhrs.add(xhr);
+            __traceWeakSetAdd(xhrs, xhr);
         };
         try {
-            xhrPrototype.send = new Proxy(xhrPrototype.send, {
+            xhrPrototype.send = new __Proxy(xhrPrototype.send, {
                 apply: function __traceXhrSendApply(native, xhr, args) {
                     // Register before send for synchronous XHR as well.
                     try { watchXhr(xhr); } catch {}
@@ -971,8 +1113,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     try {
                         timer = activeTimer();
                         t = __elapsed();
-                        const entry = xhrRequests.get(xhr);
-                        if (entry) entry.sent_epoch_ms = Math.round(__origin + t);
+                        const entry = __traceWeakGet(xhrRequests, xhr);
+                        if (entry) entry.sent_epoch_ms = __round(__origin + t);
                         if (timer) {
                             request = entry?.request;
                         }
@@ -985,10 +1127,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         } catch {}
     }
 
+    const mediaElement = HTMLMediaElement;
+    const mediaPrototype = mediaElement.prototype;
+    const src = __getter(mediaPrototype, "src");
+    const currentSrc = __getter(mediaPrototype, "currentSrc");
+    const mediaReady = __getter(mediaPrototype, "readyState");
+    const mediaNetwork = __getter(mediaPrototype, "networkState");
+    const mediaTime = __getter(mediaPrototype, "currentTime");
     if (!window.__zeusQaMediaPipeline) {
-        const freeze = Object.freeze;
-        const min = Math.min;
-        const mediaRing = new Array(120);
+        const freeze = __traceFreeze;
+        const min = __min;
+        const mediaRing = new __Array(120);
         let mediaNext = 0;
         let mediaSize = 0;
         let mediaDropped = 0;
@@ -997,10 +1146,10 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const bufferAppends = [];
         const newAppendSummary = () => ({
             total_count:0, total_bytes:0, first_append_epoch_ms:null, last_append_epoch_ms:null,
-            by_mime:new Map()
+            by_mime:new __Map()
         });
         const pageAppends = newAppendSummary();
-        const sessionAppends = new Map();
+        const sessionAppends = new __Map();
         const countAppend = (summary, event) => {
             const bytes = event.byte_length ?? 0;
             summary.total_count++;
@@ -1009,38 +1158,40 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             summary.last_append_epoch_ms = event.epoch_ms;
             const byMime = summary.by_mime;
             let mime = event.mime ?? "unknown";
-            if (!byMime.has(mime) && byMime.size >= 15) mime = "other";
-            const counts = byMime.get(mime) ?? { count:0, bytes:0 };
+            if (!__traceMapHas(byMime, mime) && __mapSize(byMime) >= 15) mime = "other";
+            const counts = __traceMapGet(byMime, mime) ?? { count:0, bytes:0 };
             counts.count++;
             counts.bytes += bytes;
-            byMime.set(mime, counts);
+            __traceMapSet(byMime, mime, counts);
         };
-        const snapshotAppends = summary => ({
-            ...summary,
-            by_mime:Object.fromEntries(Array.from(summary.by_mime, ([mime, counts]) => [mime, { ...counts }]))
-        });
+        const snapshotAppends = summary => {
+            const by_mime = {};
+            __mapForEach(summary.by_mime, (counts, mime) =>
+                __traceDefine(by_mime, mime, { __proto__: null, value: { ...counts }, enumerable: true }));
+            return { ...summary, by_mime };
+        };
         const recordMedia = event => {
-            event.t_ms ??= Math.round(__elapsed());
-            event.epoch_ms ??= Math.round(__origin + event.t_ms);
+            event.t_ms ??= __round(__elapsed());
+            event.epoch_ms ??= __round(__origin + event.t_ms);
             if (event.op === "appendBuffer") {
                 const succeeded = event.outcome_status !== "threw";
                 if (succeeded) countAppend(pageAppends, event);
                 if (succeeded && event.session_id !== null) {
-                    const summary = sessionAppends.get(event.session_id) ?? {
+                    const summary = __traceMapGet(sessionAppends, event.session_id) ?? {
                         ...newAppendSummary(), media_source_id:event.media_source_id,
                         media_instance_id:event.media_instance_id, ownership_status:event.ownership_status
                     };
-                    sessionAppends.delete(event.session_id);
-                    if (sessionAppends.size === 16) sessionAppends.delete(sessionAppends.keys().next().value);
+                    __traceMapDelete(sessionAppends, event.session_id);
+                    if (__mapSize(sessionAppends) === 16) __traceMapDelete(sessionAppends, __mapNext(__mapKeys(sessionAppends)).value);
                     countAppend(summary, event);
-                    sessionAppends.set(event.session_id, summary);
+                    __traceMapSet(sessionAppends, event.session_id, summary);
                 }
                 if (bufferAppends.length === 40) {
                     mediaDroppedRange = includeDroppedEpoch(mediaDroppedRange, bufferAppends[20].epoch_ms);
-                    bufferAppends.splice(20, 1);
+                    __removeAt(bufferAppends, 20);
                     bufferAppendsDropped++;
                 }
-                bufferAppends.push(Object.freeze(event));
+                __arrayPush(bufferAppends, __traceFreeze(event));
                 return;
             }
             if (mediaSize === mediaRing.length) {
@@ -1051,17 +1202,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             mediaNext = (mediaNext + 1) % mediaRing.length;
             mediaSize = min(mediaSize + 1, mediaRing.length);
         };
-        Object.defineProperty(window, "__zeusQaMediaPipeline", {
-            value: Object.freeze({
+        __traceDefine(window, "__zeusQaMediaPipeline", {
+            value: __traceFreeze({
                 get dropped() { return mediaDropped; },
                 get buffer_appends_dropped() { return bufferAppendsDropped; },
                 get dropped_range() { return mediaDroppedRange && { ...mediaDroppedRange }; },
                 get pre_transition_session_id() { checkUrl(); return lastTransition?.pre_transition_session_id ?? null; },
                 get awaiting_new_session() { checkUrl(); return lastTransition?.awaiting_new_session ?? false; },
-                get buffer_appends() { return bufferAppends.slice(); },
+                get buffer_appends() { return __arraySlice(bufferAppends); },
                 get append_summary() {
                     return { ...snapshotAppends(pageAppends),
-                        by_session:Array.from(sessionAppends, ([session_id, summary]) => ({
+                        by_session:__mapRows(sessionAppends, (summary, session_id) => ({
                             session_id, ...snapshotAppends(summary)
                         })) };
                 },
@@ -1073,57 +1224,54 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             })
         });
 
-        const isFiniteNumber = Number.isFinite;
+        const isFiniteNumber = __finite;
         const finite = n => isFiniteNumber(n) ? n : null;
         const mediaError = message => {
             if (typeof message !== "string" || !message) return null;
             // Keep Chromium's category. Details can contain URLs or media bytes.
-            const category = /^(?:PIPELINE_ERROR|DEMUXER_ERROR|DECODER_ERROR|MEDIA_ERR)_[A-Z_]{1,60}(?=[:\s]|$)/.exec(message)?.[0];
+            const category = __exec(/^(?:PIPELINE_ERROR|DEMUXER_ERROR|DECODER_ERROR|MEDIA_ERR)_[A-Z_]{1,60}(?=[:\s]|$)/, message)?.[0];
             return category ? category + (category === message ? "" : ": [redacted]") : "[redacted]";
         };
-        const mediaElement = HTMLMediaElement;
-        const instances = new WeakMap();
-        const sourceMeta = new WeakMap();
-        const bufferMeta = new WeakMap();
-        const objectUrlToSource = new Map();
-        const weakGet = Function.call.bind(WeakMap.prototype.get);
-        const weakSet = Function.call.bind(WeakMap.prototype.set);
-        const sourceForUrl = objectUrlToSource.get.bind(objectUrlToSource);
-        const forgetUrl = objectUrlToSource.delete.bind(objectUrlToSource);
+        const instances = new __WeakMap();
+        const sourceMeta = new __WeakMap();
+        const bufferMeta = new __WeakMap();
+        const objectUrlToSource = new __Map();
+        const sourceForUrl = url => __traceMapGet(objectUrlToSource, url);
+        const forgetUrl = url => __traceMapDelete(objectUrlToSource, url);
         const MediaRef = WeakRef;
         const deref = Function.call.bind(MediaRef.prototype.deref);
         const ownerOf = state => state?.media ? deref(state.media) : null;
         const prototype = window.MediaSource?.prototype;
-        const sourceReadyState = prototype && Object.getOwnPropertyDescriptor(prototype, "readyState")?.get;
+        const sourceReadyState = prototype && __traceDescriptor(prototype, "readyState")?.get;
         const exceptionName = window.DOMException &&
-            Object.getOwnPropertyDescriptor(window.DOMException.prototype, "name")?.get;
+            __traceDescriptor(window.DOMException.prototype, "name")?.get;
         const sourceState = source => {
-            let state = weakGet(sourceMeta, source);
+            let state = __traceWeakGet(sourceMeta, source);
             if (!state) {
                 state = { id:"ms_" + ++nextSource, media:null, ownership:"unknown", closeSeq:0,
                     watching:false, endReason:undefined, ended:false, bufferError:false };
-                weakSet(sourceMeta, source, state);
+                __traceWeakSet(sourceMeta, source, state);
             }
             return state;
         };
         const isSource = value => {
-            if (weakGet(sourceMeta, value)) return true;
+            if (__traceWeakGet(sourceMeta, value)) return true;
             try {
                 if (sourceReadyState) { apply(sourceReadyState, value, []); return true; }
             } catch {}
             return false;
         };
         const instanceFor = media => {
-            let instance = weakGet(instances, media);
+            let instance = __traceWeakGet(instances, media);
             if (!instance) {
                 instance = { id:"m" + ++nextInstance, session:null, last:null, source:null, objectUrl:null };
-                weakSet(instances, media, instance);
+                __traceWeakSet(instances, media, instance);
             }
             return instance;
         };
         const bindings = source => {
-            const state = weakGet(sourceMeta, source);
-            const instance = weakGet(instances, ownerOf(state));
+            const state = __traceWeakGet(sourceMeta, source);
+            const instance = __traceWeakGet(instances, ownerOf(state));
             return {
                 media_source_id:state?.id ?? null,
                 media_instance_id:instance?.id ?? null,
@@ -1134,7 +1282,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const bindSource = (media, source, objectUrl) => {
             const instance = instanceFor(media);
             if (instance.source && instance.source !== source) {
-                const previous = weakGet(sourceMeta, instance.source);
+                const previous = __traceWeakGet(sourceMeta, instance.source);
                 if (ownerOf(previous) === media) {
                     previous.media = null;
                     previous.ownership = "unknown";
@@ -1144,7 +1292,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             instance.objectUrl = objectUrl;
             if (source) {
                 const state = sourceState(source);
-                const other = weakGet(instances, ownerOf(state));
+                const other = __traceWeakGet(instances, ownerOf(state));
                 if (other && other !== instance) {
                     other.source = null;
                     other.objectUrl = null;
@@ -1153,21 +1301,28 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 state.ownership = "confirmed";
             }
         };
-        const mediaPrototype = mediaElement.prototype;
-        const srcObject = Object.getOwnPropertyDescriptor(mediaPrototype, "srcObject")?.get;
-        const src = Object.getOwnPropertyDescriptor(mediaPrototype, "src")?.get;
-        const currentSrc = Object.getOwnPropertyDescriptor(mediaPrototype, "currentSrc")?.get;
+        const srcObject = __getter(mediaPrototype, "srcObject");
+        const mediaBuffered = __getter(mediaPrototype, "buffered");
+        const mediaDuration = __getter(mediaPrototype, "duration");
+        const mediaErrorValue = __getter(mediaPrototype, "error");
+        const mediaErrorCode = __getter(window.MediaError?.prototype, "code");
+        const mediaErrorMessage = __getter(window.MediaError?.prototype, "message");
+        const localName = __getter(window.Element?.prototype, "localName");
+        const timeRanges = window.TimeRanges?.prototype;
+        const rangeEnd = timeRanges?.end;
+        const rangeLength = __getter(timeRanges, "length");
+        const bufferedEndOf = ranges => {
+            const length = ranges && __readGetter(rangeLength, ranges, "length");
+            return rangeEnd && length ? finite(apply(rangeEnd, ranges, [length - 1])) : null;
+        };
         const elementPrototype = window.Element?.prototype;
         const getAttribute = elementPrototype?.getAttribute;
-        const mediaGetters = ["readyState", "networkState", "paused", "currentTime"]
-            .map(field => Object.getOwnPropertyDescriptor(mediaPrototype, field)?.get);
-        const split = Function.call.bind(String.prototype.split);
-        const startsWith = Function.call.bind(String.prototype.startsWith);
-        const objectUrlKey = url => split(url, '#', 1)[0];
-        const stateKeys = Object.keys;
-        const round = Math.round;
+        const mediaGetters = __arrayMap(["readyState", "networkState", "paused", "currentTime"], field => __traceDescriptor(mediaPrototype, field)?.get);
+        const objectUrlKey = url => __split(url, '#', 1)[0];
+        const stateKeys = __keys;
+        const round = __round;
         const isError = Error.isError;
-        const getPrototype = Object.getPrototypeOf;
+        const getPrototype = __getPrototype;
         const typeErrorPrototype = TypeError.prototype;
         const refreshBinding = (media, lifecycle = null) => {
             const object = srcObject ? apply(srcObject, media, []) : null;
@@ -1192,8 +1347,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const object = srcObject ? apply(srcObject, media, []) : null;
             const instance = instanceFor(media);
             const hasSrc = !!attribute;
-            const srcKind = !hasSrc ? "none" : startsWith(assigned, "blob:") ? "blob" :
-                (startsWith(assigned, "http:") || startsWith(assigned, "https:")) ? "http" : "other";
+            const srcKind = !hasSrc ? "none" : __startsWith(assigned, "blob:") ? "blob" :
+                (__startsWith(assigned, "http:") || __startsWith(assigned, "https:")) ? "http" : "other";
             const url = srcKind === "blob" ? objectUrlKey(assigned) : null;
             const tracked = url ? sourceForUrl(url) : null;
             const retained = url && url === instance.objectUrl ? instance.source : null;
@@ -1277,10 +1432,10 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         const observeLifecycle = (owner, key, prepare, slot = "value") => {
             try {
-                const descriptor = Object.getOwnPropertyDescriptor(owner, key);
-                Object.defineProperty(owner, key, {
+                const descriptor = __traceDescriptor(owner, key);
+                __traceDefine(owner, key, {
                     ...descriptor,
-                    [slot]:new Proxy(descriptor[slot], {
+                    [slot]:new __Proxy(descriptor[slot], {
                         apply: function __traceLifecycleApply(native, receiver, args) {
                             let context, t;
                             try {
@@ -1322,37 +1477,37 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         for (const field of ["src", "srcObject"]) observeLifecycle(mediaPrototype, field, forMedia, "set");
         observeLifecycle(mediaPrototype, "load", forMedia);
-        const lowerCase = Function.call.bind(String.prototype.toLowerCase);
         for (const key of ["setAttribute", "removeAttribute"]) {
             // Web IDL owns string coercion. Inspect only names already provided as strings.
             observeLifecycle(elementPrototype, key, (media, args) => {
                 const name = args[0];
-                return typeof name === "string" && name.length === 3 && lowerCase(name) === "src" ? forMedia(media) : null;
+                return typeof name === "string" && name.length === 3 && __lower(name) === "src" ? forMedia(media) : null;
             });
         }
         if (prototype) {
-            wrap(URL, "createObjectURL", (_, [object], url) => {
+            wrap(__traceUrlConstructor, "createObjectURL", (_, args, url) => {
+                const object = args[0];
                 if (!isSource(object)) return;
                 sourceState(object);
-                if (objectUrlToSource.size === 64) objectUrlToSource.delete(objectUrlToSource.keys().next().value);
-                objectUrlToSource.set(url, object);
+                if (__mapSize(objectUrlToSource) === 64) __traceMapDelete(objectUrlToSource, __mapNext(__mapKeys(objectUrlToSource)).value);
+                __traceMapSet(objectUrlToSource, url, object);
             });
-            observeLifecycle(URL, "revokeObjectURL", (_, args) => {
+            observeLifecycle(__traceUrlConstructor, "revokeObjectURL", (_, args) => {
                 const url = args[0];
                 const source = typeof url === "string" && sourceForUrl(objectUrlKey(url));
                 return source ? forSource(source) : null;
             });
             observeLifecycle(prototype, "removeSourceBuffer", (source, args) => {
                 if (!isSource(source)) return null;
-                return forSource(source, weakGet(bufferMeta, args[0]));
+                return forSource(source, __traceWeakGet(bufferMeta, args[0]));
             });
         }
         for (const ev of ["loadstart", "loadedmetadata", "canplay", "playing", "waiting",
                           "stalled", "pause", "ended", "error"]) {
             document.addEventListener(ev, event => {
                 try {
-                    const v = event.target;
-                    if (!event.isTrusted || !(v instanceof mediaElement)) return;
+                    const v = targetOf(event);
+                    if (!event.isTrusted || !__isPrototypeOf(mediaPrototype, v)) return;
                     checkUrl();
                     const t = __elapsed();
                     const instance = instanceFor(v);
@@ -1363,24 +1518,24 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     const last = instance.last;
                     let recreationReason = null;
                     if (ev === "loadstart") {
-                        const currentSrc = v.currentSrc;
-                        const src = v.src;
+                        const current = __readGetter(currentSrc, v, "currentSrc");
+                        const assigned = __readGetter(src, v, "src");
                         const source = instance.source;
-                        const sourceCloseSeq = sourceMeta.get(source)?.closeSeq ?? 0;
+                        const sourceCloseSeq = __traceWeakGet(sourceMeta, source)?.closeSeq ?? 0;
                         if (!previous) recreationReason = "initial_load";
                         else if (navSeq > previous.navSeq) recreationReason = "spa_transition";
                         else if (previous.errorCode !== null) recreationReason = "error_recovery";
                         else if (source === previous.source && sourceCloseSeq > previous.sourceCloseSeq) recreationReason = "source_closed";
-                        else if (currentSrc !== previous.currentSrc || src !== previous.src) recreationReason = "src_changed";
+                        else if (current !== previous.currentSrc || assigned !== previous.src) recreationReason = "src_changed";
                         else recreationReason = "media_reinitialized";
                         instance.session = {
                             id: "s" + ++nextSession, phase: previous ? "reused" : "initial",
-                            navSeq, source, sourceCloseSeq, currentSrc, src, errorCode: null
+                            navSeq, source, sourceCloseSeq, currentSrc: current, src: assigned, errorCode: null
                         };
                         lastSpaPlayback = instance;
                     } else if (ev === "loadedmetadata" && instance.session && !instance.session.source &&
-                               (!instance.session.currentSrc || instance.session.currentSrc === v.currentSrc) &&
-                               instance.session.src === v.src) {
+                               (!instance.session.currentSrc || instance.session.currentSrc === __readGetter(currentSrc, v, "currentSrc")) &&
+                               instance.session.src === __readGetter(src, v, "src")) {
                         instance.session.source = instance.source;
                     }
                     const session = instance.session;
@@ -1392,21 +1547,21 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     if (ev === "playing" && freshSession) {
                         lastSpaPlayback = instance;
                         if (lastTransition?.awaiting_new_session) {
-                            firstSinceTransition = Math.max(0, Math.round(t - lastTransition.t_ms));
+                            firstSinceTransition = __max(0, __round(t - lastTransition.t_ms));
                             lastTransition.first_playing_since_transition_ms = firstSinceTransition;
                             lastTransition.first_playing_session_id = session.id;
                             lastTransition.awaiting_new_session = false;
                         }
                     }
-                    const buffered = v.buffered;
-                    const error = v.error;
-                    const ready = v.readyState;
-                    const network = v.networkState;
-                    const errorCode = error?.code ?? null;
+                    const buffered = __readGetter(mediaBuffered, v, "buffered");
+                    const error = __readGetter(mediaErrorValue, v, "error");
+                    const ready = __readGetter(mediaReady, v, "readyState");
+                    const network = __readGetter(mediaNetwork, v, "networkState");
+                    const errorCode = error ? __readGetter(mediaErrorCode, error, "code") ?? null : null;
                     if (errorCode !== null && instance.session) instance.session.errorCode = errorCode;
                     instance.last = { t, ready, network };
                     recordMedia({
-                        kind: "media_element", tag: v.localName, ev,
+                        kind: "media_element", tag: __readGetter(localName, v, "localName"), ev,
                         media_instance_id: instance.id, playback_session_id: instance.session?.id ?? null,
                         lifecycle_phase: instance.session?.phase ?? null,
                         recreation_reason: recreationReason,
@@ -1416,12 +1571,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         state_diff: previous && last ? {
                             prev_session_id: previous.id, prev_ready_state: last.ready,
                             prev_network_state: last.network, prev_error_code: previous.errorCode,
-                            elapsed_since_prev_ms: Math.round(t - last.t), spa_nav_seq: navSeq
+                            elapsed_since_prev_ms: __round(t - last.t), spa_nav_seq: navSeq
                         } : null,
                         ready_state: ready, network_state: network,
-                        current_time: finite(v.currentTime), duration: finite(v.duration),
-                        buffered_end: buffered.length ? finite(buffered.end(buffered.length - 1)) : null,
-                        error_code: errorCode, error_message: mediaError(error?.message)
+                        current_time: finite(__readGetter(mediaTime, v, "currentTime")),
+                        duration: finite(__readGetter(mediaDuration, v, "duration")),
+                        buffered_end: bufferedEndOf(buffered),
+                        error_code: errorCode,
+                        error_message: mediaError(error && __readGetter(mediaErrorMessage, error, "message"))
                     });
                 } catch {}
             }, { capture: true, passive: true });
@@ -1430,17 +1587,15 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const safeMime = value => {
             if (typeof value !== "string") return null;
             const mime = /^(?:(?:audio|video|application)\/[a-z0-9.+-]+)(?:;\s*codecs\s*=\s*"?[a-z0-9., -]+"?)?$/i;
-            return mime.test(value) && !/[\r\n]/.test(value) ? __traceText(value)?.slice(0, 80) : "[redacted]";
+            return __test(mime, value) && !__test(/[\r\n]/, value) ? __traceText(value, 80) : "[redacted]";
         };
         if (prototype) {
             const listen = EventTarget.prototype.addEventListener;
             const readyState = sourceReadyState;
             const bufferPrototype = window.SourceBuffer?.prototype;
-            const buffered = bufferPrototype && Object.getOwnPropertyDescriptor(bufferPrototype, "buffered")?.get;
-            const byteLengthGetters = [ArrayBuffer.prototype, window.SharedArrayBuffer?.prototype,
-                Object.getPrototypeOf(Uint8Array.prototype), DataView.prototype]
-                .flatMap(proto => proto ? [Object.getOwnPropertyDescriptor(proto, "byteLength")?.get] : [])
-                .filter(Boolean);
+            const buffered = bufferPrototype && __traceDescriptor(bufferPrototype, "buffered")?.get;
+            const byteLengthGetters = __arrayFilter(__arrayFlatMap([ArrayBuffer.prototype, window.SharedArrayBuffer?.prototype,
+                __getPrototype(Uint8Array.prototype), DataView.prototype], proto => proto ? [__traceDescriptor(proto, "byteLength")?.get] : []), Boolean);
             const mse = (source, op, fields = {}) => {
                 let state = null;
                 try { state = readyState ? apply(readyState, source, []) : null; } catch {}
@@ -1448,7 +1603,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     ...bindings(source), ready_state:state });
             };
             const bufferEvent = (buffer, op, fields = {}) => {
-                const meta = bufferMeta.get(buffer);
+                const meta = __traceWeakGet(bufferMeta, buffer);
                 mse(meta?.source, op, { mime:meta?.mime ?? null, ...fields });
             };
             const closeReason = (state, ended) => {
@@ -1468,7 +1623,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     state.ended = false;
                     state.bufferError = false;
                 }, { passive:true }]);
-                for (const op of ["sourceended", "sourceclose"]) {
+                const events = ["sourceended", "sourceclose"];
+                for (let i = 0; i < events.length; i++) {
+                    const op = events[i];
                     apply(listen, source, [op, event => {
                         if (!event.isTrusted) return;
                         if (op === "sourceended") state.ended = true;
@@ -1492,10 +1649,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 if (source && isSource(source)) watchSource(source);
                 mse(source, op, failureFields(error));
             };
-            wrap(prototype, "addSourceBuffer", (source, [type], buffer) => {
+            wrap(prototype, "addSourceBuffer", (source, args, buffer) => {
+                const type = args[0];
                 const state = watchSource(source);
                 const mime = safeMime(type);
-                bufferMeta.set(buffer, { source, mime, id:"sb_" + ++nextBuffer, attached:true });
+                __traceWeakSet(bufferMeta, buffer, { source, mime, id:"sb_" + ++nextBuffer, attached:true });
                 apply(listen, buffer, ["error", event => {
                     if (!event.isTrusted) return;
                     state.bufferError = true;
@@ -1503,21 +1661,24 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 }, { passive:true }]);
                 mse(source, "addSourceBuffer", { mime });
             }, recordFailure("addSourceBuffer"));
-            wrap(prototype, "endOfStream", (source, [reason]) => {
+            wrap(prototype, "endOfStream", (source, args) => {
+                const reason = args[0];
                 const state = watchSource(source);
                 state.closeSeq++;
                 state.endReason = reason === "network" || reason === "decode" ? reason : null;
                 mse(source, "endOfStream", { reason:state.endReason, end_reason:state.endReason,
                     close_reason:closeReason(state, true) });
             }, recordFailure("endOfStream"));
-            wrap(bufferPrototype, "appendBuffer", (buffer, [data]) => {
+            wrap(bufferPrototype, "appendBuffer", (buffer, args) => {
+                const data = args[0];
                 let bufferedEnd = null;
                 let byteLength = null;
                 try {
                     const ranges = buffered ? apply(buffered, buffer, []) : null;
-                    if (ranges?.length) bufferedEnd = finite(ranges.end(ranges.length - 1));
+                    bufferedEnd = bufferedEndOf(ranges);
                 } catch {}
-                for (const get of byteLengthGetters) {
+                for (let i = 0; i < byteLengthGetters.length; i++) {
+                    const get = byteLengthGetters[i];
                     try { byteLength = finite(apply(get, data, [])); break; } catch {}
                 }
                 bufferEvent(buffer, "appendBuffer", { byte_length:byteLength, buffered_end:bufferedEnd });
@@ -1529,22 +1690,22 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
 
     if (location.hostname !== "www.youtube.com" && location.hostname !== "m.youtube.com") return;
 
-    const ring = new Array(200);
+    const ring = new __Array(200);
     let next = 0;
     let size = 0;
     let firstPlaying = null;
     let firstAdShowing = null;
-    const snapshot = Array.from.bind(Array);
-    const elapsed = performance.now.bind(performance);
-    const timeOrigin = performance.timeOrigin;
+    const snapshot = __snap;
+    const elapsed = __elapsed;
+    const timeOrigin = __origin;
     const record = event => {
-        event.epoch_ms ??= Math.round(timeOrigin + elapsed());
-        ring[next] = Object.freeze(event);
+        event.epoch_ms ??= __round(timeOrigin + elapsed());
+        ring[next] = __traceFreeze(event);
         next = (next + 1) % ring.length;
-        size = Math.min(size + 1, ring.length);
+        size = __min(size + 1, ring.length);
     };
-    Object.defineProperty(window, "__zeusQaYtTimeline", {
-        value: Object.freeze({
+    __traceDefine(window, "__zeusQaYtTimeline", {
+        value: __traceFreeze({
             get startup() {
                 return {first_playing_ms: firstPlaying, first_ad_showing_ms: firstAdShowing};
             },
@@ -1555,13 +1716,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         })
     });
 
-    const now = () => Math.round(elapsed());
+    const now = () => __round(elapsed());
     let player = null;
     let adShowing = false;
     let adInterrupting = false;
+    const classList = __getter(window.Element?.prototype, "classList");
+    const contains = window.DOMTokenList?.prototype.contains;
     const readAdState = () => {
-        const showing = player.classList.contains("ad-showing");
-        const interrupting = player.classList.contains("ad-interrupting");
+        const tokens = __readGetter(classList, player, "classList");
+        if (!tokens || !contains) return;
+        const showing = apply(contains, tokens, ["ad-showing"]);
+        const interrupting = apply(contains, tokens, ["ad-interrupting"]);
         if (showing === adShowing && interrupting === adInterrupting) return;
         adShowing = showing;
         adInterrupting = interrupting;
@@ -1572,20 +1737,23 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         });
     };
     const classes = new MutationObserver(readAdState);
+    const disconnect = __uncurry(MutationObserver.prototype.disconnect);
+    const observe = __uncurry(MutationObserver.prototype.observe);
+    const playerById = document.getElementById.bind(document);
     const findPlayer = () => {
-        const candidate = document.getElementById("movie_player");
+        const candidate = playerById("movie_player");
         if (!candidate) {
             if (player) {
-                classes.disconnect();
+                disconnect(classes);
                 player = null;
             }
             return false;
         }
-        discovery.disconnect();
+        disconnect(discovery);
         if (candidate !== player) {
-            classes.disconnect();
+            disconnect(classes);
             player = candidate;
-            classes.observe(player, { attributes: true, attributeFilter: ["class"] });
+            observe(classes, player, { attributes: true, attributeFilter: ["class"] });
             readAdState();
         }
         return true;
@@ -1596,50 +1764,65 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         // Home, feeds and results may never create a player. Recheck them on
         // navigation and video loadstart without watching their whole DOM.
         const path = location.pathname;
-        if (path === "/watch" || /^\/(?:live|shorts|clip|embed)\/[^/]+/.test(path)) {
-            discovery.observe(document, { childList: true, subtree: true });
+        if (path === "/watch" || __test(/^\/(?:live|shorts|clip|embed)\/[^/]+/, path)) {
+            observe(discovery, document, { childList: true, subtree: true });
         } else {
-            discovery.disconnect();
+            disconnect(discovery);
         }
     };
     watchPlayer();
     for (const ev of ["yt-navigate-start", "yt-navigate-finish"]) {
         window.addEventListener(ev, () => {
             // Keep route names only. Dynamic segments include Shorts, live and video IDs.
-            const route = location.pathname.split("/", 2)[1];
+            const route = __split(location.pathname, "/", 2)[1];
             const path = location.pathname === "/" ? "/" :
-                /^(watch|shorts|live|clip|embed|feed|results|playlist)$/.test(route) ?
+                __test(/^(watch|shorts|live|clip|embed|feed|results|playlist)$/, route) ?
                     "/" + route : "/[redacted]";
             record({ kind: "nav_start_ms", t_ms: now(), ev, path });
             watchPlayer();
         }, { capture: true, passive: true });
     }
+    const videoPrototype = window.HTMLVideoElement?.prototype;
     for (const ev of ["loadstart", "loadedmetadata", "loadeddata", "canplay",
                       "playing", "waiting", "stalled", "error"]) {
         document.addEventListener(ev, event => {
-            const v = event.target;
-            if (!event.isTrusted || !(v instanceof HTMLVideoElement)) return;
+            const v = targetOf(event);
+            if (!event.isTrusted || !videoPrototype || !__isPrototypeOf(videoPrototype, v)) return;
             if (ev === "playing" && firstPlaying === null) firstPlaying = elapsed();
+            const currentTime = __readGetter(mediaTime, v, "currentTime");
             record({
-                kind: "media_events", t_ms: now(), ev, rs: v.readyState, ns: v.networkState,
-                ct: Number.isFinite(v.currentTime) ? Math.round(v.currentTime * 100) / 100 : null
+                kind: "media_events", t_ms: now(), ev,
+                rs: __readGetter(mediaReady, v, "readyState"),
+                ns: __readGetter(mediaNetwork, v, "networkState"),
+                ct: __finite(currentTime) ? __round(currentTime * 100) / 100 : null
             });
             if (ev === "loadstart") watchPlayer();
         }, { capture: true, passive: true });
     }
     try {
+        const entriesOf = __uncurry(PerformanceObserverEntryList.prototype.getEntries);
+        const resource = PerformanceResourceTiming.prototype;
+        const entryName = __getter(resource, "name");
+        const entryStart = __getter(resource, "startTime");
+        const entryDuration = __getter(resource, "duration");
+        const responseStatus = __getter(resource, "responseStatus");
         new PerformanceObserver(list => {
-            for (const e of list.getEntries()) {
+            const entries = entriesOf(list);
+            for (let i = 0; i < entries.length; i++) {
+                const e = entries[i];
                 let endpoint;
                 try {
-                    endpoint = new URL(e.name).pathname.match(/\/youtubei\/v1\/(player|next)(?:\/|$)/);
+                    endpoint = __exec(/\/youtubei\/v1\/(player|next)(?:\/|$)/, apply(__traceUrlPathname, new __traceUrlConstructor(apply(entryName, e, [])), []));
                 } catch {
                     continue;
                 }
                 if (!endpoint) continue;
+                const start = apply(entryStart, e, []);
                 record({
-                    kind: "player_api", t_ms: Math.round(e.startTime), epoch_ms: Math.round(timeOrigin + e.startTime), dur_ms: Math.round(e.duration),
-                    path: "/youtubei/v1/" + endpoint[1], status: e.responseStatus ?? null
+                    kind: "player_api", t_ms: __round(start), epoch_ms: __round(timeOrigin + start),
+                    dur_ms: __round(apply(entryDuration, e, [])),
+                    path: "/youtubei/v1/" + endpoint[1],
+                    status: responseStatus ? apply(responseStatus, e, []) : null
                 });
             }
         }).observe({ type: "resource", buffered: true });
@@ -1673,7 +1856,7 @@ const EXPRESSION: &str = r#"(() => {
     }
     let youtube = null;
     try {
-        const p = document.getElementById("movie_player");
+        const p = playerById("movie_player");
         if (p) {
             let player_state = null;
             try {

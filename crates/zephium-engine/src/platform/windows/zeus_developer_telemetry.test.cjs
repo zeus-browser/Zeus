@@ -317,7 +317,8 @@ test("observer aggregates a 5,000-hit burst without repeated stack, preview or r
     assert.equal(on.workload.captures, 2);
     assert.equal(on.workload.previewReads, 4);
     assert.equal(on.workload.diffReads, 2);
-    assert.equal(on.workload.freezes, 2);
+    assert.equal(on.workload.freezes, off.workload.freezes);
+    assert.equal(on.workload.freezes, 0);
     assert.deepEqual(Array.from(on.trace.events, row =>
         [row.status, row.repeat_count, row.first_epoch_ms, row.last_epoch_ms]), [
         ["unknown", 2500, 1001, 5999], ["no_change", 2500, 1002, 6000],
@@ -1081,8 +1082,9 @@ test("MSE exceptions preserve the thrown object and leave ownership usable", () 
     }
 });
 
-function mediaLifecycleScenario(observed) {
-    const { page, at, media, loadError, removeError } = installMediaProbe(observed);
+function mediaLifecycleScenario(observed, patchBuiltins = false) {
+    const { page, at, media, appendError, loadError, removeError } = installMediaProbe(observed);
+    const builtinCalls = patchBuiltins ? countPageBuiltins(page) : null;
     const video = new page.HTMLMediaElement();
     const source1 = new page.MediaSource();
     const source2 = new page.MediaSource();
@@ -1130,6 +1132,10 @@ function mediaLifecycleScenario(observed) {
     step(40, () => srcObjectSetter.call(video, null));
     step(50, () => srcSetter.call(video, url));
     step(55, () => video.setAttribute("SRC", { toString() { coercions++; return url; } }));
+    if (patchBuiltins) {
+        step(56, () => buffer.appendBuffer(new Uint8Array([1, 2, 3])));
+        step(57, () => buffer.appendBuffer(null), appendError);
+    }
     step(60, () => source1.removeSourceBuffer(buffer));
     step(61, () => source1.removeSourceBuffer(buffer), removeError);
     step(70, () => page.URL.revokeObjectURL(url));
@@ -1141,10 +1147,10 @@ function mediaLifecycleScenario(observed) {
     at(110);
     assert.throws(() => srcSetter.call(video, { toString() { coercions++; throw customError; } }),
         error => error === customError);
-    // Native event readout may sample currentTime, but operation wrappers must use the captured getter.
+    // Both event readout and operation wrappers must use the captured getter.
     step(120, () => video.removeAttribute({ toString() { coercions++; return "title"; } }));
-    assert.equal(getterReads, observed ? events.length : 0);
-    return { pipeline:page.__zeusQaMediaPipeline, behavior:{ events, results, thrown, states, coercions } };
+    assert.equal(getterReads, 0);
+    return { pipeline:page.__zeusQaMediaPipeline, behavior:{ events, results, thrown, states, coercions }, builtinCalls };
 }
 
 test("media lifecycle records operation timestamps, transitions, and causal evidence", () => {
@@ -1413,6 +1419,124 @@ test("media drop range spans evicted lifecycle events and append samples", () =>
     assert.equal(pipeline.events.length, 120);
     assert.equal(pipeline.dropped, 4); // Includes the event from addSourceBuffer.
     assert.deepEqual({ ...pipeline.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1102 });
+});
+
+// Install page hooks only after the optional document-start observer. Exercise
+// each hook once from page code so a disconnected counter cannot pass parity.
+function countPageBuiltins(page) {
+    return runInNewContext(`
+        (() => {
+            const calls = { URL:0, pathname:0, push:0, split:0, keys:0, round:0, get:0, exec:0 };
+            function count(owner, key) {
+                const original = owner[key];
+                owner[key] = function (...args) {
+                    calls[key]++;
+                    return Reflect.apply(original, this, args);
+                };
+            }
+            const OriginalURL = window.URL;
+            window.URL = new Proxy(OriginalURL, {
+                construct(target, args, newTarget) {
+                    calls.URL++;
+                    return Reflect.construct(target, args, newTarget);
+                }
+            });
+            // An own getter on the fixture's URL subclass leaves Node's shared
+            // URL prototype alone while testing captured getter dispatch.
+            const descriptor = Object.getOwnPropertyDescriptor(OriginalURL.prototype, "pathname");
+            const get = descriptor?.get ??
+                Object.getOwnPropertyDescriptor(Object.getPrototypeOf(OriginalURL.prototype), "pathname").get;
+            Object.defineProperty(OriginalURL.prototype, "pathname", {
+                configurable: true, get() { calls.pathname++; return Reflect.apply(get, this, []); }
+            });
+            count(Array.prototype, "push");
+            count(String.prototype, "split");
+            count(Object, "keys");
+            count(Math, "round");
+            count(Map.prototype, "get");
+            count(RegExp.prototype, "exec");
+            const url = new window.URL("https://example.test/page");
+            if (url.pathname !== "/page") throw new Error("fixture pathname");
+            [].push(1);
+            "a/b".split("/");
+            Object.keys({ a:1 });
+            Math.round(1.25);
+            new Map().get("fixture");
+            /a/.exec("a");
+            return calls;
+        })()
+    `, page);
+}
+
+function assertBuiltinParity(on, off) {
+    assert.deepEqual(Object.entries(on), Object.entries(off));
+    assert.ok(Object.values(off).every(count => count === 1));
+}
+
+test("timer observation preserves page built-in calls, IDs, callback order and thrown identity", () => {
+    const run = observed => {
+        const { page, at, fire } = installProbe({ URL: class PageURL extends URL {} }, "top_frame", observed);
+        const calls = countPageBuiltins(page);
+        const error = new Error("timer callback fixture");
+        const order = [];
+        function callback(tag, value) {
+            assert.equal(this, page);
+            order.push([tag, value]);
+            if (tag === "throws") throw error;
+            return value;
+        }
+        const ids = [
+            page.setTimeout(callback, 249, "short", 10),
+            page.setTimeout(callback, 250, "long", 20),
+            page.setTimeout(callback, 300, "cleared", 30),
+            page.setTimeout(callback, 350, "throws", 40),
+        ];
+        const clear = page.clearTimeout(ids[2]);
+        at(250);
+        const returned = [fire(ids[0]), fire(ids[1]), fire(ids[2])];
+        at(350);
+        assert.throws(() => fire(ids[3]), thrown => thrown === error);
+        const rows = page.__zeusQaRuntimeDiag?.long_timers;
+        if (observed) {
+            assert.deepEqual(Array.from(rows, row => row.status), ["fired", "cleared", "fired"]);
+        }
+        assert.deepEqual(order, [["short", 10], ["long", 20], ["throws", 40]]);
+        return { calls, behavior: { order, ids, clear, returned, error: error.message } };
+    };
+    const off = run(false), on = run(true);
+    assertBuiltinParity(on.calls, off.calls);
+    assert.deepEqual(on.behavior, off.behavior);
+});
+
+test("scriptlet wrappers and snapshot export use the document-start built-ins", () => {
+    const { page } = installProbe({ URL: class PageURL extends URL {} });
+    const calls = countPageBuiltins(page);
+    const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
+    const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
+    runInNewContext("const __qaVersion = 73;\n" + wrappers + `
+        __qaInvoke("fixture", () => { window.fetch = () => {}; }, "fetch");
+        __qaTrace.record({
+            scriptlet: "fixture", phase: "mutation", status: "applied",
+            request_url_hint: "https://example.test/test?private=1",
+            fields: ["name"], diff: [{ path: "$.before", op: "remove", before: { type: "null" } }]
+        });
+    `, page);
+    const events = page.__zeusQaScriptletTrace.events;
+    assert.ok(Array.from(events).some(row => row.phase === "hook_installed" && row.target === "fetch"));
+    const mutation = Array.from(events).find(row => row.request_url_hint === "https://example.test/test");
+    assert.equal(mutation.diff[0].path, "$.before");
+    assert.ok(Object.values(calls).every(count => count === 1));
+});
+
+test("media observation preserves page built-in calls, playback state, returns and exceptions", () => {
+    const off = mediaLifecycleScenario(false, true);
+    const on = mediaLifecycleScenario(true, true);
+    const pipeline = on.pipeline;
+    assert.ok(Array.from(pipeline.events).some(row => row.op === "addSourceBuffer"));
+    assert.ok(Array.from(pipeline.events).some(row => row.op === "revoke_object_url"));
+    assert.deepEqual(Array.from(pipeline.buffer_appends, row => [row.byte_length, row.outcome_status]), [[3, undefined], [undefined, "threw"]]);
+    assertBuiltinParity(on.builtinCalls, off.builtinCalls);
+    assert.deepEqual(on.behavior, off.behavior);
 });
 
 test("timer rows correlate firing, cancellation, callback arguments and the caller", () => {
