@@ -128,7 +128,7 @@ fn trace_filter_dispatch(program: &str) -> Option<String> {
             let key = watched_key.as_deref().unwrap_or("null");
             writeln!(
                 invocations,
-                "__qaInvoke('{name}', function __qaInvokeFilter() {{ return {call}; }}, {key});"
+                "try {{ __qaInvoke('{name}', function __qaInvokeFilter() {{ return {call}; }}, {key}); }} catch {{}}"
             )
             .ok()?;
         }
@@ -191,120 +191,15 @@ const __qaSlots = ['fetch', 'XMLHttpRequest', 'DOMParser', 'Audio', 'Worker', 's
 const __qaDescriptor = Object.getOwnPropertyDescriptor;
 const __qaHasOwn = Object.hasOwn;
 const __qaSame = Object.is;
-const __qaApply = Reflect.apply;
-const __qaConstruct = Reflect.construct;
-const __qaDefine = Object.defineProperty;
-const __qaProxy = Proxy;
-const __qaXhrRequests = new WeakMap();
-const __qaTrackedOpen = new WeakSet();
-const __qaRequestHint = (target, receiver, args) => {
-    let url, method;
-    if (target === 'fetch' && args.length) url = args[0];
-    else if (target === 'XMLHttpRequest.prototype.open' && args.length >= 2) {
-        method = args[0];
-        url = args[1];
-    } else if (target === 'XMLHttpRequest.prototype.send') {
-        return __qaXhrRequests.get(receiver);
-    }
-    // Coercing a URL/Request or reflecting on fetch init can run page code.
-    const hint = __qaTrace.requestUrlHint(url);
-    if (hint) return { request_url_hint: hint, request_method: typeof method === 'string' ? method.slice(0, 17) : null };
-};
-const __qaTrackOpen = (receiver, hint) => {
-    if (hint) __qaXhrRequests.set(receiver, hint);
-    else __qaXhrRequests.delete(receiver);
-};
-const __qaEnsureXhrOpen = (prototype) => {
-    const descriptor = __qaDescriptor(prototype, 'open');
-    if (typeof descriptor?.value !== 'function' || __qaTrackedOpen.has(descriptor.value)) return;
-    const proxy = new __qaProxy(descriptor.value, { apply(fn, receiver, args) {
-        return __qaMeasure(() => {
-            const result = __qaTrace.delegate(fn, receiver, args);
-            try { __qaTrackOpen(receiver, __qaRequestHint('XMLHttpRequest.prototype.open', receiver, args)); }
-            catch { __qaXhrRequests.delete(receiver); }
-            return result;
-        });
-    } });
-    __qaDefine(prototype, 'open', { ...descriptor, value: proxy });
-    __qaTrackedOpen.add(proxy);
-};
-const __qaObserveHook = (scriptlet, target, op, receiver, args, call) => __qaMeasure(function __qaObservedCall() {
-    const started_epoch_ms = __qaTrace.now();
-    let hint, attribution, beforeArgs, arg;
-    const observeTarget = receiver !== window && receiver !== null
-        && (typeof receiver === 'object' || typeof receiver === 'function');
-    const object = observeTarget ? { reason: 'proxy_or_exotic_unobservable' }
-        : (op === 'get' || op === 'set') ? { reason: 'uninspectable_target' } : undefined;
-    try { hint = __qaRequestHint(target, receiver, args); } catch {}
-    try { attribution = __qaTrace.captureCaller(); } catch {}
-    try {
-        if (args.length) beforeArgs = __qaApply(__qaTrace.snapshotArguments, undefined, args);
-    } catch {}
-    const __qaFinish = (failed, result, async = false) => {
-        const finished_epoch_ms = __qaTrace.now();
-        try {
-            const returned = !failed && op !== 'set' ? {
-                reason: __qaTrace.snapshotValue(result).reason
-                    ?? (async ? 'async_return_baseline_unavailable' : 'return_baseline_unavailable')
-            } : undefined;
-            const comparable = arg?.comparable === true;
-            const reason = returned?.reason ?? arg?.reason ?? object?.reason;
-            const changed_count = arg?.changed_count ?? 0;
-            const diff = arg?.diff ?? [];
-            const observation_scope = async ? 'async_return_value' : comparable ? 'argument' : 'unobservable';
-            const status = failed ? 'failed' : changed_count ? 'applied'
-                : comparable ? reason ? 'partial' : 'no_change' : 'unknown';
-            __qaRecord({ scriptlet, phase: 'handler_executed', target, op, status, observation_scope,
-                observability_reason: failed ? 'hook_threw_or_rejected' : reason ?? (comparable ? undefined : 'uninspectable_value'),
-                arg_changed: changed_count > 0 ? true : comparable && !arg.reason ? false : null,
-                target_changed: null, return_changed: null,
-                diff, changed_count: comparable ? changed_count : null,
-                diff_truncated: !!reason || changed_count > diff.length, ...hint, ...attribution,
-                epoch_ms: started_epoch_ms, started_epoch_ms, finished_epoch_ms,
-                duration_ms: Math.max(0, finished_epoch_ms - started_epoch_ms) });
-        } catch {}
-    };
-    let result, failed = false, thrown;
-    try { result = __qaTrace.delegate(call, undefined, []); }
-    catch (error) { failed = true; thrown = error; }
-    try {
-        if (beforeArgs) arg = __qaTrace.compareSnapshots(beforeArgs,
-            __qaApply(__qaTrace.snapshotArguments, undefined, args), 'arg');
-    } catch {}
-    if (failed) { __qaFinish(true); throw thrown; }
-    try {
-        if (target === 'XMLHttpRequest.prototype.open') __qaTrackOpen(receiver, hint);
-        if (op !== 'set') __qaTrace.observeReturn(result, (rejected, value) => __qaFinish(rejected, value, true));
-    } catch {}
-    __qaFinish(false, result);
-    return result;
-});
-const __qaInstallHook = (scriptlet, owner, key, target, before, after, started_epoch_ms, finished_epoch_ms) => {
-    if (!after) return false;
-    const fields = ['value', 'get', 'set'].filter(field =>
-        typeof after[field] === 'function' && after[field] !== before?.[field]);
-    if (!fields.length) return false;
+const __qaDescribeHook = (scriptlet, target, before, after, started_epoch_ms, finished_epoch_ms) => {
+    if (!after || !['value', 'get', 'set'].some(field =>
+        __qaHasOwn(after, field) && typeof after[field] === 'function' &&
+        (!before || !__qaHasOwn(before, field) || after[field] !== before[field]))) return false;
+    // Replacing even a configurable function changes aliases and strict identity.
     __qaRecord({ scriptlet, phase: 'hook_installed', status: 'installed', target, op: 'install_hook',
+        observation_scope: 'unobservable',
+        observability_reason: after.configurable ? 'hook_identity_preserved' : 'non_configurable_hook',
         epoch_ms: finished_epoch_ms, started_epoch_ms, finished_epoch_ms });
-    if (!after.configurable && !after.writable) return true;
-    const wrapped = { ...after };
-    for (const field of fields) {
-        const op = field === 'value' ? 'call' : field;
-        wrapped[field] = new __qaProxy(after[field], {
-            apply(fn, receiver, args) {
-                return __qaObserveHook(scriptlet, target, op, receiver, args, () => __qaApply(fn, receiver, args));
-            },
-            construct(fn, args, newTarget) {
-                return __qaObserveHook(scriptlet, target, 'construct', undefined, args, () =>
-                    __qaConstruct(fn, args, newTarget === wrapped[field] ? fn : newTarget));
-            }
-        });
-    }
-    try {
-        __qaDefine(owner, key, wrapped);
-        if (target === 'XMLHttpRequest.prototype.open') __qaTrackedOpen.add(wrapped.value);
-        if (target === 'XMLHttpRequest.prototype.send') __qaEnsureXhrOpen(owner);
-    } catch {}
     return true;
 };
 const __qaInvoke = (scriptlet, fn, key, generic = true) => __qaMeasure(() => {
@@ -323,8 +218,18 @@ const __qaInvoke = (scriptlet, fn, key, generic = true) => __qaMeasure(() => {
     } catch {}
     const started_epoch_ms = __qaTrace?.now();
     let failed = false;
-    try { return __qaTrace ? __qaTrace.delegate(fn, undefined, []) : fn(); }
-    catch { failed = true; }
+    try {
+        const result = __qaTrace ? __qaTrace.delegate(fn, undefined, []) : fn();
+        if (__qaTrace && result !== null && (typeof result === 'object' || typeof result === 'function')) {
+            // An opaque return may be a Promise or a Proxy. Even brand probing
+            // or attaching a rejection handler can affect the page.
+            __qaRecord({ scriptlet, phase: 'handler_executed', target: scriptlet, op: 'call',
+                status: 'unknown', observation_scope: 'unobservable',
+                observability_reason: 'async_promise_unobserved_non_interfering',
+                started_epoch_ms, finished_epoch_ms: __qaTrace.now() });
+        }
+        return result;
+    } catch (error) { failed = true; throw error; }
     finally {
         const finished_epoch_ms = __qaTrace?.now();
         try {
@@ -335,7 +240,7 @@ const __qaInvoke = (scriptlet, fn, key, generic = true) => __qaMeasure(() => {
                     .every(field => __qaHasOwn(a, field) === __qaHasOwn(b, field) &&
                         (!__qaHasOwn(a, field) || __qaSame(a[field], b[field]))))) continue;
                 run.changed = true;
-                if (generic && __qaInstallHook(scriptlet, owner, key, target, a, b,
+                if (generic && __qaDescribeHook(scriptlet, target, a, b,
                     started_epoch_ms, finished_epoch_ms)) continue;
                 __qaRecord({ scriptlet, phase: 'mutation', status: 'applied', target,
                     op: !a ? 'add' : !b ? 'remove' : 'replace', changed_count: 1,
@@ -437,7 +342,7 @@ __zt('filter_scriptlets','applied');
         #[cfg(not(feature = "zeus-qa-trace"))]
         let prelude = trace_fn;
         #[cfg(feature = "zeus-qa-trace")]
-        let runner = "const __run = (name, fn) => __qaInvoke(name, fn, undefined, false);";
+        let runner = "const __run = (name, fn) => { try { __qaInvoke(name, fn, undefined, false); } catch {} };";
         #[cfg(not(feature = "zeus-qa-trace"))]
         let runner = "const __run = (name, fn) => { __zt(name,'started'); try { fn(); __zt(name,'applied'); } catch { __zt(name,'error', 'execution_failed'); } };";
         let program = format!(

@@ -139,17 +139,17 @@ Both report document-lifetime QA scriptlet observer cost in
 `wrapper_ms`, `snapshot_ms`, `diff_ms`, and `record_ms` sum to `total_ms`.
 Timing excludes delegated page, scriptlet, and callback execution.
 
-QA-only generic filter instrumentation adds `hook_installed` (status
-`installed`) and `handler_executed`. Handler rows carry call timing,
-sanitized URL hints from string arguments, and caller attribution when
-available. The observer snapshots its own argument array and leaves unknown
-objects opaque to avoid invoking getters or Proxy traps. Unavailable
-comparisons use `partial` or `unknown` with `observability_reason`.
-The original Promise is returned. An explicit page handler registered through
-the observed `then` can produce an `async_return_value` row, with `failed`
-for an observed rejection. The observer adds no Promise reactions. Native
-`await` can bypass the observed `then`, and delegated body baselines are
-unavailable. Native site adapters retain their explicit traces.
+QA-only generic filter instrumentation detects `hook_installed` (status
+`installed`) through descriptor changes and preserves the installed function
+or accessor identity. Installation rows report `hook_identity_preserved` or
+`non_configurable_hook`. Directly observed calls that return opaque values
+such as Promises emit `handler_executed` with `unknown`, `unobservable`,
+and `async_promise_unobserved_non_interfering`. The original result is returned
+without property reads, Promise reactions, or prototype changes. Native site
+adapters retain their explicit traces. Routine group hits update counters and
+span in place, with caller attribution and row formatting on the first hit.
+The saved native stack getter is used only when the Error stack hooks are
+safe. Other cases report unknown attribution.
 A request chain includes scriptlet rows with an explicit
 `request_id` or a unique match from the same capture. Ambiguous rows carry
 `candidate_request_ids`. The generic `media_pipeline` probe

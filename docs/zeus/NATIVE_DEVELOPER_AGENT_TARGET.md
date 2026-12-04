@@ -679,34 +679,25 @@ network response and its stored body. Scriptlet traces can also appear in
 the same request chain when they carry an explicit ID or one response matches
 their sanitized URL, optional method, and occurrence time. Ambiguous matches
 expose up to six `candidate_request_ids` and leave `request_id` unset.
-Windows QA tracing records `hook_installed` with status `installed` for
-generic filter hooks added during initialization. Subsequent calls to
-wrappable hooks emit `handler_executed` with start time, finish time, duration,
-and bounded evidence. Snapshots compare primitive arguments in an
-observer-owned argument array. Unknown objects, callable values and receivers
-are opaque because prototype and descriptor lookups can run Proxy traps.
-`observability_reason` reports `proxy_or_exotic_unobservable` for these values
-and `accessor_or_proxy_skipped` if an accessor is encountered on a known
-snapshot container. An accessor is never called for observation. The
-`arg_changed`, `target_changed`, and `return_changed` fields are nullable.
-`partial` indicates some comparison coverage with remaining gaps.
-`unknown` indicates that usable comparison evidence was unavailable.
-Generic request hints use absolute URL strings and explicit XHR methods.
+Windows QA tracing records `hook_installed` with status `installed` when
+a generic filter invocation changes a watched function or accessor descriptor.
+The installed callable keeps its identity, properties, and behavior.
+The installation row carries `observation_scope: "unobservable"` and
+`observability_reason: "hook_identity_preserved"` for configurable descriptors
+or `"non_configurable_hook"` for non-configurable descriptors. Subsequent calls
+through the installed descriptor have no generic execution or request evidence.
+Native site adapters continue to report their explicit mutation evidence.
 
-The observer returns the original result, including Promise and stream
-objects, and delegates the original throw. The QA hook and the lazy
-`Promise.prototype.then` observer have distinct function identities.
-For a tracked return, settlement is recorded only through callable
-handlers the page supplies to the observed `then`, including native
-`catch` calls that delegate to it. It adds no reactions or microtasks and
-leaves missing handlers untouched. The settlement row uses
-`observation_scope:"async_return_value"` and records a consumed rejection
-as `failed`. An unconsumed rejection, a same-realm native Promise consumed
-only by `await`, or a consumer calling a previously captured original
-`then` provides no settlement evidence. A resolved object remains opaque.
-Generic body hooks use the same passive policy and no longer sample a
-delegated body result to establish a baseline. Native adapter mutation
-traces retain their explicit evidence.
+For directly observed invocations, the observer passes opaque return values,
+including Promises, back verbatim. It records `handler_executed` with status
+`unknown`, scope `unobservable`, and reason
+`async_promise_unobserved_non_interfering`. The observer leaves Promise prototype
+methods and the returned object's properties and reactions untouched. Rejection
+and settlement remain governed by the original caller. Snapshot comparison
+can inspect observer-owned argument lists. External objects stay opaque to
+avoid invoking getters or Proxy traps. The `arg_changed`, `target_changed`, and `return_changed`
+fields are nullable. `partial` indicates some comparison coverage with remaining
+gaps. `unknown` indicates that usable comparison evidence was unavailable.
 
 The document-local trace uses independent protected buckets for registration
 and hook installation (32 rows), mutations and invocations or handlers with
@@ -719,7 +710,11 @@ groups are keyed by scriptlet, phase, target, operation, status, observation
 scope, observability reason, and sanitized request URL hint. The groups share
 a 64 KiB budget with a tail of up to 120 other rows. Groups carry
 `repeat_count`, `first_epoch_ms`, and `last_epoch_ms`. Their representative
-call metadata describes the first occurrence. Repeated groups have
+metadata and caller describe the first recorded hit. The span covers the
+earliest and latest occurrence timestamps, including out-of-order hits.
+A matching repeat updates counters and span without stack capture, diff
+sanitization, or row allocation. Legacy rows that infer their status from
+previews still sanitize those previews to classify the row. Repeated groups have
 `correlation_status:"aggregated"` and no single request ID. Bounded exports
 order rows by occurrence time, trim lower-priority rows first, and expose
 `scriptlet_trace_dropped` and `scriptlet_trace_dropped_range` in the payload
@@ -727,7 +722,11 @@ and observer diagnostics. The interval spans evicted occurrences and is null
 when there were no evictions. Experiment time filters may include a whole
 group whose span intersects the sample window. The total applies to that
 group's full retained span. `caller_source` reports a page or scriptlet
-frame, filtered observer frames, or unknown attribution.
+frame, filtered observer frames, or unknown attribution. Caller capture uses
+the native stack getter saved at document start. A defined `Error.prepareStackTrace`,
+an accessor or nonnumeric `Error.stackTraceLimit`, a replaced
+`Error.prototype.stack` getter, setter, or value, or an unavailable native
+getter yields unknown attribution.
 
 Observe and experiment results expose `observer_diagnostics.scriptlet_observer_overhead`.
 Its document-lifetime counters are `wrapper_calls`, `snapshot_calls`,

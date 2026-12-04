@@ -8,7 +8,7 @@ const { runInNewContext } = require("node:vm");
 const rustSource = readFileSync(join(__dirname, "zeus_developer_telemetry.rs"), "utf8");
 const preload = rustSource.split('const YOUTUBE_TIMELINE_PRELOAD: &str = r#"')[1].split('"#;')[0];
 
-function installProbe(overrides = {}, contextKind = "top_frame", observed = true) {
+function installProbe(overrides = {}, contextKind = "top_frame", observed = true, documentStart = "") {
     let now = 0;
     let nextTimer = 0;
     const timers = new Map();
@@ -46,6 +46,7 @@ function installProbe(overrides = {}, contextKind = "top_frame", observed = true
         page.top = contextKind === "subframe" ? {} : page;
     }
     page.history = { pushState: (_, __, url) => { page.location = new URL(url, page.location); } };
+    if (documentStart) runInNewContext(documentStart, page);
     if (observed) runInNewContext(preload, page);
     return {
         page,
@@ -209,18 +210,100 @@ test("uncertain floods leave all protected scriptlet slots intact and report obs
 });
 
 test("caller attribution distinguishes filtered frames from unavailable frames", () => {
-    for (const [stack, source] of [
-        ["Error\n    at __traceCaller (observer.js:1:1)\n    at Reflect.apply (observer.js:2:1)\n" +
-            "    at Proxy.apply (observer.js:3:1)\n    at Object.__qaWrapFetch (observer.js:4:1)\n" +
-            "    at __qaOutcome (observer.js:5:1)", "observer_filtered_out"],
-        [undefined, "unknown"],
+    const { page } = installProbe();
+    runInNewContext(`
+        function __qaProgram(target) {
+            window.__zeusQaScriptletTrace.record({ scriptlet: "sample", target, phase: "registered" });
+        }
+        __qaProgram("filtered");
+        Error.stackTraceLimit = 0;
+        __qaProgram("unavailable");
+    `, page);
+    const [filtered, unknown] = page.__zeusQaScriptletTrace.events;
+    assert.equal(filtered.caller, null);
+    assert.equal(filtered.caller_source, "observer_filtered_out");
+    assert.equal(unknown.caller, null);
+    assert.equal(unknown.caller_source, "unknown");
+});
+
+test("observer ON and OFF never invoke page-defined stack getters", () => {
+    for (const [owner, key] of [
+        ["Error", "prepareStackTrace"], ["Error", "stackTraceLimit"], ["Error.prototype", "stack"],
+        ["Function.prototype", "prepareStackTrace"], ["Function.prototype", "stackTraceLimit"],
+        ["Error.prototype", "name"], ["Error.prototype", "message"],
     ]) {
-        const { page } = installProbe({ Error: class { constructor() { this.stack = stack; } } });
-        page.__zeusQaScriptletTrace.record({ scriptlet: "sample", phase: "registered" });
-        const [row] = page.__zeusQaScriptletTrace.events;
-        assert.equal(row.caller, null);
-        assert.equal(row.caller_source, source);
+        const run = observed => {
+            const { page } = installProbe({}, "subframe", observed);
+            const calls = runInNewContext(`
+                let calls = 0;
+                Object.defineProperty(${owner}, "${key}", {
+                    configurable: true, get() { calls++; return undefined; }
+                });
+                window.__zeusQaScriptletTrace?.record({ scriptlet: "sample", phase: "registered" });
+                calls;
+            `, page);
+            if (observed) {
+                const [row] = page.__zeusQaScriptletTrace.events;
+                assert.equal(row.caller, null);
+                assert.equal(row.caller_source, "unknown");
+            }
+            return calls;
+        };
+        assert.deepEqual([run(false), run(true)], [0, 0], owner + "." + key);
     }
+});
+
+const countStackCaptures = `
+    window.stackCaptures = 0;
+    Error = new Proxy(Error, {
+        construct(native, args, newTarget) {
+            stackCaptures++;
+            return Reflect.construct(native, args, newTarget);
+        },
+    });
+`;
+
+test("observer aggregates a 5,000-hit burst without repeated stack, preview or row work", () => {
+    const run = observed => {
+        const { page } = installProbe({ performance }, "subframe", observed, countStackCaptures);
+        const workload = runInNewContext(`
+            const trace = window.__zeusQaScriptletTrace;
+            let value = 0, previewReads = 0, diffReads = 0, freezes = 0;
+            const freeze = Object.freeze;
+            Object.freeze = object => { freezes++; return freeze(object); };
+            const initialCaptures = stackCaptures;
+            const entry = {
+                scriptlet: "sample", phase: "handler_executed", target: "work",
+                get before_preview() { previewReads++; return "same"; },
+                get after_preview() { previewReads++; return "same"; },
+                get diff() { diffReads++; return undefined; },
+            };
+            for (let i = 0; i < 5000; i++) {
+                value += i;
+                entry.status = i % 2 ? "unknown" : "no_change";
+                entry.epoch_ms = 6000 - i;
+                trace?.record(entry);
+            }
+            ({ value, previewReads, diffReads, freezes, captures: stackCaptures - initialCaptures });
+        `, page);
+        return { workload, trace: page.__zeusQaScriptletTrace };
+    };
+    const off = run(false);
+    const on = run(true);
+    assert.equal(on.workload.value, off.workload.value);
+    assert.equal(off.workload.captures, 0);
+    assert.equal(on.workload.captures, 2);
+    assert.equal(on.workload.previewReads, 4);
+    assert.equal(on.workload.diffReads, 2);
+    assert.equal(on.workload.freezes, 2);
+    assert.deepEqual(Array.from(on.trace.events, row =>
+        [row.status, row.repeat_count, row.first_epoch_ms, row.last_epoch_ms]), [
+        ["unknown", 2500, 1001, 5999], ["no_change", 2500, 1002, 6000],
+    ]);
+    assert.equal(on.trace.overhead.aggregated_hits, 4998);
+    assert.equal(on.trace.overhead.record_calls, 5000);
+    assert.ok(on.trace.overhead.record_ms > 0);
+    assert.equal(on.trace.dropped, 0);
 });
 
 if (process.env.ZEUS_TEST_GENERATED_SCRIPTLETS) {
@@ -433,6 +516,9 @@ test("observer ON and OFF preserve Proxy, accessor and Promise behavior", () => 
         window.behavior = (async () => {
             const unhandled = sample(true, "unhandled");
             const unhandledIdentity = unhandled === returned;
+            const late = registerHook("direct_async", () => returned = asyncReturn(true));
+            const lateIdentity = late === returned;
+            window.handleLate = () => late.catch(error => error === reason);
             const one = sample(true, "async");
             const oneIdentity = one === returned;
             const two = sample(true, "async");
@@ -443,7 +529,7 @@ test("observer ON and OFF preserve Proxy, accessor and Promise behavior", () => 
             const awaitIdentity = awaitOnly === returned;
             const forwarded = sample(true, "async").then(() => "unexpected");
             const callbackError = resolved.then(() => { throw thrown; });
-            window.expectedRejections = [unhandled, forwarded, callbackError];
+            window.expectedRejections = [unhandled, forwarded, callbackError, late];
             const sequence = [];
             const value = resolved.then(value => { sequence.push("then"); return value; });
             queueMicrotask(() => sequence.push("microtask"));
@@ -460,7 +546,11 @@ test("observer ON and OFF preserve Proxy, accessor and Promise behavior", () => 
             return { counts, getterReads, setterWrites, stackReads, use, proxyIdentity, revokedIdentity,
                 accessorIdentity, throwIdentity, handled, handledThen, value: await value,
                 awaitValue: await awaitOnly, sequence, speciesReads, unhandledIdentity,
-                oneIdentity, twoIdentity, resolvedIdentity, awaitIdentity,
+                oneIdentity, twoIdentity, resolvedIdentity, awaitIdentity, lateIdentity,
+                samePromisePrototype: Promise.prototype === originalPromisePrototype,
+                sameThen: Promise.prototype.then === originalThen,
+                samePromiseMethods: Promise.prototype.catch === originalCatch && Promise.prototype.finally === originalFinally,
+                sameObjectPrototype: Object.prototype === originalObjectPrototype,
                 proxyConstructor: Proxy === originalProxy, revocable: Proxy.revocable === originalRevocable,
                 proxySource: Function.prototype.toString.call(Proxy) };
         })();
@@ -473,21 +563,33 @@ test("observer ON and OFF preserve Proxy, accessor and Promise behavior", () => 
         const { preload, wrappers, program } = JSON.parse(readFileSync(0, "utf8"));
         const installProbe = ${installProbe.toString()};
         async function run(observed) {
-            const { page } = installProbe({ performance, queueMicrotask }, "top_frame", observed);
-            runInNewContext("const originalProxy = Proxy; const originalRevocable = Proxy.revocable;", page);
+            const { page } = installProbe({ performance, queueMicrotask }, "top_frame", observed, [
+                "const originalProxy = Proxy; const originalRevocable = Proxy.revocable;",
+                "const originalPromisePrototype = Promise.prototype; const originalThen = Promise.prototype.then;",
+                "const originalCatch = Promise.prototype.catch; const originalFinally = Promise.prototype.finally;",
+                "const originalObjectPrototype = Object.prototype;",
+            ].join(" "));
             runInNewContext(observed
                 ? ["const __qaVersion = 42;", wrappers, "const registerHook = __qaInvoke;"].join(String.fromCharCode(10))
                 : "const registerHook = (_, install) => install();", page);
             const rejections = [];
             const collect = (reason, promise) => rejections.push([reason.label, page.expectedRejections.indexOf(promise)]);
+            const handled = [];
+            const collectHandled = promise => handled.push(page.expectedRejections.indexOf(promise));
             process.on("unhandledRejection", collect);
+            process.on("rejectionHandled", collectHandled);
             try {
                 runInNewContext(program, page);
                 const behavior = await page.behavior;
                 await new Promise(resolve => setImmediate(resolve));
-                return { behavior, rejections, events: page.__zeusQaScriptletTrace?.events,
+                behavior.lateHandled = await page.handleLate();
+                await new Promise(resolve => setImmediate(resolve));
+                return { behavior, rejections, handled, events: page.__zeusQaScriptletTrace?.events,
                     overhead: page.__zeusQaScriptletTrace?.overhead };
-            } finally { process.off("unhandledRejection", collect); }
+            } finally {
+                process.off("unhandledRejection", collect);
+                process.off("rejectionHandled", collectHandled);
+            }
         }
         (async () => process.stdout.write(JSON.stringify([await run(false), await run(true)])))()
             .catch(error => { console.error(error); process.exitCode = 1; });
@@ -496,7 +598,10 @@ test("observer ON and OFF preserve Proxy, accessor and Promise behavior", () => 
     const [off, on] = JSON.parse(child.stdout);
     assert.deepEqual(on.behavior, off.behavior);
     assert.deepEqual(on.rejections, off.rejections);
-    assert.deepEqual(on.rejections, [["rejected", 0], ["rejected", 1], ["callback", 2]]);
+    assert.deepEqual(on.rejections.sort((a, b) => a[1] - b[1]),
+        [["rejected", 0], ["rejected", 1], ["callback", 2], ["rejected", 3]]);
+    assert.deepEqual(on.handled, off.handled);
+    assert.deepEqual(on.handled, [3]);
     assert.deepEqual(on.behavior.counts, { get: 1, has: 1, ownKeys: 1, getOwnPropertyDescriptor: 2, getPrototypeOf: 1 });
     assert.equal(on.behavior.getterReads, 1);
     assert.equal(on.behavior.setterWrites, 0);
@@ -505,69 +610,109 @@ test("observer ON and OFF preserve Proxy, accessor and Promise behavior", () => 
     assert.equal(on.behavior.awaitValue, 23);
     for (const name of ["proxyIdentity", "revokedIdentity", "accessorIdentity", "throwIdentity",
         "handled", "handledThen", "unhandledIdentity", "oneIdentity", "twoIdentity",
-        "resolvedIdentity", "awaitIdentity", "proxyConstructor", "revocable"]) {
+        "resolvedIdentity", "awaitIdentity", "lateIdentity", "lateHandled", "samePromisePrototype",
+        "sameThen", "samePromiseMethods", "sameObjectPrototype", "proxyConstructor", "revocable"]) {
         assert.equal(on.behavior[name], true, name);
     }
     const handlers = on.events.filter(row => row.phase === "handler_executed");
-    const asyncRows = handlers.filter(row => row.observation_scope === "async_return_value");
-    assert.deepEqual(asyncRows.map(row => row.status).sort(), ["failed", "failed", "partial"]);
-    assert.ok(handlers.some(row => row.observability_reason === "proxy_or_exotic_unobservable"));
-    assert.ok(asyncRows.every(row => row.finished_epoch_ms >= row.started_epoch_ms));
+    assert.deepEqual(handlers.map(row => [row.scriptlet, row.status, row.observation_scope, row.observability_reason]), [
+        ["direct_async", "unknown", "unobservable", "async_promise_unobserved_non_interfering"],
+    ]);
+    assert.ok(handlers[0].finished_epoch_ms >= handlers[0].started_epoch_ms);
 
     const { overhead } = on;
-    for (const kind of ["wrapper", "snapshot", "diff", "record"]) {
+    for (const kind of ["wrapper", "record"]) {
         assert.ok(overhead[kind + "_calls"] > 0, kind);
         assert.ok(Number.isFinite(overhead[kind + "_ms"]) && overhead[kind + "_ms"] >= 0, kind);
     }
+    assert.equal(overhead.snapshot_calls, 0);
+    assert.equal(overhead.diff_calls, 0);
     assert.ok(overhead.total_ms > 0);
     assert.equal(overhead.total_ms, overhead.record_ms + overhead.diff_ms + overhead.wrapper_ms + overhead.snapshot_ms);
     assert.ok(overhead.max_call_ms <= overhead.total_ms);
 });
 
-test("generic hooks preserve setter and network calls while reporting only observed request hints", () => {
+test("observer ON and OFF preserve installed function and descriptor identity", () => {
     const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
     const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
-    class XMLHttpRequest extends EventTarget {
-        open(method, url) { this.opened = [method, url]; }
-        send(body) { return body; }
-    }
-    const { page } = installProbe({
-        XMLHttpRequest,
-        fetch(input, init) { return [this, input, init]; },
-    });
-    const effects = runInNewContext("const __qaVersion = 7;\n" + wrappers + String.raw`
-        __qaInvoke("fixture", () => {
-            const fetch = window.fetch;
-            window.fetch = function (...args) { return Reflect.apply(fetch, this, args); };
-            const send = XMLHttpRequest.prototype.send;
-            XMLHttpRequest.prototype.send = function (...args) { return Reflect.apply(send, this, args); };
-            Object.defineProperty(window, "sample", {
-                configurable: true,
-                set(value) { this.setterValue = value; }
-            });
-        }, "sample");
-        (() => {
+    const run = observed => {
+        const { page } = installProbe({}, "subframe", observed, `
+            const originalObjectPrototype = Object.prototype;
+            window.XMLHttpRequest = class { open(method, url) { this.opened = [method, url]; } };
+            const originalOpen = XMLHttpRequest.prototype.open;
+        `);
+        const behavior = runInNewContext((observed
+            ? "const __qaVersion = 7;\n" + wrappers + "const registerHook = __qaInvoke;\n"
+            : "const registerHook = (_, install) => install();\n") + String.raw`
+            const marker = Symbol("marker");
+            const thrown = {};
+            const result = {};
+            const receiver = {};
+            const setter = function sampleSetter(value) { this.setterValue = value; };
+            const getter = function sampleGetter() { return this.setterValue; };
+            function installed(first, second) {
+                if (first === thrown) throw first;
+                if (new.target) { this.data = [first, second, new.target]; return; }
+                return this === receiver && first === result && arguments.length === 2 ? first : second;
+            }
+            function send(value) { return this.opened[0] === "PATCH" ? value : undefined; }
+            Object.defineProperty(installed, marker, { value: result });
+            const installerResult = registerHook("install", () => {
+                window.fetch = installed;
+                XMLHttpRequest.prototype.send = send;
+                Object.defineProperty(window, "sample", { configurable: true, get: getter, set: setter });
+                Object.defineProperty(window, "DOMParser", { value: installed, writable: true });
+                Object.defineProperty(window, "Worker", { value: installed });
+                Object.defineProperty(window, "Audio", { get: getter, set: setter });
+                return 42;
+            }, "sample");
+            const fn = window.fetch;
+            const base = new fn("first", "second");
+            class Derived extends fn {}
+            const sub = new Derived("third", "fourth");
+            const descriptor = Object.getOwnPropertyDescriptor(window, "sample");
+            const lockedMethod = Object.getOwnPropertyDescriptor(window, "DOMParser");
+            const readonlyMethod = Object.getOwnPropertyDescriptor(window, "Worker");
+            const lockedAccessor = Object.getOwnPropertyDescriptor(window, "Audio");
+            let callThrow, invokeThrow;
+            try { fn(thrown); } catch (error) { callThrow = error === thrown; }
+            try { registerHook("throws", () => { throw thrown; }); } catch (error) { invokeThrow = error === thrown; }
+            window.sample = result;
             const xhr = new XMLHttpRequest();
-            const value = { label: "marker" };
-            window.sample = value;
-            xhr.open("PATCH", "https://example.test/api/item?ignore=1");
-            const url = "https://example.test/fetch?ignore=1";
-            const init = { method: "PUT" };
-            const [receiver, input, options] = window.fetch(url, init);
-            return [window.setterValue === value, xhr.send(value) === value,
-                new XMLHttpRequest().send(value) === value,
-                receiver === window && input === url && options === init];
-        })();
-    `, page);
-    assert.deepEqual(Array.from(effects), [true, true, true, true]);
-    const calls = Array.from(page.__zeusQaScriptletTrace.events).filter(row => row.phase === "handler_executed");
-    assert.deepEqual(calls.map(row => [row.target, row.op, row.request_url_hint, row.request_method]), [
-        ["window.sample", "set", null, null],
-        ["fetch", "call", "https://example.test/fetch", null],
-        ["XMLHttpRequest.prototype.send", "call", "https://example.test/api/item", "PATCH"],
-        ["XMLHttpRequest.prototype.send", "call", null, null],
-    ]);
-    assert.ok(calls.every(row => row.request_id === null));
+            xhr.open("PATCH", "https://example.test/api");
+            ({
+                installerResult, name: fn.name, length: fn.length,
+                sameFunction: fn === installed,
+                sameKeys: Reflect.ownKeys(fn).every((key, i) => key === Reflect.ownKeys(installed)[i]),
+                ownProperty: Object.getOwnPropertyDescriptor(fn, marker).value === result,
+                samePrototype: Object.getPrototypeOf(fn) === Object.getPrototypeOf(installed),
+                sameObjectPrototype: Object.prototype === originalObjectPrototype,
+                exactCall: fn.call(receiver, result, null) === result,
+                exactConstruct: base.data[0] === "first" && base.data[1] === "second" && base.data[2] === installed,
+                exactSubclass: sub.data[2] === Derived && sub instanceof Derived && sub instanceof installed,
+                callThrow, invokeThrow,
+                accessor: descriptor.get === getter && descriptor.set === setter && window.sample === result,
+                xhr: xhr.open === originalOpen && xhr.send === send && xhr.send(result) === result,
+                nonConfigurableWritable: lockedMethod.value === installed && !lockedMethod.configurable && lockedMethod.writable,
+                readOnly: readonlyMethod.value === installed && !readonlyMethod.configurable && !readonlyMethod.writable,
+                nonConfigurableAccessor: lockedAccessor.get === getter && lockedAccessor.set === setter && !lockedAccessor.configurable,
+            });
+        `, page);
+        return { behavior: { ...behavior }, events: Array.from(page.__zeusQaScriptletTrace?.events ?? []) };
+    };
+    const off = run(false);
+    const on = run(true);
+    assert.deepEqual(on.behavior, off.behavior);
+    const { installerResult, name, length, ...checks } = on.behavior;
+    assert.deepEqual([installerResult, name, length], [42, "installed", 2]);
+    for (const [check, passed] of Object.entries(checks)) assert.equal(passed, true, check);
+    const hooks = on.events.filter(row => row.phase === "hook_installed");
+    assert.deepEqual(Object.fromEntries(hooks.map(row => [row.target, row.observability_reason])), {
+        fetch: "hook_identity_preserved", "window.sample": "hook_identity_preserved",
+        "XMLHttpRequest.prototype.send": "hook_identity_preserved",
+        DOMParser: "non_configurable_hook", Worker: "non_configurable_hook", Audio: "non_configurable_hook",
+    });
+    assert.ok(on.events.every(row => row.phase !== "handler_executed"));
 });
 
 test("SPA playing requires a session loaded after the transition", () => {
@@ -741,20 +886,14 @@ test("timer rows correlate firing, cancellation, callback arguments and the call
 });
 
 test("short timers pass through and long timers reuse the first sanitized caller", () => {
-    let stackCaptures = 0;
     const nativeCalls = [];
     const { page } = installProbe({
-        Error: class {
-            get stack() {
-                stackCaptures++;
-                return "Error\n    at schedule (https://example.test/private:12:9)";
-            }
-        },
         setTimeout(...args) {
             nativeCalls.push({ receiver: this, args });
             return nativeCalls.length;
         }
-    });
+    }, "top_frame", true, countStackCaptures);
+    const baseline = page.stackCaptures;
     const diag = page.__zeusQaRuntimeDiag;
     const callback = () => {};
     assert.equal(page.setTimeout(callback, 249, "argument"), 1);
@@ -762,17 +901,24 @@ test("short timers pass through and long timers reuse the first sanitized caller
     assert.equal(nativeCalls[0].receiver, page);
     assert.deepEqual(nativeCalls[0].args, [callback, 249, "argument"]);
     assert.equal(nativeCalls[1].args[0], callback);
-    assert.equal(stackCaptures, 0);
+    assert.equal(page.stackCaptures, baseline);
     assert.equal(diag.long_timers.length, 0);
     assert.equal(diag.dropped_long_timers_range, null);
 
-    page.setTimeout(callback, 250);
-    page.setTimeout(callback, 300);
-    assert.notEqual(nativeCalls[2].args[0], callback);
-    assert.equal(stackCaptures, 1);
-    assert.deepEqual(Array.from(diag.long_timers, row => row.caller), ["schedule:12:9", "schedule:12:9"]);
+    runInNewContext(`
+        function schedule() {
+            const callback = () => {};
+            window.setTimeout(callback, 250);
+            window.setTimeout(callback, 300);
+        }
+        schedule();
+    `, page, { filename: "https://example.test/private" });
+    assert.equal(page.stackCaptures, baseline + 1);
+    const callers = Array.from(diag.long_timers, row => row.caller);
+    assert.match(callers[0], /^schedule:\d+:\d+$/);
+    assert.equal(callers[1], callers[0]);
     page.setTimeout(() => {}, 250);
-    assert.equal(stackCaptures, 2);
+    assert.equal(page.stackCaptures, baseline + 2);
 });
 
 test("pinned timers survive tail rotation and keep their synchronous fetch and XHR", () => {

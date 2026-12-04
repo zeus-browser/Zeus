@@ -92,14 +92,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     const __traceHasOwn = Object.hasOwn;
     const __traceApply = Reflect.apply;
     const __traceDefine = Object.defineProperty;
-    const __traceProxy = Proxy;
-    const __traceThenOwner = Promise.prototype;
-    const __traceThen = __traceDescriptor(__traceThenOwner, "then");
-    const __traceTrackedReturns = new WeakMap();
     const __traceWeakGet = Function.call.bind(WeakMap.prototype.get);
     const __traceWeakHas = Function.call.bind(WeakMap.prototype.has);
     const __traceWeakSet = Function.call.bind(WeakMap.prototype.set);
-    const __traceWeakDelete = Function.call.bind(WeakMap.prototype.delete);
     const __traceReference = value => value !== null && (typeof value === "object" || typeof value === "function");
     const __traceOpaque = "proxy_or_exotic_unobservable";
 
@@ -196,45 +191,6 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const { reason, comparable, ...diff } = __traceCompare(__traceSnapshot(before), __traceSnapshot(after), "$", maxEntries);
         return reason ? { ...diff, changed_count: comparable ? diff.changed_count : null, observability_reason: reason } : diff;
     };
-    let __traceThenObserver;
-    const __traceObserveReturn = (value, notify) => {
-        if (!__traceReference(value)) return;
-        // Never brand-check or read .then/constructor on the returned value.
-        if (!__traceThenObserver) {
-            const descriptor = __traceDescriptor(__traceThenOwner, "then");
-            if (!descriptor || descriptor.value !== __traceThen?.value) return;
-            const observer = new __traceProxy(descriptor.value, {
-                apply(then, receiver, args) {
-                    return __traceMeasure("wrapper", () => {
-                        const listeners = __traceWeakGet(__traceTrackedReturns, receiver);
-                        if (listeners) for (let index = 0; index < Math.min(args.length, 2); index++) {
-                            if (typeof args[index] !== "function") continue;
-                            args[index] = new __traceProxy(args[index], {
-                                apply(callback, self, settled) {
-                                    return __traceMeasure("wrapper", () => {
-                                        if (__traceWeakGet(__traceTrackedReturns, receiver) === listeners) {
-                                            __traceWeakDelete(__traceTrackedReturns, receiver);
-                                            for (const listener of listeners) {
-                                                try { listener(index === 1, settled[0]); } catch {}
-                                            }
-                                        }
-                                        return __traceDelegate(callback, self, settled);
-                                    });
-                                }
-                            });
-                        }
-                        return __traceDelegate(then, receiver, args);
-                    });
-                }
-            });
-            try { __traceDefine(__traceThenOwner, "then", { ...descriptor, value: observer }); }
-            catch { return; }
-            __traceThenObserver = observer;
-        }
-        const listeners = __traceWeakGet(__traceTrackedReturns, value);
-        if (!listeners) __traceWeakSet(__traceTrackedReturns, value, [notify]);
-        else if (listeners.length < 24) listeners.push(notify);
-    };
     const __traceDiffValues = (before, after, maxEntries = 24, coverage, root) => {
         const diff = [];
         const limit = Number.isSafeInteger(maxEntries) ? Math.max(0, Math.min(24, maxEntries)) : 24;
@@ -280,16 +236,41 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         return { diff, diff_truncated: changedCount > diff.length, changed_count: changedCount };
     };
     const __traceObserverFrame = /(?:^|\.)(?:__qa\w*|__trace\w*|__zt\w*|__run|record|recordDiff|recordLongTimer|traceMutation|apply|construct)$/;
+    const __stackPrototype = __stackError.prototype;
+    const __stackGetPrototype = Object.getPrototypeOf;
+    const __stackOwners = [__stackError, __stackFunctionPrototype, __stackObjectPrototype];
+    const __stackProperties = ["stack", "name", "message"];
+    const __stackOriginal = __stackProperties.map(key => __traceDescriptor(__stackPrototype, key));
+    const __stackDescriptorMatches = (current, original) => current === original ||
+        (!!current && !!original && ["get", "set", "value"].every(key =>
+            __traceHasOwn(current, key) ? __traceHasOwn(original, key) && current[key] === original[key]
+                : !__traceHasOwn(original, key)));
+    const __stackSafe = () => {
+        if (__stackGetPrototype(__stackError) !== __stackFunctionPrototype
+            || __stackGetPrototype(__stackFunctionPrototype) !== __stackObjectPrototype
+            || __stackGetPrototype(__stackPrototype) !== __stackObjectPrototype) return false;
+        for (const owner of __stackOwners) {
+            if (__traceDescriptor(owner, "prepareStackTrace")) return false;
+            const limit = __traceDescriptor(owner, "stackTraceLimit");
+            if (limit && (!__traceHasOwn(limit, "value") || typeof limit.value !== "number")) return false;
+        }
+        return __stackProperties.every((key, index) =>
+            __stackDescriptorMatches(__traceDescriptor(__stackPrototype, key), __stackOriginal[index]));
+    };
+    let __stackGet;
+    try {
+        if (__stackSafe()) {
+            // Newer V8 exposes an own native stack getter on each Error.
+            const descriptor = __traceDescriptor(new __stackError(), "stack");
+            if (descriptor && __traceHasOwn(descriptor, "get")) __stackGet = descriptor.get;
+            else if (__stackOriginal[0] && __traceHasOwn(__stackOriginal[0], "get")) __stackGet = __stackOriginal[0].get;
+        }
+    } catch {}
     const __traceCaller = () => {
         let filtered = false;
         try {
-            // V8 consults Error.prepareStackTrace when materializing a stack.
-            if (__traceDescriptor(__stackError, "prepareStackTrace")
-                || __traceDescriptor(__stackFunctionPrototype, "prepareStackTrace")
-                || __traceDescriptor(__stackObjectPrototype, "prepareStackTrace")) {
-                return { caller: null, caller_source: "unknown" };
-            }
-            const stack = new __stackError().stack;
+            if (!__stackGet || !__stackSafe()) return { caller: null, caller_source: "unknown" };
+            const stack = __traceApply(__stackGet, new __stackError(), []);
             for (const frame of typeof stack === "string" ? stack.slice(0, 8192).split("\n").slice(1, 16) : []) {
                 const match = /^\s*at\s+(?:(.*?)\s+\()?(.+):(\d{1,9}):(\d{1,9})\)?$/.exec(frame);
                 if (!match) continue;
@@ -340,36 +321,37 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const item = tier.rows.get(key);
             tier.rows.delete(key);
             tier.bytes -= item.bytes;
-            const row = item.row;
-            dropped += row.repeat_count ?? 1;
-            droppedRange = includeDroppedEpoch(droppedRange, row.first_epoch_ms ?? row.epoch_ms);
-            droppedRange = includeDroppedEpoch(droppedRange, row.last_epoch_ms ?? row.epoch_ms);
+            dropped += item.repeat_count ?? 1;
+            droppedRange = includeDroppedEpoch(droppedRange, item.first_epoch_ms ?? item.row.epoch_ms);
+            droppedRange = includeDroppedEpoch(droppedRange, item.last_epoch_ms ?? item.row.epoch_ms);
         };
-        const retain = (tier, key, row) => {
-            if (tier.rows.size === tier.cap) evict(tier);
-            const size = encode(__stringify(row)).length + 1;
-            tier.rows.set(key, { row: Object.freeze(row), bytes: size });
-            tier.bytes += size;
+        const enforceBudget = tier => {
             while (tier.bytes > tier.byteLimit) evict(tier);
             while (routine.bytes + tail.bytes + 2 > 64 * 1024) evict(tail.rows.size ? tail : routine);
         };
+        const retain = (tier, key, row) => {
+            if (tier.rows.size === tier.cap) evict(tier);
+            const bytes = encode(__stringify(row)).length + 1;
+            const { repeat_count, first_epoch_ms, last_epoch_ms } = row;
+            tier.rows.set(key, { row: Object.freeze(row), bytes, repeat_count, first_epoch_ms, last_epoch_ms });
+            tier.bytes += bytes;
+            enforceBudget(tier);
+        };
         const events = () => [init, change, error, routine, tail].flatMap(tier => [...tier.rows.values()])
-            .map(item => item.row).sort((a, b) => a.epoch_ms - b.epoch_ms || a.execution_order - b.execution_order);
+            .map(({ row, repeat_count, first_epoch_ms, last_epoch_ms }) => repeat_count > 1
+                ? Object.freeze({ ...row, repeat_count, first_epoch_ms, last_epoch_ms }) : row)
+            .sort((a, b) => a.epoch_ms - b.epoch_ms || a.execution_order - b.execution_order);
         const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min ? value : null;
         const boolean = value => typeof value === "boolean" ? value : null;
         Object.defineProperty(window, "__zeusQaScriptletTrace", {
             value: Object.freeze({
                 diffValues,
-                snapshotValue: value => __traceSnapshot(value),
                 snapshotArguments: (...args) => __traceSnapshot(args, true),
-                observeReturn: __traceObserveReturn,
                 measure: __traceMeasure,
                 delegate: __traceDelegate,
                 now: () => Math.round(__origin + __elapsed()),
                 compareSnapshots: __traceCompare,
                 hookTargets: () => hookOwners.map(row => [...row]),
-                captureCaller: __traceCaller,
-                requestUrlHint: __traceUrl,
                 recordDiff(scriptlet, target, op, beforeVal, afterVal, meta) {
                     let outcome;
                     try { outcome = diffValues(beforeVal, afterVal); }
@@ -398,6 +380,12 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 get summary() { return { events: events(), dropped, dropped_range: this.droppedRange }; }
             })
         });
+        function __tracePreviews(entry, target) {
+            const secretTarget = target === "[redacted]" ||
+                (typeof entry.target === "string" && __traceSecretKey.test(entry.target));
+            const preview = value => secretTarget && typeof value === "string" ? "[redacted]" : __traceText(value);
+            return { secretTarget, before_preview: preview(entry.before_preview), after_preview: preview(entry.after_preview) };
+        }
         function __traceRecord(entry, elapsed, ruleVersion) {
             if (!entry || typeof entry !== "object") return;
             if (!phases.has(entry.phase)) return;
@@ -408,24 +396,22 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const observation_scope = scopes.has(entry.observation_scope) ? entry.observation_scope : null;
             const observability_reason = __traceText(entry.observability_reason);
             const changed_count = integer(entry.changed_count);
-            const secretTarget = target === "[redacted]" ||
-                (typeof entry.target === "string" && __traceSecretKey.test(entry.target));
-            const before_preview = secretTarget && typeof entry.before_preview === "string" ? "[redacted]" : __traceText(entry.before_preview);
-            const after_preview = secretTarget && typeof entry.after_preview === "string" ? "[redacted]" : __traceText(entry.after_preview);
-            const comparable = before_preview !== null && after_preview !== null &&
-                before_preview !== "[redacted]" && after_preview !== "[redacted]";
-            const status = statuses.has(entry.status) ? entry.status
+            let status = statuses.has(entry.status) ? entry.status
                 : entry.phase === "error" ? "failed"
                 : entry.phase === "skipped" ? "skipped"
                 : entry.phase === "registered" ? "registered"
                 : entry.phase === "hook_installed" ? "installed"
                 : (entry.phase === "invoked" || entry.phase === "handler_executed") && changed_count > 0 ? "applied"
-                : entry.phase === "applied" && comparable ? "applied"
-                : entry.phase === "mutation" || entry.phase === "state_change"
-                    ? comparable ? (entry.before_preview === entry.after_preview ? "no_change" : "applied") : "unknown"
-                    : null;
-            const observation_certainty = status === "partial" || status === "unknown" ? status
-                : status === null ? "unknown" : "observed";
+                : null;
+            let previews;
+            if (status === null && ["applied", "mutation", "state_change"].includes(entry.phase)) {
+                previews = __tracePreviews(entry, target);
+                const { before_preview, after_preview } = previews;
+                const comparable = before_preview !== null && after_preview !== null &&
+                    before_preview !== "[redacted]" && after_preview !== "[redacted]";
+                status = entry.phase === "applied" ? comparable ? "applied" : null
+                    : comparable ? (entry.before_preview === entry.after_preview ? "no_change" : "applied") : "unknown";
+            }
             const epoch = integer(entry.epoch_ms);
             const epoch_ms = epoch ?? Math.round(__origin + elapsed);
             const execution_order = ++order;
@@ -440,15 +426,28 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 ? __stringify([scriptlet, entry.phase, target, op, status, observation_scope, observability_reason, request_url_hint])
                 : null;
             const previous = routine.rows.get(routineKey);
-            if (previous && epoch_ms >= previous.row.first_epoch_ms) {
-                aggregatedHits++;
+            if (previous) {
+                const first = Math.min(previous.first_epoch_ms, epoch_ms);
+                const last = Math.max(previous.last_epoch_ms, epoch_ms);
+                const count = previous.repeat_count + 1;
+                // These three integers are the only serialized fields that change.
+                const bytes = String(first).length + String(last).length + String(count).length
+                    - String(previous.first_epoch_ms).length - String(previous.last_epoch_ms).length
+                    - String(previous.repeat_count).length;
+                previous.first_epoch_ms = first;
+                previous.last_epoch_ms = last;
+                previous.repeat_count = count;
+                previous.bytes += bytes;
+                routine.bytes += bytes;
                 routine.rows.delete(routineKey);
-                routine.bytes -= previous.bytes;
-                retain(routine, routineKey, { ...previous.row,
-                    repeat_count: previous.row.repeat_count + 1,
-                    last_epoch_ms: Math.max(epoch_ms, previous.row.last_epoch_ms) });
+                routine.rows.set(routineKey, previous);
+                aggregatedHits++;
+                enforceBudget(routine);
                 return;
             }
+            const { secretTarget, before_preview, after_preview } = previews ?? __tracePreviews(entry, target);
+            const observation_certainty = status === "partial" || status === "unknown" ? status
+                : status === null ? "unknown" : "observed";
             const diff = Array.isArray(entry.diff) ? Object.freeze(entry.diff.slice(0, 24).flatMap(item => {
                 if (typeof item?.path !== "string" || !item.path || !["add", "remove", "replace"].includes(item.op)) return [];
                 const path = __tracePath(item.path);
@@ -498,16 +497,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             };
             if (protectedTier) retain(protectedTier, execution_order, row);
             else if (routineKey === null) retain(tail, execution_order, row);
-            else {
-                if (previous) {
-                    aggregatedHits++;
-                    routine.rows.delete(routineKey);
-                    routine.bytes -= previous.bytes;
-                }
-                retain(routine, routineKey, { ...row,
-                    repeat_count: (previous?.row.repeat_count ?? 0) + 1,
-                    first_epoch_ms: epoch_ms, last_epoch_ms: previous?.row.last_epoch_ms ?? epoch_ms });
-            }
+            else retain(routine, routineKey, { ...row, repeat_count: 1,
+                first_epoch_ms: epoch_ms, last_epoch_ms: epoch_ms });
         }
     }
 
@@ -3155,16 +3146,18 @@ mod tests {
 
         let unknown = scriptlet_trace_event(&json!({
             "scriptlet":"fixture","phase":"handler_executed","status":"unknown",
-            "observation_scope":"unobservable","observability_reason":"proxy_or_exotic_unobservable",
+            "observation_scope":"unobservable","observability_reason":"async_promise_unobserved_non_interfering",
             "caller":"__qaRecord:10:2","caller_source":"observer_filtered_out",
             "repeat_count":0,"first_epoch_ms":100,"last_epoch_ms":99
         }))
         .unwrap();
         assert_eq!(unknown["status"], "unknown");
+        assert_eq!(unknown["observation_certainty"], "unknown");
+        assert!(unknown["return_changed"].is_null());
         assert_eq!(unknown["observation_scope"], "unobservable");
         assert_eq!(
             unknown["observability_reason"],
-            "proxy_or_exotic_unobservable"
+            "async_promise_unobserved_non_interfering"
         );
         assert_eq!(unknown["caller_source"], "observer_filtered_out");
         for key in ["caller", "repeat_count", "first_epoch_ms", "last_epoch_ms"] {
