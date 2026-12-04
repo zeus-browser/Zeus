@@ -3,10 +3,12 @@
 mod bundle;
 mod durable;
 mod graph;
+mod research;
 mod sql;
 
 pub use durable::ObserveJob;
 use durable::{checksum, PendingWrites};
+pub use research::{EVIDENCE_KINDS, EVIDENCE_STANCES, HYPOTHESIS_STATUSES};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -222,6 +224,7 @@ impl ZeusResearchDb {
             }
         }
         durable::migrate(&tx).map_err(db_error)?;
+        tx.execute_batch(research::SCHEMA).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         conn.busy_timeout(Duration::from_millis(50))
             .map_err(db_error)?;
@@ -704,6 +707,8 @@ impl ZeusResearchDb {
                 "snapshots",
                 "saved_queries",
                 "observe_jobs",
+                "hypotheses",
+                "evidence",
             ] {
                 let count: i64 = conn
                     .query_row(
@@ -858,6 +863,194 @@ fn encode_base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn research_registry_migrates_and_preserves_refuted_hypotheses_and_typed_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qa-research.db");
+        {
+            let legacy = Connection::open(&path).unwrap();
+            legacy.execute_batch(SCHEMA).unwrap();
+            legacy
+                .execute_batch(
+                    "PRAGMA user_version=1;
+                INSERT INTO runs(scope_key,run_id,kind,epoch_ms,summary_json,detail_bytes)
+                    VALUES ('scope','r1','observe',0,'{}',2);
+                INSERT INTO events(scope_key,run_id,event_id,layer,epoch_ms,payload_json)
+                    VALUES ('scope','r1','ev1','network',1,'{}');",
+                )
+                .unwrap();
+        }
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let save = |db: &ZeusResearchDb, scope, id, status, force| {
+            db.upsert_hypothesis(
+                scope,
+                id,
+                "Playback stalls",
+                "Startup waits for a retry",
+                status,
+                Some("A fresh run shows a retry before playing"),
+                &["baseline".into()],
+                &["r1".into()],
+                &["Check reload".into()],
+                force,
+            )
+        };
+        let opened = save(&db, "scope", None, "open", false).unwrap();
+        let hyp = id(&opened, "hypothesis_id");
+        assert!(hyp.starts_with("hyp_"));
+        assert_eq!(opened["dependencies"], json!(["baseline"]));
+        assert!(save(&db, "scope", Some(hyp), "verified", false).is_err());
+        save(&db, "foreign", Some(hyp), "open", false).unwrap();
+        let fact = db
+            .record_evidence(
+                "scope",
+                Some(hyp),
+                "observed_fact",
+                "refuting",
+                "Playback starts before retry",
+                None,
+                Some("r1"),
+                Some("ev1"),
+                Some("build-a"),
+                &json!({"retry_count":0}),
+            )
+            .unwrap();
+        assert!(id(&fact, "evidence_id")
+            .strip_prefix("evid_")
+            .unwrap()
+            .parse::<u128>()
+            .is_ok());
+        for (kind, stance) in [
+            ("source_fact", "neutral"),
+            ("synthetic_test", "supporting"),
+            ("live_test", "refuting"),
+            ("external", "inconclusive"),
+            ("inference", "neutral"),
+        ] {
+            db.record_evidence(
+                "scope",
+                Some(hyp),
+                kind,
+                stance,
+                kind,
+                Some("notes"),
+                None,
+                None,
+                None,
+                &Value::Null,
+            )
+            .unwrap();
+        }
+        assert!(db
+            .record_evidence(
+                "different",
+                Some(hyp),
+                "observed_fact",
+                "supporting",
+                "Cross-scope link",
+                None,
+                None,
+                None,
+                None,
+                &Value::Null
+            )
+            .is_err());
+        assert!(db
+            .record_evidence(
+                "scope",
+                None,
+                "fact",
+                "neutral",
+                "Invalid evidence",
+                None,
+                None,
+                None,
+                None,
+                &Value::Null
+            )
+            .is_err());
+        let closed = save(&db, "scope", Some(hyp), "refuted", false).unwrap();
+        assert_eq!(closed["created_epoch_ms"], opened["created_epoch_ms"]);
+        drop(db);
+        let db = ZeusResearchDb::open(&path).unwrap();
+        assert_eq!(
+            save(&db, "scope", Some(hyp), "testing", false).unwrap(),
+            json!({"ok":false,"error":"hypothesis_already_refuted","hypothesis_id":hyp,
+                "refuting_evidence_count":2})
+        );
+        assert_eq!(db.stats("scope")["hypotheses_count"], 1);
+        assert_eq!(db.stats("scope")["evidence_count"], 6);
+        let listed = db.list_hypotheses("scope", Some("refuted"), 1, 0).unwrap();
+        assert_eq!(listed["hypotheses"][0]["supporting_evidence_count"], 1);
+        assert_eq!(listed["hypotheses"][0]["refuting_evidence_count"], 2);
+        assert_eq!(listed["hypotheses"][0]["neutral_evidence_count"], 2);
+        let grouped = db.get_hypothesis("scope", hyp).unwrap().unwrap();
+        assert_eq!(
+            grouped["evidence"]["inconclusive"][0]["evidence_kind"],
+            "external"
+        );
+        let filtered = db
+            .list_evidence(
+                "scope",
+                Some(hyp),
+                Some("observed_fact"),
+                Some("refuting"),
+                Some("r1"),
+                1,
+                0,
+            )
+            .unwrap();
+        assert_eq!(filtered["evidence"], json!([fact]));
+        let sql = "SELECT h.status,e.evidence_kind,r.run_id,v.event_id
+            FROM v_hypotheses h JOIN v_evidence e USING(hypothesis_id)
+            JOIN v_runs r ON r.run_id=e.run_id
+            JOIN v_events v ON v.run_id=r.run_id AND v.event_id=e.event_id";
+        assert_eq!(
+            db.query_sql("scope", sql, 10, 0).unwrap()["rows"],
+            json!([["refuted", "observed_fact", "r1", "ev1"]])
+        );
+        assert_eq!(
+            db.query_sql("foreign", sql, 10, 0).unwrap()["rows"],
+            json!([])
+        );
+        assert!(db
+            .query_sql("scope", "SELECT * FROM main.evidence", 10, 0)
+            .is_err());
+        let bundle = db.export_bundle("scope", None, false, 65536).unwrap();
+        assert_eq!(
+            db.import_bundle("copy", &bundle).unwrap()["evidence_imported"],
+            6
+        );
+        db.import_bundle("copy", &bundle).unwrap();
+        assert_eq!(db.get_hypothesis("copy", hyp).unwrap().unwrap(), grouped);
+        assert_eq!(
+            db.query_sql("copy", sql, 10, 0).unwrap()["rows"],
+            json!([["refuted", "observed_fact", "r1", "ev1"]])
+        );
+        let mut conflicting = bundle.clone();
+        conflicting["hypotheses"][0]["status"] = json!("open");
+        assert!(db.import_bundle("copy", &conflicting).is_err());
+        assert_eq!(db.get_hypothesis("copy", hyp).unwrap().unwrap(), grouped);
+        let mut invalid = bundle.clone();
+        invalid["evidence"][0]["evidence_kind"] = json!("fact");
+        assert!(db.import_bundle("invalid", &invalid).is_err());
+        invalid["evidence"][0]["evidence_kind"] = bundle["evidence"][0]["evidence_kind"].clone();
+        invalid["evidence"][0]["hypothesis_id"] = json!(123);
+        assert!(db.import_bundle("invalid", &invalid).is_err());
+        assert_eq!(db.stats("invalid")["hypotheses_count"], 0);
+        let mut legacy_bundle = bundle;
+        let fields = legacy_bundle.as_object_mut().unwrap();
+        fields.remove("hypotheses");
+        fields.remove("evidence");
+        db.import_bundle("legacy", &legacy_bundle).unwrap();
+        assert_eq!(db.stats("legacy")["runs_count"], 1);
+        assert_eq!(
+            save(&db, "scope", Some(hyp), "testing", true).unwrap()["status"],
+            "testing"
+        );
+        assert_eq!(db.stats("scope")["evidence_count"], 6);
+    }
 
     fn id<'a>(row: &'a Value, field: &str) -> &'a str {
         row[field].as_str().unwrap()
@@ -1789,6 +1982,113 @@ mod tests {
             "missing_in_right"
         );
         assert!(compare("r1", "r4", "signature").is_none());
+    }
+
+    #[test]
+    fn semantic_first_divergence_aligns_past_an_insertion_and_reports_conditions() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let event = |id, epoch, status: Value, route| {
+            json!({"layer":"network","sub_kind":"network_response","event_id":id,
+                "epoch_ms":epoch,"status":status,"request_url_hint":route})
+        };
+        let left = [
+            event("start", 10, json!(200), "/start"),
+            event("media", 20, json!(200), "/media"),
+            event("result", 30, json!(200), "/result"),
+            event("done", 40, json!(200), "/done"),
+        ];
+        let mut right = vec![
+            event(
+                "start-b",
+                100,
+                json!("200"),
+                "https://example.test/start?cache=b",
+            ),
+            event(
+                "media-b",
+                200,
+                json!(200),
+                "https://example.test/media#hash",
+            ),
+            json!({"layer":"runs","sub_kind":"long_timer","event_id":"extra","epoch_ms":250}),
+            event("result-b", 300, json!(503), "/result"),
+            event("done-b", 400, json!(200), "/done"),
+        ];
+        right[1].as_object_mut().unwrap().remove("request_url_hint");
+        right[1]["path"] = json!("/media");
+        for (id, build, navigation, events) in [
+            ("r1", "left", "full_load", left.as_slice()),
+            ("r2", "right", "spa_transition", right.as_slice()),
+        ] {
+            db.upsert_run(
+                "scope",
+                id,
+                "observe",
+                0,
+                None,
+                None,
+                None,
+                &json!({"build_id":build,"summary":{"degraded":true,"navigation_kind":navigation}})
+                    .to_string(),
+                events,
+            )
+            .unwrap();
+        }
+        let comparison = db
+            .find_first_divergence("scope", "r1", "r2", "semantic")
+            .unwrap()
+            .unwrap();
+        assert_eq!(comparison["aligned_pairs_count"], 3);
+        assert_eq!(comparison["first_divergence"]["kind"], "inserted");
+        assert_eq!(
+            comparison["first_divergence"]["right_event"]["node_id"],
+            "extra"
+        );
+        assert_eq!(comparison["first_replacement"]["kind"], "replaced");
+        assert_eq!(comparison["first_replacement"]["left_index"], 2);
+        assert_eq!(comparison["first_replacement"]["right_index"], 3);
+        assert_eq!(
+            comparison["first_replacement"]["left_event"]["node_id"],
+            "result"
+        );
+        assert_eq!(
+            comparison["first_replacement"]["right_event"]["node_id"],
+            "result-b"
+        );
+        assert_eq!(
+            comparison["first_replacement"]["field_diffs"][0]["path"],
+            "/status"
+        );
+        assert_eq!(comparison["left_only_events"].as_array().unwrap().len(), 1);
+        assert_eq!(comparison["right_only_events"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            comparison["condition_warnings"],
+            json!([
+                "build_id_mismatch",
+                "navigation_kind_mismatch",
+                "left_run_degraded",
+                "right_run_degraded"
+            ])
+        );
+        let reverse = db
+            .find_first_divergence("scope", "r2", "r1", "semantic")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reverse["first_divergence"]["kind"], "deleted");
+        let long = vec![left[0].clone(); 257];
+        db.upsert_run("scope", "r3", "observe", 0, None, None, None, "{}", &long)
+            .unwrap();
+        let bounded = db
+            .find_first_divergence("scope", "r3", "r3", "semantic")
+            .unwrap()
+            .unwrap();
+        assert_eq!(bounded["diverged"], false);
+        assert_eq!(bounded["aligned_pairs_count"], 256);
+        assert_eq!(bounded["left_total_events"], 257);
+        assert_eq!(
+            bounded["condition_warnings"],
+            json!(["left_sequence_truncated", "right_sequence_truncated"])
+        );
     }
 
     #[test]

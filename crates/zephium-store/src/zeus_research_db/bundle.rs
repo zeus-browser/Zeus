@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
 
 // Scope and SQLite-internal event IDs are assigned by the receiving database.
-const TABLES: [(&str, &[&str]); 5] = [
+const TABLES: [(&str, &[&str]); 7] = [
     (
         "runs",
         &[
@@ -65,6 +65,37 @@ const TABLES: [(&str, &[&str]); 5] = [
         &["name", "sql_text", "description", "updated_epoch_ms"],
     ),
     (
+        "hypotheses",
+        &[
+            "hypothesis_id",
+            "title",
+            "statement",
+            "status",
+            "falsifiable_prediction",
+            "dependencies_json",
+            "experiment_ids_json",
+            "unresolved_json",
+            "created_epoch_ms",
+            "updated_epoch_ms",
+        ],
+    ),
+    (
+        "evidence",
+        &[
+            "evidence_id",
+            "hypothesis_id",
+            "evidence_kind",
+            "stance",
+            "summary",
+            "source_ref",
+            "run_id",
+            "event_id",
+            "build_id",
+            "meta_json",
+            "created_epoch_ms",
+        ],
+    ),
+    (
         "blobs",
         &[
             "blob_id",
@@ -91,7 +122,7 @@ impl ZeusResearchDb {
     ) -> Result<Value, String> {
         let limit = max_bytes.min(MAX_BUNDLE_BYTES);
         let mut bundle = json!({"ok":true,"schema_version":1,"blobs_truncated":false,
-            "runs":[],"events":[],"snapshots":[],"saved_queries":[]});
+            "runs":[],"events":[],"snapshots":[],"saved_queries":[],"hypotheses":[],"evidence":[]});
         if include_blobs {
             bundle["blobs"] = json!([]);
         }
@@ -173,13 +204,15 @@ impl ZeusResearchDb {
             let mut imported_runs = HashSet::new();
             let mut counts = json!({"ok":true});
             for (table, columns) in TABLES {
-                let records: &[Value] = if table == "blobs" && bundle.get(table).is_none() {
-                    &[]
-                } else {
-                    bundle[table]
-                        .as_array()
-                        .ok_or_else(|| format!("Invalid research bundle {table}."))?
-                };
+                let registry = matches!(table, "hypotheses" | "evidence");
+                let records: &[Value] =
+                    if (registry || table == "blobs") && bundle.get(table).is_none() {
+                        &[]
+                    } else {
+                        bundle[table]
+                            .as_array()
+                            .ok_or_else(|| format!("Invalid research bundle {table}."))?
+                    };
                 let placeholders = vec!["?"; columns.len() + 1].join(",");
                 let statement = if matches!(table, "runs" | "blobs") {
                     let updates = columns[1..]
@@ -190,6 +223,13 @@ impl ZeusResearchDb {
                     format!(
                         "INSERT INTO {table}(scope_key,{},checksum) VALUES ({placeholders},?)
                     ON CONFLICT(scope_key,{}) DO UPDATE SET {updates},checksum=excluded.checksum",
+                        columns.join(","),
+                        columns[0]
+                    )
+                } else if registry {
+                    format!(
+                        "INSERT INTO {table}(scope_key,{}) VALUES ({placeholders})
+                         ON CONFLICT(scope_key,{}) DO NOTHING",
                         columns.join(","),
                         columns[0]
                     )
@@ -218,6 +258,18 @@ impl ZeusResearchDb {
                     None
                 };
                 let mut insert = tx.prepare(&statement)?;
+                let mut identical = if registry {
+                    let predicate = columns
+                        .iter()
+                        .map(|column| format!("{column} IS ?"))
+                        .collect::<Vec<_>>()
+                        .join(" AND ");
+                    Some(tx.prepare(&format!(
+                        "SELECT EXISTS(SELECT 1 FROM {table} WHERE scope_key IS ? AND {predicate})"
+                    ))?)
+                } else {
+                    None
+                };
                 for record in records {
                     if table == "runs" {
                         let run_id = record["run_id"]
@@ -244,6 +296,16 @@ impl ZeusResearchDb {
                     if table == "saved_queries" {
                         validate_query_record(record)?;
                     }
+                    if table == "evidence" {
+                        if let Some(id) = record["hypothesis_id"].as_str() {
+                            if !super::research::hypothesis_exists(&tx, scope_key, id)? {
+                                return Err(
+                                    "Research bundle evidence refers to an unavailable hypothesis."
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
                     let mut values = vec![SqlValue::Text(scope_key.to_owned())];
                     for key in columns {
                         let value = record
@@ -256,6 +318,18 @@ impl ZeusResearchDb {
                                 _ => None,
                             })
                             .ok_or_else(|| format!("Missing research bundle {table}.{key}."))?;
+                        if registry {
+                            let valid_type = if key.ends_with("_epoch_ms") {
+                                value.is_i64()
+                            } else {
+                                value.is_string() || value.is_null()
+                            };
+                            if !valid_type {
+                                return Err(
+                                    format!("Invalid research bundle {table}.{key}.").into()
+                                );
+                            }
+                        }
                         values.push(match value {
                             Value::String(s) if *key == "content" => {
                                 SqlValue::Blob(decode_base64(s)?)
@@ -285,6 +359,18 @@ impl ZeusResearchDb {
                     }
                     if let Some(stmt) = unattached.as_mut().filter(|_| record["run_id"].is_null()) {
                         stmt.execute(params_from_iter(values.iter().chain(&values)))?;
+                    } else if let Some(stmt) = identical.as_mut() {
+                        // An archive has no authority to replace an existing research
+                        // decision or change the provenance associated with an evidence ID.
+                        if insert.execute(params_from_iter(&values))? == 0
+                            && !stmt
+                                .query_row(params_from_iter(&values), |row| row.get::<_, bool>(0))?
+                        {
+                            return Err(format!(
+                                "Research bundle conflicts with existing {table} in this scope."
+                            )
+                            .into());
+                        }
                     } else {
                         insert.execute(params_from_iter(values))?;
                     }

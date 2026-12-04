@@ -581,13 +581,31 @@ and semantic fields such as status and failure source. `align_by: "sub_kind"`
 compares layer and sub-kind. Both ignore per-run IDs and timestamps as
 signature fields. The result includes the zero-based first mismatch or
 length difference, field differences and up to five matched pairs before
-that point. It always reports retained event counts and recorded degradation
-for both runs. Equal retained sequences can come from degraded captures.
+that point. Use `align_by: "semantic"` for longest common subsequence
+alignment over the first 256 events per run. Anchors combine layer, sub-kind,
+operation, media role, scriptlet, status and other structural fields with
+the request path. URL query strings, fragments, run IDs and timestamps are
+excluded from anchors. Insertions and deletions stay visible while later
+matching events realign. The result includes `aligned_pairs_count`,
+`left_only_events`, and `right_only_events` with row IDs and zero-based
+positions. A weaker anchor pairs changed events, such as a status change
+on the same request path, without reducing the number of exact matches.
+`first_divergence` describes the first gap in the alignment.
+`first_replacement` describes the first gap with unmatched events on both
+sides and is null when no such gap exists. Repeated anchors can make an
+alignment ambiguous.
+
+All modes report retained event counts, degradation and
+`condition_warnings`. Warnings flag known build or navigation kind
+mismatches and degraded runs. Semantic mode also reports the number
+compared and flags a run whose retained sequence exceeds 256 events.
+Equal compared sequences can come from incomplete captures.
 Graph nodes and divergence summaries expose both `event_epoch_ms` and
 `collected_epoch_ms` with `timestamp_source` set to `event` or `missing`.
 
 `zeus_data sql` runs one read-only SQLite statement over scoped
-`runs`, `events`, `blobs`, `snapshots`, `saved_queries`, and `observe_jobs`. The
+`runs`, `events`, `blobs`, `snapshots`, `saved_queries`, `observe_jobs`,
+`hypotheses`, and `evidence`. The
 `v_` views expose the same scoped rows. `v_events` exposes nullable
 `event_epoch_ms` and `collected_epoch_ms`. Its legacy `epoch_ms` column
 uses occurrence time when available and collection time otherwise for new
@@ -602,6 +620,46 @@ Snapshot diffs accept JSON Pointer or dot paths and preserve the
 distinction between missing, null, and zero. `export_bundle` and
 `import_bundle` transfer a versioned JSON bundle. Import is atomic
 and assigns the caller's scope.
+
+### AI research management (§13)
+
+The Native QA SQLite archive retains hypotheses and typed evidence for the
+same authorized profile and Work or MCP owner scope across chats and
+process restarts. The migration creates the two tables alongside existing
+archive data. `zeus_capabilities.research_db` reports `hypotheses_count`
+and `evidence_count`.
+
+- `save_hypothesis` requires `title`, `statement`, and `status`. Status
+  accepts `open`, `testing`, `supported`, `refuted`, `inconclusive`, and
+  `superseded`. Omit `hypothesis_id` to allocate one. Supply the ID to
+  replace the editable fields while preserving creation time. The optional
+  `falsifiable_prediction` defaults to null. `dependencies`,
+  `experiment_ids`, and `unresolved` default to empty string arrays.
+  Changing a `refuted` hypothesis to another status requires
+  `force_reopen: true`. A refusal includes `hypothesis_already_refuted`,
+  the ID and `refuting_evidence_count`.
+- `list_hypotheses` supports a status filter and item pagination. Each row
+  includes counts by evidence stance. `get_hypothesis` returns the hypothesis
+  with linked evidence grouped under `evidence.supporting`, `refuting`,
+  `neutral`, and `inconclusive`.
+- `record_evidence` requires `summary`, `evidence_kind` and `stance`. The
+  kind is one of `observed_fact`, `source_fact`, `synthetic_test`,
+  `live_test`, `external`, or `inference`. Stance is `supporting`,
+  `refuting`, `neutral`, or `inconclusive`. An optional `hypothesis_id`
+  must exist in the caller's scope. Optional `source_ref`, `run_id`,
+  `event_id`, `build_id`, and `meta_json` record caller-supplied
+  provenance. Recording evidence leaves the hypothesis status as recorded.
+- `list_evidence` pages by `hypothesis_id`, `evidence_kind`, `stance`,
+  or `run_id`. SQL can join `v_hypotheses` and `v_evidence` with
+  `v_runs` and `v_events` using the stored IDs.
+
+JSON bundles include the scope's registry even when `run_ids` filters the
+exported runs and events. Provenance references can therefore point to runs
+or events outside a filtered bundle. Older bundles may omit the registry.
+Reimport accepts identical records and rejects a conflicting registry ID
+atomically, preserving existing research decisions. The two registry write
+operations require a successful SQLite commit. If SQLite is busy, retry the
+operation after the error.
 
 Use `list_blobs` to discover retained blobs and `get_blob` to page their
 contents. Captured-body blobs have `kind: "captured_body"` and use the

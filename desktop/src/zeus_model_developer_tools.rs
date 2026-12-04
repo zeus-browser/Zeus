@@ -1854,7 +1854,8 @@ fn capabilities_report(
             "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition","data_consumption","buffer_append","long_timer"],
             "trace_chain":"Use zeus_data trace_chain with nav_id to view retained network responses, data consumption, buffer appends, media lifecycle and long timers chronologically. Expanded long_timer rows retain triggered_requests. query_timeline expands the same run rows.",
             "event_graph":"Traverse retained event relationships in either direction. Read edge_kind, confidence and basis for each link. Set include_correlated=false for direct evidence only.",
-            "first_divergence":"Compare retained event sequences by structural signature or sub_kind. Review both runs' degradation and event counts alongside the earliest mismatch."
+            "first_divergence":"Compare retained event sequences by signature, sub_kind, or semantic alignment. Review condition_warnings and unmatched events alongside the earliest divergence.",
+            "research_registry":"Use list_hypotheses and get_hypothesis to resume scoped research. Typed evidence preserves provenance and stance. A refuted hypothesis requires force_reopen to change its status."
         },
         "cdp_ops":CDP_OPS,
         "cdp":{
@@ -3318,6 +3319,11 @@ mod tests {
                     for op in [
                         "event_graph",
                         "first_divergence",
+                        "save_hypothesis",
+                        "list_hypotheses",
+                        "get_hypothesis",
+                        "record_evidence",
+                        "list_evidence",
                         "pin",
                         "verify_integrity",
                         "cursor_events",
@@ -3336,8 +3342,25 @@ mod tests {
                     );
                     assert_eq!(
                         properties["align_by"]["enum"],
-                        json!(["signature", "sub_kind"])
+                        json!(["signature", "sub_kind", "semantic"])
                     );
+                    assert_eq!(
+                        properties["evidence_kind"]["enum"],
+                        json!([
+                            "observed_fact",
+                            "source_fact",
+                            "synthetic_test",
+                            "live_test",
+                            "external",
+                            "inference"
+                        ])
+                    );
+                    let batch_ops = properties["queries"]["items"]["properties"]["op"]["enum"]
+                        .as_array()
+                        .unwrap();
+                    assert!(batch_ops.contains(&json!("get_hypothesis")));
+                    assert!(!batch_ops.contains(&json!("save_hypothesis")));
+                    assert!(!batch_ops.contains(&json!("record_evidence")));
                 }
             }
         }
@@ -4469,6 +4492,11 @@ mod tests {
                 "export_jsonl",
                 "import_jsonl",
                 "flush_pending_writes",
+                "save_hypothesis",
+                "list_hypotheses",
+                "get_hypothesis",
+                "record_evidence",
+                "list_evidence",
                 "batch"
             ])
         );

@@ -13,6 +13,7 @@ const EVENT_COLUMNS: &str = "e.id,e.event_id,e.parent_event_id,e.run_id,e.layer,
     e.epoch_ms,e.nav_id,e.request_id,e.media_session_id,e.tab_id,e.context_id,e.payload_json,
     e.event_epoch_ms,e.collected_epoch_ms";
 const MAX_NEIGHBORHOOD: usize = 4096;
+const MAX_SEMANTIC_EVENTS: usize = 256;
 // Leave room for the owner bridge envelope and graph metadata.
 const MAX_GRAPH_BYTES: usize = 384 * 1024;
 const SIGNATURE_FIELDS: &[&str] = &[
@@ -112,6 +113,46 @@ impl Event {
             }
         }
         signature
+    }
+
+    fn semantic_anchor(&self) -> Value {
+        let mut anchor = json!({"layer":self.layer,"sub_kind":self.kind()});
+        for field in [
+            "op",
+            "ev",
+            "media_role",
+            "scriptlet",
+            "status",
+            "phase",
+            "method",
+            "kind",
+            "failure_source",
+        ] {
+            match &self.payload[field] {
+                Value::String(value) if !value.trim().is_empty() => {
+                    anchor[field] = json!(value.trim())
+                }
+                Value::Number(value) if field == "status" => {
+                    anchor[field] = json!(value.to_string())
+                }
+                Value::Bool(value) => anchor[field] = json!(value),
+                _ => {}
+            }
+        }
+        if let Some(path) = ["request_url_hint", "path", "url"]
+            .iter()
+            .find_map(|field| {
+                let value = self.payload[field].as_str()?.trim();
+                if value.starts_with('/') && !value.starts_with("//") {
+                    return value.split(['?', '#']).next().map(str::to_owned);
+                }
+                let url = Url::parse(value).ok()?;
+                matches!(url.scheme(), "http" | "https").then(|| url.path().to_owned())
+            })
+        {
+            anchor["path"] = json!(path);
+        }
+        anchor
     }
 
     fn summary(&self) -> Value {
@@ -612,25 +653,22 @@ impl ZeusResearchDb {
         } else {
             align_by
         };
-        if !matches!(align_by, "signature" | "sub_kind") {
+        if !matches!(align_by, "signature" | "sub_kind" | "semantic") {
             return Err("Invalid first divergence alignment.".into());
         }
         let conn = self.connection()?;
         let tx = conn.unchecked_transaction().map_err(db_error)?;
-        let metadata = |id| -> Result<Option<(bool, usize, Option<String>)>, String> {
+        let metadata = |id| -> Result<Option<RunConditions>, String> {
             tx.query_row(
                 "SELECT degraded,(SELECT count(*) FROM events e WHERE e.scope_key=r.scope_key
-                    AND e.run_id=r.run_id), build_id FROM runs r WHERE scope_key=?1 AND run_id=?2",
+                    AND e.run_id=r.run_id), build_id,navigation_kind FROM runs r WHERE scope_key=?1 AND run_id=?2",
                 params![scope_key, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok(RunConditions { degraded:r.get(0)?, count:r.get(1)?, build:r.get(2)?, navigation:r.get(3)? }),
             )
             .optional()
             .map_err(db_error)
         };
-        let (
-            Some((left_degraded, left_count, left_build)),
-            Some((right_degraded, right_count, right_build)),
-        ) = (metadata(left_run_id)?, metadata(right_run_id)?)
+        let (Some(left_run), Some(right_run)) = (metadata(left_run_id)?, metadata(right_run_id)?)
         else {
             return Ok(None);
         };
@@ -638,6 +676,50 @@ impl ZeusResearchDb {
             "SELECT {EVENT_COLUMNS} FROM events e WHERE e.scope_key=?1 AND e.run_id=?2
             ORDER BY e.epoch_ms,e.id"
         );
+        let build = super::build_comparison(left_run.build.as_deref(), right_run.build.as_deref());
+        let mut warnings = Vec::new();
+        for (condition, warning) in [
+            (build["build_mismatch"] == true, "build_id_mismatch"),
+            (
+                left_run
+                    .navigation
+                    .as_ref()
+                    .zip(right_run.navigation.as_ref())
+                    .is_some_and(|(left, right)| left != right),
+                "navigation_kind_mismatch",
+            ),
+            (left_run.degraded, "left_run_degraded"),
+            (right_run.degraded, "right_run_degraded"),
+            (
+                align_by == "semantic" && left_run.count > MAX_SEMANTIC_EVENTS,
+                "left_sequence_truncated",
+            ),
+            (
+                align_by == "semantic" && right_run.count > MAX_SEMANTIC_EVENTS,
+                "right_sequence_truncated",
+            ),
+        ] {
+            if condition {
+                warnings.push(warning);
+            }
+        }
+        let mut result = json!({
+            "ok":true,"left_run_id":left_run_id,"right_run_id":right_run_id,"align_by":align_by,
+            "left_total_events":left_run.count,"right_total_events":right_run.count,
+            "build_comparison":build,"condition_warnings":warnings,
+            "completeness":{"left_degraded":left_run.degraded,"right_degraded":right_run.degraded,
+                "left_event_count":left_run.count,"right_event_count":right_run.count}
+        });
+        if align_by == "semantic" {
+            let mut stmt = tx.prepare(&format!("{sql} LIMIT ?3")).map_err(db_error)?;
+            let mut read = |id: &str| {
+                stmt.query_map(params![scope_key, id, MAX_SEMANTIC_EVENTS], event_row)
+                    .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                    .map_err(db_error)
+            };
+            semantic_comparison(&mut result, &read(left_run_id)?, &read(right_run_id)?);
+            return Ok(Some(result));
+        }
         let mut left_stmt = tx.prepare(&sql).map_err(db_error)?;
         let mut right_stmt = tx.prepare(&sql).map_err(db_error)?;
         let mut left_rows = left_stmt
@@ -695,13 +777,152 @@ impl ZeusResearchDb {
                 "left_signature":left_signature,"right_signature":right_signature,"field_diffs":diffs
             });
         };
-        Ok(Some(json!({
-            "ok":true,"left_run_id":left_run_id,"right_run_id":right_run_id,"align_by":align_by,
-            "diverged":!first.is_null(),"matched_prefix_len":index,"left_total_events":left_count,
-            "right_total_events":right_count,"shared_prefix_tail":prefix_tail,"first_divergence":first,
-            "build_comparison":super::build_comparison(left_build.as_deref(), right_build.as_deref()),
-            "completeness":{"left_degraded":left_degraded,"right_degraded":right_degraded,
-                "left_event_count":left_count,"right_event_count":right_count}
-        })))
+        result["diverged"] = json!(!first.is_null());
+        result["matched_prefix_len"] = json!(index);
+        result["shared_prefix_tail"] = json!(prefix_tail);
+        result["first_divergence"] = first;
+        Ok(Some(result))
     }
+}
+
+struct RunConditions {
+    degraded: bool,
+    count: usize,
+    build: Option<String>,
+    navigation: Option<String>,
+}
+
+fn anchor_weight(left: &Value, right: &Value) -> usize {
+    if left == right {
+        // Preserve the longest exact subsequence. Partial matches only break ties.
+        MAX_SEMANTIC_EVENTS + 1
+    } else if [
+        "layer",
+        "sub_kind",
+        "path",
+        "op",
+        "ev",
+        "media_role",
+        "scriptlet",
+        "method",
+        "kind",
+    ]
+    .iter()
+    .all(|field| left[*field] == right[*field])
+    {
+        1
+    } else {
+        0
+    }
+}
+
+fn lcs_pairs(left: &[Value], right: &[Value]) -> Vec<(usize, usize)> {
+    let stride = right.len() + 1;
+    let mut scores = vec![0; (left.len() + 1) * stride];
+    for i in (0..left.len()).rev() {
+        for j in (0..right.len()).rev() {
+            let pair = scores[(i + 1) * stride + j + 1] + anchor_weight(&left[i], &right[j]);
+            scores[i * stride + j] = pair
+                .max(scores[(i + 1) * stride + j])
+                .max(scores[i * stride + j + 1]);
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    let mut pairs = Vec::new();
+    while i < left.len() && j < right.len() {
+        let weight = anchor_weight(&left[i], &right[j]);
+        if weight > 0 && scores[(i + 1) * stride + j + 1] + weight == scores[i * stride + j] {
+            pairs.push((i, j));
+            i += 1;
+            j += 1;
+        } else if scores[(i + 1) * stride + j] >= scores[i * stride + j + 1] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    pairs
+}
+
+fn semantic_comparison(result: &mut Value, left: &[Event], right: &[Event]) {
+    let left_anchors: Vec<_> = left.iter().map(Event::semantic_anchor).collect();
+    let right_anchors: Vec<_> = right.iter().map(Event::semantic_anchor).collect();
+    let pairs = lcs_pairs(&left_anchors, &right_anchors);
+    let prefix = pairs
+        .iter()
+        .enumerate()
+        .take_while(|&(index, &(i, j))| {
+            i == index && j == index && left_anchors[i] == right_anchors[j]
+        })
+        .count();
+    let mut aligned_pairs_count = 0;
+    let mut gaps = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    for (next_left, next_right) in pairs {
+        if i < next_left || j < next_right {
+            gaps.push((i..next_left, j..next_right));
+        }
+        i = next_left + 1;
+        j = next_right + 1;
+        if left_anchors[next_left] == right_anchors[next_right] {
+            aligned_pairs_count += 1;
+        } else {
+            // A weaker anchor pairs a changed event without swallowing an
+            // adjacent insertion or deletion in the same exact-match gap.
+            gaps.push((next_left..i, next_right..j));
+        }
+    }
+    if i < left.len() || j < right.len() {
+        gaps.push((i..left.len(), j..right.len()));
+    }
+    let mut first = Value::Null;
+    let mut first_replacement = Value::Null;
+    let (mut left_only, mut right_only) = (Vec::new(), Vec::new());
+    for (left_gap, right_gap) in gaps {
+        let (i, j) = (left_gap.start, right_gap.start);
+        let deleted = !left_gap.is_empty();
+        let inserted = !right_gap.is_empty();
+        if first.is_null() || (deleted && inserted && first_replacement.is_null()) {
+            let left_anchor = deleted.then(|| &left_anchors[i]);
+            let right_anchor = inserted.then(|| &right_anchors[j]);
+            let mut diffs = Vec::new();
+            snapshot_diff("", left_anchor, right_anchor, &mut diffs);
+            let divergence = json!({
+                "index":i, "left_index":i, "right_index":j,
+                "kind":match (deleted, inserted) {
+                    (true, true) => "replaced",
+                    (true, false) => "deleted",
+                    _ => "inserted",
+                },
+                "left_event":deleted.then(|| left[i].summary()),
+                "right_event":inserted.then(|| right[j].summary()),
+                "left_signature":left_anchor,"right_signature":right_anchor,"field_diffs":diffs,
+            });
+            if first.is_null() {
+                first = divergence.clone();
+            }
+            if deleted && inserted {
+                first_replacement = divergence;
+            }
+        }
+        left_only.extend(left_gap.map(|index| unmatched_event(index, &left[index])));
+        right_only.extend(right_gap.map(|index| unmatched_event(index, &right[index])));
+    }
+    result["diverged"] = json!(!first.is_null());
+    result["matched_prefix_len"] = json!(prefix);
+    result["shared_prefix_tail"] =
+        json!((prefix.saturating_sub(5)..prefix).map(|index| json!({
+        "index":index,"left_event":left[index].summary(),"right_event":right[index].summary()
+    })).collect::<Vec<_>>());
+    result["first_divergence"] = first;
+    result["first_replacement"] = first_replacement;
+    result["aligned_pairs_count"] = json!(aligned_pairs_count);
+    result["left_only_events"] = json!(left_only);
+    result["right_only_events"] = json!(right_only);
+    result["completeness"]["left_compared_events"] = json!(left.len());
+    result["completeness"]["right_compared_events"] = json!(right.len());
+}
+
+fn unmatched_event(index: usize, event: &Event) -> Value {
+    json!({"index":index,"row_id":event.row_id,"node_id":event.node_id(),"layer":event.layer,"sub_kind":event.sub_kind})
 }

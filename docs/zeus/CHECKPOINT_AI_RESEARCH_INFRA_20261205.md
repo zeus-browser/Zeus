@@ -1,0 +1,41 @@
+# Zeus AI Native Browser Research Infrastructure — Resume Checkpoint (2026-12-05)
+
+## Current Git State
+- **Repo:** `D:\広告ブロッカー\Zeusproject`
+- **Branch:** `feat/zeus-ui-first-fullframe` (local commits only; **NO push**)
+- **Last Committed HEAD:** `974e381`
+- **Protected files untouched:** `Cargo.toml`, `Cargo.lock`, `zeus/product.json` (`releaseEnabled=false`)
+
+## Completed & Committed Batches (from Final Comprehensive Upgrade Request)
+- **Prior Baseline:** `030d686` (Waves 1–7 + Tasks 065–073: SQLite research DB, CDP multi-context sessions, event graph, scriptlet tracing, composable probes, universal experiment engine, native telemetry, observer non-interference, multi-frame `caller_stack`, pristine built-ins, WebView2 unregister diagnostics).
+- **Batch 1 (`89c9cac` — COMMITTED & PASS):**
+  - §1.1 `host/scriptlets_windows.rs`: registration/removal state machine retaining failed `RemoveScriptToExecuteOnDocumentCreated` IDs (including late callbacks), retry on subsequent sync/cleanup, blocking ready while stale IDs remain, structured HRESULT error diagnostics.
+  - §15 `BuildProvenance`: compile-time `ZEUS_GIT_COMMIT`, `ZEUS_GIT_DIRTY`, `ZEUS_BUILD_TIMESTAMP`, `ZEUS_BUILD_ID`, `ZEUS_FEATURE_FINGERPRINT` in `desktop/build.rs`, `catalog_hash`, `webview2_runtime_version`, `build_id` stamped onto runs & `v_runs`, automatic `build_mismatch` warnings in `diff_runs` and `first_divergence`.
+  - Verified: `zeus_research_db` 12/12, `scriptlet` 23/23, `zeus_developer` 78/78, `zeus_model` 113/113, `zeus_owner_mcp_bridge` 7/7 PASS.
+- **Batch 2 (`974e381` — COMMITTED & PASS):**
+  - §2 & §3: Durable SQLite persistence for captured bodies (`body_id` fallback across restarts, distinguishing `persisted_in_db` / `evicted_not_persisted` / `not_captured`) and `observe_jobs` (partial segments retained, gaps/reconnects/completeness persisted), run/blob pinning (`op: "pin"`), FNV-1a integrity checksums (`op: "verify_integrity"`), cursor event paging (`op: "cursor_events"`), JSONL export/import (`op: "export_jsonl"` / `"import_jsonl"`), and 64-entry pending write retry queue.
+  - Verified: `zeus_research_db` 16/16, `zeus_model` 116/116, `zeus_owner_mcp_bridge` 7/7 PASS.
+
+## In-Progress Batch -> COMPLETED!
+- **Batch 3 (COMMITTED & PASS — §4 & §13 AI Research Management Layer + Semantic LCS Alignment):**
+  - `crates/zephium-store/src/zeus_research_db/research.rs` (SQLite `hypotheses` + `evidence` tables, `v_hypotheses` + `v_evidence` views, refuted-hypothesis `force_reopen` guard, 6 typed `evidence_kind`s, bundle export/import).
+  - `crates/zephium-store/src/zeus_research_db/graph.rs` (`first_divergence(align_by: "semantic")` LCS alignment + `condition_warnings`).
+  - `desktop/src/zeus_model_developer_tools/data.rs` & `zeus_model_developer_tools.rs` (flat top-level ops `save_hypothesis`, `list_hypotheses`, `get_hypothesis`, `record_evidence`, `list_evidence` + capabilities).
+  - Verified: `zeus_research_db` 18/18, `zeus_model` 117/117, `zeus_owner_mcp_bridge` 7/7, `cargo fmt --all -- --check`, `git diff --check` PASS.
+  - **First step on resume:** Jump straight into **Batch 4**!
+
+## Remaining Batches After Committing Batch 3
+- **Batch 4 (Codex Task 077 — §7, §11, §17):**
+  1. §7 Generic Binary & Streaming Analysis Registry (`crates/zephium-engine/src/platform/windows/zeus_developer_actions/body_store.rs` or submodule): format auto-detection (`ump`, `mp4_bmff`, `webm_ebml`, `hls_m3u8`, `dash_mpd`, `json`, `protobuf_wire`, `opaque_binary`), parser versioning, parsed vs unparsed byte ranges, unknown field counts, media vs control vs metadata byte split, neutral synthetic fuzz/regression tests.
+  2. §11 WebView2 Child-Process Telemetry (`crates/zephium-engine/src/platform/windows/zeus_process_metrics.rs`): enumerate WebView2 child processes (browser/renderer/GPU/network service) via Win32 Toolhelp snapshot by parent PID alongside Zeus main process CPU/memory/handles/threads, reporting unavailable counters honestly as `null`.
+  3. §17 Explicit Acquisition-Boundary Catalog in `zeus_capabilities`: structured `limits_and_boundaries` listing observable scope, unobservable/WebView2-limited scope, and alternative observation methods.
+- **Batch 5 (Codex Task 078 + Final Audit — §16, §18):**
+  - Run full cross-crate verification (`zeus_research_db`, `zeus_developer`, `scriptlet`, `zeus_model`, `zeus_owner_mcp_bridge`, Node telemetry + all 7 site adapters, `cargo fmt --all -- --check`, `git diff --check`, `node --check "D:\MCPサーバー\server.mjs"`).
+  - Produce the final §18 deliverable checklist (updated Capability Matrix, 18-section requirement traceability table, changed files, machine-readable schema check, test results, unverified live WebView2 / macOS items, ON/OFF parity summary, BuildProvenance proof, AI handoff spec).
+
+## Rebuild & Launch Command (Anytime After Commit)
+```powershell
+Set-Location "D:\広告ブロッカー\Zeusproject"
+powershell -ExecutionPolicy Bypass -File .\scripts\zeus\build-native-adblock-qa.ps1 -Optimized
+Start-Process "C:\Users\user\AppData\Local\Temp\zeus-cargo-ascii-target\debug\zephium-desktop.exe"
+```

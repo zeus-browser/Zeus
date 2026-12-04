@@ -20,13 +20,25 @@
 | `zeus_probes` | `full` + `confirm` | Versioned scoped presets with `save`, `list`, `get`, `delete`, `history`, `export`, and `import`. Supports depth-first composition, parameter overrides, guarded scripts and scenario steps. Presets persist in `%LOCALAPPDATA%\Zeus\qa-probes.json`. Execution history is retained in memory and stored in the research SQLite events layer `probes` when available. |
 | `zeus_capabilities` | `full` | Active tools, permissions, build provenance, native telemetry health, permitted `native_control_ops`, CDP (including `cdp_ops`, `session_routing`, `dynamic_domain_discovery`, and `batch_policy`), native controls and observability health. The blocker ring holds 1024 decisions process-wide. The live run cache holds up to 256 runs and 16 MiB of summaries per scope across at most 48 scopes, with a 1 MiB detail cap per run. `research_db` reports the persistent archive health and scoped counts. `data_ops` includes `trace_chain`, `event_graph`, `first_divergence`, `diff_runs` and `batch`. The response advertises tab readiness and focus, A/B outcomes, correlation IDs, observer diagnostics, network capture caps and body lifecycle, scriptlet mutation previews, generic media pipeline events, and expanded run event kinds. |
 
-The flat `zeus_data` schema also exposes two read-only research operations
+The flat `zeus_data` schema exposes event comparison and research management
 under the same `full` and `confirm` permissions. `event_graph` traverses
 retained events forward, in reverse, or both. Each edge reports its basis
 and distinguishes direct, correlated, and ambiguous evidence.
 `first_divergence` compares retained event sequences by structural signature
-or sub-kind and reports the first difference with both runs' degradation
-flags and event counts.
+or sub-kind, or uses longest common subsequence alignment in `semantic`
+mode. Semantic comparison uses at most 256 events per run and reports
+unmatched events, the first gap and the first replacement. Condition
+warnings flag known build or navigation mismatches, degraded captures, and
+sequences truncated at the comparison limit.
+
+The scoped SQLite registry provides `save_hypothesis`, `list_hypotheses`,
+`get_hypothesis`, `record_evidence`, and `list_evidence`. Evidence kinds
+distinguish runtime observations, source facts, synthetic and live tests,
+external sources, and inference. A refuted hypothesis requires
+`force_reopen: true` to change status. `data_ops` advertises the five
+operations, and `research_db` reports `hypotheses_count` and
+`evidence_count`. JSON bundles transfer the registry, and scoped SQL can
+join `v_hypotheses` and `v_evidence` with runs and events.
 
 Both experiment MCP schemas expose flat `transition_mode` and
 `transition_script` properties. Rust enforces their permitted combinations.
@@ -257,7 +269,8 @@ and validation details.
 | **Zeus Interventions (§11–12)** | Blocker rule provenance, `raw_mode`, independent network/scriptlet/cosmetic overrides, A/B/n runner | **Implemented & Exposed** | `adblock_trace`, `scriptlet_trace`, `zeus_native_control`, `zeus_ab_experiment` |
 | **Browser / OS Internals (§9)** | Current Zeus process PID, working set, private and pagefile usage, user and kernel CPU time, handle count, and scoped native dispatch latency | **Implemented & Exposed** | `zeus_native_control(telemetry)` reports nullable Windows counters and p50/p95/max/mean across retained spans. `zeus_capabilities` reports provenance and ring health. `zeus_data(sql)` reads `native_telemetry` rows. |
 | **Browser / OS Internals (§9)** | System-wide ETW kernel traces, arbitrary Windows process/GPU VRAM counters, crash dumps | **Not Implemented (Architecture Extension)** | ETW is reported as `out_of_process_future_owner_os_layer`. WebView2 child processes, GPU counters, and crash dumps have separate collection requirements. |
-| **State & Time (§13)** | State snapshots, diffing, reload/navigation-resilient jobs, `Emulation.setVirtualTimePolicy` | **Implemented & Exposed** | `zeus_observe_job`, `zeus_data` (`save_snapshot`, `list_snapshots`, `get_snapshot`, `diff_snapshots`, `batch`, `diff_runs`, `trace_chain`, `event_graph`, `first_divergence`, `aggregate`), `zeus_probes` (`probe_name` / `probe_names` and `probe_params`, versioned bundles and per-run history), experiment `steps` (1–16 sequential actions), and `zeus_cdp` (`batch`, `inspect_targets`, `runtime_metrics`, `Emulation.*`) |
+| **State & Time** | State snapshots, diffing, reload/navigation-resilient jobs, `Emulation.setVirtualTimePolicy` | **Implemented & Exposed** | `zeus_observe_job`, `zeus_data` (`save_snapshot`, `list_snapshots`, `get_snapshot`, `diff_snapshots`, `batch`, `diff_runs`, `trace_chain`, `event_graph`, `first_divergence`, `aggregate`), `zeus_probes` (`probe_name` / `probe_names` and `probe_params`, versioned bundles and per-run history), experiment `steps` (1–16 sequential actions), and `zeus_cdp` (`batch`, `inspect_targets`, `runtime_metrics`, `Emulation.*`) |
+| **AI Research Management (§13)** | Resumable hypotheses, typed evidence, explicit reopening of refuted hypotheses | **Implemented & Exposed** | Scoped SQLite, flat `zeus_data` operations, scoped views and JSON bundles |
 | **External Server State (§25.9)** | YouTube / remote server-side internal scoring, A/B flags, CDN origin logic | **Out of Observation Boundary** | Only observable indirectly through client-visible requests/responses |
 | **OS Shell / Filesystem via MCP** | Arbitrary local file read/write or shell execution from external MCP | **Intentionally Excluded** | Owner MCP bridge strictly exposes browser diagnostic/control tools only |
 
@@ -267,7 +280,7 @@ and validation details.
 |---|---|---|
 | 1 | SQLite archive, read-only SQL, saved queries, stable body and job IDs, cursor paging, pin/checksum columns, snapshots and diffs, JSON/JSONL exchange and busy-write recovery | Profile and Work/owner-scoped data. Captured-body blobs reuse their body IDs. Committed rows survive restart. Queued writes are process-local. Live WebView2 continuity remains to be qualified. |
 | 2 | Root and attached CDP sessions, dynamic domain discovery, frame and target inspection | Runtime-reported support and per-event session attribution. Live multi-context verification remains pending. |
-| 3 | Unified archived event graph and `first_divergence` | Distinguishes direct, correlated, and ambiguous edges. Compares structural signatures or sub-kinds and reports capture completeness. Both `first_divergence` and `diff_runs` report differing known build IDs. |
+| 3 | Unified archived event graph and `first_divergence` | Distinguishes direct, correlated, and ambiguous edges. Supports positional signatures and sub-kinds plus semantic sequence alignment. Reports capture completeness and comparison condition warnings. Both `first_divergence` and `diff_runs` report differing known build IDs. |
 | 4 | Real generated filter program and native adapter scriptlet traces | Registration, invocation, guard skips, mutation evidence, generic hook installation and later execution, execution order, timing and rule version. Capture remains bounded and redacted. The Windows registration trace reports pending removals, sanitized HRESULT errors and stale registrations. Refresh acknowledgement waits for stale registration cleanup. |
 | 5 | Versioned probe presets, composition, parameter overrides, bundles and execution history | Scoped preset visibility and execution history in memory and the SQLite `probes` layer when available. |
 | 6 | A/B/n experiments with pause/resume, seeded random order, Cartesian sweeps and adaptive stopping | Live status and persistent archives linked to trial runs. Pause waits between trials after restoration. |
