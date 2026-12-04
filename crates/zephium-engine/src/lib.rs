@@ -2488,6 +2488,27 @@ impl WebviewEngine {
     }
 
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn install_zeus_body_archive(
+        archive: fn(
+            (ProfileId, Option<zephium_core::ids::WorkId>),
+            &str,
+            &serde_json::Value,
+            &[u8],
+        ) -> Result<(), String>,
+    ) {
+        body_store::install_archive(archive);
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+    pub fn zeus_body_was_evicted(
+        &self,
+        scope: (ProfileId, Option<zephium_core::ids::WorkId>),
+        id: &str,
+    ) -> bool {
+        body_store::was_evicted(scope, id)
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
     pub fn zeus_body_store_list(
         &self,
         scope: (
@@ -2538,6 +2559,7 @@ impl WebviewEngine {
             Vec<String>,
             Option<zephium_core::ids::WorkId>,
             ZeusBodyCaptureLimits,
+            bool,
         ),
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
@@ -2556,7 +2578,7 @@ impl WebviewEngine {
                 platform::windows::zeus_developer_actions::observe(
                     view,
                     duration_ms,
-                    (capture.0, capture.2),
+                    (capture.0, capture.2, capture.3),
                     (document.profile, capture.1),
                     deadline,
                     current,

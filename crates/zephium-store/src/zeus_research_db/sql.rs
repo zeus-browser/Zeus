@@ -9,7 +9,14 @@ use serde_json::{json, Value};
 
 use super::{db_error, encode_base64, ZeusResearchDb};
 
-const TABLES: [&str; 5] = ["runs", "events", "blobs", "snapshots", "saved_queries"];
+const TABLES: [&str; 6] = [
+    "runs",
+    "events",
+    "blobs",
+    "snapshots",
+    "saved_queries",
+    "observe_jobs",
+];
 const SQL_BYTE_LIMIT: usize = 8192;
 const RESPONSE_BYTE_LIMIT: usize = 64 * 1024;
 const QUERY_VALUE_LIMIT: c_int = 16 * 1024 * 1024;

@@ -314,7 +314,7 @@ impl RunsStore {
         offset: usize,
         limit: usize,
     ) -> (Vec<Value>, usize) {
-        let cached = self
+        let mut cached = self
             .read(scope, |history| {
                 history
                     .runs
@@ -340,6 +340,16 @@ impl RunsStore {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if let Ok(Some(db)) = self.database() {
+            let key = research_scope_key(scope);
+            for (row, persisted) in &mut cached {
+                if !*persisted {
+                    *persisted = row["run_id"]
+                        .as_str()
+                        .is_some_and(|id| db.has_run(&key, id).unwrap_or(false));
+                }
+            }
+        }
         let unsaved_count = cached.iter().filter(|(_, persisted)| !persisted).count();
         let db_offset = offset.saturating_sub(unsaved_count);
         let db_page = self.database().ok().flatten().and_then(|database| {
@@ -387,6 +397,12 @@ impl RunsStore {
         (page, total)
     }
 
+    pub(super) fn references_body(&self, scope: Scope, body_id: &str) -> bool {
+        self.list(scope)
+            .iter()
+            .any(|run| run.captured_body_ids.iter().any(|id| id == body_id))
+    }
+
     pub(super) fn get(&self, scope: Scope, run_id: &str) -> Option<Run> {
         let cached = self
             .read(scope, |history| {
@@ -397,9 +413,6 @@ impl RunsStore {
                     .cloned()
             })
             .flatten();
-        if cached.as_ref().is_some_and(|run| !run.persisted) {
-            return cached;
-        }
         let persisted = || {
             let database = self.database().ok().flatten()?;
             let json = database
@@ -561,7 +574,7 @@ fn body_ids(result: &Value) -> Vec<String> {
         {
             if id
                 .strip_prefix('b')
-                .and_then(|digits| digits.parse::<u64>().ok())
+                .and_then(|digits| digits.parse::<u128>().ok())
                 .is_some_and(|number| {
                     number > 0 && id.bytes().skip(1).all(|byte| byte.is_ascii_digit())
                 })
@@ -837,12 +850,15 @@ mod tests {
         let scope = (ProfileId::from(1), None);
         runs.record(scope, Kind::AbExperiment, &json!({
             "captured_bodies":[{"body_id":"b1","body":"inline text"},{"body_id":"bogus"}],
-            "raw_trials":[{"captured_bodies":[{"body_id":"b9"}],"captured_body_ids":["b1","b2","b0"]}],
+            "raw_trials":[{"captured_bodies":[{"body_id":"b9"}],"captured_body_ids":["b1","b2","b0","b18446744073709551616"]}],
             "custom_metrics":{"body_id":"b5"},
             "huge":"x".repeat(MAX_SUMMARY_BYTES)
         }));
         let run = runs.get(scope, "r1").unwrap();
-        assert_eq!(run.metadata.captured_body_ids, ["b1", "b9", "b2"]);
+        assert_eq!(
+            run.metadata.captured_body_ids,
+            ["b1", "b9", "b2", "b18446744073709551616"]
+        );
         assert_eq!(run.summary["history_truncated"], true);
         assert!(run.summary["captured_bodies"][0].get("body").is_none());
         assert!(run.summary.to_string().len() <= MAX_SUMMARY_BYTES);

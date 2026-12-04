@@ -61,6 +61,12 @@ fn research_db() -> Result<&'static zephium_store::zeus_research_db::ZeusResearc
     Ok(DATABASE.get_or_init(|| db))
 }
 
+fn install_body_archive() {
+    WebviewEngine::install_zeus_body_archive(|scope, id, meta, bytes| {
+        research_db()?.put_captured_body(&runs_store::research_scope_key(scope), id, meta, bytes)
+    });
+}
+
 const CDP_INLINE_BYTES: usize = 48 * 1024;
 
 // A storage failure is explicit. The redacted response stays available inline
@@ -901,7 +907,7 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
             },
             WorkModelTool {
                 name: jobs::NAME.into(),
-                description: "Start a background, 5 to 120 second observation of one ordinary Zeus QA tab. Brief reloads or navigations are retried on the same tab when its new document is committed. Poll status to filter and page the retained local results, or stop by job ID. Results are bounded and kept in memory. Developer full permission is required. Explicit tab targeting for start also requires browser control.".into(),
+                description: "Observe one ordinary Zeus QA tab in the background for 5 to 120 seconds. Each committed segment and its completeness are archived by job ID. Use status to filter items, events to continue from next_cursor, list to discover retained jobs, or stop to end collection. Developer full permission is required. Explicit tab targeting also requires browser control.".into(),
                 schema: jobs::schema(),
                 strict: false,
             },
@@ -1098,6 +1104,7 @@ impl LeadToolSet for NativeDeveloperTools {
             if context.part().is_some() {
                 return LeadToolOutcome::error("Page tools require the main Work run.");
             }
+            install_body_archive();
             if !work.operations.native_developer_operations_available() {
                 return LeadToolOutcome::error(OPERATIONS_UNAVAILABLE);
             }
@@ -1137,14 +1144,18 @@ impl LeadToolSet for NativeDeveloperTools {
             if target.explicit_tab()
                 && matches!(
                     &request,
-                    Request::Job(jobs::Request::Status { .. } | jobs::Request::Stop { .. })
-                        | Request::AbExperiment(
-                            ab_experiment::Request::Status { .. }
-                                | ab_experiment::Request::Stop { .. }
-                                | ab_experiment::Request::Pause { .. }
-                                | ab_experiment::Request::Resume { .. }
-                                | ab_experiment::Request::List { .. }
-                        )
+                    Request::Job(
+                        jobs::Request::Status { .. }
+                            | jobs::Request::Events { .. }
+                            | jobs::Request::List { .. }
+                            | jobs::Request::Stop { .. }
+                    ) | Request::AbExperiment(
+                        ab_experiment::Request::Status { .. }
+                            | ab_experiment::Request::Stop { .. }
+                            | ab_experiment::Request::Pause { .. }
+                            | ab_experiment::Request::Resume { .. }
+                            | ab_experiment::Request::List { .. }
+                    )
                 )
             {
                 return LeadToolOutcome::error(
@@ -2326,7 +2337,7 @@ async fn observe(
         } => engine.zeus_developer_cdp_observe(
             identity,
             duration_ms,
-            (capture_body_patterns, Some(context.work()), limits),
+            (capture_body_patterns, Some(context.work()), limits, false),
             revoked.clone(),
             deadline,
             done,
@@ -2432,6 +2443,7 @@ async fn dispatch_owner_bridge_tool(
     if !arguments.is_object() {
         return Err("Tool arguments must be a JSON object.".to_owned());
     }
+    install_body_archive();
     let Some(tab_id) = take_tab_id(&mut arguments) else {
         return Err("Invalid tab ID".to_owned());
     };
@@ -2464,14 +2476,18 @@ async fn dispatch_owner_bridge_tool(
     if tab_id.is_some()
         && matches!(
             &req,
-            Request::Job(jobs::Request::Status { .. } | jobs::Request::Stop { .. })
-                | Request::AbExperiment(
-                    ab_experiment::Request::Status { .. }
-                        | ab_experiment::Request::Stop { .. }
-                        | ab_experiment::Request::Pause { .. }
-                        | ab_experiment::Request::Resume { .. }
-                        | ab_experiment::Request::List { .. }
-                )
+            Request::Job(
+                jobs::Request::Status { .. }
+                    | jobs::Request::Events { .. }
+                    | jobs::Request::List { .. }
+                    | jobs::Request::Stop { .. }
+            ) | Request::AbExperiment(
+                ab_experiment::Request::Status { .. }
+                    | ab_experiment::Request::Stop { .. }
+                    | ab_experiment::Request::Pause { .. }
+                    | ab_experiment::Request::Resume { .. }
+                    | ab_experiment::Request::List { .. }
+            )
         )
     {
         return Err("tab_id is only accepted when starting a background task.".to_owned());
@@ -2915,7 +2931,7 @@ async fn dispatch_owner_bridge_tool(
             engine.zeus_developer_cdp_observe(
                 identity,
                 duration_ms,
-                (capture_body_patterns, None, limits),
+                (capture_body_patterns, None, limits, false),
                 revoked,
                 deadline,
                 move |value| {
@@ -3299,7 +3315,16 @@ mod tests {
                 if tool["name"] == data::NAME {
                     assert_eq!(schema["required"], json!(["op"]));
                     let properties = &schema["properties"];
-                    for op in ["event_graph", "first_divergence"] {
+                    for op in [
+                        "event_graph",
+                        "first_divergence",
+                        "pin",
+                        "verify_integrity",
+                        "cursor_events",
+                        "export_jsonl",
+                        "import_jsonl",
+                        "flush_pending_writes",
+                    ] {
                         assert!(properties["op"]["enum"]
                             .as_array()
                             .unwrap()
@@ -4438,6 +4463,12 @@ mod tests {
                 "diff_snapshots",
                 "export_bundle",
                 "import_bundle",
+                "pin",
+                "verify_integrity",
+                "cursor_events",
+                "export_jsonl",
+                "import_jsonl",
+                "flush_pending_writes",
                 "batch"
             ])
         );

@@ -1954,6 +1954,9 @@ struct Observation {
     receivers: RefCell<Vec<Receiver>>,
     cleanup: CleanupDiagnostics,
     window_start: Cell<Option<f64>>,
+    observed_start: Cell<Option<u64>>,
+    snapshot: RefCell<Option<Value>>,
+    retain_partial: bool,
     setup_started: Instant,
     overhead: Cell<Duration>,
     clock_skew: Cell<Option<i64>>,
@@ -1973,12 +1976,63 @@ struct Observation {
 
 impl Observation {
     fn fail(&self, stage: &'static str, reason: &'static str) {
-        self.settle(sample_failure(&self.target, stage, reason));
+        if self.done.borrow().is_none() {
+            return;
+        }
+        let mut failure = sample_failure(&self.target, stage, reason);
+        if self.retain_partial {
+            if let (Some(payload), Some(start)) = (&mut failure, self.observed_start.get()) {
+                if let Some(snapshot) = self.snapshot.take() {
+                    for key in ["resources", "long_tasks"] {
+                        payload[key] = snapshot[key].clone();
+                    }
+                }
+                let mut trace = self.network_trace.borrow_mut();
+                let nav_id = trace.nav_id().to_owned();
+                let network = self.network_enabled.get().then(|| trace.completeness());
+                let (events, failures) = trace.take();
+                drop(trace);
+                payload["nav_id"] = json!(nav_id);
+                payload["network_events"] = json!(events);
+                payload["network_failures"] = json!(failures);
+                payload["console"] = json!(self.console_enabled.get().then(|| self.console.take()));
+                payload["completeness"] = json!({
+                    "started_epoch_ms":start,"ended_epoch_ms":epoch_ms(),"partial":true,
+                    "network":network,"stop_reason":payload["failure_reason"]
+                });
+                self.bodies
+                    .take()
+                    .store(
+                        self.body_scope,
+                        &nav_id,
+                        None,
+                        0,
+                        BodyDrain {
+                            waited: Duration::ZERO,
+                            reason: BodyFailure::TargetLostOnNavigation,
+                        },
+                    )
+                    .write(payload);
+                failure = bounded(
+                    payload.take(),
+                    &[
+                        "network_failures",
+                        "resources",
+                        "long_tasks",
+                        "console",
+                        "network_events",
+                    ],
+                    MAX_CAPTURE_BYTES - CLEANUP_REPORT_RESERVE,
+                );
+            }
+        }
+        self.settle(failure);
     }
 
     fn settle(&self, mut result: Option<Value>) {
         self.timer.borrow_mut().take();
         self.window_start.take();
+        self.snapshot.take();
         drop(self.receivers.take());
         if let Some(payload) = &mut result {
             self.cleanup.report(&mut payload["observer_diagnostics"]);
@@ -2051,6 +2105,7 @@ impl Observation {
 
     fn start(self: &Rc<Self>, context: i64, duration_ms: u64, is_youtube: bool) {
         self.overhead.set(self.setup_started.elapsed());
+        self.observed_start.set(Some(epoch_ms()));
         self.window_start.set(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2078,6 +2133,11 @@ impl Observation {
                     sample.fail("snapshot_eval", "invalid_snapshot");
                     return;
                 };
+                if sample.retain_partial {
+                    *sample.snapshot.borrow_mut() = Some(json!({
+                        "resources":payload["resources"],"long_tasks":payload["long_tasks"]
+                    }));
+                }
                 sample.overhead.set(sample.overhead.get() + page_overhead);
                 let pending = sample.clone();
                 drain_bodies(
@@ -2239,6 +2299,7 @@ impl Observation {
         payload["network_failures"] = json!(failures);
         payload["adblock_decisions"] = json!(adblock);
         payload["completeness"] = json!({
+            "started_epoch_ms": self.observed_start.get(),
             "ended_epoch_ms": epoch_ms(),
             "clock_origin_epoch_ms": payload.get("clock_origin_epoch_ms").cloned().unwrap_or(Value::Null),
             "recorded_counts": {
@@ -3003,7 +3064,7 @@ fn capture_loading_finished(sample: &Rc<Observation>, item: &Value) {
 pub(crate) fn observe(
     view: &wry::WebView,
     duration_ms: u64,
-    (capture_body_patterns, limits): (Vec<String>, ZeusBodyCaptureLimits),
+    (capture_body_patterns, limits, retain_partial): (Vec<String>, ZeusBodyCaptureLimits, bool),
     body_scope: body_store::Scope,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
@@ -3036,6 +3097,9 @@ pub(crate) fn observe(
         receivers: RefCell::new(Vec::with_capacity(4)),
         cleanup: CleanupDiagnostics::default(),
         window_start: Cell::new(None),
+        observed_start: Cell::new(None),
+        snapshot: RefCell::default(),
+        retain_partial,
         setup_started,
         overhead: Cell::new(Duration::ZERO),
         clock_skew: Cell::new(None),

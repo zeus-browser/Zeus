@@ -3,7 +3,7 @@ use super::{redact_sensitive_json, TrackedResponse};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::VecDeque;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use zephium_core::ids::{ProfileId, WorkId};
 
 const MAX_STORED_BODIES: usize = 32;
@@ -15,13 +15,20 @@ const MAX_DIFF_FIELDS: usize = 64;
 
 pub(crate) type Scope = (ProfileId, Option<WorkId>);
 
+type Archive = fn(Scope, &str, &Value, &[u8]) -> Result<(), String>;
+static ARCHIVE: OnceLock<Archive> = OnceLock::new();
+
+pub(crate) fn install_archive(archive: Archive) {
+    let _ = ARCHIVE.set(archive);
+}
+
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
 
 #[derive(Default)]
 struct Store {
-    next_id: u64,
     bytes: usize,
     bodies: VecDeque<StoredBody>,
+    evicted: VecDeque<(Scope, String)>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -171,12 +178,19 @@ impl StoredBody {
 
 impl Store {
     fn insert(&mut self, mut body: StoredBody, preview_limit: usize) -> Option<Value> {
-        self.next_id = self.next_id.checked_add(1)?;
-        body.body_id = format!("b{}", self.next_id);
+        body.body_id = format!(
+            "b{}",
+            u128::from_be_bytes(zephium_core::ids::ItemId::generate().bytes())
+        );
         while self.bodies.len() >= MAX_STORED_BODIES
             || self.bytes + body.charge > MAX_TOTAL_STORE_BYTES
         {
-            self.bytes -= self.bodies.pop_front()?.charge;
+            let evicted = self.bodies.pop_front()?;
+            self.bytes -= evicted.charge;
+            if self.evicted.len() == 1024 {
+                self.evicted.pop_front();
+            }
+            self.evicted.push_back((evicted.scope, evicted.body_id));
         }
         let preview = body.inline(preview_limit);
         self.bytes += body.charge;
@@ -221,7 +235,24 @@ fn save(
 ) -> Option<Value> {
     body.transition_phase = phase;
     body.spa_nav_seq = seq;
-    STORE.lock().ok()?.insert(body, limit)
+    // Only the existing redacted text or binary metadata may cross the archive boundary.
+    let scope = body.scope;
+    let content = ARCHIVE.get().map(|_| body.raw_text.as_bytes().to_vec());
+    let mut store = STORE.lock().ok()?;
+    let mut preview = store.insert(body, limit)?;
+    let archived = store.bodies.back().map(StoredBody::metadata)?;
+    drop(store);
+    if let Some((archive, content)) = ARCHIVE.get().zip(content) {
+        let id = archived["body_id"].as_str()?;
+        match archive(scope, id, &archived, &content) {
+            Ok(()) => preview["storage_status"] = json!("persisted_in_db"),
+            Err(error) => {
+                preview["storage_status"] = json!("in_memory");
+                preview["storage_error"] = json!(error);
+            }
+        }
+    }
+    Some(preview)
 }
 
 #[cfg(debug_assertions)]
@@ -712,6 +743,15 @@ pub(crate) fn list(scope: Scope) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+pub(crate) fn was_evicted(scope: Scope, id: &str) -> bool {
+    STORE.lock().is_ok_and(|store| {
+        store
+            .evicted
+            .iter()
+            .any(|(owner, key)| *owner == scope && key == id)
+    })
+}
+
 pub(crate) fn get(
     scope: Scope,
     id: &str,
@@ -945,10 +985,17 @@ mod tests {
         assert_eq!(preview["nav_id"], "nav1");
         assert_eq!(preview["truncated"], true);
         assert_eq!(preview["body"].as_str().unwrap().len(), 20 * 1024);
-        let body = store.find((ProfileId::from(1), None), "b1").unwrap();
+        let body = store
+            .find(
+                (ProfileId::from(1), None),
+                preview["body_id"].as_str().unwrap(),
+            )
+            .unwrap();
         assert_eq!(body.parsed_json.as_ref().unwrap()["bulk"], large);
         assert!(!body.raw_text.contains("private"));
-        assert!(store.find((ProfileId::from(2), None), "b1").is_none());
+        assert!(store
+            .find((ProfileId::from(2), None), &body.body_id)
+            .is_none());
         let projected = page(body, Some("streamingData.formats.0"), None, 0, 1024).unwrap();
         assert_eq!(projected["nav_id"], "nav1");
         assert_eq!(projected["text"], "{\"id\":1}");
@@ -981,7 +1028,12 @@ mod tests {
         let text = json!({"blob":"x".repeat(MAX_SINGLE_BODY_BYTES - 32), "tail":42}).to_string();
         let preview = store_body(&mut store, &text);
         assert_eq!(preview["total_bytes"], text.len());
-        let body = store.find((ProfileId::from(1), None), "b1").unwrap();
+        let body = store
+            .find(
+                (ProfileId::from(1), None),
+                preview["body_id"].as_str().unwrap(),
+            )
+            .unwrap();
         assert_eq!(
             project(&body.json().unwrap(), Some("tail")),
             Some(&json!(42))
@@ -1003,10 +1055,14 @@ mod tests {
         assert_eq!(result["added"][0]["key"], "new");
         assert_eq!(result["changed"][0]["after"], "UNPLAYABLE");
         let mut store = Store::default();
-        for _ in 0..=MAX_STORED_BODIES {
+        let first = store_body(&mut store, "{}");
+        for _ in 0..MAX_STORED_BODIES {
             store_body(&mut store, "{}");
         }
         assert_eq!(store.bodies.len(), MAX_STORED_BODIES);
-        assert_eq!(store.bodies.front().unwrap().body_id, "b2");
+        assert_eq!(
+            store.evicted.front().unwrap().1,
+            first["body_id"].as_str().unwrap()
+        );
     }
 }

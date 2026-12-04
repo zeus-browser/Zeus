@@ -496,8 +496,8 @@ events are written through to the QA SQLite research database at
 `%LOCALAPPDATA%\Zeus\qa-research.db`. The live cache retains runs when a
 database write fails and reports `persistence_write_failures`. Archived
 `list_runs`, `get_run`, and `diff_runs` use the same profile and Work/owner
-scope across restarts. Live body IDs and live timeline layers are still
-process-local. Archived events are available through SQL. New runs carry
+scope across restarts. The unified live timeline still uses process-local
+caches. Archived events are available through SQL and `cursor_events`. New runs carry
 `build_id`, `git_commit` and a `provenance` snapshot. The SQLite migration
 makes the first two fields available through `v_runs` and leaves legacy
 rows null.
@@ -515,7 +515,10 @@ remains available through its scoped body ID.
 With both developer permissions, the Work lead and owner bridge can use
 scoped `zeus_data`. `list` filters body
 metadata by URL, MIME type or body ID. `get` and `diff` read or compare
-captured bodies. `list_runs` filters lightweight run metadata by kind,
+captured bodies. `list` merges the live ring with archived body metadata.
+`get` also reads archived redacted text and binary summaries by the same
+`body_id`. Captured binary bytes remain private to the engine.
+`list_runs` filters lightweight run metadata by kind,
 `parent_run_id`, `nav_id`, and substring. The kinds are `observe`,
 `experiment`, `ab_experiment`, and `trial`.
 `get_run` pages a run as UTF-8 JSON text, with optional dot-path projection
@@ -584,7 +587,7 @@ Graph nodes and divergence summaries expose both `event_epoch_ms` and
 `collected_epoch_ms` with `timestamp_source` set to `event` or `missing`.
 
 `zeus_data sql` runs one read-only SQLite statement over scoped
-`runs`, `events`, `blobs`, `snapshots`, and `saved_queries`. The
+`runs`, `events`, `blobs`, `snapshots`, `saved_queries`, and `observe_jobs`. The
 `v_` views expose the same scoped rows. `v_events` exposes nullable
 `event_epoch_ms` and `collected_epoch_ms`. Its legacy `epoch_ms` column
 uses occurrence time when available and collection time otherwise for new
@@ -601,7 +604,59 @@ distinction between missing, null, and zero. `export_bundle` and
 and assigns the caller's scope.
 
 Use `list_blobs` to discover retained blobs and `get_blob` to page their
-contents. Captured body IDs and archived blob IDs have separate lifecycles.
+contents. Captured-body blobs have `kind: "captured_body"` and use the
+capture's `body_id` as their `blob_id`. Other blob kinds retain their own
+ID format. New body IDs are generated from ULIDs and retain the numeric
+`b` format for compatibility. `get` reports `persisted_in_db` when the
+scoped copy is committed, `in_memory` for a live-only copy,
+`evicted_not_persisted` when a retained reference or recent eviction proves
+a capture existed, and `not_captured` for an ID with no evidence in the
+available scope. A database read error is reported separately.
+
+### Observation continuity and durable research storage
+
+`zeus_observe_job` returns a stable scoped `job_id`. The observer
+reattests the document for each segment. When navigation, Stop or a failure
+interrupts a segment, it retains network and console events already received
+by the engine, available page snapshots and completed redacted body reads.
+Each committed segment updates `v_observe_jobs` and appends rows to
+`v_events` with `layer = 'jobs'` and `run_id = job_id`. MCP disconnects
+leave the job and its committed evidence in the same scope. After a process
+restart, `status`, `events`, and `list` can read the archive. An archived
+running job without a live handle is reported as `interrupted` with an
+open-ended gap. The caller may start a new observation under the usual
+admission checks.
+
+Completeness reports received, stored, dropped and deduplicated events,
+known drop reasons and time bounds, gaps and reconnects. The generated
+event count is null when the source cannot report it. Dropped counts cover
+known losses. Gaps and unobserved durations identify time without coverage,
+where the number of missing page events is unknown. The trailing duration
+for a finished job is measured against its requested end time. Stop and
+permission revocation still stop collection. Archived reads require current
+authorization for the same profile and Work or MCP owner scope.
+
+- `cursor_events` and job `events` page by increasing SQLite event ID.
+  Pass the last `next_cursor` back with the same filters. Appends preserve
+  the order of previously returned rows and may appear on later pages.
+- `pin` toggles durable retention metadata for a run or blob. The existing
+  in-process cache limits still apply, and committed records remain
+  available from SQLite. The archive has no automatic age or size pruning.
+- `verify_integrity` runs SQLite `quick_check` and verifies FNV-1a-64
+  checksums of scoped run summaries and blob contents. Migration backfills
+  legacy payload checksums when it adds the columns. `v_runs` and
+  `v_blobs` expose the pin and checksum fields.
+- `export_jsonl` returns complete, versioned lines for runs, events and
+  snapshots, with `lines_exported` and `truncated`. A run selection
+  filters runs and events. Snapshots stay scoped to the caller. The MCP
+  response allows up to 120 KiB of JSONL text. `import_jsonl` validates
+  records, assigns the caller's scope and reports imported and skipped lines.
+- SQLite lock and busy failures retain up to 64 accepted writes in a
+  process-local FIFO. The next write or `flush_pending_writes` retries
+  them in order. `zeus_capabilities.research_db` reports
+  `observe_jobs_count`, `pending_write_queue_len`,
+  `flushed_pending_writes` and `failed_pending_writes`. Only committed writes to
+  the on-disk database survive process exit.
 
 ### Native QA CDP sessions and discovery
 

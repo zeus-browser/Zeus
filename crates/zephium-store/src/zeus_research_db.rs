@@ -1,8 +1,12 @@
 //! Scoped research evidence for the desktop Native QA tools.
 
 mod bundle;
+mod durable;
 mod graph;
 mod sql;
+
+pub use durable::ObserveJob;
+use durable::{checksum, PendingWrites};
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -63,6 +67,7 @@ CREATE INDEX IF NOT EXISTS queries_epoch ON saved_queries(scope_key, updated_epo
 pub struct ZeusResearchDb {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
+    pending: Mutex<PendingWrites>,
 }
 
 fn db_error(error: rusqlite::Error) -> String {
@@ -216,10 +221,14 @@ impl ZeusResearchDb {
                 tx.execute_batch(alter).map_err(db_error)?;
             }
         }
+        durable::migrate(&tx).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
+        conn.busy_timeout(Duration::from_millis(50))
+            .map_err(db_error)?;
         Ok(Self {
             conn: Mutex::new(conn),
             path,
+            pending: Mutex::default(),
         })
     }
 
@@ -248,82 +257,95 @@ impl ZeusResearchDb {
     ) -> Result<(), String> {
         let summary: Value = serde_json::from_str(summary_json)
             .map_err(|_| "Invalid research run JSON.".to_owned())?;
-        let details = summary.get("summary").unwrap_or(&summary);
-        let mut conn = self.connection()?;
-        let tx = conn.transaction().map_err(db_error)?;
-        tx.execute(
-            "INSERT OR REPLACE INTO runs
-            (scope_key, run_id, kind, epoch_ms, nav_id, parent_run_id, tab_id, navigation_kind,
-             page_session_id, degraded, summary_json, detail_bytes, build_id, git_commit)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-            params![
-                scope_key,
-                run_id,
-                kind,
-                epoch_ms,
-                nav_id,
-                parent_run_id,
-                tab_id,
-                details["navigation_kind"].as_str(),
-                details["page_session_id"].as_str(),
-                details["degraded"].as_bool().unwrap_or(false),
-                summary_json,
-                summary["summary_bytes"]
-                    .as_u64()
-                    .unwrap_or(summary_json.len() as u64),
-                summary["build_id"].as_str(),
-                summary["git_commit"].as_str()
-            ],
-        )
-        .map_err(db_error)?;
-        tx.execute(
-            "DELETE FROM events WHERE scope_key=?1 AND run_id=?2",
-            params![scope_key, run_id],
-        )
-        .map_err(db_error)?;
-        {
-            let mut insert = tx
-                .prepare(
-                    "INSERT INTO events
-                (scope_key, run_id, event_id, parent_event_id, layer, sub_kind, epoch_ms, nav_id,
-                 request_id, tab_id, context_id, media_session_id, evidence_kind, payload_json,
-                 event_epoch_ms, collected_epoch_ms)
-                VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-                )
-                .map_err(db_error)?;
-            for event in expanded_events {
-                let string = |key: &str| event.get(key).and_then(Value::as_str);
-                let id = |key: &str| {
-                    event.get(key).and_then(|value| match value {
-                        Value::String(s) => Some(s.clone()),
-                        Value::Number(n) => Some(n.to_string()),
-                        _ => None,
-                    })
-                };
-                let occurrence = event_epoch_ms(event);
-                insert
-                    .execute(params![
-                        scope_key,
-                        run_id,
-                        id("event_id"),
-                        id("parent_event_id"),
-                        string("layer").unwrap_or("unknown"),
-                        string("sub_kind").or_else(|| string("kind")),
-                        occurrence.unwrap_or(epoch_ms),
-                        string("nav_id").or(nav_id),
-                        string("request_id"),
-                        string("tab_id").or(tab_id),
-                        string("context_id"),
-                        string("media_session_id"),
-                        string("evidence_kind"),
-                        event.to_string(),
-                        occurrence,
-                        epoch_ms
-                    ])
-                    .map_err(db_error)?;
+        let (scope, id, kind) = (scope_key.to_owned(), run_id.to_owned(), kind.to_owned());
+        let (nav, parent, tab) = (
+            nav_id.map(str::to_owned),
+            parent_run_id.map(str::to_owned),
+            tab_id.map(str::to_owned),
+        );
+        let raw = summary_json.to_owned();
+        let events = expanded_events.to_vec();
+        self.write(scope, move |conn, scope_key| {
+            let (run_id, summary_json, expanded_events) = (&id, &raw, &events);
+            let (nav_id, parent_run_id, tab_id) = (nav.as_deref(), parent.as_deref(), tab.as_deref());
+            let details = summary.get("summary").unwrap_or(&summary);
+            let tx = conn.transaction()?;
+            tx.execute(
+                "INSERT INTO runs
+                (scope_key, run_id, kind, epoch_ms, nav_id, parent_run_id, tab_id, navigation_kind,
+                 page_session_id, degraded, summary_json, detail_bytes, build_id, git_commit, checksum)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                 ON CONFLICT(scope_key,run_id) DO UPDATE SET kind=excluded.kind,epoch_ms=excluded.epoch_ms,
+                 nav_id=excluded.nav_id,parent_run_id=excluded.parent_run_id,tab_id=excluded.tab_id,
+                 navigation_kind=excluded.navigation_kind,page_session_id=excluded.page_session_id,
+                 degraded=excluded.degraded,summary_json=excluded.summary_json,detail_bytes=excluded.detail_bytes,
+                 build_id=excluded.build_id,git_commit=excluded.git_commit,checksum=excluded.checksum",
+                params![
+                    scope_key,
+                    run_id,
+                    kind,
+                    epoch_ms,
+                    nav_id,
+                    parent_run_id,
+                    tab_id,
+                    details["navigation_kind"].as_str(),
+                    details["page_session_id"].as_str(),
+                    details["degraded"].as_bool().unwrap_or(false),
+                    summary_json,
+                    summary["summary_bytes"]
+                        .as_u64()
+                        .unwrap_or(summary_json.len() as u64),
+                    summary["build_id"].as_str(),
+                    summary["git_commit"].as_str(),
+                    checksum(summary_json.as_bytes())
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM events WHERE scope_key=?1 AND run_id=?2 AND layer!='jobs'",
+                params![scope_key, run_id],
+            )?;
+            {
+                let mut insert = tx
+                    .prepare(
+                        "INSERT INTO events
+                    (scope_key, run_id, event_id, parent_event_id, layer, sub_kind, epoch_ms, nav_id,
+                     request_id, tab_id, context_id, media_session_id, evidence_kind, payload_json,
+                     event_epoch_ms, collected_epoch_ms)
+                    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                    )?;
+                for event in expanded_events {
+                    let string = |key: &str| event.get(key).and_then(Value::as_str);
+                    let id = |key: &str| {
+                        event.get(key).and_then(|value| match value {
+                            Value::String(s) => Some(s.clone()),
+                            Value::Number(n) => Some(n.to_string()),
+                            _ => None,
+                        })
+                    };
+                    let occurrence = event_epoch_ms(event);
+                    insert
+                        .execute(params![
+                            scope_key,
+                            run_id,
+                            id("event_id"),
+                            id("parent_event_id"),
+                            string("layer").unwrap_or("unknown"),
+                            string("sub_kind").or_else(|| string("kind")),
+                            occurrence.unwrap_or(epoch_ms),
+                            string("nav_id").or(nav_id),
+                            string("request_id"),
+                            string("tab_id").or(tab_id),
+                            string("context_id"),
+                            string("media_session_id"),
+                            string("evidence_kind"),
+                            event.to_string(),
+                            occurrence,
+                            epoch_ms
+                        ])?;
+                }
             }
-        }
-        tx.commit().map_err(db_error)
+            Ok(tx.commit()?)
+        })
     }
 
     /// Append a research event independently of a retained run summary.
@@ -342,28 +364,32 @@ impl ZeusResearchDb {
         let epoch_ms = occurrence
             .or(collected)
             .ok_or("Missing research event timestamp.")?;
-        self.connection()?
-            .execute(
-                "INSERT INTO events
-                 (scope_key,run_id,layer,sub_kind,epoch_ms,tab_id,nav_id,request_id,payload_json,
-                  event_epoch_ms,collected_epoch_ms)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    scope_key,
-                    run_id,
-                    layer,
-                    event["sub_kind"].as_str(),
-                    epoch_ms,
-                    event["tab_id"].as_str(),
-                    event["nav_id"].as_str(),
-                    event["request_id"].as_str(),
-                    event.to_string(),
-                    occurrence,
-                    collected.unwrap_or_else(now_ms)
-                ],
-            )
-            .map_err(db_error)?;
-        Ok(())
+        let layer = layer.to_owned();
+        let event = event.clone();
+        let run_id = run_id.map(str::to_owned);
+        let collected = collected.unwrap_or_else(now_ms);
+        self.write(scope_key.to_owned(), move |conn, scope_key| {
+                conn.execute(
+                    "INSERT INTO events
+                     (scope_key,run_id,layer,sub_kind,epoch_ms,tab_id,nav_id,request_id,payload_json,
+                      event_epoch_ms,collected_epoch_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                    params![
+                        scope_key,
+                        run_id,
+                        layer,
+                        event["sub_kind"].as_str(),
+                        epoch_ms,
+                        event["tab_id"].as_str(),
+                        event["nav_id"].as_str(),
+                        event["request_id"].as_str(),
+                        event.to_string(),
+                        occurrence,
+                        collected
+                    ],
+                )?;
+                Ok(())
+        })
     }
 
     pub fn get_run_json(&self, scope_key: &str, run_id: &str) -> Result<Option<String>, String> {
@@ -397,7 +423,8 @@ impl ZeusResearchDb {
             CASE json_type(summary_json)
                 WHEN 'object' THEN json_remove(summary_json, '$.summary')
                 ELSE '{}' END,
-            '$.run_id',run_id,'$.kind',kind,'$.epoch_ms',epoch_ms)";
+            '$.run_id',run_id,'$.kind',kind,'$.epoch_ms',epoch_ms,
+            '$.pinned',json(CASE pinned WHEN 0 THEN 'false' ELSE 'true' END),'$.checksum',checksum)";
         let filter = format!(
             "FROM runs WHERE scope_key=?1
             AND (?2 IS NULL OR kind=?2) AND (?3 IS NULL OR parent_run_id=?3)
@@ -447,24 +474,9 @@ impl ZeusResearchDb {
     ) -> Result<Value, String> {
         let blob_id = format!("blob_{}", u128::from(ulid::Ulid::new()));
         let epoch_ms = now_ms();
-        self.connection()?
-            .execute(
-                "INSERT INTO blobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-                params![
-                    blob_id,
-                    scope_key,
-                    kind,
-                    mime,
-                    encoding,
-                    bytes.len(),
-                    epoch_ms,
-                    nav_id,
-                    request_id,
-                    meta.to_string(),
-                    bytes
-                ],
-            )
-            .map_err(db_error)?;
+        self.write_blob(
+            scope_key, &blob_id, kind, mime, encoding, epoch_ms, nav_id, request_id, meta, bytes,
+        )?;
         Ok(
             json!({"blob_id":blob_id,"kind":kind,"mime":mime,"encoding":encoding,
             "byte_len":bytes.len(),"epoch_ms":epoch_ms}),
@@ -483,7 +495,7 @@ impl ZeusResearchDb {
         let mut rows = select_rows(
             &conn,
             "SELECT blob_id,kind,mime,encoding,byte_len,epoch_ms,
-            nav_id,request_id FROM blobs WHERE scope_key=?1 AND (?2 IS NULL OR kind=?2)
+            nav_id,request_id,pinned,checksum FROM blobs WHERE scope_key=?1 AND (?2 IS NULL OR kind=?2)
             ORDER BY epoch_ms DESC, blob_id DESC LIMIT ?3 OFFSET ?4",
             params![scope_key, kind, limit + 1, offset_i64(offset)],
             |r| {
@@ -491,7 +503,8 @@ impl ZeusResearchDb {
                     "blob_id":r.get::<_,String>(0)?, "kind":r.get::<_,String>(1)?,
                     "mime":r.get::<_,Option<String>>(2)?, "encoding":r.get::<_,Option<String>>(3)?,
                     "byte_len":r.get::<_,u64>(4)?, "epoch_ms":r.get::<_,i64>(5)?,
-                    "nav_id":r.get::<_,Option<String>>(6)?, "request_id":r.get::<_,Option<String>>(7)?
+                    "nav_id":r.get::<_,Option<String>>(6)?, "request_id":r.get::<_,Option<String>>(7)?,
+                    "pinned":r.get::<_,bool>(8)?, "checksum":r.get::<_,Option<String>>(9)?
                 }))
             },
         )?;
@@ -546,24 +559,20 @@ impl ZeusResearchDb {
         let snapshot_id = format!("snapshot_{}", u128::from(ulid::Ulid::new()));
         let epoch_ms = now_ms();
         let state = state.to_string();
-        self.connection()?
-            .execute(
-                "INSERT INTO snapshots VALUES (?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    snapshot_id,
-                    scope_key,
-                    label,
-                    epoch_ms,
-                    nav_id,
-                    tab_id,
-                    state
-                ],
-            )
-            .map_err(db_error)?;
-        Ok(
-            json!({"snapshot_id":snapshot_id,"label":label,"epoch_ms":epoch_ms,
-            "nav_id":nav_id,"tab_id":tab_id,"byte_len":state.len()}),
-        )
+        let (label, nav_id, tab_id) = (
+            label.map(str::to_owned),
+            nav_id.map(str::to_owned),
+            tab_id.map(str::to_owned),
+        );
+        self.write(scope_key.to_owned(),move |conn,scope| {
+            conn.execute(
+                "INSERT INTO snapshots (snapshot_id,scope_key,label,epoch_ms,nav_id,tab_id,state_json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                params![snapshot_id,scope,label,epoch_ms,nav_id,tab_id,state],
+            )?;
+            Ok(json!({"snapshot_id":snapshot_id,"label":label,"epoch_ms":epoch_ms,
+                "nav_id":nav_id,"tab_id":tab_id,"byte_len":state.len()}))
+        })
     }
 
     pub fn list_snapshots(
@@ -638,19 +647,23 @@ impl ZeusResearchDb {
             return Err("Invalid saved research query name.".into());
         }
         let updated = now_ms();
-        let changed = self
-            .connection()?
-            .execute(
+        let (name, sql, description) = (
+            name.to_owned(),
+            sql.to_owned(),
+            description.map(str::to_owned),
+        );
+        self.write(scope_key.to_owned(), move |conn, scope| {
+            let changed = conn.execute(
                 "INSERT OR REPLACE INTO saved_queries SELECT ?1,?2,?3,?4,?5 WHERE
-             EXISTS(SELECT 1 FROM saved_queries WHERE name=?1 AND scope_key=?2)
-             OR (SELECT count(*) FROM saved_queries WHERE scope_key=?2) < 64",
-                params![name, scope_key, sql, description, updated],
-            )
-            .map_err(db_error)?;
-        if changed == 0 {
-            return Err("Saved research query limit reached.".into());
-        }
-        Ok(json!({"ok":true,"name":name,"updated_epoch_ms":updated}))
+                 EXISTS(SELECT 1 FROM saved_queries WHERE name=?1 AND scope_key=?2)
+                 OR (SELECT count(*) FROM saved_queries WHERE scope_key=?2) < 64",
+                params![name, scope, sql, description, updated],
+            )?;
+            if changed == 0 {
+                return Err("Saved research query limit reached.".into());
+            }
+            Ok(json!({"ok":true,"name":name,"updated_epoch_ms":updated}))
+        })
     }
 
     pub fn list_queries(&self, scope_key: &str) -> Result<Value, String> {
@@ -670,21 +683,28 @@ impl ZeusResearchDb {
     }
 
     pub fn delete_query(&self, scope_key: &str, name: &str) -> Result<Value, String> {
-        let count = self
-            .connection()?
-            .execute(
+        let name = name.to_owned();
+        self.write(scope_key.to_owned(), move |conn, scope| {
+            let count = conn.execute(
                 "DELETE FROM saved_queries WHERE scope_key=?1 AND name=?2",
-                params![scope_key, name],
-            )
-            .map_err(db_error)?;
-        Ok(json!({"ok":true,"deleted":count != 0,"name":name}))
+                params![scope, name],
+            )?;
+            Ok(json!({"ok":true,"deleted":count!=0,"name":name}))
+        })
     }
 
     pub fn stats(&self, scope_key: &str) -> Value {
         let stats = || -> Result<Value, String> {
             let conn = self.connection()?;
             let mut result = json!({"ok":true,"persistent":self.is_persistent()});
-            for table in ["runs", "events", "blobs", "snapshots", "saved_queries"] {
+            for table in [
+                "runs",
+                "events",
+                "blobs",
+                "snapshots",
+                "saved_queries",
+                "observe_jobs",
+            ] {
                 let count: i64 = conn
                     .query_row(
                         &format!("SELECT count(*) FROM {table} WHERE scope_key=?1"),
@@ -701,6 +721,7 @@ impl ZeusResearchDb {
                     |r| r.get(0),
                 )
                 .map_err(db_error)?;
+            self.write_stats(scope_key, &mut result)?;
             result["db_bytes"] = json!(bytes);
             Ok(result)
         };
@@ -840,6 +861,227 @@ mod tests {
 
     fn id<'a>(row: &'a Value, field: &str) -> &'a str {
         row[field].as_str().unwrap()
+    }
+
+    #[test]
+    fn pinning_and_payload_checksums_survive_migration_and_detect_tampering() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qa-research.db");
+        let legacy = Connection::open(&path).unwrap();
+        legacy.execute_batch(SCHEMA).unwrap();
+        legacy
+            .execute_batch(
+                "PRAGMA user_version=1;
+             INSERT INTO runs(scope_key,run_id,kind,epoch_ms,summary_json,detail_bytes)
+               VALUES ('owner','r1','observe',1,'{}',2);
+             INSERT INTO blobs(blob_id,scope_key,kind,byte_len,epoch_ms,meta_json,content)
+               VALUES ('b1','owner','captured_body',1,1,'{}',X'41');",
+            )
+            .unwrap();
+        drop(legacy);
+        {
+            let db = ZeusResearchDb::open(&path).unwrap();
+            assert_eq!(
+                db.verify_integrity("owner").unwrap(),
+                json!({
+                    "ok":true,"sqlite_ok":true,"checked_runs":1,"corrupted_runs":0,
+                    "checked_blobs":1,"corrupted_blobs":0
+                })
+            );
+            assert!(db.pin_item("foreign", "run", "r1", true).is_err());
+            db.pin_item("owner", "run", "r1", true).unwrap();
+            db.pin_item("owner", "blob", "b1", true).unwrap();
+            db.upsert_run(
+                "owner",
+                "r1",
+                "observe",
+                2,
+                None,
+                None,
+                None,
+                r#"{"changed":true}"#,
+                &[],
+            )
+            .unwrap();
+        }
+        let db = ZeusResearchDb::open(&path).unwrap();
+        for view in ["v_runs", "v_blobs"] {
+            let rows = db
+                .query_sql(
+                    "owner",
+                    &format!("SELECT pinned,length(checksum) FROM {view}"),
+                    0,
+                    0,
+                )
+                .unwrap();
+            assert_eq!(rows["rows"], json!([[1, 16]]));
+        }
+        db.connection()
+            .unwrap()
+            .execute_batch(
+                "UPDATE runs SET summary_json='{}' WHERE run_id='r1';
+             UPDATE blobs SET content=X'42' WHERE blob_id='b1';",
+            )
+            .unwrap();
+        drop(db);
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let report = db.verify_integrity("owner").unwrap();
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["sqlite_ok"], true);
+        assert_eq!(report["corrupted_runs"], 1);
+        assert_eq!(report["corrupted_blobs"], 1);
+        assert_eq!(db.verify_integrity("foreign").unwrap()["checked_runs"], 0);
+        db.pin_item("owner", "blob", "b1", false).unwrap();
+        assert_eq!(
+            db.list_blobs("owner", None, 10, 0).unwrap()["blobs"][0]["pinned"],
+            false
+        );
+    }
+
+    #[test]
+    fn observe_jobs_and_keyset_events_survive_reopen_and_interleaved_inserts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qa-research.db");
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let job = ObserveJob {
+            job_id: "job1".into(),
+            state: "stopped".into(),
+            started_epoch_ms: 10,
+            updated_epoch_ms: 40,
+            tab_id: Some("tab1".into()),
+            nav_id: Some("nav1".into()),
+            completeness: json!({"generated_events":null,"received_events":2,"gaps":[{"start_epoch_ms":14,"end_epoch_ms":20}]}),
+            meta: json!({"duration_ms":30}),
+        };
+        db.upsert_job(
+            "owner",
+            job.clone(),
+            vec![
+                json!({"kind":"resources","data":{"epoch_ms":12}}),
+                json!({"kind":"console","data":{"epoch_ms":25}}),
+            ],
+        )
+        .unwrap();
+        let first = db
+            .query_events_cursor("owner", Some("jobs"), Some("job1"), None, 1)
+            .unwrap();
+        assert_eq!(first["has_more"], true);
+        let cursor = first["next_cursor"].as_i64();
+        let other = ZeusResearchDb::open(&path).unwrap();
+        let mut continued = job;
+        continued.updated_epoch_ms = 50;
+        other
+            .upsert_job(
+                "owner",
+                continued,
+                vec![json!({"kind":"console","data":{"epoch_ms":11}})],
+            )
+            .unwrap();
+        assert_eq!(
+            db.query_events_cursor("owner", Some("jobs"), Some("job1"), None, 1)
+                .unwrap(),
+            first
+        );
+        drop(other);
+        drop(db);
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let archive = db.get_job("owner", "job1").unwrap().unwrap();
+        assert_eq!(archive["completeness"]["stored_events"], 3);
+        assert_eq!(archive["completeness"]["gaps"][0]["end_epoch_ms"], 20);
+        assert_eq!(archive["status"], "stopped");
+        assert_eq!(
+            db.list_jobs("owner", 10, 0).unwrap()["jobs"][0]["job_id"],
+            "job1"
+        );
+        assert_eq!(db.stats("owner")["observe_jobs_count"], 1);
+        assert!(db.get_job("foreign", "job1").unwrap().is_none());
+        let second = db
+            .query_events_cursor("owner", Some("jobs"), Some("job1"), cursor, 10)
+            .unwrap();
+        assert_eq!(second["items"][0]["event_epoch_ms"], 25);
+        assert_eq!(second["items"][1]["event_epoch_ms"], 11);
+        assert_eq!(second["has_more"], false);
+    }
+
+    #[test]
+    fn jsonl_round_trips_complete_lines_and_skips_invalid_data() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        db.upsert_run(
+            "source",
+            "r1",
+            "observe",
+            10,
+            Some("nav2"),
+            None,
+            None,
+            r#"{"n":0}"#,
+            &std::array::from_fn::<_, 2, _>(
+                |_| json!({"layer":"runs","kind":"console","event_epoch_ms":11}),
+            ),
+        )
+        .unwrap();
+        db.save_snapshot(
+            "source",
+            Some("note"),
+            None,
+            None,
+            &json!({"lines":"one\ntwo"}),
+        )
+        .unwrap();
+        let export = db
+            .export_jsonl("source", Some(&["r1".into()]), 32 * 1024)
+            .unwrap();
+        assert_eq!(export["lines_exported"], 4);
+        let text = export["jsonl_text"].as_str().unwrap();
+        let first_line_bytes = text.find('\n').unwrap() + 1;
+        let truncated = db.export_jsonl("source", None, first_line_bytes).unwrap();
+        assert_eq!(truncated["truncated"], true);
+        assert_eq!(truncated["lines_exported"], 1);
+        assert_eq!(
+            truncated["jsonl_text"].as_str().unwrap().len(),
+            first_line_bytes
+        );
+        let import = db
+            .import_jsonl("target", &format!("{text}{{invalid}}\n"))
+            .unwrap();
+        assert_eq!(
+            import,
+            json!({"ok":true,"imported_runs":1,"imported_events":2,"imported_snapshots":1,"skipped_lines":1})
+        );
+        assert_eq!(db.import_jsonl("target", text).unwrap()["skipped_lines"], 4);
+        assert_eq!(db.export_jsonl("target", None, 32 * 1024).unwrap(), export);
+        assert_eq!(db.verify_integrity("target").unwrap()["ok"], true);
+        assert_eq!(db.stats("foreign")["runs_count"], 0);
+    }
+
+    #[test]
+    fn pending_writes_flush_in_order_without_duplicate_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qa-research.db");
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let event = |ms| json!({"layer":"probes","epoch_ms":ms});
+        assert!(db
+            .append_event("owner", None, &event(1))
+            .unwrap_err()
+            .contains("queued"));
+        assert_eq!(db.stats("owner")["pending_write_queue_len"], 1);
+        assert_eq!(
+            db.flush_pending_writes("owner").unwrap()["flushed_pending_writes"],
+            0
+        );
+        writer.execute_batch("COMMIT").unwrap();
+        db.append_event("owner", None, &event(2)).unwrap();
+        let stats = db.stats("owner");
+        assert_eq!(stats["pending_write_queue_len"], 0);
+        assert_eq!(stats["flushed_pending_writes"], 1);
+        assert_eq!(stats["events_count"], 2);
+        let events = db
+            .query_events_cursor("owner", Some("probes"), None, None, 10)
+            .unwrap();
+        assert_eq!(events["items"][0]["event_epoch_ms"], 1);
+        assert_eq!(events["items"][1]["event_epoch_ms"], 2);
     }
 
     #[test]
