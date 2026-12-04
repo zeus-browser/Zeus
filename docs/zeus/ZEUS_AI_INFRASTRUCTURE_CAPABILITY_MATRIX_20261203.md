@@ -121,13 +121,25 @@ milliseconds and duration. Guard decisions carry `not_executed` with a
 reason and absent timing. Invocation outcomes describe synchronous
 evidence from watched property descriptors and existing mutation hooks.
 Mutation rows can include bounded redacted `target`, `op`, previews,
-and a structured `diff`. Work reads the top document's trace ring.
+and a structured `diff`. Work reads the top document's trace. A 64-row
+priority tier retains registration, installation, mutation, error, and
+significant invocation or handler evidence. Repeated routine events share
+up to 48 buckets with `repeat_count`, `first_epoch_ms`, and `last_epoch_ms`.
+Up to 120 other recent events share the chronologically ordered export.
+The byte budget evicts lower-priority rows first. Observe and experiment
+results expose the evicted occurrence count and epoch span via
+`scriptlet_trace_dropped` and `scriptlet_trace_dropped_range`.
+
 QA-only generic filter instrumentation adds `hook_installed` (status
-`installed`) and `handler_executed` (observed `applied`, `no_change`, or
-`failed`, with `unknown` when comparison is unavailable). Handler rows use
-the actual call start as occurrence time and record finish, duration, bounded
-diff evidence, and directly observed request hints. Native site adapters
-continue using their existing traces.
+`installed`) and `handler_executed`. Handler rows carry the call's start,
+finish and duration, directly observed request hints, and `caller_source`
+with observer frames filtered. Scoped diffs distinguish arguments, receiver
+objects, return values, and resolved promise values. `partial` means an
+incomplete comparison found no change. `unknown` means comparison was
+unavailable. `observability_reason` records the limiting surface or baseline.
+Body hooks can compare against an already requested delegated result.
+The observer leaves the exact promise and body stream with the caller.
+Native site adapters continue using their existing traces.
 A request chain includes scriptlet rows with an explicit
 `request_id` or a unique match from the same capture. Ambiguous rows carry
 `candidate_request_ids`. The generic `media_pipeline` probe

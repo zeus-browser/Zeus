@@ -1,7 +1,8 @@
 //! Fixed startup sampling and a one-shot native reload witness.
 use super::super::zeus_developer_telemetry::{
     clock_skew_ms, correlate_scriptlet_trace_with_network, media_pipeline, navigation_transitions,
-    next_nav_id, page_session_id, runtime_diagnostics,
+    next_nav_id, page_session_id, runtime_diagnostics, scriptlet_trace_dropped_range,
+    MAX_SCRIPTLET_TRACE_EVENTS,
 };
 use super::{
     add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
@@ -925,8 +926,9 @@ pub(super) const STARTUP_TIMELINE: &str = r#"(() => {
         media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped,
                          dropped_range:pipeline?.dropped_range, buffer_appends_dropped:pipeline?.buffer_appends_dropped,
                          buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary},
-        scriptlet: Array.isArray(st?.events) ? st.events.slice(-120) : [],
-        scriptlet_dropped: typeof st?.dropped === 'number' ? st.dropped : 0
+        scriptlet: st?.events,
+        scriptlet_dropped: st?.dropped,
+        scriptlet_dropped_range: st?.droppedRange
     };
 })()"#;
 
@@ -1040,9 +1042,18 @@ fn payload(
         .map(|items| {
             items
                 .iter()
-                .take(120)
-                .filter(|item| since == 0.0 || within(&item["t_ms"]).is_some())
+                .take(MAX_SCRIPTLET_TRACE_EVENTS)
                 .filter_map(scriptlet_trace_event)
+                .filter(|item| {
+                    since == 0.0
+                        || within(&item["t_ms"]).is_some()
+                        || nonnegative(&item["t_ms"])
+                            .zip(item["first_epoch_ms"].as_u64())
+                            .zip(item["last_epoch_ms"].as_u64())
+                            .is_some_and(|((first, from), to)| {
+                                first <= cutoff && first + to.saturating_sub(from) as f64 >= since
+                            })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1073,6 +1084,7 @@ fn payload(
         "youtube_timeline_may_be_truncated":events.is_some_and(|events| events.len() >= TIMELINE_LIMIT),
         "scriptlet_trace":scriptlet_trace,
         "scriptlet_trace_dropped":scriptlet_dropped,
+        "scriptlet_trace_dropped_range":scriptlet_trace_dropped_range(&qa["scriptlet_dropped_range"], scriptlet_dropped),
         "nav_to_playing_ms":nav_to_playing,"ttfb_ms":navigation["ttfb_ms"],
         "dom_content_loaded_ms":navigation["dom_content_loaded_ms"],
         "ad_showing_seen":ad_showing_seen,"player_api_count":player_api_count,
@@ -1966,6 +1978,10 @@ fn collect_sample(
             &network_completeness,
             truncated_bodies,
         );
+        payload["observer_diagnostics"]["scriptlet_trace_dropped"] =
+            payload["scriptlet_trace_dropped"].clone();
+        payload["observer_diagnostics"]["scriptlet_trace_dropped_range"] =
+            payload["scriptlet_trace_dropped_range"].clone();
         payload["observer_diagnostics"]["body_drain_waited_ms"] = drain_diagnostics
             .get("body_drain_waited_ms")
             .cloned()

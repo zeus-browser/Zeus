@@ -20,7 +20,8 @@ use super::zeus_developer_telemetry::{
     clock_skew_ms, correlate_scriptlet_trace_with_network, diagnostic_path,
     drop_media_pipeline_event, epoch_ms, include_dropped_epoch, media_pipeline,
     media_pipeline_drop_field, navigation_transitions, origin_path, page_session_id,
-    runtime_diagnostics, scriptlet_trace_event, youtube_timeline_event,
+    runtime_diagnostics, scriptlet_trace_dropped_range, scriptlet_trace_event,
+    youtube_timeline_event, MAX_SCRIPTLET_TRACE_EVENTS,
 };
 
 pub(crate) mod body_store;
@@ -984,13 +985,51 @@ fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value>
             let Some(items) = items.as_array().filter(|items| !items.is_empty()) else {
                 break;
             };
-            let last = &items[items.len() - 1];
+            let index = if key == "scriptlet_trace" {
+                items
+                    .iter()
+                    .enumerate()
+                    .min_by_key(
+                        |(_, row)| match (row["phase"].as_str(), row["status"].as_str()) {
+                            (Some("registered" | "hook_installed" | "mutation" | "error"), _)
+                            | (
+                                Some("invoked" | "handler_executed"),
+                                Some("applied" | "failed" | "partial" | "unknown"),
+                            ) => 2,
+                            _ if row["repeat_count"].is_u64() => 1,
+                            _ => 0,
+                        },
+                    )
+                    .map_or(0, |(index, _)| index)
+            } else {
+                items.len() - 1
+            };
+            let last = &items[index];
             let item_bytes = last.to_string().len() + usize::from(items.len() > 1);
             let response_epoch = last["response_epoch_ms"].as_u64();
+            let scriptlet_drop = (key == "scriptlet_trace").then(|| {
+                let epoch = last["epoch_ms"].as_u64();
+                (
+                    last["repeat_count"].as_u64().unwrap_or(1),
+                    last["first_epoch_ms"].as_u64().or(epoch),
+                    last["last_epoch_ms"].as_u64().or(epoch),
+                )
+            });
             if key == "media_pipeline" {
                 drop_media_pipeline_event(&mut value[key]);
             } else if let Some(items) = value[key].as_array_mut() {
-                items.pop();
+                items.remove(index);
+            }
+            if let Some((count, first, last)) = scriptlet_drop {
+                let dropped = value["scriptlet_trace_dropped"].as_u64().unwrap_or(0);
+                value["scriptlet_trace_dropped"] = json!(dropped.saturating_add(count));
+                for epoch in first.into_iter().chain(last) {
+                    include_dropped_epoch(&mut value["scriptlet_trace_dropped_range"], epoch);
+                }
+                value["observer_diagnostics"]["scriptlet_trace_dropped"] =
+                    value["scriptlet_trace_dropped"].clone();
+                value["observer_diagnostics"]["scriptlet_trace_dropped_range"] =
+                    value["scriptlet_trace_dropped_range"].clone();
             }
             if let Some(dropped) =
                 counter.and_then(|field| value.get_mut("observer_diagnostics")?.get_mut(field))
@@ -1684,12 +1723,11 @@ const TIMELINE: &str = r#"(() => {
         status: typeof e?.status === 'number' ? e.status : null
     })) : null;
     const st = window.__zeusQaScriptletTrace;
-    const scriptlet = Array.isArray(st?.events) ? st.events.slice(-120) : [];
-    const scriptlet_dropped = typeof st?.dropped === 'number' ? st.dropped : 0;
+    const scriptlet = st?.events;
     const pipeline = window.__zeusQaMediaPipeline;
     const nav = window.__zeusQaNavTransitions;
     const runtime = window.__zeusQaRuntimeDiag;
-    return { yt, scriptlet, scriptlet_dropped,
+    return { yt, scriptlet, scriptlet_dropped: st?.dropped, scriptlet_dropped_range: st?.droppedRange,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events?.slice(-60)},
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
@@ -2053,7 +2091,7 @@ impl Observation {
             .map(|events| {
                 events
                     .iter()
-                    .take(120)
+                    .take(MAX_SCRIPTLET_TRACE_EVENTS)
                     .filter_map(scriptlet_trace_event)
                     .collect()
             })
@@ -2070,6 +2108,11 @@ impl Observation {
         payload["media_pipeline"] = pipeline;
         payload["youtube_timeline"] = json!(yt_events);
         payload["scriptlet_trace_dropped"] = json!(scriptlet_dropped);
+        let scriptlet_range = scriptlet_trace_dropped_range(
+            val.map_or(&Value::Null, |v| &v["scriptlet_dropped_range"]),
+            scriptlet_dropped,
+        );
+        payload["scriptlet_trace_dropped_range"] = scriptlet_range.clone();
         // Fixed classifications avoid sharing console arguments, text, stack,
         // URLs or object previews, all of which can contain credentials.
         let console_events = self.console_enabled.get().then(|| self.console.take());
@@ -2159,6 +2202,8 @@ impl Observation {
                         truncated_bodies + oversized,
                     );
                     let diagnostics = &mut payload["observer_diagnostics"];
+                    diagnostics["scriptlet_trace_dropped"] = json!(scriptlet_dropped);
+                    diagnostics["scriptlet_trace_dropped_range"] = scriptlet_range;
                     diagnostics["body_drain_waited_ms"] =
                         drain_diagnostics["body_drain_waited_ms"].clone();
                     diagnostics["body_in_flight_at_end"] =

@@ -18,6 +18,7 @@ function installProbe(overrides = {}, contextKind = "top_frame") {
     }
     const page = {
         URL,
+        TextEncoder,
         EventTarget,
         HTMLMediaElement: MediaElement,
         location: new URL("https://example.test/start"),
@@ -77,6 +78,74 @@ test("scriptlet trace assigns document order and frame context and validates tim
         assert.equal(invoked.started_epoch_ms, 0);
         assert.equal(invoked.finished_epoch_ms, null);
         assert.equal(invoked.duration_ms, null);
+    }
+});
+
+test("scriptlet trace pins important events, coalesces routine hits and reports exact overflow", () => {
+    let now = 0;
+    const { page } = installProbe({ performance: { now: () => ++now, timeOrigin: 1000 } });
+    runInNewContext(String.raw`
+        function pageCaller() {
+            const trace = window.__zeusQaScriptletTrace;
+            function __qaRecord(entry) { trace.record({ scriptlet: "sample", ...entry }); }
+            const __qaWrapParse = new Proxy(__qaRecord, {
+                apply(fn, receiver, args) { return Reflect.apply(fn, receiver, args); }
+            });
+            __qaWrapParse({ phase: "registered", status: "registered" });
+            __qaWrapParse({ phase: "hook_installed", status: "installed" });
+            __qaWrapParse({ phase: "handler_executed", status: "applied", changed_count: 1 });
+            for (let i = 0; i < 500; i++) {
+                __qaWrapParse({ phase: "handler_executed", status: "no_change", target: "JSON.parse" });
+            }
+            for (let i = 0; i < 200; i++) __qaWrapParse({ phase: "started", target: "distinct-" + i });
+        }
+        pageCaller();
+    `, page);
+    const trace = page.__zeusQaScriptletTrace;
+    const events = Array.from(trace.events);
+    assert.deepEqual(events.slice(0, 3).map(row => [row.phase, row.status]), [
+        ["registered", "registered"], ["hook_installed", "installed"], ["handler_executed", "applied"],
+    ]);
+    assert.equal(events[2].changed_count, 1);
+    const routine = events.filter(row => row.status === "no_change");
+    assert.equal(routine.length, 1);
+    assert.equal(routine[0].repeat_count, 500);
+    assert.equal(routine[0].first_epoch_ms, 1004);
+    assert.equal(routine[0].last_epoch_ms, 1503);
+    assert.ok(trace.dropped > 0);
+    assert.equal(trace.dropped + events.length + 499, 703);
+    assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 1504, to_epoch_ms: events[4].epoch_ms - 1 });
+    assert.equal(JSON.stringify(trace.summary.events), JSON.stringify(trace.events));
+    assert.ok(Buffer.byteLength(JSON.stringify(events)) <= 64 * 1024);
+    assert.ok(events.every(row => row.caller_source === "page_or_scriptlet" && /^pageCaller:/.test(row.caller)));
+});
+
+test("routine bucket eviction counts occurrences and spans out-of-order events", () => {
+    const { page } = installProbe();
+    const trace = page.__zeusQaScriptletTrace;
+    trace.record({ phase: "invoked", status: "no_change", target: "first", epoch_ms: 1400 });
+    trace.record({ phase: "invoked", status: "no_change", target: "first", epoch_ms: 1200 });
+    assert.equal(trace.droppedRange, null);
+    for (let i = 0; i < 48; i++) {
+        trace.record({ phase: "invoked", status: "no_change", target: "bucket-" + i, epoch_ms: 1250 + i });
+    }
+    assert.equal(trace.events.length, 48);
+    assert.equal(trace.dropped, 2);
+    assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 1200, to_epoch_ms: 1400 });
+});
+
+test("caller attribution distinguishes filtered frames from unavailable frames", () => {
+    for (const [stack, source] of [
+        ["Error\n    at __traceCaller (observer.js:1:1)\n    at Reflect.apply (observer.js:2:1)\n" +
+            "    at Proxy.apply (observer.js:3:1)\n    at Object.__qaWrapFetch (observer.js:4:1)\n" +
+            "    at __qaOutcome (observer.js:5:1)", "observer_filtered_out"],
+        [undefined, "unknown"],
+    ]) {
+        const { page } = installProbe({ Error: class { constructor() { this.stack = stack; } } });
+        page.__zeusQaScriptletTrace.record({ scriptlet: "sample", phase: "registered" });
+        const [row] = page.__zeusQaScriptletTrace.events;
+        assert.equal(row.caller, null);
+        assert.equal(row.caller_source, source);
     }
 });
 
@@ -291,8 +360,12 @@ test("generic hook installation and asynchronous outcomes have distinct timestam
             Response.prototype.json = function (...args) {
                 const index = ++calls;
                 return window.returnedPromise = Reflect.apply(original, this, args).then(payload => {
-                    if (index === 1) payload.label = "updated";
+                    if (index === 1) return window.replacement = { ...payload, label: "updated" };
                     if (index === 3) throw window.expectedError;
+                    if (index === 4) {
+                        payload.label = "mutated";
+                        window.mutated = payload;
+                    }
                     return payload;
                 });
             };
@@ -308,10 +381,10 @@ test("generic hook installation and asynchronous outcomes have distinct timestam
             ? "const __qaVersion = 42;\n" + wrappers + "\n__qaInvoke('fixture', " + install + ");"
             : install + "();", page);
         const outcomes = [];
-        for (let index = 0; index < 3; index++) {
+        for (let index = 0; index < 4; index++) {
             at(20 + index * 10);
             const promise = runInNewContext(String.raw`
-                (() => {
+                (function callResponse() {
                     const response = new Response();
                     response.payload = { label: "original" };
                     return response.json();
@@ -319,7 +392,12 @@ test("generic hook installation and asynchronous outcomes have distinct timestam
             `, page);
             assert.equal(promise, page.returnedPromise);
             at(25 + index * 10);
-            try { outcomes.push((await promise).label); }
+            try {
+                const value = await promise;
+                if (index === 0) assert.equal(value, page.replacement);
+                if (index === 3) assert.equal(value, page.mutated);
+                outcomes.push(value.label);
+            }
             catch (error) {
                 assert.equal(error, page.expectedError);
                 outcomes.push("failed");
@@ -330,7 +408,7 @@ test("generic hook installation and asynchronous outcomes have distinct timestam
         return { outcomes, events: Array.from(page.__zeusQaScriptletTrace.events) };
     }
     const { outcomes, events } = await run(true);
-    assert.deepEqual(outcomes, ["updated", "original", "failed", "updated"]);
+    assert.deepEqual(outcomes, ["updated", "original", "failed", "mutated", "updated"]);
     assert.deepEqual(outcomes, (await run(false)).outcomes);
     const installs = events.filter(row => row.phase === "hook_installed");
     assert.deepEqual(installs.map(row => row.target), ["JSON.parse", "Response.prototype.json"]);
@@ -338,17 +416,80 @@ test("generic hook installation and asynchronous outcomes have distinct timestam
         && row.started_epoch_ms === 1005 && row.finished_epoch_ms === 1005 && row.rule_version === 42));
     assert.equal(events.some(row => row.phase === "mutation"), false);
     const handlers = events.filter(row => row.phase === "handler_executed");
-    assert.deepEqual(handlers.map(row => row.status), ["applied", "no_change", "failed", "applied"]);
-    assert.deepEqual(handlers.map(row => row.epoch_ms), [1020, 1030, 1040, 1060]);
-    assert.deepEqual(handlers.map(row => row.finished_epoch_ms), [1025, 1035, 1045, 1060]);
-    assert.deepEqual(handlers.map(row => row.duration_ms), [5, 5, 5, 0]);
-    assert.ok(handlers.slice(0, 3).every(row => row.request_url_hint === "https://example.test/api/item"));
-    assert.equal(handlers[0].diff[0].path, "$.payload.label");
+    assert.deepEqual(handlers.map(row => row.status), ["applied", "partial", "failed", "applied", "applied"]);
+    assert.deepEqual(handlers.map(row => row.epoch_ms), [1020, 1030, 1040, 1050, 1060]);
+    assert.deepEqual(handlers.map(row => row.finished_epoch_ms), [1025, 1035, 1045, 1055, 1060]);
+    assert.deepEqual(handlers.map(row => row.duration_ms), [5, 5, 5, 5, 0]);
+    assert.ok(handlers.slice(0, 4).every(row => row.request_url_hint === "https://example.test/api/item"));
+    assert.equal(handlers[0].observation_scope, "async_return_value");
+    assert.equal(handlers[0].observability_reason, "async_response_replaced");
+    assert.equal(handlers[0].return_changed, true);
+    assert.equal(handlers[0].target_changed, null);
+    assert.equal(handlers[0].diff[0].path, "return.label");
     assert.equal(handlers[0].diff[0].after.preview, "updated");
+    assert.match(handlers[0].caller, /^callResponse:/);
+    assert.equal(handlers[0].caller_source, "page_or_scriptlet");
     assert.equal(handlers[1].changed_count, 0);
-    assert.equal(handlers[3].diff[0].path, "$.label");
-    assert.equal(handlers[3].request_url_hint, null);
+    assert.equal(handlers[3].observation_scope, "async_return_value");
+    assert.equal(handlers[3].diff[0].path, "return.label");
+    assert.equal(handlers[3].diff[0].after.preview, "mutated");
+    assert.equal(handlers[4].diff[0].path, "return.label");
+    assert.equal(handlers[4].request_url_hint, null);
     assert.ok(handlers.every(row => row.request_id === null));
+});
+
+test("handler observation separates argument, receiver and return diffs and reports incomplete values", async () => {
+    const { page } = installProbe({ ReadableStream });
+    const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
+    const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
+    const original = runInNewContext("const __qaVersion = 42;\n" + wrappers + String.raw`
+        const resultStream = new ReadableStream();
+        __qaInvoke('sample', () => {
+            window.fetch = function (object) {
+                if (object) { object.flag = true; return object; }
+                return window.returnedPromise = Promise.resolve(resultStream);
+            };
+            window.XMLHttpRequest = function () {};
+            // Install a base method before the separate receiver hook is registered.
+            XMLHttpRequest.prototype.send = function () {};
+            const parse = JSON.parse;
+            JSON.parse = function (text) {
+                const value = parse(text);
+                return value.replace ? { ...value, flag: true } : value;
+            };
+        });
+        __qaInvoke('receiver', () => {
+            XMLHttpRequest.prototype.send = function () { this.flag = true; };
+        });
+        const arg = { flag: false };
+        const argResult = fetch(arg);
+        if (argResult !== arg || !arg.flag) throw new Error("argument identity changed");
+        const xhr = new XMLHttpRequest();
+        xhr.flag = false;
+        xhr.send();
+        JSON.parse('{"replace":true}');
+        JSON.parse('{"shallow":true,"a":{"b":{"c":{"d":{"value":1}}}}}');
+        fetch();
+    `, page);
+    assert.equal(original, page.returnedPromise);
+    const stream = await original;
+    assert.ok(stream instanceof ReadableStream);
+    assert.equal(stream.locked, false);
+    const calls = Array.from(page.__zeusQaScriptletTrace.events)
+        .filter(row => row.phase === "handler_executed" && row.op === "call");
+    assert.deepEqual(calls.map(row => [row.status, row.observation_scope]), [
+        ["applied", "argument"], ["applied", "target_object"], ["applied", "return_value"],
+        ["partial", "multiple"], ["unknown", "unobservable"],
+    ]);
+    assert.deepEqual(calls.slice(0, 3).map(row => Array.from(row.diff, diff => diff.path)), [
+        ["arg[0].flag"], ["target.flag"], ["return.flag"],
+    ]);
+    assert.deepEqual(calls.slice(0, 3).map(row => [row.arg_changed, row.target_changed, row.return_changed]), [
+        [true, null, null], [null, true, null], [false, null, true],
+    ]);
+    assert.equal(calls[3].observability_reason, "depth_limit_reached");
+    assert.equal(calls[3].return_changed, null);
+    assert.equal(calls[4].observability_reason, "opaque_stream");
 });
 
 test("generic hooks preserve setter and network calls while reporting only observed request hints", () => {

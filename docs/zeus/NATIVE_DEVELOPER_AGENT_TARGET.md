@@ -124,12 +124,14 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   `no_change` means none was observed within that coverage. Deferred
   mutations are visible where the adapter emits mutation events.
   `failed` indicates an exception that reached the dispatch boundary.
-  The document-local ring can record subframe context. The current Work
-  collector reads the selected top document's ring.
+  The document-local trace can record subframe context. The current Work
+  collector reads the selected top document's trace.
   When a comparison is available, `diff` contains up to 24
   redacted add, remove, or replace entries, with `changed_count` and
-  `diff_truncated` describing the comparison. A depth-limited comparison
-  with no confirmed changes reports `skipped`.
+  `diff_truncated` describing the comparison. A depth-limited generic
+  handler comparison with some coverage and no confirmed changes reports
+  `partial`. The direct mutation diff helper retains its `skipped` status
+  for a depth-limited comparison without confirmed changes.
   The generic `media_pipeline` probe captures HTML audio/video and MSE
   transitions on instrumented documents, including sites outside YouTube.
   Media rows can identify `media_instance_id`, `playback_session_id`,
@@ -680,15 +682,36 @@ expose up to six `candidate_request_ids` and leave `request_id` unset.
 Windows QA tracing records `hook_installed` with status `installed` for
 generic filter hooks added during initialization. Subsequent calls to
 wrappable hooks emit `handler_executed` with the call's start time, finish
-time, duration, and a bounded structural comparison of observable state.
-`no_change` means the sampled comparison found no change. Diffs can be
-truncated. When a response provides no observable baseline, the comparison
-is `unknown`. The observer does not read its stream to create a baseline.
-The request URL and method are filled only when directly observed.
-The hook observer returns the original value or promise. In QA, the proxy
-has a distinct function identity, and observing a native promise adds a
-reaction that can affect unhandled-rejection reporting. Native site adapters
-retain their existing instrumentation.
+time, duration, and bounded structural comparisons. `arg_changed`,
+`target_changed`, and `return_changed` each report true, false, or null.
+`observation_scope` identifies the affected surface, and diff paths start
+with `arg[n]`, `target`, or `return`. Argument and target comparisons cover
+the synchronous call. A promise returned by a body hook can be compared
+against the already requested result of a single body read delegated
+synchronously on the same receiver. The observer returns the exact value
+or promise and leaves streams untouched. `no_change` means the sampled
+surfaces were comparable and unchanged. `partial` indicates some coverage
+with no observed change and remaining gaps. `unknown` indicates no usable
+comparison. `observability_reason` identifies gaps such as an opaque stream,
+missing baseline, or a snapshot limit. The proxy has a distinct QA function
+identity. Attaching a native promise reaction can affect unhandled-rejection
+reporting.
+
+The document-local trace pins up to 64 registration, installation, mutation,
+error, and significant invocation or handler rows. It aggregates up to 48
+routine groups by scriptlet, phase, target, operation, status, and sanitized
+request URL hint, alongside a tail of up to 120 other rows. Groups carry
+`repeat_count`, `first_epoch_ms`, and `last_epoch_ms`. Their representative
+call metadata describes the first occurrence. Repeated groups have
+`correlation_status:"aggregated"` and no single request ID. Bounded exports
+order rows by occurrence time, trim lower-priority rows first, and expose
+`scriptlet_trace_dropped` and `scriptlet_trace_dropped_range` in the payload
+and observer diagnostics. The interval spans evicted occurrences and is null
+when there were no evictions. Experiment time filters may include a whole
+group whose span intersects the sample window. The total applies to that
+group's full retained span. `caller_source` reports a page or scriptlet
+frame, filtered observer frames, or unknown attribution. Native site
+adapters retain their existing instrumentation.
 Both operations return run metadata and
 expand retained network responses, network failures, scriptlet traces, SPA
 transitions (`spa_transition`), and media lifecycle events (`media_pipeline`)
