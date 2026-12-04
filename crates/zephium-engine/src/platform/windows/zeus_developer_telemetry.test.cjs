@@ -87,7 +87,8 @@ test("scriptlet trace pins important events, coalesces routine hits and reports 
     runInNewContext(String.raw`
         function pageCaller() {
             const trace = window.__zeusQaScriptletTrace;
-            function __qaRecord(entry) { trace.record({ scriptlet: "sample", ...entry }); }
+            let epoch = 1000;
+            function __qaRecord(entry) { trace.record({ scriptlet: "sample", epoch_ms: ++epoch, ...entry }); }
             const __qaWrapParse = new Proxy(__qaRecord, {
                 apply(fn, receiver, args) { return Reflect.apply(fn, receiver, args); }
             });
@@ -116,7 +117,7 @@ test("scriptlet trace pins important events, coalesces routine hits and reports 
     assert.equal(trace.dropped + events.length + 499, 703);
     assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 1504, to_epoch_ms: events[4].epoch_ms - 1 });
     assert.equal(JSON.stringify(trace.summary.events), JSON.stringify(trace.events));
-    assert.ok(Buffer.byteLength(JSON.stringify(events)) <= 64 * 1024);
+    assert.ok(Buffer.byteLength(JSON.stringify(events.slice(3))) <= 64 * 1024);
     assert.ok(events.every(row => row.caller_source === "page_or_scriptlet" && /^pageCaller:/.test(row.caller)));
 });
 
@@ -126,12 +127,79 @@ test("routine bucket eviction counts occurrences and spans out-of-order events",
     trace.record({ phase: "invoked", status: "no_change", target: "first", epoch_ms: 1400 });
     trace.record({ phase: "invoked", status: "no_change", target: "first", epoch_ms: 1200 });
     assert.equal(trace.droppedRange, null);
-    for (let i = 0; i < 48; i++) {
+    for (let i = 0; i < 64; i++) {
         trace.record({ phase: "invoked", status: "no_change", target: "bucket-" + i, epoch_ms: 1250 + i });
     }
-    assert.equal(trace.events.length, 48);
+    assert.equal(trace.events.length, 64);
     assert.equal(trace.dropped, 2);
     assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 1200, to_epoch_ms: 1400 });
+});
+
+test("uncertain floods leave all protected scriptlet slots intact and report observer overhead", () => {
+    let now = 0;
+    const { page } = installProbe({ performance: { now: () => ++now / 8, timeOrigin: 1000 } });
+    const trace = page.__zeusQaScriptletTrace;
+    const expected = [];
+    const record = (phase, status, target, epoch_ms, details) =>
+        trace.record({ scriptlet: "fixture", phase, status, target, epoch_ms, ...details });
+    const protect = (phase, status, i, changed_count) => {
+        const target = phase + "-" + i;
+        record(phase, status, target, 1000 + i, { changed_count });
+        expected.push([phase, status ?? "applied", target, 1000 + i, changed_count ?? null, "observed"]);
+    };
+    for (let i = 0; i < 300; i++) {
+        if (i < 32) protect(i % 2 ? "registered" : "hook_installed", i % 2 ? "registered" : "installed", i);
+        if (i < 48) protect(["handler_executed", "invoked", "mutation"][i % 3], i % 3 === 1 ? undefined : "applied", i, 1);
+        if (i < 32) protect(i % 2 ? "error" : "started", "failed", i);
+        for (const status of ["partial", "unknown"]) {
+            record("handler_executed", status, "routine", 2000 + i, { changed_count: 1 });
+            if (i < 40) record("mutation", status, "overflow-" + i, 3000 + i);
+        }
+    }
+    for (const [scope, reason] of [["argument", "limited"], ["return_value", "limited"], ["argument", "other"]]) {
+        record("handler_executed", "partial", "scoped", 4000, {
+            observation_scope: scope, observability_reason: reason,
+        });
+    }
+    const rows = Array.from(trace.events);
+    const protectedRows = rows.filter(row => row.observation_certainty === "observed");
+    assert.deepEqual(protectedRows.map(row => [
+        row.phase, row.status, row.target, row.epoch_ms, row.changed_count, row.observation_certainty,
+    ]), expected);
+    for (const status of ["partial", "unknown"]) {
+        const [row, ...duplicates] = rows.filter(row => row.target === "routine" && row.status === status);
+        assert.equal(duplicates.length, 0);
+        assert.equal(row.repeat_count, 300);
+        assert.equal(row.first_epoch_ms, 2000);
+        assert.equal(row.last_epoch_ms, 2299);
+        assert.equal(row.observation_certainty, status);
+    }
+    assert.equal(rows.filter(row => row.target === "scoped").length, 3);
+    assert.equal(rows.filter(row => row.repeat_count !== undefined).length, 64);
+    assert.equal(trace.dropped, 21);
+    assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 3000, to_epoch_ms: 3010 });
+    trace.diffValues({ value: 1 }, { value: 2 });
+    const overhead = trace.overhead;
+    assert.equal(overhead.record_calls, 795);
+    assert.equal(overhead.aggregated_hits, 598);
+    assert.equal(overhead.diff_calls, 1);
+    assert.equal(overhead.total_ms, 796 / 8);
+    assert.equal(overhead.max_call_ms, 1 / 8);
+
+    // Exhaust the change byte budget without evicting either of the other protected buckets.
+    const isInitOrError = row => row.observation_certainty === "observed" && (
+        row.phase === "registered" || row.phase === "hook_installed" || row.status === "failed"
+    );
+    const diff = Array.from({ length: 24 }, (_, i) => ({
+        path: "$.field" + i, op: "replace",
+        before: { type: "string", preview: "a".repeat(80) },
+        after: { type: "string", preview: "b".repeat(80) },
+    }));
+    for (let i = 0; i < 48; i++) record("mutation", "applied", "wide-" + i, 5000 + i, { diff });
+    const afterOverflow = Array.from(trace.events);
+    assert.deepEqual(afterOverflow.filter(isInitOrError), protectedRows.filter(isInitOrError));
+    assert.ok(afterOverflow.some(row => row.target === "wide-47"));
+    assert.ok(afterOverflow.filter(row => row.target?.startsWith("wide-")).length < 48);
 });
 
 test("caller attribution distinguishes filtered frames from unavailable frames", () => {

@@ -20,8 +20,8 @@ use super::zeus_developer_telemetry::{
     clock_skew_ms, correlate_scriptlet_trace_with_network, diagnostic_path,
     drop_media_pipeline_event, epoch_ms, include_dropped_epoch, media_pipeline,
     media_pipeline_drop_field, navigation_transitions, origin_path, page_session_id,
-    runtime_diagnostics, scriptlet_trace_dropped_range, scriptlet_trace_event,
-    youtube_timeline_event, MAX_SCRIPTLET_TRACE_EVENTS,
+    runtime_diagnostics, scriptlet_observer_overhead, scriptlet_trace_dropped_range,
+    scriptlet_trace_event, youtube_timeline_event, MAX_SCRIPTLET_TRACE_EVENTS,
 };
 
 pub(crate) mod body_store;
@@ -991,11 +991,17 @@ fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value>
                     .enumerate()
                     .min_by_key(
                         |(_, row)| match (row["phase"].as_str(), row["status"].as_str()) {
-                            (Some("registered" | "hook_installed" | "mutation" | "error"), _)
-                            | (
-                                Some("invoked" | "handler_executed"),
-                                Some("applied" | "failed" | "partial" | "unknown"),
-                            ) => 2,
+                            (_, Some("partial" | "unknown")) => {
+                                u8::from(row["repeat_count"].is_u64())
+                            }
+                            (_, Some("failed"))
+                            | (Some("registered" | "hook_installed" | "mutation" | "error"), _)
+                            | (Some("invoked" | "handler_executed"), Some("applied")) => 2,
+                            (Some("invoked" | "handler_executed"), _)
+                                if row["changed_count"].as_u64().unwrap_or(0) > 0 =>
+                            {
+                                2
+                            }
                             _ if row["repeat_count"].is_u64() => 1,
                             _ => 0,
                         },
@@ -1728,6 +1734,7 @@ const TIMELINE: &str = r#"(() => {
     const nav = window.__zeusQaNavTransitions;
     const runtime = window.__zeusQaRuntimeDiag;
     return { yt, scriptlet, scriptlet_dropped: st?.dropped, scriptlet_dropped_range: st?.droppedRange,
+        scriptlet_observer_overhead: st?.overhead,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events?.slice(-60)},
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
@@ -2204,6 +2211,11 @@ impl Observation {
                     let diagnostics = &mut payload["observer_diagnostics"];
                     diagnostics["scriptlet_trace_dropped"] = json!(scriptlet_dropped);
                     diagnostics["scriptlet_trace_dropped_range"] = scriptlet_range;
+                    diagnostics["scriptlet_observer_overhead"] = val
+                        .and_then(|v| {
+                            scriptlet_observer_overhead(&v["scriptlet_observer_overhead"])
+                        })
+                        .unwrap_or(Value::Null);
                     diagnostics["body_drain_waited_ms"] =
                         drain_diagnostics["body_drain_waited_ms"].clone();
                     diagnostics["body_in_flight_at_end"] =

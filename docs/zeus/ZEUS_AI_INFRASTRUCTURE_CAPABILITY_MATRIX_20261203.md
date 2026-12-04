@@ -121,14 +121,20 @@ milliseconds and duration. Guard decisions carry `not_executed` with a
 reason and absent timing. Invocation outcomes describe synchronous
 evidence from watched property descriptors and existing mutation hooks.
 Mutation rows can include bounded redacted `target`, `op`, previews,
-and a structured `diff`. Work reads the top document's trace. A 64-row
-priority tier retains registration, installation, mutation, error, and
-significant invocation or handler evidence. Repeated routine events share
-up to 48 buckets with `repeat_count`, `first_epoch_ms`, and `last_epoch_ms`.
-Up to 120 other recent events share the chronologically ordered export.
-The byte budget evicts lower-priority rows first. Observe and experiment
-results expose the evicted occurrence count and epoch span via
+and a structured `diff`. Work reads the top document's trace. Independent
+protected buckets retain up to 32 registration or installation rows, 48
+mutation or applied/changed invocation and handler rows, and 32 error or
+failed rows. Each bucket has its own byte limit. The additive
+`observation_certainty` field carries `observed`, `partial`, or `unknown`.
+Partial and unknown outcomes aggregate alongside routine outcomes and use
+no protected slots. Up to 64 groups carry `repeat_count`, `first_epoch_ms`,
+and `last_epoch_ms`. Groups and up to 120 other recent rows share a 64 KiB
+budget that evicts tail rows first. Observe and experiment results expose
+the evicted occurrence count and epoch span via
 `scriptlet_trace_dropped` and `scriptlet_trace_dropped_range`.
+Both report document-lifetime QA scriptlet observer cost in
+`observer_diagnostics.scriptlet_observer_overhead`, including record, diff,
+and aggregation hit counts plus cumulative and maximum call time.
 
 QA-only generic filter instrumentation adds `hook_installed` (status
 `installed`) and `handler_executed`. Handler rows carry the call's start,

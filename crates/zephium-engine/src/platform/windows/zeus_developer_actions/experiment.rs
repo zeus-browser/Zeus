@@ -1,8 +1,8 @@
 //! Fixed startup sampling and a one-shot native reload witness.
 use super::super::zeus_developer_telemetry::{
     clock_skew_ms, correlate_scriptlet_trace_with_network, media_pipeline, navigation_transitions,
-    next_nav_id, page_session_id, runtime_diagnostics, scriptlet_trace_dropped_range,
-    MAX_SCRIPTLET_TRACE_EVENTS,
+    next_nav_id, page_session_id, runtime_diagnostics, scriptlet_observer_overhead,
+    scriptlet_trace_dropped_range, MAX_SCRIPTLET_TRACE_EVENTS,
 };
 use super::{
     add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
@@ -928,7 +928,8 @@ pub(super) const STARTUP_TIMELINE: &str = r#"(() => {
                          buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary},
         scriptlet: st?.events,
         scriptlet_dropped: st?.dropped,
-        scriptlet_dropped_range: st?.droppedRange
+        scriptlet_dropped_range: st?.droppedRange,
+        scriptlet_observer_overhead: st?.overhead
     };
 })()"#;
 
@@ -1085,6 +1086,9 @@ fn payload(
         "scriptlet_trace":scriptlet_trace,
         "scriptlet_trace_dropped":scriptlet_dropped,
         "scriptlet_trace_dropped_range":scriptlet_trace_dropped_range(&qa["scriptlet_dropped_range"], scriptlet_dropped),
+        "observer_diagnostics":{
+            "scriptlet_observer_overhead":scriptlet_observer_overhead(&qa["scriptlet_observer_overhead"])
+        },
         "nav_to_playing_ms":nav_to_playing,"ttfb_ms":navigation["ttfb_ms"],
         "dom_content_loaded_ms":navigation["dom_content_loaded_ms"],
         "ad_showing_seen":ad_showing_seen,"player_api_count":player_api_count,
@@ -1971,6 +1975,8 @@ fn collect_sample(
             })
             .unwrap_or_default();
         payload["nav_id"] = json!(nav_id);
+        let scriptlet_overhead =
+            payload["observer_diagnostics"]["scriptlet_observer_overhead"].take();
         payload["observer_diagnostics"] = network::observer_diagnostics(
             &nav_id,
             skew.get(),
@@ -1982,6 +1988,7 @@ fn collect_sample(
             payload["scriptlet_trace_dropped"].clone();
         payload["observer_diagnostics"]["scriptlet_trace_dropped_range"] =
             payload["scriptlet_trace_dropped_range"].clone();
+        payload["observer_diagnostics"]["scriptlet_observer_overhead"] = scriptlet_overhead;
         payload["observer_diagnostics"]["body_drain_waited_ms"] = drain_diagnostics
             .get("body_drain_waited_ms")
             .cloned()

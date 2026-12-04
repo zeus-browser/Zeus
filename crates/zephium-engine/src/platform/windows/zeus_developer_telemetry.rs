@@ -16,11 +16,12 @@ const MAX_REPLY_BYTES: usize = 256 * 1024;
 const MAX_PATH_LENGTH: usize = 512;
 const MAX_TIMELINE_EVENTS: usize = 160;
 const MAX_MEDIA_PIPELINE_EVENTS: usize = 120;
-pub(super) const MAX_SCRIPTLET_TRACE_EVENTS: usize = 64 + 48 + 120;
+pub(super) const MAX_SCRIPTLET_TRACE_EVENTS: usize = 32 + 48 + 32 + 64 + 120;
 // Work chrome embeds pretty JSON in a Work objective (8 KiB), alongside
 // the tab context, numeric summary, and the person's diagnostic request.
 const MAX_PRETTY_TELEMETRY_BYTES: usize = 32 * 1024;
 
+#[cfg(feature = "zeus-qa-trace")]
 pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     "use strict";
     if (location.protocol !== "http:" && location.protocol !== "https:") return;
@@ -139,7 +140,21 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         return { value: visit(value, 0), reason };
     };
-    const diffValues = (before, after, maxEntries = 24, coverage, root = "$") => {
+    let recordCalls = 0, diffCalls = 0, aggregatedHits = 0, totalMs = 0, maxCallMs = 0;
+    const finishCall = started => {
+        const ms = __elapsed() - started;
+        if (Number.isFinite(ms) && ms >= 0) {
+            totalMs += ms;
+            maxCallMs = Math.max(maxCallMs, ms);
+        }
+    };
+    const diffValues = (before, after, maxEntries, coverage, root) => {
+        const started = __elapsed();
+        diffCalls++;
+        try { return __traceDiffValues(before, after, maxEntries, coverage, root); }
+        finally { finishCall(started); }
+    };
+    const __traceDiffValues = (before, after, maxEntries = 24, coverage, root = "$") => {
         const diff = [];
         const limit = Number.isSafeInteger(maxEntries) ? Math.max(0, Math.min(24, maxEntries)) : 24;
         const activeBefore = new WeakMap();
@@ -258,32 +273,36 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const statuses = new Set(["registered", "not_executed", "applied", "no_change", "partial", "failed", "skipped", "unknown", "installed"]);
         const scopes = new Set(["argument", "target_object", "return_value", "async_return_value", "multiple", "unobservable"]);
         const callerSources = new Set(["page_or_scriptlet", "observer_filtered_out", "unknown"]);
-        const importantPhases = new Set(["registered", "hook_installed", "mutation", "error"]);
-        const importantStatuses = new Set(["applied", "failed", "partial", "unknown"]);
-        const routineStatuses = new Set(["no_change", "not_executed", "skipped"]);
-        const pinned = new Map(), routine = new Map(), tail = new Map();
+        const routineStatuses = new Set(["no_change", "not_executed", "skipped", "partial", "unknown"]);
+        const bucket = (cap, byteLimit) => ({ rows: new Map(), cap, byteLimit, bytes: 0 });
+        // Separate byte limits keep large diffs from taking space from another protected tier.
+        const init = bucket(32, 24 * 1024);
+        const change = bucket(48, 40 * 1024);
+        const error = bucket(32, 24 * 1024);
+        const routine = bucket(64, 64 * 1024);
+        const tail = bucket(120, 64 * 1024);
         const encoder = new TextEncoder();
         const encode = encoder.encode.bind(encoder);
-        let bytes = 2, dropped = 0, droppedRange = null, order = 0;
+        let dropped = 0, droppedRange = null, order = 0;
         const evict = tier => {
-            const key = tier.keys().next().value;
-            const item = tier.get(key);
-            tier.delete(key);
-            bytes -= item.bytes;
+            const key = tier.rows.keys().next().value;
+            const item = tier.rows.get(key);
+            tier.rows.delete(key);
+            tier.bytes -= item.bytes;
             const row = item.row;
             dropped += row.repeat_count ?? 1;
             droppedRange = includeDroppedEpoch(droppedRange, row.first_epoch_ms ?? row.epoch_ms);
             droppedRange = includeDroppedEpoch(droppedRange, row.last_epoch_ms ?? row.epoch_ms);
         };
-        const retain = (tier, key, cap, row) => {
-            if (tier.size === cap) evict(tier);
+        const retain = (tier, key, row) => {
+            if (tier.rows.size === tier.cap) evict(tier);
             const size = encode(__stringify(row)).length + 1;
-            tier.set(key, { row: Object.freeze(row), bytes: size });
-            bytes += size;
-            // Lower priority rows can only consume budget left by the higher tiers.
-            while (bytes > 64 * 1024) evict(tail.size ? tail : routine.size ? routine : pinned);
+            tier.rows.set(key, { row: Object.freeze(row), bytes: size });
+            tier.bytes += size;
+            while (tier.bytes > tier.byteLimit) evict(tier);
+            while (routine.bytes + tail.bytes + 2 > 64 * 1024) evict(tail.rows.size ? tail : routine);
         };
-        const events = () => [...pinned.values(), ...routine.values(), ...tail.values()]
+        const events = () => [init, change, error, routine, tail].flatMap(tier => [...tier.rows.values()])
             .map(item => item.row).sort((a, b) => a.epoch_ms - b.epoch_ms || a.execution_order - b.execution_order);
         const integer = (value, min = 0) => Number.isSafeInteger(value) && value >= min ? value : null;
         const boolean = value => typeof value === "boolean" ? value : null;
@@ -305,91 +324,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     });
                 },
                 record(entry) {
-                    if (!entry || typeof entry !== "object") return;
-                    if (!phases.has(entry.phase)) return;
-                    const status = statuses.has(entry.status) ? entry.status
-                        : entry.phase === "error" ? "failed" : entry.phase === "skipped" ? "skipped"
-                        : null;
-                    const target = __traceText(entry.target, 96);
-                    const scriptlet = __traceText(entry.scriptlet, 64) ?? "unknown";
-                    const op = __traceText(entry.op, 32);
-                    const request_url_hint = __traceUrl(entry.request_url_hint);
-                    const elapsed = __elapsed();
-                    const epoch = integer(entry.epoch_ms);
-                    const epoch_ms = epoch ?? Math.round(__origin + elapsed);
-                    const execution_order = ++order;
-                    const important = importantPhases.has(entry.phase) ||
-                        ((entry.phase === "handler_executed" || entry.phase === "invoked") && importantStatuses.has(status));
-                    const routineKey = !important && routineStatuses.has(status)
-                        ? __stringify([scriptlet, entry.phase, target, op, status, request_url_hint]) : null;
-                    const previous = routine.get(routineKey);
-                    if (previous && epoch_ms >= previous.row.first_epoch_ms) {
-                        routine.delete(routineKey);
-                        bytes -= previous.bytes;
-                        retain(routine, routineKey, 48, { ...previous.row,
-                            repeat_count: previous.row.repeat_count + 1,
-                            last_epoch_ms: Math.max(epoch_ms, previous.row.last_epoch_ms) });
-                        return;
-                    }
-                    const secretTarget = target === "[redacted]" ||
-                        (typeof entry.target === "string" && __traceSecretKey.test(entry.target));
-                    const diff = Array.isArray(entry.diff) ? Object.freeze(entry.diff.slice(0, 24).flatMap(item => {
-                        if (typeof item?.path !== "string" || !item.path || !["add", "remove", "replace"].includes(item.op)) return [];
-                        const path = __tracePath(item.path);
-                        const secret = secretTarget || __traceSecretKey.test(item.path) || path === "[redacted]";
-                        const before = item.op === "add" ? null : __traceSummary(item.before, secret);
-                        const after = item.op === "remove" ? null : __traceSummary(item.after, secret);
-                        if ((item.op !== "add" && !before) || (item.op !== "remove" && !after)) return [];
-                        return [Object.freeze({ path, op: item.op, before, after })];
-                    })) : null;
-                    const suppliedObserver = typeof entry.caller === "string" &&
-                        __traceObserverFrame.test(entry.caller.replace(/:\d+:\d+$/, ""));
-                    const caller = __traceText(entry.caller);
-                    const attribution = suppliedObserver ? { caller: null, caller_source: "observer_filtered_out" }
-                        : callerSources.has(entry.caller_source)
-                        ? { caller: entry.caller_source === "page_or_scriptlet" ? caller : null, caller_source: entry.caller_source }
-                        : caller ? { caller, caller_source: "unknown" } : __traceCaller();
-                    const row = {
-                        epoch_ms,
-                        t_ms: epoch === null ? Math.round(elapsed) : integer(Math.round(epoch - __origin)),
-                        scriptlet,
-                        phase: entry.phase,
-                        execution_order,
-                        context_kind: contextKind,
-                        rule_version: integer(entry.rule_version, 1),
-                        started_epoch_ms: integer(entry.started_epoch_ms),
-                        finished_epoch_ms: integer(entry.finished_epoch_ms),
-                        duration_ms: integer(entry.duration_ms),
-                        target,
-                        op,
-                        fields: Array.isArray(entry.fields) ? Object.freeze(entry.fields.slice(0, 12).filter(f => typeof f === "string").map(f => __traceText(f, 48))) : null,
-                        reason: __traceText(entry.reason),
-                        before_preview: secretTarget && typeof entry.before_preview === "string" ? "[redacted]" : __traceText(entry.before_preview),
-                        after_preview: secretTarget && typeof entry.after_preview === "string" ? "[redacted]" : __traceText(entry.after_preview),
-                        status, diff,
-                        observation_scope: scopes.has(entry.observation_scope) ? entry.observation_scope : null,
-                        observability_reason: __traceText(entry.observability_reason),
-                        arg_changed: boolean(entry.arg_changed),
-                        target_changed: boolean(entry.target_changed),
-                        return_changed: boolean(entry.return_changed),
-                        diff_truncated: entry.diff_truncated === true || (diff !== null && entry.diff.length > diff.length),
-                        changed_count: Number.isSafeInteger(entry.changed_count) && entry.changed_count >= 0 ? entry.changed_count : null,
-                        request_url_hint,
-                        request_method: __traceMethod(entry.request_method),
-                        request_id: __traceId(entry.request_id),
-                        ...attribution
-                    };
-                    if (important) retain(pinned, execution_order, 64, row);
-                    else if (routineKey === null) retain(tail, execution_order, 120, row);
-                    else {
-                        if (previous) {
-                            routine.delete(routineKey);
-                            bytes -= previous.bytes;
-                        }
-                        retain(routine, routineKey, 48, { ...row,
-                            repeat_count: (previous?.row.repeat_count ?? 0) + 1,
-                            first_epoch_ms: epoch_ms, last_epoch_ms: previous?.row.last_epoch_ms ?? epoch_ms });
-                    }
+                    const started = __elapsed();
+                    recordCalls++;
+                    try { __traceRecord(entry, started); }
+                    finally { finishCall(started); }
+                },
+                get overhead() {
+                    return { record_calls: recordCalls, diff_calls: diffCalls, aggregated_hits: aggregatedHits,
+                        total_ms: totalMs, max_call_ms: maxCallMs };
                 },
                 get dropped() { return dropped; },
                 get droppedRange() { return droppedRange && { ...droppedRange }; },
@@ -397,6 +339,117 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 get summary() { return { events: events(), dropped, dropped_range: this.droppedRange }; }
             })
         });
+        function __traceRecord(entry, elapsed) {
+            if (!entry || typeof entry !== "object") return;
+            if (!phases.has(entry.phase)) return;
+            const target = __traceText(entry.target, 96);
+            const scriptlet = __traceText(entry.scriptlet, 64) ?? "unknown";
+            const op = __traceText(entry.op, 32);
+            const request_url_hint = __traceUrl(entry.request_url_hint);
+            const observation_scope = scopes.has(entry.observation_scope) ? entry.observation_scope : null;
+            const observability_reason = __traceText(entry.observability_reason);
+            const changed_count = integer(entry.changed_count);
+            const secretTarget = target === "[redacted]" ||
+                (typeof entry.target === "string" && __traceSecretKey.test(entry.target));
+            const before_preview = secretTarget && typeof entry.before_preview === "string" ? "[redacted]" : __traceText(entry.before_preview);
+            const after_preview = secretTarget && typeof entry.after_preview === "string" ? "[redacted]" : __traceText(entry.after_preview);
+            const comparable = before_preview !== null && after_preview !== null &&
+                before_preview !== "[redacted]" && after_preview !== "[redacted]";
+            const status = statuses.has(entry.status) ? entry.status
+                : entry.phase === "error" ? "failed"
+                : entry.phase === "skipped" ? "skipped"
+                : entry.phase === "registered" ? "registered"
+                : entry.phase === "hook_installed" ? "installed"
+                : (entry.phase === "invoked" || entry.phase === "handler_executed") && changed_count > 0 ? "applied"
+                : entry.phase === "applied" && comparable ? "applied"
+                : entry.phase === "mutation" || entry.phase === "state_change"
+                    ? comparable ? (entry.before_preview === entry.after_preview ? "no_change" : "applied") : "unknown"
+                    : null;
+            const observation_certainty = status === "partial" || status === "unknown" ? status
+                : status === null ? "unknown" : "observed";
+            const epoch = integer(entry.epoch_ms);
+            const epoch_ms = epoch ?? Math.round(__origin + elapsed);
+            const execution_order = ++order;
+            let protectedTier = null;
+            if (status !== "partial" && status !== "unknown") {
+                if (entry.phase === "error" || status === "failed") protectedTier = error;
+                else if (entry.phase === "registered" || entry.phase === "hook_installed") protectedTier = init;
+                else if (entry.phase === "mutation" || ((entry.phase === "handler_executed" || entry.phase === "invoked") &&
+                    (status === "applied" || changed_count > 0))) protectedTier = change;
+            }
+            const routineKey = !protectedTier && routineStatuses.has(status)
+                ? __stringify([scriptlet, entry.phase, target, op, status, observation_scope, observability_reason, request_url_hint])
+                : null;
+            const previous = routine.rows.get(routineKey);
+            if (previous && epoch_ms >= previous.row.first_epoch_ms) {
+                aggregatedHits++;
+                routine.rows.delete(routineKey);
+                routine.bytes -= previous.bytes;
+                retain(routine, routineKey, { ...previous.row,
+                    repeat_count: previous.row.repeat_count + 1,
+                    last_epoch_ms: Math.max(epoch_ms, previous.row.last_epoch_ms) });
+                return;
+            }
+            const diff = Array.isArray(entry.diff) ? Object.freeze(entry.diff.slice(0, 24).flatMap(item => {
+                if (typeof item?.path !== "string" || !item.path || !["add", "remove", "replace"].includes(item.op)) return [];
+                const path = __tracePath(item.path);
+                const secret = secretTarget || __traceSecretKey.test(item.path) || path === "[redacted]";
+                const before = item.op === "add" ? null : __traceSummary(item.before, secret);
+                const after = item.op === "remove" ? null : __traceSummary(item.after, secret);
+                if ((item.op !== "add" && !before) || (item.op !== "remove" && !after)) return [];
+                return [Object.freeze({ path, op: item.op, before, after })];
+            })) : null;
+            const suppliedObserver = typeof entry.caller === "string" &&
+                __traceObserverFrame.test(entry.caller.replace(/:\d+:\d+$/, ""));
+            const caller = __traceText(entry.caller);
+            const attribution = suppliedObserver ? { caller: null, caller_source: "observer_filtered_out" }
+                : callerSources.has(entry.caller_source)
+                ? { caller: entry.caller_source === "page_or_scriptlet" ? caller : null, caller_source: entry.caller_source }
+                : caller ? { caller, caller_source: "unknown" } : __traceCaller();
+            const row = {
+                epoch_ms,
+                t_ms: epoch === null ? Math.round(elapsed) : integer(Math.round(epoch - __origin)),
+                scriptlet,
+                phase: entry.phase,
+                execution_order,
+                context_kind: contextKind,
+                rule_version: integer(entry.rule_version, 1),
+                started_epoch_ms: integer(entry.started_epoch_ms),
+                finished_epoch_ms: integer(entry.finished_epoch_ms),
+                duration_ms: integer(entry.duration_ms),
+                target,
+                op,
+                fields: Array.isArray(entry.fields) ? Object.freeze(entry.fields.slice(0, 12).filter(f => typeof f === "string").map(f => __traceText(f, 48))) : null,
+                reason: __traceText(entry.reason),
+                before_preview,
+                after_preview,
+                status, diff,
+                observation_certainty,
+                observation_scope,
+                observability_reason,
+                arg_changed: boolean(entry.arg_changed),
+                target_changed: boolean(entry.target_changed),
+                return_changed: boolean(entry.return_changed),
+                diff_truncated: entry.diff_truncated === true || (diff !== null && entry.diff.length > diff.length),
+                changed_count,
+                request_url_hint,
+                request_method: __traceMethod(entry.request_method),
+                request_id: __traceId(entry.request_id),
+                ...attribution
+            };
+            if (protectedTier) retain(protectedTier, execution_order, row);
+            else if (routineKey === null) retain(tail, execution_order, row);
+            else {
+                if (previous) {
+                    aggregatedHits++;
+                    routine.rows.delete(routineKey);
+                    routine.bytes -= previous.bytes;
+                }
+                retain(routine, routineKey, { ...row,
+                    repeat_count: (previous?.row.repeat_count ?? 0) + 1,
+                    first_epoch_ms: epoch_ms, last_epoch_ms: previous?.row.last_epoch_ms ?? epoch_ms });
+            }
+        }
     }
 
     if (contextKind !== "top_frame") return;
@@ -1700,8 +1753,14 @@ pub fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         ) => status,
         _ => match phase {
             "registered" => "registered",
+            "hook_installed" => "installed",
             "error" => "failed",
             "skipped" => "skipped",
+            "invoked" | "handler_executed"
+                if item["changed_count"].as_u64().is_some_and(|n| n > 0) =>
+            {
+                "applied"
+            }
             "applied" if previews.is_some() => "applied",
             "mutation" | "state_change" => match previews {
                 Some(("[redacted]", _)) | Some((_, "[redacted]")) | None => "unknown",
@@ -1711,6 +1770,14 @@ pub fn scriptlet_trace_event(item: &Value) -> Option<Value> {
             _ => "unknown",
         },
     };
+    let certainty_from_status = match status {
+        "partial" | "unknown" => status,
+        _ => "observed",
+    };
+    let observation_certainty = item["observation_certainty"]
+        .as_str()
+        .filter(|certainty| *certainty == certainty_from_status)
+        .unwrap_or(certainty_from_status);
     let secret_target = target.as_deref() == Some("[redacted]")
         || item["target"].as_str().is_some_and(scriptlet_secret_key);
     let raw_diff = item["diff"].as_array();
@@ -1793,6 +1860,7 @@ pub fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         "status": status,
         "observation_scope": observation_scope,
         "observability_reason": scriptlet_preview(&item["observability_reason"]),
+        "observation_certainty": observation_certainty,
         "arg_changed": item["arg_changed"].as_bool(),
         "target_changed": item["target_changed"].as_bool(),
         "return_changed": item["return_changed"].as_bool(),
@@ -2195,6 +2263,26 @@ pub(super) fn scriptlet_trace_dropped_range(raw: &Value, dropped: u64) -> Value 
         return Value::Null;
     }
     sanitized_dropped_range(raw).unwrap_or(Value::Null)
+}
+
+pub(super) fn scriptlet_observer_overhead(raw: &Value) -> Option<Value> {
+    let counter = |key: &str| raw[key].as_u64().filter(|&n| n < (1_u64 << 53));
+    let duration = |key: &str| raw[key].as_f64().filter(|&n| n.is_finite() && n >= 0.0);
+    let record_calls = counter("record_calls")?;
+    let diff_calls = counter("diff_calls")?;
+    let aggregated_hits = counter("aggregated_hits")?;
+    let total_ms = duration("total_ms")?;
+    let max_call_ms = duration("max_call_ms")?;
+    if aggregated_hits > record_calls || max_call_ms > total_ms {
+        return None;
+    }
+    Some(json!({
+        "record_calls": record_calls,
+        "diff_calls": diff_calls,
+        "aggregated_hits": aggregated_hits,
+        "total_ms": total_ms,
+        "max_call_ms": max_call_ms,
+    }))
 }
 
 pub(super) fn include_dropped_epoch(range: &mut Value, epoch: u64) {
@@ -3015,6 +3103,67 @@ mod tests {
         assert_eq!(routine[0]["caller_source"], "unknown");
         assert_eq!(routine[0]["correlation_status"], "aggregated");
         assert!(routine[0]["request_id"].is_null());
+    }
+
+    #[test]
+    fn scriptlet_observation_certainty_is_normalized_from_the_validated_status() {
+        for (status, certainty) in [
+            ("registered", "observed"),
+            ("installed", "observed"),
+            ("applied", "observed"),
+            ("no_change", "observed"),
+            ("failed", "observed"),
+            ("skipped", "observed"),
+            ("not_executed", "observed"),
+            ("partial", "partial"),
+            ("unknown", "unknown"),
+        ] {
+            for supplied in [json!(certainty), json!("forged"), Value::Null] {
+                let row = scriptlet_trace_event(&json!({
+                    "scriptlet":"fixture", "phase":"mutation", "status":status,
+                    "observation_certainty":supplied,
+                }))
+                .unwrap();
+                assert_eq!(row["observation_certainty"], certainty);
+            }
+        }
+        let row = scriptlet_trace_event(&json!({
+            "scriptlet":"fixture", "phase":"invoked", "observation_certainty":"observed",
+        }))
+        .unwrap();
+        assert_eq!(row["observation_certainty"], "unknown");
+    }
+
+    #[test]
+    fn scriptlet_observer_overhead_validates_the_complete_sample() {
+        let valid = json!({"record_calls":512,"diff_calls":3,"aggregated_hits":510,
+            "total_ms":2.125,"max_call_ms":0.625});
+        let mut with_extra = valid.clone();
+        with_extra["extra"] = json!("discarded");
+        assert_eq!(
+            scriptlet_observer_overhead(&with_extra),
+            Some(valid.clone())
+        );
+        assert!(
+            scriptlet_observer_overhead(&json!({"record_calls":0,"diff_calls":0,
+            "aggregated_hits":0,"total_ms":0,"max_call_ms":0}))
+            .is_some()
+        );
+        assert!(scriptlet_observer_overhead(&Value::Null).is_none());
+        for (key, value) in [
+            ("record_calls", json!(0)),
+            ("record_calls", json!(1_u64 << 53)),
+            ("diff_calls", json!(-1)),
+            ("diff_calls", json!(1.5)),
+            ("aggregated_hits", json!("510")),
+            ("total_ms", json!(-1)),
+            ("total_ms", json!(f64::INFINITY)),
+            ("max_call_ms", json!(2.5)),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value;
+            assert!(scriptlet_observer_overhead(&invalid).is_none(), "{key}");
+        }
     }
 
     #[test]

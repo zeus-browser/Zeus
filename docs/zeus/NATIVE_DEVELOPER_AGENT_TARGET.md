@@ -697,10 +697,16 @@ missing baseline, or a snapshot limit. The proxy has a distinct QA function
 identity. Attaching a native promise reaction can affect unhandled-rejection
 reporting.
 
-The document-local trace pins up to 64 registration, installation, mutation,
-error, and significant invocation or handler rows. It aggregates up to 48
-routine groups by scriptlet, phase, target, operation, status, and sanitized
-request URL hint, alongside a tail of up to 120 other rows. Groups carry
+The document-local trace uses independent protected buckets for registration
+and hook installation (32 rows), mutations and invocations or handlers with
+applied or positive change evidence (48), and error phases or failed statuses
+(32). Each has its own byte limit. `observation_certainty` describes coverage
+as `observed`, `partial`, or `unknown`. Partial and unknown outcomes bypass
+the protected buckets even when their phase describes a mutation or error.
+They aggregate alongside `no_change`, `not_executed`, and `skipped`. Up to 64
+groups are keyed by scriptlet, phase, target, operation, status, observation
+scope, observability reason, and sanitized request URL hint. The groups share
+a 64 KiB budget with a tail of up to 120 other rows. Groups carry
 `repeat_count`, `first_epoch_ms`, and `last_epoch_ms`. Their representative
 call metadata describes the first occurrence. Repeated groups have
 `correlation_status:"aggregated"` and no single request ID. Bounded exports
@@ -710,8 +716,15 @@ and observer diagnostics. The interval spans evicted occurrences and is null
 when there were no evictions. Experiment time filters may include a whole
 group whose span intersects the sample window. The total applies to that
 group's full retained span. `caller_source` reports a page or scriptlet
-frame, filtered observer frames, or unknown attribution. Native site
-adapters retain their existing instrumentation.
+frame, filtered observer frames, or unknown attribution.
+
+Observe and experiment results expose `observer_diagnostics.scriptlet_observer_overhead`.
+Its document-lifetime counters report `record_calls`, `diff_calls`, and
+`aggregated_hits`. The cumulative `total_ms` and longest `max_call_ms` measure
+synchronous time inside the QA observer's `record` and `diffValues` calls.
+These counters cover the document lifetime even when an experiment filters
+trace rows by time. A missing or invalid sample is reported as null.
+
 Both operations return run metadata and
 expand retained network responses, network failures, scriptlet traces, SPA
 transitions (`spa_transition`), and media lifecycle events (`media_pipeline`)
