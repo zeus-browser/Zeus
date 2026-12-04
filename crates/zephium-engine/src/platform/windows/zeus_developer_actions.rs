@@ -17,11 +17,12 @@ use windows::core::{Interface, HSTRING};
 use wry::WebViewExtWindows;
 
 use super::zeus_developer_telemetry::{
-    clock_skew_ms, correlate_scriptlet_trace_with_network, diagnostic_path,
-    drop_media_pipeline_event, epoch_ms, include_dropped_epoch, media_pipeline,
-    media_pipeline_drop_field, navigation_transitions, origin_path, page_session_id,
-    runtime_diagnostics, scriptlet_observer_overhead, scriptlet_trace_dropped_range,
-    scriptlet_trace_event, youtube_timeline_event, MAX_SCRIPTLET_TRACE_EVENTS,
+    clock_skew_ms, correlate_data_consumptions_with_network,
+    correlate_scriptlet_trace_with_network, diagnostic_path, drop_media_pipeline_event, epoch_ms,
+    include_dropped_epoch, media_pipeline, media_pipeline_drop_field, navigation_transitions,
+    origin_path, page_session_id, runtime_diagnostics, scriptlet_observer_overhead,
+    scriptlet_trace_dropped_range, scriptlet_trace_event, youtube_timeline_event,
+    MAX_SCRIPTLET_TRACE_EVENTS,
 };
 
 pub(crate) mod body_store;
@@ -2136,10 +2137,11 @@ impl Observation {
             None,
         );
         runtime["retry_summary"] = trace.retry_summary();
-        payload["runtime_diagnostics"] = runtime;
         let nav_id = trace.nav_id().to_owned();
         let (events, failures) = trace.take();
         drop(trace);
+        correlate_data_consumptions_with_network(&mut runtime, &events);
+        payload["runtime_diagnostics"] = runtime;
         correlate_scriptlet_trace_with_network(&mut scriptlet_events, &events);
         payload["scriptlet_trace"] = json!(scriptlet_events);
         let net_ev_len = events.len();

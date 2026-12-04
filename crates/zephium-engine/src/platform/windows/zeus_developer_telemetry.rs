@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
 use windows_core::HSTRING;
 use wry::WebViewExtWindows;
@@ -528,7 +528,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     const navTransitions = [];
     let navSeq = 0;
     let lastTransition = null;
-    let activeMedia = null;
+    let lastSpaPlayback = null;
     let checkUrl = () => {};
     if (!window.__zeusQaNavTransitions) {
         const pageHistory = history;
@@ -548,7 +548,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 from_path: previousPath.slice(0, 512), to_path: toPath.slice(0, 512),
                 query_changed: previousPath === toPath && previousQuery !== query,
                 epoch_ms: Math.round(__origin + t), t_ms: t,
-                pre_transition_session_id: activeMedia?.session?.id ?? null,
+                pre_transition_session_id: lastSpaPlayback?.session?.id ?? null,
                 awaiting_new_session: true,
                 first_playing_session_id: null,
                 first_playing_since_transition_ms: null
@@ -615,14 +615,13 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             rows.push(Object.freeze({ ...fields, t_ms:Math.round(t), epoch_ms:Math.round(__origin + t) }));
         };
         const consumptionUrl = rawUrl => {
-            const url = new URL(rawUrl);
-            if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-            return (url.origin + url.pathname).slice(0, 512);
-        };
-        const consume = (kind, rawUrl, byteLength) => {
-            if (!Number.isSafeInteger(byteLength) || byteLength < 0) return;
-            const url = consumptionUrl(rawUrl);
-            if (url) record(dataConsumptions, { kind, url, byte_length:byteLength });
+            try {
+                const url = new URL(rawUrl);
+                const path = url.origin + __traceUrlPath(url);
+                if ((url.protocol === "http:" || url.protocol === "https:") &&
+                    path.length < 512) return path;
+            } catch {}
+            return null;
         };
         Object.defineProperty(window, "__zeusQaRuntimeDiag", {
             value: Object.freeze({
@@ -788,7 +787,6 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             recordTriggeredRequest(timer, requestMetadata(method, url), __elapsed());
         });
 
-        const then = Promise.prototype.then;
         const responsePrototype = window.Response?.prototype;
         const responseUrl = responsePrototype && Object.getOwnPropertyDescriptor(responsePrototype, "url")?.get;
         const streams = new WeakMap();
@@ -803,9 +801,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         try {
                             if (stream && !streams.has(stream)) {
                                 const url = consumptionUrl(apply(responseUrl, response, []));
-                                if (url) streams.set(stream, {
-                                    kind:"stream_read", url, chunk_count:0, byte_length:0
-                                });
+                                streams.set(stream, { kind:"stream_read", url,
+                                    outcome_status:"unobserved", read_count:0 });
                             }
                         } catch {}
                         return stream;
@@ -817,33 +814,26 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const row = streams.get(stream);
             if (row) readers.set(reader, row);
         });
-        wrap(window.ReadableStreamDefaultReader?.prototype, "read", (reader, _, promise) => {
+        // Reactions would change which Promise the host reports as unhandled,
+        // or when it reports it. Observe calls and return the native Promise verbatim.
+        wrap(window.ReadableStreamDefaultReader?.prototype, "read", reader => {
             const row = readers.get(reader);
             if (!row) return;
-            apply(then, promise, [result => {
-                try {
-                    const bytes = result.done === false ? result.value?.byteLength : null;
-                    if (!Number.isSafeInteger(bytes) || bytes < 0) return;
-                    const t = __elapsed();
-                    const epoch = Math.round(__origin + t);
-                    row.first_epoch_ms ??= epoch;
-                    row.last_epoch_ms = epoch;
-                    row.epoch_ms = epoch;
-                    row.t_ms = t;
-                    row.chunk_count++;
-                    row.byte_length += bytes;
-                    const previous = dataConsumptions.indexOf(row);
-                    if (previous >= 0) dataConsumptions.splice(previous, 1);
-                    else if (dataConsumptions.length === 40) dataConsumptions.shift();
-                    dataConsumptions.push(row);
-                } catch {}
-            }, () => {}]);
+            const t = __elapsed();
+            const epoch = Math.round(__origin + t);
+            row.first_epoch_ms ??= epoch;
+            row.last_epoch_ms = epoch;
+            row.epoch_ms = epoch;
+            row.t_ms = Math.round(t);
+            row.read_count++;
+            const previous = dataConsumptions.indexOf(row);
+            if (previous >= 0) dataConsumptions.splice(previous, 1);
+            else if (dataConsumptions.length === 40) dataConsumptions.shift();
+            dataConsumptions.push(row);
         });
-        wrap(responsePrototype, "arrayBuffer", (response, _, promise) => {
-            const url = apply(responseUrl, response, []);
-            apply(then, promise, [buffer => {
-                try { consume("fetch_arraybuffer", url, buffer.byteLength); } catch {}
-            }, () => {}]);
+        wrap(responsePrototype, "arrayBuffer", response => {
+            record(dataConsumptions, { kind:"fetch_arraybuffer",
+                url:consumptionUrl(apply(responseUrl, response, [])), outcome_status:"unobserved" });
         });
         const xhrs = new WeakSet();
         const xhrPrototype = window.XMLHttpRequest?.prototype;
@@ -881,7 +871,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     const type = xhr.responseType;
                     if (type !== "arraybuffer" && type !== "blob") return;
                     const binary = xhr.response;
-                    if (binary) consume("xhr_binary", xhr.responseURL, type === "blob" ? binary.size : binary.byteLength);
+                    if (!binary) return;
+                    const byteLength = type === "blob" ? binary.size : binary.byteLength;
+                    if (!Number.isSafeInteger(byteLength) || byteLength < 0) return;
+                    record(dataConsumptions, { kind:"xhr_binary", url:consumptionUrl(xhr.responseURL),
+                        byte_length:byteLength, first_epoch_ms:xhrRequests.get(xhr)?.sent_epoch_ms });
                 } catch {}
             }, { capture:true, passive:true }]);
             xhrs.add(xhr);
@@ -894,9 +888,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     let timer, request, t;
                     try {
                         timer = activeTimer();
+                        t = __elapsed();
+                        const entry = xhrRequests.get(xhr);
+                        if (entry) entry.sent_epoch_ms = Math.round(__origin + t);
                         if (timer) {
-                            request = xhrRequests.get(xhr)?.request;
-                            t = __elapsed();
+                            request = entry?.request;
                         }
                     } catch {}
                     const result = apply(native, xhr, args);
@@ -943,9 +939,13 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             event.t_ms = Math.round(__elapsed());
             event.epoch_ms = Math.round(__origin + event.t_ms);
             if (event.op === "appendBuffer") {
-                countAppend(pageAppends, event);
-                if (event.session_id !== null) {
-                    const summary = sessionAppends.get(event.session_id) ?? newAppendSummary();
+                const succeeded = event.outcome_status !== "threw";
+                if (succeeded) countAppend(pageAppends, event);
+                if (succeeded && event.session_id !== null) {
+                    const summary = sessionAppends.get(event.session_id) ?? {
+                        ...newAppendSummary(), media_source_id:event.media_source_id,
+                        media_instance_id:event.media_instance_id, ownership_status:event.ownership_status
+                    };
                     sessionAppends.delete(event.session_id);
                     if (sessionAppends.size === 16) sessionAppends.delete(sessionAppends.keys().next().value);
                     countAppend(summary, event);
@@ -997,9 +997,116 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         const mediaElement = HTMLMediaElement;
         const instances = new WeakMap();
-        let sourceCloseSeq = 0;
+        const sourceMeta = new WeakMap();
+        const bufferMeta = new WeakMap();
+        const objectUrlToSource = new Map();
+        const prototype = window.MediaSource?.prototype;
+        const sourceState = source => {
+            let state = sourceMeta.get(source);
+            if (!state) {
+                state = { id:"ms_" + ++nextSource, media:null, ownership:"unknown", closeSeq:0,
+                    watching:false, endReason:undefined, ended:false, bufferError:false };
+                sourceMeta.set(source, state);
+            }
+            return state;
+        };
+        const isSource = value => sourceMeta.has(value) || (prototype && value instanceof window.MediaSource);
+        const instanceFor = media => {
+            let instance = instances.get(media);
+            if (!instance) {
+                instance = { id:"m" + ++nextInstance, session:null, last:null, source:null, objectUrl:null };
+                instances.set(media, instance);
+            }
+            return instance;
+        };
+        const bindings = source => {
+            const state = sourceMeta.get(source);
+            const instance = instances.get(state?.media?.deref());
+            return {
+                media_source_id:state?.id ?? null,
+                media_instance_id:instance?.id ?? null,
+                session_id:instance?.session?.source === source ? instance?.session?.id ?? null : null,
+                ownership_status:instance ? state.ownership : "unknown"
+            };
+        };
+        const bindSource = (media, source, objectUrl) => {
+            const instance = instanceFor(media);
+            if (instance.source && instance.source !== source) {
+                const previous = sourceMeta.get(instance.source);
+                if (previous.media?.deref() === media) {
+                    previous.media = null;
+                    previous.ownership = "unknown";
+                }
+            }
+            instance.source = source;
+            instance.objectUrl = objectUrl;
+            if (source) {
+                const state = sourceState(source);
+                const other = instances.get(state.media?.deref());
+                if (other && other !== instance) {
+                    other.source = null;
+                    other.objectUrl = null;
+                }
+                state.media = new WeakRef(media);
+                state.ownership = "confirmed";
+            }
+        };
+        const mediaPrototype = mediaElement.prototype;
+        const srcObject = Object.getOwnPropertyDescriptor(mediaPrototype, "srcObject")?.get;
+        const src = Object.getOwnPropertyDescriptor(mediaPrototype, "src")?.get;
+        const currentSrc = Object.getOwnPropertyDescriptor(mediaPrototype, "currentSrc")?.get;
+        const refreshBinding = (media, lifecycle = null) => {
+            const object = srcObject ? apply(srcObject, media, []) : null;
+            if (object != null) {
+                bindSource(media, isSource(object) ? object : null, null);
+                return;
+            }
+            const instance = instanceFor(media);
+            const assigned = src ? apply(src, media, []) : null;
+            const current = lifecycle && currentSrc ? apply(currentSrc, media, []) : null;
+            const url = (lifecycle === "loadedmetadata" ? current || assigned : assigned || current)
+                ?.split('#', 1)[0];
+            const source = objectUrlToSource.get(url) ??
+                (url && url === instance.objectUrl ? instance.source : null);
+            bindSource(media, source, source ? url : null);
+        };
+        const watchSetter = field => {
+            try {
+                const descriptor = Object.getOwnPropertyDescriptor(mediaPrototype, field);
+                Object.defineProperty(mediaPrototype, field, {
+                    ...descriptor,
+                    set:new Proxy(descriptor.set, {
+                        apply(native, media, args) {
+                            const result = apply(native, media, args);
+                            try { refreshBinding(media); } catch {}
+                            return result;
+                        }
+                    })
+                });
+            } catch {}
+        };
+        let nextSource = 0;
         let nextInstance = 0;
         let nextSession = 0;
+        if (prototype) {
+            wrap(URL, "createObjectURL", (_, [object], url) => {
+                if (!isSource(object)) return;
+                sourceState(object);
+                if (objectUrlToSource.size === 64) objectUrlToSource.delete(objectUrlToSource.keys().next().value);
+                objectUrlToSource.set(url, object);
+            });
+            wrap(URL, "revokeObjectURL", (_, [url]) => {
+                if (typeof url === "string") objectUrlToSource.delete(url.split('#', 1)[0]);
+            });
+            for (const field of ["src", "srcObject"]) watchSetter(field);
+            for (const op of ["setAttribute", "removeAttribute"]) {
+                wrap(window.Element?.prototype, op, (media, [name]) => {
+                    if (media instanceof mediaElement && typeof name === "string" && /^src$/i.test(name)) {
+                        refreshBinding(media);
+                    }
+                });
+            }
+        }
         for (const ev of ["loadstart", "loadedmetadata", "canplay", "playing", "waiting",
                           "stalled", "pause", "ended", "error"]) {
             document.addEventListener(ev, event => {
@@ -1008,10 +1115,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     if (!event.isTrusted || !(v instanceof mediaElement)) return;
                     checkUrl();
                     const t = __elapsed();
-                    let instance = instances.get(v);
-                    if (!instance) {
-                        instance = { id: "m" + ++nextInstance, session: null, last: null };
-                        instances.set(v, instance);
+                    const instance = instanceFor(v);
+                    if (prototype && (ev === "loadstart" || ev === "loadedmetadata")) {
+                        refreshBinding(v, ev);
                     }
                     const previous = ev === "loadstart" ? instance.session : null;
                     const last = instance.last;
@@ -1019,17 +1125,23 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     if (ev === "loadstart") {
                         const currentSrc = v.currentSrc;
                         const src = v.src;
+                        const source = instance.source;
+                        const sourceCloseSeq = sourceMeta.get(source)?.closeSeq ?? 0;
                         if (!previous) recreationReason = "initial_load";
                         else if (navSeq > previous.navSeq) recreationReason = "spa_transition";
                         else if (previous.errorCode !== null) recreationReason = "error_recovery";
-                        else if (sourceCloseSeq > previous.sourceCloseSeq) recreationReason = "source_closed";
+                        else if (source === previous.source && sourceCloseSeq > previous.sourceCloseSeq) recreationReason = "source_closed";
                         else if (currentSrc !== previous.currentSrc || src !== previous.src) recreationReason = "src_changed";
                         else recreationReason = "media_reinitialized";
                         instance.session = {
                             id: "s" + ++nextSession, phase: previous ? "reused" : "initial",
-                            navSeq, sourceCloseSeq, currentSrc, src, errorCode: null
+                            navSeq, source, sourceCloseSeq, currentSrc, src, errorCode: null
                         };
-                        activeMedia = instance;
+                        lastSpaPlayback = instance;
+                    } else if (ev === "loadedmetadata" && instance.session && !instance.session.source &&
+                               (!instance.session.currentSrc || instance.session.currentSrc === v.currentSrc) &&
+                               instance.session.src === v.src) {
+                        instance.session.source = instance.source;
                     }
                     const session = instance.session;
                     // First seeing an element on "playing" does not establish when it loaded.
@@ -1038,7 +1150,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     let firstSinceTransition = null;
                     const stalePlaying = ev === "playing" && !!lastTransition && !freshSession;
                     if (ev === "playing" && freshSession) {
-                        activeMedia = instance;
+                        lastSpaPlayback = instance;
                         if (lastTransition?.awaiting_new_session) {
                             firstSinceTransition = Math.max(0, Math.round(t - lastTransition.t_ms));
                             lastTransition.first_playing_since_transition_ms = firstSinceTransition;
@@ -1080,17 +1192,24 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const mime = /^(?:(?:audio|video|application)\/[a-z0-9.+-]+)(?:;\s*codecs\s*=\s*"?[a-z0-9., -]+"?)?$/i;
             return mime.test(value) && !/[\r\n]/.test(value) ? __traceText(value)?.slice(0, 80) : "[redacted]";
         };
-        const prototype = window.MediaSource?.prototype;
         if (prototype) {
             const listen = EventTarget.prototype.addEventListener;
             const readyState = Object.getOwnPropertyDescriptor(prototype, "readyState")?.get;
             const bufferPrototype = window.SourceBuffer?.prototype;
             const buffered = bufferPrototype && Object.getOwnPropertyDescriptor(bufferPrototype, "buffered")?.get;
-            const sources = new WeakMap();
-            const bufferMimes = new WeakMap();
+            const byteLengthGetters = [ArrayBuffer.prototype, window.SharedArrayBuffer?.prototype,
+                Object.getPrototypeOf(Uint8Array.prototype), DataView.prototype]
+                .flatMap(proto => proto ? [Object.getOwnPropertyDescriptor(proto, "byteLength")?.get] : [])
+                .filter(Boolean);
             const mse = (source, op, fields = {}) => {
+                let state = null;
+                try { state = readyState ? apply(readyState, source, []) : null; } catch {}
                 recordMedia({ kind:"mse", op, ...fields,
-                    ready_state:readyState ? apply(readyState, source, []) : null });
+                    ...bindings(source), ready_state:state });
+            };
+            const bufferEvent = (buffer, op, fields = {}) => {
+                const meta = bufferMeta.get(buffer);
+                mse(meta?.source, op, { mime:meta?.mime ?? null, ...fields });
             };
             const closeReason = (state, ended) => {
                 if (state.endReason === "network") return "end_of_stream_network";
@@ -1100,10 +1219,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 return ended ? "end_of_stream_normal" : "source_closed_without_end";
             };
             const watchSource = source => {
-                let state = sources.get(source);
-                if (state) return state;
-                state = { endReason: undefined, ended: false, bufferError: false };
-                sources.set(source, state);
+                const state = sourceState(source);
+                if (state.watching) return state;
+                state.watching = true;
                 apply(listen, source, ["sourceopen", event => {
                     if (!event.isTrusted) return;
                     state.endReason = undefined;
@@ -1114,7 +1232,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     apply(listen, source, [op, event => {
                         if (!event.isTrusted) return;
                         if (op === "sourceended") state.ended = true;
-                        else sourceCloseSeq++;
+                        else state.closeSeq++;
                         try {
                             mse(source, op, { end_reason:state.endReason ?? null,
                                 close_reason:closeReason(state, state.ended) });
@@ -1123,17 +1241,23 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 }
                 return state;
             };
+            const exceptionName = window.DOMException &&
+                Object.getOwnPropertyDescriptor(window.DOMException.prototype, "name")?.get;
+            const failureFields = error => {
+                let name;
+                try { if (exceptionName) name = apply(exceptionName, error, []); } catch {}
+                return { outcome_status:"threw", reason:name ?? null };
+            };
             const recordFailure = op => (source, error) => {
-                const name = error?.name;
-                const reason = typeof name === "string" &&
-                    /^(InvalidAccessError|InvalidStateError|NotSupportedError|QuotaExceededError|TypeError)$/.test(name)
-                    ? name : null;
-                mse(source, op, { reason });
+                // Brand-check before allocating an ID for a failed call on an arbitrary receiver.
+                try { if (readyState) apply(readyState, source, []); } catch { source = null; }
+                if (source && isSource(source)) watchSource(source);
+                mse(source, op, failureFields(error));
             };
             wrap(prototype, "addSourceBuffer", (source, [type], buffer) => {
                 const state = watchSource(source);
                 const mime = safeMime(type);
-                bufferMimes.set(buffer, mime);
+                bufferMeta.set(buffer, { source, mime });
                 apply(listen, buffer, ["error", event => {
                     if (!event.isTrusted) return;
                     state.bufferError = true;
@@ -1142,8 +1266,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 mse(source, "addSourceBuffer", { mime });
             }, recordFailure("addSourceBuffer"));
             wrap(prototype, "endOfStream", (source, [reason]) => {
-                sourceCloseSeq++;
                 const state = watchSource(source);
+                state.closeSeq++;
                 state.endReason = reason === "network" || reason === "decode" ? reason : null;
                 mse(source, "endOfStream", { reason:state.endReason, end_reason:state.endReason,
                     close_reason:closeReason(state, true) });
@@ -1155,14 +1279,13 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     const ranges = buffered ? apply(buffered, buffer, []) : null;
                     if (ranges?.length) bufferedEnd = finite(ranges.end(ranges.length - 1));
                 } catch {}
-                try { byteLength = finite(data?.byteLength); } catch {}
-                recordMedia({ kind:"mse", op:"appendBuffer", mime:bufferMimes.get(buffer) ?? null,
-                    session_id:activeMedia?.session?.id ?? null, media_instance_id:activeMedia?.id ?? null,
-                    byte_length:byteLength, buffered_end:bufferedEnd });
-            });
-            wrap(bufferPrototype, "abort", buffer => {
-                recordMedia({ kind:"mse", op:"buffer_abort", mime:bufferMimes.get(buffer) ?? null });
-            });
+                for (const get of byteLengthGetters) {
+                    try { byteLength = finite(apply(get, data, [])); break; } catch {}
+                }
+                bufferEvent(buffer, "appendBuffer", { byte_length:byteLength, buffered_end:bufferedEnd });
+            }, (buffer, error) => bufferEvent(buffer, "appendBuffer", failureFields(error)));
+            wrap(bufferPrototype, "abort", buffer => bufferEvent(buffer, "buffer_abort"),
+                (buffer, error) => bufferEvent(buffer, "buffer_abort", failureFields(error)));
         }
     }
 
@@ -2224,14 +2347,14 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
             let mut event = json!({
                 "kind":kind,"t_ms":t_ms,"epoch_ms":epoch_ms,"op":op,
                 "mime":media_mime(&item["mime"]),
+                "outcome_status":item["outcome_status"].as_str().filter(|status| *status == "threw"),
                 "reason":item["reason"].as_str().filter(|reason| matches!(*reason,
                     "network" | "decode" | "InvalidAccessError" | "InvalidStateError" |
                     "NotSupportedError" | "QuotaExceededError" | "TypeError")),
                 "ready_state":item["ready_state"].as_str().filter(|state| matches!(*state, "closed" | "open" | "ended"))
             });
+            event.as_object_mut()?.extend(media_ownership(item));
             if op == "appendBuffer" {
-                event["session_id"] = json!(telemetry_id(&item["session_id"], "s"));
-                event["media_instance_id"] = json!(telemetry_id(&item["media_instance_id"], "m"));
                 event["byte_length"] =
                     json!(opt_u64(item, "byte_length").filter(|n| *n < (1 << 53)));
                 event["buffered_end"] = json!(opt_f64(item, "buffered_end").filter(|t| *t >= 0.0));
@@ -2257,6 +2380,29 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+fn media_ownership(item: &Value) -> Map<String, Value> {
+    let source = telemetry_id(&item["media_source_id"], "ms_");
+    let media = telemetry_id(&item["media_instance_id"], "m");
+    let ownership = item["ownership_status"].as_str().filter(|status| {
+        source.is_some() && media.is_some() && matches!(*status, "confirmed" | "inferred")
+    });
+    Map::from_iter([
+        ("media_source_id".into(), json!(source)),
+        (
+            "ownership_status".into(),
+            json!(ownership.unwrap_or("unknown")),
+        ),
+        (
+            "media_instance_id".into(),
+            json!(media.filter(|_| ownership.is_some())),
+        ),
+        (
+            "session_id".into(),
+            json!(telemetry_id(&item["session_id"], "s").filter(|_| ownership.is_some())),
+        ),
+    ])
 }
 
 fn recent_rows(
@@ -2377,6 +2523,7 @@ pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Valu
         .filter_map(|item| {
             let id = telemetry_id(&item["session_id"], "s")?;
             let mut session = append_summary(item);
+            session.as_object_mut()?.extend(media_ownership(item));
             session["session_id"] = json!(id);
             Some(session)
         })
@@ -2524,16 +2671,24 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
                 "epoch_ms":opt_u64(item, "epoch_ms")?,
                 "t_ms":opt_u64(item, "t_ms")?,
                 "kind":kind,
-                "url":diagnostic_origin_path(item["url"].as_str()?)?,
-                "byte_length":opt_u64(item, "byte_length").filter(|n| *n < (1 << 53))?
+                "url":item["url"].as_str().and_then(diagnostic_origin_path),
+                "byte_length":opt_u64(item, "byte_length").filter(|n| *n < (1 << 53)),
+                "outcome_status":item["outcome_status"].as_str().filter(|status| *status == "unobserved"),
+                "request_id":null, "correlation_status":"unknown", "candidate_request_ids":null
             });
-            if kind == "stream_read" {
-                let first = opt_u64(item, "first_epoch_ms")?;
-                let last = opt_u64(item, "last_epoch_ms").filter(|epoch| *epoch >= first)?;
+            let epoch = opt_u64(item, "epoch_ms")?;
+            let first = opt_u64(item, "first_epoch_ms").filter(|first| *first <= epoch);
+            if let Some(first) = first {
                 row["first_epoch_ms"] = json!(first);
-                row["last_epoch_ms"] = json!(last);
+            }
+            if kind == "stream_read" {
+                row["last_epoch_ms"] = json!(opt_u64(item, "last_epoch_ms")
+                    .filter(|last| first.is_some_and(|first| (first..=epoch).contains(last))));
                 row["chunk_count"] =
-                    json!(opt_u64(item, "chunk_count").filter(|n| *n > 0 && *n < (1 << 53))?);
+                    json!(opt_u64(item, "chunk_count").filter(|n| *n > 0 && *n < (1 << 53)));
+                if let Some(count) = opt_u64(item, "read_count").filter(|n| *n > 0 && *n < (1 << 53)) {
+                    row["read_count"] = json!(count);
+                }
             }
             Some(row)
         })
@@ -2546,6 +2701,72 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
             .then(|| sanitized_dropped_range(&raw["dropped_long_timers_range"])).flatten(),
         "data_consumptions":data_consumptions, "retry_summary":[]
     })
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) fn correlate_data_consumptions_with_network(
+    runtime: &mut Value,
+    network_responses: &[Value],
+) {
+    let Some(consumptions) = runtime["data_consumptions"].as_array_mut() else {
+        return;
+    };
+    let exact_path = |value: &str| {
+        diagnostic_origin_path(value)
+            .filter(|path| path.len() < MAX_PATH_LENGTH && !path.contains("[redacted]"))
+    };
+    let responses: Vec<_> = network_responses
+        .iter()
+        .filter_map(|row| {
+            let id = scriptlet_request_id(&row["request_id"])?;
+            let url = row["url"].as_str().and_then(exact_path).or_else(|| {
+                let origin = row["origin"].as_str()?;
+                let path = row["path"].as_str()?.strip_prefix('/')?;
+                exact_path(&format!("{origin}/{path}"))
+            })?;
+            let start = opt_u64(row, "started_epoch_ms")?;
+            let end =
+                opt_u64(row, "finished_epoch_ms").or_else(|| opt_u64(row, "response_epoch_ms"))?;
+            (start <= end).then_some((id, url, start, end))
+        })
+        .collect();
+    for row in consumptions {
+        row["request_id"] = Value::Null;
+        row["correlation_status"] = json!("unknown");
+        row["candidate_request_ids"] = Value::Null;
+        let Some((url, end)) = row["url"]
+            .as_str()
+            .and_then(exact_path)
+            .zip(opt_u64(row, "epoch_ms"))
+        else {
+            continue;
+        };
+        let start = opt_u64(row, "first_epoch_ms").unwrap_or(end);
+        let mut candidates = Vec::new();
+        for (id, path, response_start, response_end) in &responses {
+            if url == *path
+                && start <= *response_end
+                && *response_start <= end
+                && !candidates.contains(id)
+            {
+                candidates.push(*id);
+                if candidates.len() == 6 {
+                    break;
+                }
+            }
+        }
+        match candidates.as_slice() {
+            [] => {}
+            [id] => {
+                row["request_id"] = json!(id);
+                row["correlation_status"] = json!("confirmed");
+            }
+            _ => {
+                row["correlation_status"] = json!("inferred");
+                row["candidate_request_ids"] = json!(candidates);
+            }
+        }
+    }
 }
 
 pub(super) fn youtube_timeline_event(item: &Value) -> Option<Value> {
@@ -2870,7 +3091,7 @@ mod tests {
                     {"t_ms":21,"epoch_ms":121,"kind":"xhr_binary","url":"https://u:p@example.test/api?token=secret#frag","byte_length":2048},
                     {"t_ms":22,"epoch_ms":122,"kind":"fetch_text","url":"https://example.test/api","byte_length":10},
                     {"t_ms":22,"epoch_ms":122,"kind":"stream_read","url":"https://example.test/stream?secret=key",
-                        "byte_length":10,"chunk_count":2,"first_epoch_ms":120,"last_epoch_ms":122}
+                        "read_count":3,"outcome_status":"unobserved","first_epoch_ms":120,"last_epoch_ms":122}
                 ]
             }),
             Some((20.0, 22.0)),
@@ -2894,12 +3115,60 @@ mod tests {
         assert_eq!(
             rows["data_consumptions"],
             json!([{
-                "t_ms":21,"epoch_ms":121,"kind":"xhr_binary","url":"https://example.test/api","byte_length":2048
+                "t_ms":21,"epoch_ms":121,"kind":"xhr_binary","url":"https://example.test/api","byte_length":2048,
+                "outcome_status":null,"request_id":null,"correlation_status":"unknown","candidate_request_ids":null
             }, {
                 "t_ms":22,"epoch_ms":122,"kind":"stream_read","url":"https://example.test/stream",
-                "byte_length":10,"chunk_count":2,"first_epoch_ms":120,"last_epoch_ms":122
+                "byte_length":null,"chunk_count":null,"read_count":3,"first_epoch_ms":120,"last_epoch_ms":122,
+                "outcome_status":"unobserved","request_id":null,"correlation_status":"unknown","candidate_request_ids":null
             }])
         );
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn data_consumption_correlation_requires_a_unique_overlapping_request() {
+        let mut runtime = runtime_diagnostics(
+            &json!({"data_consumptions":[
+                {"kind":"fetch_arraybuffer","url":"https://example.test/media?private=1","t_ms":12,"epoch_ms":112,
+                    "request_id":"forged","correlation_status":"confirmed"},
+                {"kind":"stream_read","url":"https://example.test/media","t_ms":30,"epoch_ms":130,
+                    "first_epoch_ms":111,"last_epoch_ms":130},
+                {"kind":"xhr_binary","t_ms":12,"epoch_ms":112,"byte_length":0},
+                {"kind":"fetch_arraybuffer","url":"https://example.test/media","t_ms":40,"epoch_ms":140},
+                {"kind":"fetch_arraybuffer","url":"https://example.test/token/one","t_ms":12,"epoch_ms":112}
+            ]}),
+            None,
+        );
+        let mut network = vec![
+            json!({"request_id":"req1","origin":"https://example.test","path":"/media",
+                "started_epoch_ms":100,"finished_epoch_ms":114}),
+            json!({"request_id":"req1","url":"https://example.test/media","started_epoch_ms":100,"response_epoch_ms":112}),
+            json!({"request_id":"other","url":"https://else.test/media","started_epoch_ms":100,"finished_epoch_ms":150}),
+            json!({"request_id":"redacted","url":"https://example.test/token/two","started_epoch_ms":100,"finished_epoch_ms":150}),
+        ];
+        network.extend((2..=9).map(|i| {
+            json!({"request_id":format!("req{i}"),
+            "url":"https://example.test/media","started_epoch_ms":115,"finished_epoch_ms":130})
+        }));
+        correlate_data_consumptions_with_network(&mut runtime, &network);
+        let rows = runtime["data_consumptions"].as_array().unwrap();
+        assert_eq!(rows[0]["request_id"], "req1");
+        assert_eq!(rows[0]["correlation_status"], "confirmed");
+        assert!(rows[0]["candidate_request_ids"].is_null());
+        assert_eq!(rows[1]["correlation_status"], "inferred");
+        assert!(rows[1]["request_id"].is_null());
+        assert_eq!(
+            rows[1]["candidate_request_ids"],
+            json!(["req1", "req2", "req3", "req4", "req5", "req6"])
+        );
+        for row in &rows[2..] {
+            assert_eq!(row["correlation_status"], "unknown");
+            assert!(row["request_id"].is_null());
+            assert!(row["candidate_request_ids"].is_null());
+        }
+        assert!(rows[2]["url"].is_null());
+        assert_eq!(rows[2]["byte_length"], 0);
     }
 
     #[cfg(feature = "zeus-qa-trace")]
@@ -2924,13 +3193,16 @@ mod tests {
         let result = media_pipeline(
             &json!({"buffer_appends":[
                 {"kind":"mse","op":"appendBuffer","t_ms":5,"epoch_ms":10,
-                    "byte_length":4096,"buffered_end":6.25,"mime":"audio/mp4","session_id":"s2","media_instance_id":"m1"},
+                    "byte_length":4096,"buffered_end":6.25,"mime":"audio/mp4","session_id":"s2","media_instance_id":"m1",
+                    "media_source_id":"ms_1","ownership_status":"confirmed"},
                 {"kind":"mse","op":"appendBuffer","t_ms":6,"epoch_ms":11,
-                    "byte_length":-1,"buffered_end":-2}
+                    "byte_length":-1,"buffered_end":-2,"session_id":"s2","media_instance_id":"m1",
+                    "media_source_id":"ms_2","ownership_status":"unknown","outcome_status":"threw","reason":"QuotaExceededError"}
             ],"append_summary":{
                 "total_count":100,"total_bytes":4096,"first_append_epoch_ms":10,"last_append_epoch_ms":11,
                 "by_mime":{"audio/mp4":{"count":100,"bytes":4096},"https://example.test/?token=secret":{"count":1,"bytes":4}},
                 "by_session":[{"session_id":"s2","total_count":1,"total_bytes":4096,
+                    "media_source_id":"ms_1","media_instance_id":"m1","ownership_status":"confirmed",
                     "first_append_epoch_ms":10,"last_append_epoch_ms":10,"by_mime":{"audio/mp4":{"count":1,"bytes":4096}}},
                     {"session_id":"secret"}]
             },"events":[
@@ -2938,7 +3210,8 @@ mod tests {
                     "end_reason":"decode","close_reason":"end_of_stream_decode"},
                 {"kind":"mse","op":"sourceclose","t_ms":8,"epoch_ms":13,
                     "end_reason":"secret","close_reason":"secret"},
-                {"kind":"mse","op":"buffer_abort","t_ms":9,"epoch_ms":14,"mime":"audio/mp4"},
+                {"kind":"mse","op":"buffer_abort","t_ms":9,"epoch_ms":14,"mime":"audio/mp4",
+                    "media_source_id":"ms_1","session_id":"s2","media_instance_id":"m1","ownership_status":"inferred"},
                 {"kind":"media_element","tag":"video","ev":"loadstart","t_ms":10,"epoch_ms":15,
                     "recreation_reason":"secret"}
             ]}),
@@ -2952,20 +3225,31 @@ mod tests {
         assert_eq!(appends[0]["buffered_end"], 6.25);
         assert_eq!(appends[0]["session_id"], "s2");
         assert_eq!(appends[0]["media_instance_id"], "m1");
+        assert_eq!(appends[0]["media_source_id"], "ms_1");
+        assert_eq!(appends[0]["ownership_status"], "confirmed");
         assert_eq!(
             result["append_summary"]["by_session"],
             json!([{
                 "session_id":"s2","total_count":1,"total_bytes":4096,
+                "media_source_id":"ms_1","media_instance_id":"m1","ownership_status":"confirmed",
                 "first_append_epoch_ms":10,"last_append_epoch_ms":10,"by_mime":{"audio/mp4":{"count":1,"bytes":4096}}
             }])
         );
         assert!(appends[1]["byte_length"].is_null());
         assert!(appends[1]["buffered_end"].is_null());
+        assert!(appends[1]["media_instance_id"].is_null());
+        assert!(appends[1]["session_id"].is_null());
+        assert_eq!(appends[1]["media_source_id"], "ms_2");
+        assert_eq!(appends[1]["ownership_status"], "unknown");
+        assert_eq!(appends[1]["outcome_status"], "threw");
+        assert_eq!(appends[1]["reason"], "QuotaExceededError");
         assert_eq!(events[0]["close_reason"], "end_of_stream_decode");
         assert_eq!(events[0]["end_reason"], "decode");
         assert!(events[1]["close_reason"].is_null());
         assert!(events[1]["end_reason"].is_null());
         assert_eq!(events[2]["mime"], "audio/mp4");
+        assert_eq!(events[2]["ownership_status"], "inferred");
+        assert_eq!(events[2]["session_id"], "s2");
         assert!(events[3]["recreation_reason"].is_null());
         assert_eq!(
             result["append_summary"]["by_mime"]["audio/mp4"]["count"],

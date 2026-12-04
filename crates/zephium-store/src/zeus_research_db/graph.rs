@@ -88,6 +88,7 @@ impl Event {
         self.media_session_id.as_deref().or_else(|| {
             let field = match self.kind() {
                 "buffer_append" => "session_id",
+                "media_pipeline" if self.payload["kind"] == "mse" => "session_id",
                 "media_pipeline" => "playback_session_id",
                 _ => return None,
             };
@@ -182,6 +183,7 @@ impl Event {
 enum Basis {
     Parent,
     Request,
+    CorrelatedRequest,
     Timer,
     Media,
     Navigation,
@@ -193,6 +195,7 @@ impl Basis {
         match self {
             Self::Parent => ("direct", "high", "parent_event_id"),
             Self::Request => ("direct", "high", "request_id"),
+            Self::CorrelatedRequest => ("correlated", "medium", "unconfirmed_request_id"),
             Self::Timer => ("direct", "high", "timer_triggered_request"),
             Self::Media => ("correlated", "medium", "media_session_sequence"),
             Self::Navigation => ("correlated", "medium", "nav_transition_sequence"),
@@ -206,25 +209,42 @@ fn request_basis(from: &Event, to: &Event, include_correlated: bool) -> Option<B
         return None;
     }
     let same_request = from.request_id.is_some() && from.request_id == to.request_id;
-    if same_request
-        && ((from.is_network_terminal() && to.observed_scriptlet_request())
-            || (from.observed_scriptlet_request() && to.kind() == "data_consumption"))
-    {
+    if same_request && from.is_network_terminal() && to.observed_scriptlet_request() {
         return Some(Basis::Request);
+    }
+    if to.kind() == "data_consumption"
+        && (from.kind() == "network_response" || from.observed_scriptlet_request())
+    {
+        let status = &to.payload["correlation_status"];
+        if same_request && status == "confirmed" {
+            return Some(Basis::Request);
+        }
+        if include_correlated {
+            if lists_request(to, from) {
+                return Some(Basis::Candidates);
+            }
+            if same_request {
+                return Some(Basis::CorrelatedRequest);
+            }
+        }
     }
     if include_correlated
         && to.is_network_terminal()
         && from.kind() == "scriptlet_trace"
         && from.payload["correlation_status"] == "ambiguous"
-        && to.request_id.as_deref().is_some_and(|id| {
-            from.payload["candidate_request_ids"]
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|candidate| candidate.as_str() == Some(id)))
-        })
+        && lists_request(from, to)
     {
         return Some(Basis::Candidates);
     }
     None
+}
+
+fn lists_request(event: &Event, request: &Event) -> bool {
+    request.request_id.as_deref().is_some_and(|id| {
+        event.payload["candidate_request_ids"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|candidate| candidate.as_str() == Some(id)))
+    })
 }
 
 fn request_route(payload: &Value) -> Option<(String, String)> {

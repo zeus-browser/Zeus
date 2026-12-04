@@ -139,17 +139,31 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   `media_pipeline.events` retains lifecycle events such as `playing`, MSE
   `buffer_abort` and source closure with `close_reason` when available. Media
   element lifecycle rows can report `recreation_reason`. `buffer_appends`
-  separately samples `appendBuffer` with `byte_length` and `session_id` when
-  known. `append_summary` reports append counts and bytes, first and last append
-  times, and totals by MIME type. `append_summary.by_session` reports those
-  metrics per `playback_session_id`, using `session_id` in each summary row.
+  separately samples `appendBuffer` with `byte_length`. MSE rows track
+  `media_source_id` per MediaSource and resolve its element via an observed
+  `srcObject` or tracked object URL. A binding reports
+  `ownership_status: "confirmed"`, `media_instance_id`, and `session_id`
+  once the element's load session is observed. An unbound source reports
+  `ownership_status: "unknown"` and null element and session IDs.
+  Synchronous failures retain the original exception and record
+  `outcome_status: "threw"`. `append_summary` counts successful append calls,
+  including counts and bytes by MIME type and first and last append times.
+  `append_summary.by_session` includes the corresponding source and element
+  IDs alongside those metrics.
   `dropped` and `buffer_appends_dropped` count the two kinds of evictions.
   `media_pipeline.dropped_range` spans both kinds using `from_epoch_ms` and
   `to_epoch_ms`.
-  `runtime_diagnostics.data_consumptions` samples `fetch_arraybuffer` and
-  `xhr_binary` with `byte_length`. It also aggregates ReadableStream reads as
-  `stream_read` with `chunk_count`, `first_epoch_ms`, `last_epoch_ms`, and
-  `byte_length`. `runtime_diagnostics.long_timers` retains up to 1000 timeouts
+  `runtime_diagnostics.data_consumptions` records completed binary XHR loads
+  with `byte_length`, Fetch `arrayBuffer()` calls, and stream read calls
+  aggregated with `read_count`, `first_epoch_ms`, and `last_epoch_ms`.
+  Fetch and stream calls report `outcome_status: "unobserved"` and null byte
+  totals. The probe returns native Promises unchanged and adds no reactions.
+  A single retained response whose origin and path match and whose request
+  timing overlaps the sample yields `correlation_status: "confirmed"` and
+  `request_id`. Multiple matches yield `"inferred"` and up to six distinct
+  `candidate_request_ids`. Missing or unmatched evidence yields `"unknown"`.
+  The latter two statuses leave `request_id` null.
+  `runtime_diagnostics.long_timers` retains up to 1000 timeouts
   with `delay_ms >= 250`, pinning the first 128 per document and rotating the
   newest 872. `total_long_timers` counts observed timers.
   `dropped_long_timers` counts evicted middle entries, and
@@ -508,14 +522,14 @@ progression and the first network response and media-pipeline event after
 each SPA transition are `correlated` with `medium` confidence. Scriptlet
 candidate request IDs yield `ambiguous` edges with `low` confidence. Set
 `include_correlated: false` to return only direct edges.
-Request and media links require the corresponding identifiers in the
-retained rows. Native buffer-appends and media-pipeline events expose the
-same playback-session identifier as `session_id` and `playback_session_id`,
-respectively. The graph accepts these fields alongside `media_session_id`.
-Current Windows capture emits data-consumption rows without `request_id` or
-`media_session_id`, and network-response rows without `media_session_id`.
-Those captures can yield a partial media chain. The graph leaves links that
-require those identifiers absent.
+Data-consumption request edges are `direct` with `high` confidence when the
+row has both `correlation_status: "confirmed"` and a matching `request_id`.
+Candidate IDs yield `ambiguous` edges with `low` confidence. Archived rows
+with an unconfirmed request ID yield `correlated` edges with `medium`
+confidence. Native MSE and HTML media lifecycle rows expose the playback
+session as `session_id` and `playback_session_id`, respectively. Data
+consumption and network response rows carry no media session in the current
+capture, so the graph can recover a partial chain.
 
 `first_divergence` compares two scoped runs supplied as `left_run_id` and
 `right_run_id`. It compares events in timestamp order, using SQLite row

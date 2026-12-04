@@ -1,7 +1,8 @@
 //! Fixed startup sampling and a one-shot native reload witness.
 use super::super::zeus_developer_telemetry::{
-    clock_skew_ms, correlate_scriptlet_trace_with_network, media_pipeline, navigation_transitions,
-    next_nav_id, page_session_id, runtime_diagnostics, scriptlet_observer_overhead,
+    clock_skew_ms, correlate_data_consumptions_with_network,
+    correlate_scriptlet_trace_with_network, media_pipeline, navigation_transitions, next_nav_id,
+    page_session_id, runtime_diagnostics, scriptlet_observer_overhead,
     scriptlet_trace_dropped_range, MAX_SCRIPTLET_TRACE_EVENTS,
 };
 use super::{
@@ -1956,6 +1957,7 @@ fn collect_sample(
             if let Some(scriptlet_trace) = payload["scriptlet_trace"].as_array_mut() {
                 correlate_scriptlet_trace_with_network(scriptlet_trace, &events);
             }
+            correlate_data_consumptions_with_network(&mut payload["runtime_diagnostics"], &events);
             payload["early_network_events"] = json!(events);
             payload["network_failures"] = json!(failures);
         }

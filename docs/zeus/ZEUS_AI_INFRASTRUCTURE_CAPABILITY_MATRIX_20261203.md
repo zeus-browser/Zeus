@@ -166,19 +166,30 @@ event from the pre-transition playback session is marked
 `stale_pre_transition_session: true` and is excluded from
 `first_playing_since_transition_ms` and `spa_transition_to_playing_ms`.
 Both timings require a `playing` event from a new playback session.
-`buffer_appends` separately samples `appendBuffer` with `byte_length` and
-`session_id` when known. `append_summary` reports append counts, bytes, first
-and last times, and MIME totals. `append_summary.by_session` reports those
-metrics per `playback_session_id`, using `session_id` in each summary row.
+`buffer_appends` separately samples `appendBuffer` with `byte_length`.
+MSE events carry `media_source_id`, an `ownership_status`, and the bound
+element's `media_instance_id` and `session_id` when observed. Ownership comes
+from `srcObject` or a tracked object URL. An unbound source reports
+`"unknown"` with null element and session IDs. Synchronous failures report
+`outcome_status: "threw"`. `append_summary` reports counts, bytes, first
+and last times, and MIME totals for successful calls.
+`append_summary.by_session` includes the associated source and element IDs.
 `media_pipeline.dropped_range` spans evictions from both event lists, with
 separate counts in `dropped` and `buffer_appends_dropped`. Network overflow
 beyond 512 retained responses reports `dropped_responses` and
 `dropped_responses_range` in `observer_diagnostics`.
 `response_details_truncated` marks response rows shortened to meet the 1 MiB
 capture budget while keeping their causal IDs.
-`runtime_diagnostics.data_consumptions` includes `fetch_arraybuffer` and
-`xhr_binary` with `byte_length`, and `stream_read` aggregates ReadableStream
-chunks with `chunk_count`, `first_epoch_ms`, `last_epoch_ms`, and `byte_length`.
+`runtime_diagnostics.data_consumptions` includes `xhr_binary` with
+`byte_length`, Fetch `arrayBuffer()` calls, and `stream_read` with
+`read_count`, `first_epoch_ms`, and `last_epoch_ms`. Fetch and stream
+results are unobserved because the probe returns native Promises without
+adding reactions. One retained response with the same origin and path and
+overlapping timing yields `correlation_status: "confirmed"`, a
+`request_id`, and a direct, high-confidence graph edge. Multiple matches
+yield `"inferred"`, null `request_id`, and up to six candidate request IDs
+with ambiguous graph edges. Missing or unmatched evidence yields
+`"unknown"` with null request and candidate IDs.
 `runtime_diagnostics.long_timers` retains up to 1000 timeouts with
 `delay_ms >= 250`, pinning the first 128 per document and rotating the newest
 872. `total_long_timers` counts observed timers and `dropped_long_timers`

@@ -1135,10 +1135,16 @@ mod tests {
                     "correlation_status":"matched_unique"}),
             json!({"event_id":"ambiguous","sub_kind":"scriptlet_trace","epoch_ms":43,"request_id":"req1",
                     "correlation_status":"ambiguous","candidate_request_ids":["req1","req2"]}),
-            json!({"event_id":"read","sub_kind":"data_consumption","epoch_ms":44,"request_id":"req1","media_session_id":"s1"}),
+            json!({"event_id":"read","sub_kind":"data_consumption","epoch_ms":44,"request_id":"req1",
+                "correlation_status":"confirmed","media_session_id":"s1"}),
             json!({"event_id":"","sub_kind":"buffer_append","epoch_ms":45,"session_id":"s1","parent_event_id":"read"}),
             json!({"event_id":"play","sub_kind":"media_pipeline","epoch_ms":46,"playback_session_id":"s1"}),
             json!({"event_id":"nearby","sub_kind":"network_response","epoch_ms":47,"method":"GET","url":"https://example.test/other"}),
+            json!({"event_id":"inferred_read","sub_kind":"data_consumption","epoch_ms":48,
+                "correlation_status":"inferred","candidate_request_ids":["req1","req3"]}),
+            json!({"event_id":"legacy_read","sub_kind":"data_consumption","epoch_ms":49,"request_id":"req1"}),
+            json!({"event_id":"unknown_read","sub_kind":"data_consumption","epoch_ms":50,"correlation_status":"unknown"}),
+            json!({"event_id":"retry_response","sub_kind":"network_response","epoch_ms":51,"request_id":"req3"}),
         ];
         for scope in ["owner", "other"] {
             db.upsert_run(
@@ -1207,6 +1213,46 @@ mod tests {
             "request_id",
             "direct",
             "high"
+        ));
+        assert!(has_edge(
+            &forward,
+            "response",
+            "read",
+            "request_id",
+            "direct",
+            "high"
+        ));
+        assert!(has_edge(
+            &forward,
+            "response",
+            "inferred_read",
+            "ambiguous_request_candidates",
+            "ambiguous",
+            "low"
+        ));
+        assert!(has_edge(
+            &forward,
+            "response",
+            "legacy_read",
+            "unconfirmed_request_id",
+            "correlated",
+            "medium"
+        ));
+        let direct = graph("response", "forward", 3, 80, false);
+        for id in ["inferred_read", "legacy_read", "unknown_read"] {
+            assert!(!direct["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["node_id"] == id));
+        }
+        assert!(has_edge(
+            &graph("inferred_read", "reverse", 1, 80, true),
+            "retry_response",
+            "inferred_read",
+            "ambiguous_request_candidates",
+            "ambiguous",
+            "low"
         ));
         assert!(has_edge(
             &forward,

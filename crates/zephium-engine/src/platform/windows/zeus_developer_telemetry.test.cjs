@@ -51,7 +51,7 @@ function installProbe(overrides = {}, contextKind = "top_frame", observed = true
     return {
         page,
         at: (time) => { now = time; },
-        media: (type, target) => listeners.get(type)({ isTrusted: true, target }),
+        media: (type, target) => listeners.get(type)?.({ isTrusted: true, target }),
         fire: (id) => timers.get(id)?.(),
     };
 }
@@ -755,17 +755,52 @@ test("SPA playing requires a session loaded after the transition", () => {
     assert.notEqual(nav.events[1].first_playing_session_id, nav.events[0].first_playing_session_id);
 });
 
-test("appendBuffer totals retain the active session and media instance", () => {
+function installMediaProbe(observed = true) {
+    const addError = new DOMException("cannot add buffer", "NotSupportedError");
+    const appendError = new DOMException("cannot append buffer", "QuotaExceededError");
     class SourceBuffer extends EventTarget {
-        appendBuffer() {}
+        appendBuffer(data) { if (!data) throw appendError; }
+        abort() {}
     }
     class MediaSource extends EventTarget {
-        addSourceBuffer() { return new SourceBuffer(); }
+        get readyState() { return "open"; }
+        addSourceBuffer(type) {
+            if (!type) throw addError;
+            return new SourceBuffer();
+        }
+        endOfStream() {}
     }
-    const { page, at, media } = installProbe({ MediaSource, SourceBuffer });
+    class Element {
+        setAttribute(name, value) { this[name.toLowerCase() + "Value"] = String(value); }
+        removeAttribute(name) { delete this[name.toLowerCase() + "Value"]; }
+    }
+    class HTMLMediaElement extends Element {
+        localName = "video";
+        buffered = { length: 0 };
+        get srcObject() { return this.object ?? null; }
+        set srcObject(value) { this.object = value; }
+        get src() { return this.srcValue ?? ""; }
+        set src(value) { this.srcValue = value; }
+        get currentSrc() { return this.current ?? ""; }
+    }
+    let nextUrl = 0;
+    class PageUrl extends URL {
+        static createObjectURL() { return "blob:https://example.test/" + ++nextUrl; }
+        static revokeObjectURL() {}
+    }
+    return {
+        ...installProbe({ MediaSource, SourceBuffer, HTMLMediaElement, Element, DOMException,
+            URL: PageUrl }, "top_frame", observed),
+        addError, appendError,
+    };
+}
+
+test("appendBuffer totals follow the bound element across load sessions", () => {
+    const { page, at, media } = installMediaProbe();
     const source = new page.MediaSource();
     const buffer = source.addSourceBuffer("video/mp4");
     const video = new page.HTMLMediaElement();
+    video.srcObject = source;
     const pipeline = page.__zeusQaMediaPipeline;
     media("loadstart", video);
     buffer.appendBuffer(new Uint8Array(5));
@@ -784,6 +819,97 @@ test("appendBuffer totals retain the active session and media instance", () => {
     assert.equal(summary.by_session[1].by_mime["video/mp4"].count, 2);
     assert.equal(pipeline.buffer_appends[2].session_id, summary.by_session[1].session_id);
     assert.equal(pipeline.buffer_appends[2].media_instance_id, pipeline.events.at(-1).media_instance_id);
+});
+
+test("concurrent videos keep MSE sources, buffers, sessions and totals separate", () => {
+    const { page, media } = installMediaProbe();
+    const [v1, v2] = [new page.HTMLMediaElement(), new page.HTMLMediaElement()];
+    const [ms1, ms2, unbound] = Array.from({ length: 3 }, () => new page.MediaSource());
+    const [sb1, sb2, orphan] = [ms1, ms2, unbound].map(ms => ms.addSourceBuffer("video/mp4"));
+    const url = page.URL.createObjectURL(ms2);
+    v1.srcObject = ms1;
+    v2.setAttribute("SRC", url);
+    media("loadstart", v1);
+    media("loadstart", v2);
+    page.URL.revokeObjectURL(url);
+    media("loadedmetadata", v2); // Revocation leaves an already observed binding intact.
+    const pipeline = page.__zeusQaMediaPipeline;
+    const owners = pipeline.events.filter(row => row.ev === "loadstart");
+    const sourceIds = pipeline.events.filter(row => row.op === "addSourceBuffer").map(row => row.media_source_id);
+    assert.equal(new Set(sourceIds).size, 3);
+    const v1Owner = [sourceIds[0], owners[0].media_instance_id, owners[0].playback_session_id, "confirmed"];
+    const v2Owner = [sourceIds[1], owners[1].media_instance_id, owners[1].playback_session_id, "confirmed"];
+    const noOwner = [sourceIds[2], null, null, "unknown"];
+    const owner = row => [row.media_source_id, row.media_instance_id, row.session_id, row.ownership_status];
+    sb1.appendBuffer(new Uint8Array(2));
+    sb2.appendBuffer(new Uint8Array(7));
+    orphan.appendBuffer(new Uint8Array(13));
+    sb1.appendBuffer(new Uint8Array(3));
+    sb2.appendBuffer(new Uint8Array(11));
+    sb1.abort();
+    ms2.endOfStream();
+    const appends = Array.from(pipeline.buffer_appends);
+    assert.deepEqual(appends.map(owner), [v1Owner, v2Owner, noOwner, v1Owner, v2Owner]);
+    const summary = Array.from(pipeline.append_summary.by_session);
+    assert.deepEqual(summary.map(row => [...owner(row), row.total_count, row.total_bytes]),
+        [[...v1Owner, 2, 5], [...v2Owner, 2, 18]]);
+    assert.equal(pipeline.append_summary.total_bytes, 36);
+    assert.deepEqual(Array.from(pipeline.events.slice(-2), owner), [v1Owner, v2Owner]);
+
+    v2.src = "https://example.test/replacement";
+    sb2.appendBuffer(new Uint8Array(1));
+    assert.deepEqual(owner(pipeline.buffer_appends.at(-1)), [sourceIds[1], null, null, "unknown"]);
+    const replacement = new page.HTMLMediaElement();
+    replacement.src = url;
+    media("loadstart", replacement);
+    sb2.appendBuffer(new Uint8Array(1));
+    assert.deepEqual(owner(pipeline.buffer_appends.at(-1)), [sourceIds[1], null, null, "unknown"]);
+
+    const fromSourceElement = page.URL.createObjectURL(ms2);
+    media("loadstart", replacement);
+    replacement.current = fromSourceElement;
+    // The current resource may come from a child <source> element.
+    replacement.removeAttribute("src");
+    media("loadstart", replacement);
+    media("loadedmetadata", replacement);
+    sb2.appendBuffer(new Uint8Array(1));
+    const metadata = pipeline.events.at(-1);
+    assert.deepEqual(owner(pipeline.buffer_appends.at(-1)), [sourceIds[1],
+        metadata.media_instance_id, metadata.playback_session_id, "confirmed"]);
+});
+
+test("MSE exceptions preserve the thrown object and leave ownership usable", () => {
+    for (const observed of [false, true]) {
+        const { page, media, addError, appendError } = installMediaProbe(observed);
+        const source = new page.MediaSource();
+        const video = new page.HTMLMediaElement();
+        video.src = page.URL.createObjectURL(source);
+        media("loadstart", video);
+        assert.throws(() => source.addSourceBuffer(""), error => error === addError);
+        const buffer = source.addSourceBuffer("video/mp4");
+        assert.throws(() => buffer.appendBuffer(null), error => error === appendError);
+        const data = new Uint8Array(5);
+        let getterReads = 0;
+        Object.defineProperty(data, "byteLength", { get() { getterReads++; } });
+        buffer.appendBuffer(data);
+        assert.equal(getterReads, 0);
+        if (!observed) continue;
+        const pipeline = page.__zeusQaMediaPipeline;
+        const [addFailure, added] = pipeline.events.slice(-2);
+        const [appendFailure, appended] = pipeline.buffer_appends;
+        assert.equal(addFailure.outcome_status, "threw");
+        assert.equal(addFailure.reason, "NotSupportedError");
+        assert.equal(appendFailure.outcome_status, "threw");
+        assert.equal(appendFailure.reason, "QuotaExceededError");
+        for (const row of [addFailure, added, appendFailure, appended]) {
+            assert.equal(row.media_source_id, added.media_source_id);
+            assert.equal(row.session_id, pipeline.events[0].playback_session_id);
+            assert.equal(row.media_instance_id, pipeline.events[0].media_instance_id);
+            assert.equal(row.ownership_status, "confirmed");
+        }
+        assert.equal(pipeline.append_summary.total_count, 1);
+        assert.equal(appended.byte_length, 5);
+    }
 });
 
 test("stream diagnostics observe the caller's reads without pulling extra chunks", async () => {
@@ -815,10 +941,145 @@ test("stream diagnostics observe the caller's reads without pulling extra chunks
     assert.equal(rows.length, 1);
     assert.equal(rows[0].kind, "stream_read");
     assert.equal(rows[0].url, "https://example.test/media");
-    assert.equal(rows[0].chunk_count, 2);
-    assert.equal(rows[0].byte_length, 3);
+    assert.equal(rows[0].read_count, 3);
+    assert.equal(rows[0].chunk_count, undefined);
+    assert.equal(rows[0].byte_length, undefined);
+    assert.equal(rows[0].outcome_status, "unobserved");
     assert.equal(rows[0].first_epoch_ms, 1010);
     assert.equal(rows[0].last_epoch_ms, 1020);
+});
+
+test("media Promise observation preserves handled and unhandled rejections", () => {
+    const child = spawnSync(process.execPath, ["-e", `
+        const assert = require("node:assert/strict");
+        const { runInNewContext } = require("node:vm");
+        const { readFileSync } = require("node:fs");
+        const preload = readFileSync(0, "utf8");
+        const installProbe = ${installProbe.toString()};
+        async function run(observed) {
+            const nativePromises = [];
+            const reasons = new Map();
+            const result = new Uint8Array([8]);
+            const operation = (kind, mode) => {
+                if (mode === "resolve") {
+                    const promise = Promise.resolve(result);
+                    nativePromises.push(promise);
+                    return promise;
+                }
+                const reason = new Error(kind + ":" + mode);
+                reasons.set(reason.message, reason);
+                if (mode === "throw") throw reason;
+                const promise = Promise.reject(reason);
+                nativePromises.push(promise);
+                return promise;
+            };
+            class ReadableStreamDefaultReader {
+                read(mode) { return operation("read", mode); }
+            }
+            class ReadableStream {
+                getReader() { return new ReadableStreamDefaultReader(); }
+            }
+            class Response {
+                stream = new ReadableStream();
+                get body() { return this.stream; }
+                get url() { return "https://example.test/body"; }
+                arrayBuffer(mode) { return operation("arrayBuffer", mode); }
+            }
+            const { page } = installProbe({ Response, ReadableStream, ReadableStreamDefaultReader, Promise },
+                "top_frame", observed, "const originalThen = Promise.prototype.then;");
+            assert.equal(runInNewContext("Promise.prototype.then === originalThen", page), true);
+            const response = new Response();
+            const reader = response.body.getReader();
+            const unhandled = [];
+            const lateHandled = [];
+            const onUnhandled = (reason, promise) => unhandled.push([
+                reason.message, reason === reasons.get(reason.message), nativePromises.indexOf(promise)
+            ]);
+            const onHandled = promise => lateHandled.push(nativePromises.indexOf(promise));
+            process.on("unhandledRejection", onUnhandled);
+            process.on("rejectionHandled", onHandled);
+            try {
+                const late = [];
+                for (const [receiver, kind] of [[response, "arrayBuffer"], [reader, "read"]]) {
+                    for (const mode of ["unhandled", "handled", "late", "resolve"]) {
+                        const promise = receiver[kind](mode);
+                        assert.equal(promise, nativePromises.at(-1));
+                        if (mode === "handled") await assert.rejects(promise, e => e === reasons.get(kind + ":handled"));
+                        if (mode === "late") late.push([promise, kind]);
+                        if (mode === "resolve") assert.equal(await promise, result);
+                    }
+                    assert.throws(() => receiver[kind]("throw"), e => e === reasons.get(kind + ":throw"));
+                }
+                await new Promise(resolve => setImmediate(resolve));
+                for (const [promise, kind] of late) await assert.rejects(promise, e => e === reasons.get(kind + ":late"));
+                await new Promise(resolve => setImmediate(resolve));
+                if (observed) {
+                    const rows = page.__zeusQaRuntimeDiag.data_consumptions;
+                    assert.equal(rows.length, 5);
+                    assert.equal(rows.find(row => row.kind === "stream_read").read_count, 4);
+                    assert.ok(rows.every(row => row.outcome_status === "unobserved"));
+                }
+                return { unhandled, lateHandled };
+            } finally {
+                process.off("unhandledRejection", onUnhandled);
+                process.off("rejectionHandled", onHandled);
+            }
+        }
+        async function runNative(observed) {
+            const { ReadableStream, ReadableStreamDefaultReader } = require("node:stream/web");
+            class NativeResponse extends Response {
+                get body() { return super.body; }
+                get url() { return "https://example.test/body"; }
+            }
+            const { page } = installProbe({ Response: NativeResponse, ReadableStream, ReadableStreamDefaultReader, Promise },
+                "top_frame", observed, "const originalThen = Promise.prototype.then;");
+            assert.equal(runInNewContext("Promise.prototype.then === originalThen", page), true);
+            const streamError = new Error("native stream error");
+            const response = new NativeResponse("already consumed");
+            await response.arrayBuffer();
+            const stream = new ReadableStream({ start(controller) { controller.error(streamError); } });
+            const reader = new NativeResponse(stream).body.getReader();
+            const rejections = [];
+            const lateHandled = [];
+            const onUnhandled = (reason, promise) => rejections.push({ reason, promise });
+            const onHandled = promise => lateHandled.push(promise);
+            process.on("unhandledRejection", onUnhandled);
+            process.on("rejectionHandled", onHandled);
+            try {
+                const arrayBuffer = response.arrayBuffer();
+                const read = reader.read();
+                await assert.rejects(response.arrayBuffer(), TypeError);
+                await assert.rejects(reader.read(), e => e === streamError);
+                await new Promise(resolve => setImmediate(resolve));
+                assert.equal(rejections.length, 2);
+                const arrayBufferError = rejections.find(row => row.promise === arrayBuffer)?.reason;
+                assert.ok(arrayBufferError instanceof TypeError);
+                assert.equal(rejections.find(row => row.promise === read)?.reason, streamError);
+                await assert.rejects(arrayBuffer, e => e === arrayBufferError);
+                await assert.rejects(read, e => e === streamError);
+                await new Promise(resolve => setImmediate(resolve));
+                assert.deepEqual(lateHandled, [arrayBuffer, read]);
+                return [arrayBufferError.name, arrayBufferError.message, streamError.message];
+            } finally {
+                process.off("unhandledRejection", onUnhandled);
+                process.off("rejectionHandled", onHandled);
+            }
+        }
+        (async () => {
+            const off = await run(false);
+            const on = await run(true);
+            off.native = await runNative(false);
+            on.native = await runNative(true);
+            process.stdout.write(JSON.stringify([off, on]));
+        })()
+            .catch(error => { console.error(error); process.exitCode = 1; });
+    `], { input: preload, encoding: "utf8", timeout: 10_000 });
+    assert.equal(child.status, 0, child.stderr || String(child.error));
+    const [off, on] = JSON.parse(child.stdout);
+    assert.deepEqual(on, off);
+    assert.deepEqual(on.unhandled, [["arrayBuffer:unhandled", true, 0], ["arrayBuffer:late", true, 2],
+        ["read:unhandled", true, 4], ["read:late", true, 6]]);
+    assert.deepEqual(on.lateHandled, [2, 6]);
 });
 
 test("media drop range spans evicted lifecycle events and append samples", () => {

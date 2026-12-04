@@ -1811,9 +1811,9 @@ fn capabilities_report(
             "media_pipeline":["media_element","mse"],
             "media_pipeline_fields":{
                 "events":"HTML media and MSE lifecycle events including playing, buffer_abort and sourceclose.",
-                "buffer_appends":"Separate appendBuffer samples with byte_length and session_id when known.",
+                "buffer_appends":"Separate appendBuffer samples with byte_length, media_source_id, ownership_status, and media_instance_id and session_id when observed. Synchronous failures report outcome_status=threw.",
                 "dropped_range":"Earliest and latest evicted epochs (from_epoch_ms, to_epoch_ms) across events and buffer_appends. dropped and buffer_appends_dropped count the two kinds separately.",
-                "append_summary":"Append counts and bytes, first and last append times, and totals by MIME type. append_summary.by_session reports the same metrics per playback_session_id, identified by session_id."
+                "append_summary":"Successful append calls and bytes, first and last append times, and totals by MIME type. append_summary.by_session includes the source and element IDs and ownership status."
             },
             "media_buffer_operations":["appendBuffer","buffer_abort"],
             "media_buffer_fields":["byte_length","close_reason"],
@@ -1822,7 +1822,7 @@ fn capabilities_report(
             "navigation_kind":"spa_transition when transition events are observed or an existing document has a positive spa_nav_seq. For a fresh reload, only transitions observed in the new capture count. Otherwise full_load.",
             "spa_transitions":"Navigation API currententrychange, history and URL changes. Transitions can report trigger=navigation_api and query_changed=true for a same-path query change.",
             "runtime_diagnostics":{
-                "data_consumptions":"fetch_arraybuffer and xhr_binary samples with byte_length. stream_read aggregates ReadableStream chunks with chunk_count, first_epoch_ms, last_epoch_ms and byte_length.",
+                "data_consumptions":"xhr_binary includes byte_length. fetch_arraybuffer and stream_read record calls with outcome_status=unobserved and null byte_length. stream_read aggregates read_count and first and last epoch. A unique overlapping response yields correlation_status=confirmed and request_id. Inferred matches have up to six candidate_request_ids. Unknown matches have null IDs.",
                 "long_timers":"Up to 1000 timeouts with delay_ms >= 250, with the first 128 pinned and the newest 872 rotating. total_long_timers counts observed timers. dropped_long_timers and dropped_long_timers_range report the count and scheduled epoch range of evicted middle timers. Timeouts under 250 ms pass directly to the native timer without wrapping or stack capture. A WeakMap caches the sanitized caller per callback function. Each timer can link up to 8 synchronous fetch or XHR sends in triggered_requests. triggered_requests_truncated marks rows shortened by the request output budget.",
                 "retry_summary":"Repeated network attempts grouped by method and redacted URL path."
             },
