@@ -1,4 +1,5 @@
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
@@ -7,7 +8,7 @@ const { runInNewContext } = require("node:vm");
 const rustSource = readFileSync(join(__dirname, "zeus_developer_telemetry.rs"), "utf8");
 const preload = rustSource.split('const YOUTUBE_TIMELINE_PRELOAD: &str = r#"')[1].split('"#;')[0];
 
-function installProbe(overrides = {}, contextKind = "top_frame") {
+function installProbe(overrides = {}, contextKind = "top_frame", observed = true) {
     let now = 0;
     let nextTimer = 0;
     const timers = new Map();
@@ -45,7 +46,7 @@ function installProbe(overrides = {}, contextKind = "top_frame") {
         page.top = contextKind === "subframe" ? {} : page;
     }
     page.history = { pushState: (_, __, url) => { page.location = new URL(url, page.location); } };
-    runInNewContext(preload, page);
+    if (observed) runInNewContext(preload, page);
     return {
         page,
         at: (time) => { now = time; },
@@ -118,7 +119,7 @@ test("scriptlet trace pins important events, coalesces routine hits and reports 
     assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 1504, to_epoch_ms: events[4].epoch_ms - 1 });
     assert.equal(JSON.stringify(trace.summary.events), JSON.stringify(trace.events));
     assert.ok(Buffer.byteLength(JSON.stringify(events.slice(3))) <= 64 * 1024);
-    assert.ok(events.every(row => row.caller_source === "page_or_scriptlet" && /^pageCaller:/.test(row.caller)));
+    assert.ok(events.every(row => row.caller_source === "page_or_scriptlet" && /^pageCaller:/.test(row.caller)), JSON.stringify(events[0]));
 });
 
 test("routine bucket eviction counts occurrences and spans out-of-order events", () => {
@@ -183,8 +184,13 @@ test("uncertain floods leave all protected scriptlet slots intact and report obs
     assert.equal(overhead.record_calls, 795);
     assert.equal(overhead.aggregated_hits, 598);
     assert.equal(overhead.diff_calls, 1);
-    assert.equal(overhead.total_ms, 796 / 8);
-    assert.equal(overhead.max_call_ms, 1 / 8);
+    assert.equal(overhead.snapshot_calls, 2);
+    assert.equal(overhead.record_ms, 795 / 4);
+    assert.equal(overhead.diff_ms, 1 / 8);
+    assert.equal(overhead.snapshot_ms, 2 / 8);
+    assert.equal(overhead.wrapper_calls, 1);
+    assert.equal(overhead.total_ms, 795 / 4 + 4 / 8);
+    assert.equal(overhead.max_call_ms, 1 / 4);
 
     // Exhaust the change byte budget without evicting either of the other protected buckets.
     const isInitOrError = row => row.observation_certainty === "observed" && (
@@ -281,54 +287,34 @@ if (process.env.ZEUS_TEST_GENERATED_SCRIPTLETS) {
     });
 }
 
-test("scriptlet diffs summarize adds, removals and nested replacements", () => {
+test("scriptlet diffs compare primitive values and trusted argument snapshots", () => {
     const { page } = installProbe();
     const trace = page.__zeusQaScriptletTrace;
-    const before = { gone: true, list: [1], unchanged: { value: "same" } };
-    const after = { added: null, list: [2], unchanged: { value: "same" } };
-    const result = JSON.parse(JSON.stringify(trace.diffValues(before, after)));
-    assert.deepEqual(result, {
-        status: "applied", changed_count: 3, diff_truncated: false,
-        diff: [
-            { path: "$.gone", op: "remove", before: { type: "boolean", preview: "true" }, after: null },
-            { path: "$.list[0]", op: "replace", before: { type: "number", preview: "1" }, after: { type: "number", preview: "2" } },
-            { path: "$.added", op: "add", before: null, after: { type: "null" } },
-        ],
-    });
-    assert.deepEqual(JSON.parse(JSON.stringify(trace.diffValues(before, structuredClone(before)))), {
-        status: "no_change", diff: [], diff_truncated: false, changed_count: 0,
-    });
-});
+    const before = trace.snapshotArguments(true, "same", 1);
+    const after = trace.snapshotArguments(false, "same", 2, null);
+    const result = trace.compareSnapshots(before, after, "arg", 2);
+    assert.equal(result.status, "applied");
+    assert.equal(result.changed_count, 3);
+    assert.equal(result.diff_truncated, true);
+    assert.deepEqual(Array.from(result.diff, row => [row.path, row.op, row.after.preview]), [
+        ["arg[0]", "replace", "false"], ["arg[2]", "replace", "2"],
+    ]);
+    const shorter = trace.compareSnapshots(after, before, "arg");
+    assert.equal(shorter.diff.at(-1).op, "remove");
+    assert.equal(trace.compareSnapshots(before, before).status, "no_change");
+    assert.equal(trace.diffValues(1, 2).diff[0].after.preview, "2");
 
-test("scriptlet diffs handle cycles, preserve shared paths, and report the depth limit", () => {
-    const { page } = installProbe();
-    const trace = page.__zeusQaScriptletTrace;
-    const a = { child: { value: 1 } };
-    const b = { child: { value: 1 } };
-    a.self = a;
-    b.self = b;
-    a.second = a.child;
-    b.second = b.child;
-    assert.equal(trace.diffValues(a, b).status, "no_change");
-    b.child.value = 2;
-    assert.deepEqual(Array.from(trace.diffValues(a, b).diff, row => row.path), ["$.child.value", "$.second.value"]);
-    b.self = b.child;
-    assert.equal(trace.diffValues(a, b).changed_count, 3);
-    const deep = value => ({ a: { b: { c: { d: { value } } } } });
-    const limited = trace.diffValues(deep(1), deep(2));
-    assert.equal(limited.status, "skipped");
+    const many = trace.snapshotArguments(...Array(97).fill(1));
+    const limited = trace.compareSnapshots(many, trace.snapshotArguments(...Array(97).fill(1)));
+    assert.equal(limited.status, "partial");
+    assert.equal(limited.reason, "entry_limit_reached");
     assert.equal(limited.diff_truncated, true);
-    assert.equal(limited.diff.length, 0);
 });
 
-test("scriptlet recordDiff redacts before storage and retains the bounded outcome and request hint", () => {
+test("scriptlet recordDiff redacts previews and reports opaque objects without accessing them", () => {
     const { page } = installProbe();
     const trace = page.__zeusQaScriptletTrace;
-    const after = { nested: { authToken: "private", session: "opaque" }, url: "https://user:pass@example.test" };
-    // Put sensitive values on both sides of an inspected path.
-    const before = { nested: { authToken: "original" } };
-    for (let i = 0; i < 26; i++) after["k" + i] = "a".repeat(100);
-    trace.recordDiff("sample", "player", "patch", before, after, {
+    trace.recordDiff("sample", "authToken", "set", "opaque", "replacement", {
         request_url_hint: "https://user:pass@example.test/api?token=private#frag",
         request_method: "m-search",
         request_id: "42.1",
@@ -337,45 +323,43 @@ test("scriptlet recordDiff redacts before storage and retains the bounded outcom
     const [row] = trace.events;
     assert.equal(row.phase, "mutation");
     assert.equal(row.status, "applied");
-    assert.equal(row.changed_count, 29);
-    assert.equal(row.diff.length, 24);
-    assert.equal(row.diff_truncated, true);
-    assert.equal(row.diff[0].path, "$.nested.authToken");
-    assert.equal(row.diff[0].before.preview, "[redacted]");
-    assert.equal(row.diff[0].after.preview, "[redacted]");
-    assert.equal(row.diff[1].after.preview, "[redacted]");
-    assert.equal(row.diff[2].after.preview, "[redacted]");
-    assert.equal(row.diff[3].after.preview.length, 80);
     assert.equal(row.request_url_hint, "https://example.test/api");
     assert.equal(row.request_method, "M-SEARCH");
     assert.equal(row.request_id, "42.1");
     assert.equal(row.reason, "payload changed");
-    const limited = trace.diffValues(before, after, 1);
-    assert.equal(limited.diff.length, 1);
-    assert.equal(limited.changed_count, 29);
-    assert.equal(limited.diff_truncated, true);
+    assert.equal(row.diff[0].path, "$");
+    assert.equal(row.diff[0].before.preview, "[redacted]");
+    assert.equal(row.diff[0].after.preview, "[redacted]");
 
-    trace.recordDiff("sample", "player", "patch", before, before);
-    assert.equal(trace.events.at(-1).status, "no_change");
-    let accessed = false;
-    const accessor = { get dangerous() { accessed = true; } };
+    let accessed = 0;
+    const accessor = { get dangerous() { accessed++; } };
     trace.recordDiff("sample", "player", "patch", {}, accessor);
-    assert.equal(trace.events.at(-1).status, "failed");
+    assert.equal(trace.events.at(-1).status, "unknown");
+    assert.equal(trace.events.at(-1).observability_reason, "proxy_or_exotic_unobservable");
     assert.equal(trace.events.at(-1).changed_count, null);
-    assert.equal(accessed, false);
+    assert.equal(accessed, 0);
+});
 
-    for (let i = 0; i < 120; i++) {
-        trace.recordDiff("sample", "player", "patch", before, after);
-    }
-    assert.ok(trace.dropped > 2);
-    assert.equal(trace.events.length + trace.dropped, 123);
-    assert.ok(JSON.stringify(trace.events).length < 66 * 1024);
-
-    trace.recordDiff("sample", "authToken", "set", "opaque", "replacement");
-    const [root] = trace.events.at(-1).diff;
-    assert.equal(root.path, "$");
-    assert.equal(root.before.preview, "[redacted]");
-    assert.equal(root.after.preview, "[redacted]");
+test("overhead excludes delegated page time and charges nested observer work once", () => {
+    const { page, at } = installProbe();
+    const trace = page.__zeusQaScriptletTrace;
+    trace.measure("wrapper", () => {
+        at(3);
+        trace.measure("snapshot", () => at(7));
+        trace.delegate(() => {
+            at(50);
+            trace.measure("wrapper", () => at(52));
+            at(60);
+        }, undefined, []);
+        trace.measure("record", () => at(65));
+        trace.measure("diff", () => at(72));
+        at(73);
+    });
+    assert.deepEqual({ ...trace.overhead }, {
+        wrapper_calls: 3, snapshot_calls: 1, diff_calls: 1, record_calls: 1,
+        aggregated_hits: 0, wrapper_ms: 6, snapshot_ms: 4, diff_ms: 7, record_ms: 5,
+        total_ms: 22, max_call_ms: 20,
+    });
 });
 
 test("legacy scriptlet wrappers emit structured preview diffs and forward explicit metadata", () => {
@@ -410,167 +394,147 @@ test("legacy scriptlet wrappers emit structured preview diffs and forward explic
     assert.equal(skipped.reason, "sample");
 });
 
-test("generic hook installation and asynchronous outcomes have distinct timestamps", async () => {
-    const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
-    const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
-    async function run(observed) {
-        const { page, at } = installProbe();
-        runInNewContext(String.raw`
-            class Response {
-                get url() { return "https://example.test/api/item?private=ignored"; }
-                json() { return Promise.resolve(this.payload); }
-            }
-        `, page);
-        const install = String.raw`(() => {
-            const original = Response.prototype.json;
-            window.expectedError = new Error("fixture");
-            let calls = 0;
-            Response.prototype.json = function (...args) {
-                const index = ++calls;
-                return window.returnedPromise = Reflect.apply(original, this, args).then(payload => {
-                    if (index === 1) return window.replacement = { ...payload, label: "updated" };
-                    if (index === 3) throw window.expectedError;
-                    if (index === 4) {
-                        payload.label = "mutated";
-                        window.mutated = payload;
-                    }
-                    return payload;
-                });
-            };
-            const parse = JSON.parse;
-            JSON.parse = function (...args) {
-                const value = Reflect.apply(parse, this, args);
-                if (value.label === "original") value.label = "updated";
+test("observer ON and OFF preserve Proxy, accessor and Promise behavior", () => {
+    const scriptletSource = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
+    const wrappers = scriptletSource.split('let trace_fn = r#"')[1].split('"#;')[0];
+    const program = String.raw`
+        const counts = { get: 0, has: 0, ownKeys: 0, getOwnPropertyDescriptor: 0, getPrototypeOf: 0 };
+        const traps = {};
+        for (const name of Object.keys(counts)) traps[name] = (...args) => {
+            counts[name]++;
+            return Reflect[name](...args);
+        };
+        const proxy = new Proxy({ value: 5 }, traps);
+        const revoked = Proxy.revocable([], traps);
+        revoked.revoke();
+        let getterReads = 0, setterWrites = 0, stackReads = 0, speciesReads = 0;
+        const accessor = { get value() { getterReads++; return 7; }, set value(_) { setterWrites++; } };
+        Object.defineProperty(Error, "prepareStackTrace", {
+            configurable: true,
+            get() { stackReads++; return undefined; }
+        });
+        Object.defineProperty(Promise, Symbol.species, {
+            configurable: true,
+            get() { speciesReads++; return Promise; }
+        });
+        const reason = { label: "rejected" };
+        const thrown = { label: "callback" };
+        const asyncReturn = async reject => { if (reject) throw reason; return 23; };
+        let returned;
+        registerHook("fixture", () => {
+            window.sample = (value, options) => {
+                if (options === "async") return returned = asyncReturn(value);
+                if (options === "unhandled") return returned = asyncReturn(true);
+                if (options === "throw") throw thrown;
                 return value;
             };
-        })`;
-        at(5);
-        runInNewContext(observed
-            ? "const __qaVersion = 42;\n" + wrappers + "\n__qaInvoke('fixture', " + install + ");"
-            : install + "();", page);
-        const outcomes = [];
-        for (let index = 0; index < 4; index++) {
-            at(20 + index * 10);
-            const promise = runInNewContext(String.raw`
-                (function callResponse() {
-                    const response = new Response();
-                    response.payload = { label: "original" };
-                    return response.json();
-                })()
-            `, page);
-            assert.equal(promise, page.returnedPromise);
-            at(25 + index * 10);
+            window.fetch = (input, options) => options;
+        }, "sample");
+        window.behavior = (async () => {
+            const unhandled = sample(true, "unhandled");
+            const unhandledIdentity = unhandled === returned;
+            const one = sample(true, "async");
+            const oneIdentity = one === returned;
+            const two = sample(true, "async");
+            const twoIdentity = two === returned;
+            const resolved = sample(false, "async");
+            const resolvedIdentity = resolved === returned;
+            const awaitOnly = sample(false, "async");
+            const awaitIdentity = awaitOnly === returned;
+            const forwarded = sample(true, "async").then(() => "unexpected");
+            const callbackError = resolved.then(() => { throw thrown; });
+            window.expectedRejections = [unhandled, forwarded, callbackError];
+            const sequence = [];
+            const value = resolved.then(value => { sequence.push("then"); return value; });
+            queueMicrotask(() => sequence.push("microtask"));
+            const proxyIdentity = sample.call(proxy, proxy) === proxy && fetch(proxy, proxy) === proxy;
+            const revokedIdentity = sample(revoked.proxy) === revoked.proxy;
+            const accessorIdentity = sample(accessor) === accessor;
+            let throwIdentity;
+            try { sample(null, "throw"); } catch (error) { throwIdentity = error === thrown; }
+            // Observable reads by the program itself exercise all five traps.
+            const use = [proxy.value, "value" in proxy, Object.keys(proxy)[0],
+                Object.getOwnPropertyDescriptor(proxy, "value").value, proxy instanceof Object, accessor.value];
+            const handled = await one.catch(error => error === reason);
+            const handledThen = await two.then(null, error => error === reason);
+            return { counts, getterReads, setterWrites, stackReads, use, proxyIdentity, revokedIdentity,
+                accessorIdentity, throwIdentity, handled, handledThen, value: await value,
+                awaitValue: await awaitOnly, sequence, speciesReads, unhandledIdentity,
+                oneIdentity, twoIdentity, resolvedIdentity, awaitIdentity,
+                proxyConstructor: Proxy === originalProxy, revocable: Proxy.revocable === originalRevocable,
+                proxySource: Function.prototype.toString.call(Proxy) };
+        })();
+    `;
+    // node:test treats deliberately unhandled rejections as failures even with
+    // a listener. Use a separate V8 process to compare real host notifications.
+    const child = spawnSync(process.execPath, ["-e", String.raw`
+        const { runInNewContext } = require("node:vm");
+        const { readFileSync } = require("node:fs");
+        const { preload, wrappers, program } = JSON.parse(readFileSync(0, "utf8"));
+        const installProbe = ${installProbe.toString()};
+        async function run(observed) {
+            const { page } = installProbe({ performance, queueMicrotask }, "top_frame", observed);
+            runInNewContext("const originalProxy = Proxy; const originalRevocable = Proxy.revocable;", page);
+            runInNewContext(observed
+                ? ["const __qaVersion = 42;", wrappers, "const registerHook = __qaInvoke;"].join(String.fromCharCode(10))
+                : "const registerHook = (_, install) => install();", page);
+            const rejections = [];
+            const collect = (reason, promise) => rejections.push([reason.label, page.expectedRejections.indexOf(promise)]);
+            process.on("unhandledRejection", collect);
             try {
-                const value = await promise;
-                if (index === 0) assert.equal(value, page.replacement);
-                if (index === 3) assert.equal(value, page.mutated);
-                outcomes.push(value.label);
-            }
-            catch (error) {
-                assert.equal(error, page.expectedError);
-                outcomes.push("failed");
-            }
+                runInNewContext(program, page);
+                const behavior = await page.behavior;
+                await new Promise(resolve => setImmediate(resolve));
+                return { behavior, rejections, events: page.__zeusQaScriptletTrace?.events,
+                    overhead: page.__zeusQaScriptletTrace?.overhead };
+            } finally { process.off("unhandledRejection", collect); }
         }
-        at(60);
-        outcomes.push(runInNewContext('JSON.parse(\'{"label":"original"}\').label', page));
-        return { outcomes, events: Array.from(page.__zeusQaScriptletTrace.events) };
+        (async () => process.stdout.write(JSON.stringify([await run(false), await run(true)])))()
+            .catch(error => { console.error(error); process.exitCode = 1; });
+    `], { input: JSON.stringify({ preload, wrappers, program }), encoding: "utf8", timeout: 10_000 });
+    assert.equal(child.status, 0, child.stderr || String(child.error));
+    const [off, on] = JSON.parse(child.stdout);
+    assert.deepEqual(on.behavior, off.behavior);
+    assert.deepEqual(on.rejections, off.rejections);
+    assert.deepEqual(on.rejections, [["rejected", 0], ["rejected", 1], ["callback", 2]]);
+    assert.deepEqual(on.behavior.counts, { get: 1, has: 1, ownKeys: 1, getOwnPropertyDescriptor: 2, getPrototypeOf: 1 });
+    assert.equal(on.behavior.getterReads, 1);
+    assert.equal(on.behavior.setterWrites, 0);
+    assert.equal(on.behavior.stackReads, 0);
+    assert.equal(on.behavior.value, 23);
+    assert.equal(on.behavior.awaitValue, 23);
+    for (const name of ["proxyIdentity", "revokedIdentity", "accessorIdentity", "throwIdentity",
+        "handled", "handledThen", "unhandledIdentity", "oneIdentity", "twoIdentity",
+        "resolvedIdentity", "awaitIdentity", "proxyConstructor", "revocable"]) {
+        assert.equal(on.behavior[name], true, name);
     }
-    const { outcomes, events } = await run(true);
-    assert.deepEqual(outcomes, ["updated", "original", "failed", "mutated", "updated"]);
-    assert.deepEqual(outcomes, (await run(false)).outcomes);
-    const installs = events.filter(row => row.phase === "hook_installed");
-    assert.deepEqual(installs.map(row => row.target), ["JSON.parse", "Response.prototype.json"]);
-    assert.ok(installs.every(row => row.status === "installed" && row.op === "install_hook"
-        && row.started_epoch_ms === 1005 && row.finished_epoch_ms === 1005 && row.rule_version === 42));
-    assert.equal(events.some(row => row.phase === "mutation"), false);
-    const handlers = events.filter(row => row.phase === "handler_executed");
-    assert.deepEqual(handlers.map(row => row.status), ["applied", "partial", "failed", "applied", "applied"]);
-    assert.deepEqual(handlers.map(row => row.epoch_ms), [1020, 1030, 1040, 1050, 1060]);
-    assert.deepEqual(handlers.map(row => row.finished_epoch_ms), [1025, 1035, 1045, 1055, 1060]);
-    assert.deepEqual(handlers.map(row => row.duration_ms), [5, 5, 5, 5, 0]);
-    assert.ok(handlers.slice(0, 4).every(row => row.request_url_hint === "https://example.test/api/item"));
-    assert.equal(handlers[0].observation_scope, "async_return_value");
-    assert.equal(handlers[0].observability_reason, "async_response_replaced");
-    assert.equal(handlers[0].return_changed, true);
-    assert.equal(handlers[0].target_changed, null);
-    assert.equal(handlers[0].diff[0].path, "return.label");
-    assert.equal(handlers[0].diff[0].after.preview, "updated");
-    assert.match(handlers[0].caller, /^callResponse:/);
-    assert.equal(handlers[0].caller_source, "page_or_scriptlet");
-    assert.equal(handlers[1].changed_count, 0);
-    assert.equal(handlers[3].observation_scope, "async_return_value");
-    assert.equal(handlers[3].diff[0].path, "return.label");
-    assert.equal(handlers[3].diff[0].after.preview, "mutated");
-    assert.equal(handlers[4].diff[0].path, "return.label");
-    assert.equal(handlers[4].request_url_hint, null);
-    assert.ok(handlers.every(row => row.request_id === null));
-});
+    const handlers = on.events.filter(row => row.phase === "handler_executed");
+    const asyncRows = handlers.filter(row => row.observation_scope === "async_return_value");
+    assert.deepEqual(asyncRows.map(row => row.status).sort(), ["failed", "failed", "partial"]);
+    assert.ok(handlers.some(row => row.observability_reason === "proxy_or_exotic_unobservable"));
+    assert.ok(asyncRows.every(row => row.finished_epoch_ms >= row.started_epoch_ms));
 
-test("handler observation separates argument, receiver and return diffs and reports incomplete values", async () => {
-    const { page } = installProbe({ ReadableStream });
-    const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
-    const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
-    const original = runInNewContext("const __qaVersion = 42;\n" + wrappers + String.raw`
-        const resultStream = new ReadableStream();
-        __qaInvoke('sample', () => {
-            window.fetch = function (object) {
-                if (object) { object.flag = true; return object; }
-                return window.returnedPromise = Promise.resolve(resultStream);
-            };
-            window.XMLHttpRequest = function () {};
-            // Install a base method before the separate receiver hook is registered.
-            XMLHttpRequest.prototype.send = function () {};
-            const parse = JSON.parse;
-            JSON.parse = function (text) {
-                const value = parse(text);
-                return value.replace ? { ...value, flag: true } : value;
-            };
-        });
-        __qaInvoke('receiver', () => {
-            XMLHttpRequest.prototype.send = function () { this.flag = true; };
-        });
-        const arg = { flag: false };
-        const argResult = fetch(arg);
-        if (argResult !== arg || !arg.flag) throw new Error("argument identity changed");
-        const xhr = new XMLHttpRequest();
-        xhr.flag = false;
-        xhr.send();
-        JSON.parse('{"replace":true}');
-        JSON.parse('{"shallow":true,"a":{"b":{"c":{"d":{"value":1}}}}}');
-        fetch();
-    `, page);
-    assert.equal(original, page.returnedPromise);
-    const stream = await original;
-    assert.ok(stream instanceof ReadableStream);
-    assert.equal(stream.locked, false);
-    const calls = Array.from(page.__zeusQaScriptletTrace.events)
-        .filter(row => row.phase === "handler_executed" && row.op === "call");
-    assert.deepEqual(calls.map(row => [row.status, row.observation_scope]), [
-        ["applied", "argument"], ["applied", "target_object"], ["applied", "return_value"],
-        ["partial", "multiple"], ["unknown", "unobservable"],
-    ]);
-    assert.deepEqual(calls.slice(0, 3).map(row => Array.from(row.diff, diff => diff.path)), [
-        ["arg[0].flag"], ["target.flag"], ["return.flag"],
-    ]);
-    assert.deepEqual(calls.slice(0, 3).map(row => [row.arg_changed, row.target_changed, row.return_changed]), [
-        [true, null, null], [null, true, null], [false, null, true],
-    ]);
-    assert.equal(calls[3].observability_reason, "depth_limit_reached");
-    assert.equal(calls[3].return_changed, null);
-    assert.equal(calls[4].observability_reason, "opaque_stream");
+    const { overhead } = on;
+    for (const kind of ["wrapper", "snapshot", "diff", "record"]) {
+        assert.ok(overhead[kind + "_calls"] > 0, kind);
+        assert.ok(Number.isFinite(overhead[kind + "_ms"]) && overhead[kind + "_ms"] >= 0, kind);
+    }
+    assert.ok(overhead.total_ms > 0);
+    assert.equal(overhead.total_ms, overhead.record_ms + overhead.diff_ms + overhead.wrapper_ms + overhead.snapshot_ms);
+    assert.ok(overhead.max_call_ms <= overhead.total_ms);
 });
 
 test("generic hooks preserve setter and network calls while reporting only observed request hints", () => {
     const source = readFileSync(join(__dirname, "../../host/scriptlet_source.rs"), "utf8");
     const wrappers = source.split('let trace_fn = r#"')[1].split('"#;')[0];
-    const { page } = installProbe();
-    runInNewContext(String.raw`
-        class XMLHttpRequest {
-            open(method, url) { this.opened = [method, url]; }
-            send(body) { return body; }
-        }
-        window.fetch = function (input, init) { return [this, input, init]; };
-    `, page);
+    class XMLHttpRequest extends EventTarget {
+        open(method, url) { this.opened = [method, url]; }
+        send(body) { return body; }
+    }
+    const { page } = installProbe({
+        XMLHttpRequest,
+        fetch(input, init) { return [this, input, init]; },
+    });
     const effects = runInNewContext("const __qaVersion = 7;\n" + wrappers + String.raw`
         __qaInvoke("fixture", () => {
             const fetch = window.fetch;
@@ -586,8 +550,8 @@ test("generic hooks preserve setter and network calls while reporting only obser
             const xhr = new XMLHttpRequest();
             const value = { label: "marker" };
             window.sample = value;
-            xhr.open("PATCH", "/api/item?ignore=1");
-            const url = new URL("https://example.test/fetch?ignore=1");
+            xhr.open("PATCH", "https://example.test/api/item?ignore=1");
+            const url = "https://example.test/fetch?ignore=1";
             const init = { method: "PUT" };
             const [receiver, input, options] = window.fetch(url, init);
             return [window.setterValue === value, xhr.send(value) === value,
@@ -599,7 +563,7 @@ test("generic hooks preserve setter and network calls while reporting only obser
     const calls = Array.from(page.__zeusQaScriptletTrace.events).filter(row => row.phase === "handler_executed");
     assert.deepEqual(calls.map(row => [row.target, row.op, row.request_url_hint, row.request_method]), [
         ["window.sample", "set", null, null],
-        ["fetch", "call", "https://example.test/fetch", "PUT"],
+        ["fetch", "call", "https://example.test/fetch", null],
         ["XMLHttpRequest.prototype.send", "call", "https://example.test/api/item", "PATCH"],
         ["XMLHttpRequest.prototype.send", "call", null, null],
     ]);

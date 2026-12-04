@@ -133,19 +133,23 @@ budget that evicts tail rows first. Observe and experiment results expose
 the evicted occurrence count and epoch span via
 `scriptlet_trace_dropped` and `scriptlet_trace_dropped_range`.
 Both report document-lifetime QA scriptlet observer cost in
-`observer_diagnostics.scriptlet_observer_overhead`, including record, diff,
-and aggregation hit counts plus cumulative and maximum call time.
+`observer_diagnostics.scriptlet_observer_overhead`. The sample contains
+`wrapper_calls`, `snapshot_calls`, `diff_calls`, `record_calls`,
+`aggregated_hits`, `total_ms`, and `max_call_ms`. The exclusive buckets
+`wrapper_ms`, `snapshot_ms`, `diff_ms`, and `record_ms` sum to `total_ms`.
+Timing excludes delegated page, scriptlet, and callback execution.
 
 QA-only generic filter instrumentation adds `hook_installed` (status
-`installed`) and `handler_executed`. Handler rows carry the call's start,
-finish and duration, directly observed request hints, and `caller_source`
-with observer frames filtered. Scoped diffs distinguish arguments, receiver
-objects, return values, and resolved promise values. `partial` means an
-incomplete comparison found no change. `unknown` means comparison was
-unavailable. `observability_reason` records the limiting surface or baseline.
-Body hooks can compare against an already requested delegated result.
-The observer leaves the exact promise and body stream with the caller.
-Native site adapters continue using their existing traces.
+`installed`) and `handler_executed`. Handler rows carry call timing,
+sanitized URL hints from string arguments, and caller attribution when
+available. The observer snapshots its own argument array and leaves unknown
+objects opaque to avoid invoking getters or Proxy traps. Unavailable
+comparisons use `partial` or `unknown` with `observability_reason`.
+The original Promise is returned. An explicit page handler registered through
+the observed `then` can produce an `async_return_value` row, with `failed`
+for an observed rejection. The observer adds no Promise reactions. Native
+`await` can bypass the observed `then`, and delegated body baselines are
+unavailable. Native site adapters retain their explicit traces.
 A request chain includes scriptlet rows with an explicit
 `request_id` or a unique match from the same capture. Ambiguous rows carry
 `candidate_request_ids`. The generic `media_pipeline` probe

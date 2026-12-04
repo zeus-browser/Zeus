@@ -39,6 +39,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         return range;
     };
     const __stackError = Error;
+    const __stackFunctionPrototype = Function.prototype;
+    const __stackObjectPrototype = Object.prototype;
     const __traceSecretKey = /cookie|token|auth|secret|password|passwd|session|bearer|api[_ -]?key|credential/i;
     const __traceCredentials = /[:][/][/]|[?#]|eyJ[\w-]+\.[\w-]+\.|sapisid|(?:^|\W)(?:h|s)sid\s*=|bearer\s+\S|(?:auth\w*|session)\s*[:=]/i;
     const __traceClean = (value, limit) => value.slice(0, limit).replace(/[\x00-\x1f\x7f]/g, " ")
@@ -85,83 +87,159 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     };
     const __traceUnobserved = Symbol("unobserved");
     const __traceIncompleteObjects = new WeakSet();
-    const __traceObjectPrototype = Object.prototype;
-    const __traceStreamPrototypes = [window.ReadableStream?.prototype, window.Blob?.prototype,
-        window.Response?.prototype, window.ArrayBuffer?.prototype, window.SharedArrayBuffer?.prototype]
-        .filter(Boolean);
-    const __traceSnapshot = (value, inspectOwnData = false) => {
-        let remaining = 96, reason = null;
-        const active = new WeakSet();
-        const omit = why => {
-            reason ??= why;
-            return __traceUnobserved;
-        };
-        const visit = (item, depth) => {
-            if (typeof item === "function" || typeof item === "symbol") return omit("uninspectable_value");
-            if (typeof item === "string" && item.length > 4096) return omit("string_limit_reached");
-            if (item === null || typeof item !== "object") return item;
-            try {
-                const prototype = Object.getPrototypeOf(item);
-                if (__traceStreamPrototypes.some(proto => Object.prototype.isPrototypeOf.call(proto, item))) {
-                    return omit("opaque_stream");
-                }
-                const array = Array.isArray(item);
-                const plain = array || prototype === null || prototype === __traceObjectPrototype;
-                if (!plain && !inspectOwnData) return omit("uninspectable_value");
-                if (active.has(item)) return omit("cycle_detected");
-                if (depth === 4) return omit("depth_limit_reached");
-                if (remaining === 0) return omit("entry_limit_reached");
-                const copy = array ? [] : Object.create(null);
-                const keys = Object.keys(item);
-                if (!plain) reason ??= "only_own_data_observed";
-                if (!plain && keys.length === 0) return __traceUnobserved;
-                active.add(item);
-                try {
-                    for (const key of keys) {
-                        if (remaining === 0) {
-                            omit("entry_limit_reached");
-                            __traceIncompleteObjects.add(copy);
-                            break;
-                        }
-                        remaining--;
-                        const descriptor = Object.getOwnPropertyDescriptor(item, key);
-                        const child = descriptor && Object.hasOwn(descriptor, "value")
-                            ? visit(descriptor.value, depth + 1) : omit("uninspectable_value");
-                        Object.defineProperty(copy, key, { value: child, enumerable: true });
-                    }
-                    if (array) copy.length = Object.getOwnPropertyDescriptor(item, "length").value;
-                } finally {
-                    active.delete(item);
-                }
-                return copy;
-            } catch {
-                return omit("uninspectable_value");
-            }
-        };
-        return { value: visit(value, 0), reason };
+    const __traceSnapshots = new WeakMap();
+    const __traceDescriptor = Object.getOwnPropertyDescriptor;
+    const __traceHasOwn = Object.hasOwn;
+    const __traceApply = Reflect.apply;
+    const __traceDefine = Object.defineProperty;
+    const __traceProxy = Proxy;
+    const __traceThenOwner = Promise.prototype;
+    const __traceThen = __traceDescriptor(__traceThenOwner, "then");
+    const __traceTrackedReturns = new WeakMap();
+    const __traceWeakGet = Function.call.bind(WeakMap.prototype.get);
+    const __traceWeakHas = Function.call.bind(WeakMap.prototype.has);
+    const __traceWeakSet = Function.call.bind(WeakMap.prototype.set);
+    const __traceWeakDelete = Function.call.bind(WeakMap.prototype.delete);
+    const __traceReference = value => value !== null && (typeof value === "object" || typeof value === "function");
+    const __traceOpaque = "proxy_or_exotic_unobservable";
+
+    const costs = {
+        wrapper: { calls: 0, ms: 0 }, snapshot: { calls: 0, ms: 0 },
+        diff: { calls: 0, ms: 0 }, record: { calls: 0, ms: 0 }
     };
-    let recordCalls = 0, diffCalls = 0, aggregatedHits = 0, totalMs = 0, maxCallMs = 0;
-    const finishCall = started => {
-        const ms = __elapsed() - started;
+    let current = null, maxCallMs = 0, aggregatedHits = 0;
+    const __traceCharge = now => {
+        if (!current) return;
+        const ms = now - current.since;
         if (Number.isFinite(ms) && ms >= 0) {
-            totalMs += ms;
-            maxCallMs = Math.max(maxCallMs, ms);
+            current.cost.ms += ms;
+            current.root.ms += ms;
         }
     };
-    const diffValues = (before, after, maxEntries, coverage, root) => {
-        const started = __elapsed();
-        diffCalls++;
-        try { return __traceDiffValues(before, after, maxEntries, coverage, root); }
-        finally { finishCall(started); }
+    const __traceMeasure = (kind, fn) => {
+        const cost = typeof kind === "string" && __traceHasOwn(costs, kind) ? costs[kind] : null;
+        if (!cost) return fn();
+        const previous = current;
+        const now = __elapsed();
+        __traceCharge(now);
+        const scope = { cost, since: now, root: previous?.root ?? { ms: 0 } };
+        current = scope;
+        cost.calls++;
+        try { return fn(); }
+        finally {
+            const end = __elapsed();
+            __traceCharge(end);
+            current = previous;
+            if (previous) previous.since = end;
+            else maxCallMs = Math.max(maxCallMs, scope.root.ms);
+        }
     };
-    const __traceDiffValues = (before, after, maxEntries = 24, coverage, root = "$") => {
+    // Exclude the original page/scriptlet call. Reentrant observer calls still
+    // enter their own measured scope while this measurement is suspended.
+    const __traceDelegate = (fn, receiver, args) => {
+        const previous = current;
+        if (!previous) return __traceApply(fn, receiver, args);
+        __traceCharge(__elapsed());
+        current = null;
+        try { return __traceApply(fn, receiver, args); }
+        finally {
+            previous.since = __elapsed();
+            current = previous;
+        }
+    };
+    const __traceSnapshot = (value, ownedArray = false) => __traceMeasure("snapshot", () => {
+        let reason = null;
+        const omit = why => {
+            // Prefer an explicit safety gap to a size limit elsewhere in the snapshot.
+            if (!reason || why === __traceOpaque || why === "accessor_or_proxy_skipped") reason = why;
+            return __traceUnobserved;
+        };
+        const leaf = item => __traceReference(item) ? omit(__traceOpaque)
+            : typeof item === "symbol" ? omit("uninspectable_value")
+            : typeof item === "string" && item.length > 4096 ? omit("string_limit_reached") : item;
+        // The only traversed input is a rest array allocated by snapshotArguments.
+        // Even a plain-looking external object can be a Proxy; no reflection is safe on it.
+        let copy;
+        if (ownedArray) {
+            copy = [];
+            copy.length = value.length;
+            for (let i = 0; i < Math.min(value.length, 96); i++) {
+                const desc = __traceDescriptor(value, i);
+                if (!desc) continue;
+                const item = __traceHasOwn(desc, "value")
+                    ? leaf(desc.value) : omit("accessor_or_proxy_skipped");
+                __traceDefine(copy, i, { value: item, enumerable: true });
+            }
+            if (value.length > 96) {
+                omit("entry_limit_reached");
+                __traceIncompleteObjects.add(copy);
+            }
+        } else copy = leaf(value);
+        const snapshot = Object.freeze({ reason });
+        __traceWeakSet(__traceSnapshots, snapshot, copy);
+        return snapshot;
+    });
+    const __traceCompare = (before, after, root = "$", limit = 24) => __traceMeasure("diff", () => {
+        const unknown = { status: "unknown", diff: [], diff_truncated: true, changed_count: 0,
+            reason: __traceOpaque, comparable: false };
+        // Lookup uses identity only. A forged snapshot has no trusted contents.
+        if (!__traceWeakHas(__traceSnapshots, before) || !__traceWeakHas(__traceSnapshots, after)) return unknown;
+        const coverage = { comparable: false };
+        const diff = __traceDiffValues(__traceWeakGet(__traceSnapshots, before),
+            __traceWeakGet(__traceSnapshots, after), limit, coverage, typeof root === "string" ? root : "$");
+        const reason = before.reason ?? after.reason ?? (diff.diff_truncated ? "diff_limit_reached" : null);
+        const comparable = coverage.comparable || diff.changed_count > 0;
+        return { ...diff, status: diff.changed_count ? "applied" : reason ? comparable ? "partial" : "unknown" : "no_change",
+            diff_truncated: !!reason, reason, comparable };
+    });
+    const diffValues = (before, after, maxEntries) => {
+        const { reason, comparable, ...diff } = __traceCompare(__traceSnapshot(before), __traceSnapshot(after), "$", maxEntries);
+        return reason ? { ...diff, changed_count: comparable ? diff.changed_count : null, observability_reason: reason } : diff;
+    };
+    let __traceThenObserver;
+    const __traceObserveReturn = (value, notify) => {
+        if (!__traceReference(value)) return;
+        // Never brand-check or read .then/constructor on the returned value.
+        if (!__traceThenObserver) {
+            const descriptor = __traceDescriptor(__traceThenOwner, "then");
+            if (!descriptor || descriptor.value !== __traceThen?.value) return;
+            const observer = new __traceProxy(descriptor.value, {
+                apply(then, receiver, args) {
+                    return __traceMeasure("wrapper", () => {
+                        const listeners = __traceWeakGet(__traceTrackedReturns, receiver);
+                        if (listeners) for (let index = 0; index < Math.min(args.length, 2); index++) {
+                            if (typeof args[index] !== "function") continue;
+                            args[index] = new __traceProxy(args[index], {
+                                apply(callback, self, settled) {
+                                    return __traceMeasure("wrapper", () => {
+                                        if (__traceWeakGet(__traceTrackedReturns, receiver) === listeners) {
+                                            __traceWeakDelete(__traceTrackedReturns, receiver);
+                                            for (const listener of listeners) {
+                                                try { listener(index === 1, settled[0]); } catch {}
+                                            }
+                                        }
+                                        return __traceDelegate(callback, self, settled);
+                                    });
+                                }
+                            });
+                        }
+                        return __traceDelegate(then, receiver, args);
+                    });
+                }
+            });
+            try { __traceDefine(__traceThenOwner, "then", { ...descriptor, value: observer }); }
+            catch { return; }
+            __traceThenObserver = observer;
+        }
+        const listeners = __traceWeakGet(__traceTrackedReturns, value);
+        if (!listeners) __traceWeakSet(__traceTrackedReturns, value, [notify]);
+        else if (listeners.length < 24) listeners.push(notify);
+    };
+    const __traceDiffValues = (before, after, maxEntries = 24, coverage, root) => {
         const diff = [];
         const limit = Number.isSafeInteger(maxEntries) ? Math.max(0, Math.min(24, maxEntries)) : 24;
-        const activeBefore = new WeakMap();
-        const activeAfter = new WeakSet();
-        let changedCount = 0;
-        let incomplete = false;
         const absent = Symbol("absent");
+        let changedCount = 0;
         const summarize = (value, secret) => {
             if (value === absent) return null;
             const type = __traceType(value);
@@ -170,7 +248,10 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             if (["string", "number", "boolean", "bigint"].includes(type)) summary.preview = String(value);
             return __traceSummary(summary, secret);
         };
-        const replace = (left, right, path) => {
+        const compare = (left, right, path) => {
+            if (left === __traceUnobserved || right === __traceUnobserved) return;
+            coverage.comparable = true;
+            if (Object.is(left, right)) return;
             changedCount++;
             if (diff.length >= limit) return;
             const safePath = __tracePath(path);
@@ -182,73 +263,32 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 after: summarize(right, secret)
             });
         };
-        const visit = (left, right, path, depth) => {
-            if (left === __traceUnobserved || right === __traceUnobserved) return;
-            if (coverage && (left === null || typeof left !== "object" || right === null || typeof right !== "object")) {
-                coverage.comparable = true;
+        // Snapshot values are primitives or internal arrays of primitive slots.
+        if (Array.isArray(before) && Array.isArray(after)) {
+            coverage.comparable = true;
+            if (before.length !== after.length) {
+                const longer = before.length > after.length ? before : after;
+                if (!__traceDescriptor(longer, longer.length - 1)) compare(before.length, after.length, root + ".length");
             }
-            if (Object.is(left, right)) return;
-            const type = __traceType(left);
-            if ((type !== "object" && type !== "array") || __traceType(right) !== type) {
-                replace(left, right, path);
-                return;
+            for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+                const a = __traceDescriptor(before, key);
+                const b = __traceDescriptor(after, key);
+                if ((!a && __traceIncompleteObjects.has(before)) || (!b && __traceIncompleteObjects.has(after))) continue;
+                compare(a ? a.value : absent, b ? b.value : absent, root + "[" + key + "]");
             }
-            if (activeBefore.has(left) || activeAfter.has(right)) {
-                if (activeBefore.get(left) !== right) replace(left, right, path);
-                return;
-            }
-            if (depth === 4) {
-                if (type === "array" && left.length !== right.length) replace(left, right, path);
-                if (Object.keys(left).length || Object.keys(right).length) incomplete = true;
-                return;
-            }
-            if (type === "array" && left.length !== right.length) {
-                // Indexed adds/removes already describe ordinary length changes.
-                // Sparse tail changes require their own evidence.
-                const longer = left.length > right.length ? left : right;
-                if (!Object.prototype.propertyIsEnumerable.call(longer, longer.length - 1)) {
-                    replace(left.length, right.length, path + ".length");
-                }
-            }
-            activeBefore.set(left, right);
-            activeAfter.add(right);
-            const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
-            if (coverage) coverage.comparable = true;
-            for (const key of keys) {
-                const a = Object.getOwnPropertyDescriptor(left, key);
-                const b = Object.getOwnPropertyDescriptor(right, key);
-                if ((!a && __traceIncompleteObjects.has(left)) || (!b && __traceIncompleteObjects.has(right))) continue;
-                if ((a?.enumerable && !("value" in a)) || (b?.enumerable && !("value" in b))) {
-                    throw new TypeError("Uninspectable property");
-                }
-                const segment = type === "array" && /^(?:0|[1-9]\d*)$/.test(key) ? "[" + key + "]"
-                    : /^[A-Za-z_$][\w$]*$/.test(key) ? "." + key : "[" + __stringify(key) + "]";
-                visit(a?.enumerable ? a.value : absent, b?.enumerable ? b.value : absent, path + segment, depth + 1);
-            }
-            activeBefore.delete(left);
-            activeAfter.delete(right);
-        };
-        visit(before, after, root, 0);
-        return {
-            status: changedCount ? "applied" : incomplete ? "skipped" : "no_change",
-            diff, diff_truncated: incomplete || changedCount > diff.length, changed_count: changedCount
-        };
-    };
-    const __traceCompare = (before, after, root, identityChanged = false) => {
-        const coverage = { comparable: false };
-        const diff = diffValues(before.value, after.value, 24, coverage, root);
-        const reason = before.reason ?? after.reason ?? (diff.diff_truncated ? "diff_limit_reached" : null);
-        if (identityChanged && !diff.changed_count && !reason) {
-            const describe = value => __traceSummary({ type: __traceType(value) }, false);
-            diff.diff.push({ path: root, op: "replace", before: describe(before.value), after: describe(after.value) });
-            diff.changed_count++;
-        }
-        return { ...diff, reason, comparable: coverage.comparable || diff.changed_count > 0 };
+        } else compare(before, after, root);
+        return { diff, diff_truncated: changedCount > diff.length, changed_count: changedCount };
     };
     const __traceObserverFrame = /(?:^|\.)(?:__qa\w*|__trace\w*|__zt\w*|__run|record|recordDiff|recordLongTimer|traceMutation|apply|construct)$/;
     const __traceCaller = () => {
         let filtered = false;
         try {
+            // V8 consults Error.prepareStackTrace when materializing a stack.
+            if (__traceDescriptor(__stackError, "prepareStackTrace")
+                || __traceDescriptor(__stackFunctionPrototype, "prepareStackTrace")
+                || __traceDescriptor(__stackObjectPrototype, "prepareStackTrace")) {
+                return { caller: null, caller_source: "unknown" };
+            }
             const stack = new __stackError().stack;
             for (const frame of typeof stack === "string" ? stack.slice(0, 8192).split("\n").slice(1, 16) : []) {
                 const match = /^\s*at\s+(?:(.*?)\s+\()?(.+):(\d{1,9}):(\d{1,9})\)?$/.exec(frame);
@@ -268,6 +308,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         return { caller: null, caller_source: filtered ? "observer_filtered_out" : "unknown" };
     };
     if (!window.__zeusQaScriptletTrace) {
+        // Collect document-start owners once, before a scriptlet or page can
+        // replace the global constructors with accessors or proxies.
+        const hookOwners = __traceMeasure("wrapper", () => {
+            const owners = [[JSON, "parse", "JSON.parse"], [JSON, "stringify", "JSON.stringify"]];
+            for (const [name, keys] of [["Response", ["json", "text"]], ["XMLHttpRequest", ["open", "send"]]]) {
+                const constructor = __traceDescriptor(window, name)?.value;
+                const prototype = constructor && __traceDescriptor(constructor, "prototype")?.value;
+                if (prototype) for (const key of keys) owners.push([prototype, key, name + ".prototype." + key]);
+            }
+            return owners;
+        });
         const phases = new Set(["registered", "invoked", "injected", "started", "applied", "skipped", "error", "mutation", "state_change",
             "hook_installed", "handler_executed"]);
         const statuses = new Set(["registered", "not_executed", "applied", "no_change", "partial", "failed", "skipped", "unknown", "installed"]);
@@ -309,8 +360,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         Object.defineProperty(window, "__zeusQaScriptletTrace", {
             value: Object.freeze({
                 diffValues,
-                snapshotValue: __traceSnapshot,
+                snapshotValue: value => __traceSnapshot(value),
+                snapshotArguments: (...args) => __traceSnapshot(args, true),
+                observeReturn: __traceObserveReturn,
+                measure: __traceMeasure,
+                delegate: __traceDelegate,
+                now: () => Math.round(__origin + __elapsed()),
                 compareSnapshots: __traceCompare,
+                hookTargets: () => hookOwners.map(row => [...row]),
                 captureCaller: __traceCaller,
                 requestUrlHint: __traceUrl,
                 recordDiff(scriptlet, target, op, beforeVal, afterVal, meta) {
@@ -323,15 +380,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         request_id: meta?.request_id, reason: meta?.reason, rule_version: meta?.rule_version
                     });
                 },
-                record(entry) {
-                    const started = __elapsed();
-                    recordCalls++;
-                    try { __traceRecord(entry, started); }
-                    finally { finishCall(started); }
+                record(entry, ruleVersion) {
+                    __traceMeasure("record", function __traceRecordCall() { __traceRecord(entry, __elapsed(), ruleVersion); });
                 },
                 get overhead() {
-                    return { record_calls: recordCalls, diff_calls: diffCalls, aggregated_hits: aggregatedHits,
-                        total_ms: totalMs, max_call_ms: maxCallMs };
+                    const { record, diff, wrapper, snapshot } = costs;
+                    return {
+                        record_calls: record.calls, diff_calls: diff.calls, wrapper_calls: wrapper.calls,
+                        snapshot_calls: snapshot.calls, aggregated_hits: aggregatedHits,
+                        total_ms: record.ms + diff.ms + wrapper.ms + snapshot.ms, max_call_ms: maxCallMs,
+                        record_ms: record.ms, diff_ms: diff.ms, wrapper_ms: wrapper.ms, snapshot_ms: snapshot.ms
+                    };
                 },
                 get dropped() { return dropped; },
                 get droppedRange() { return droppedRange && { ...droppedRange }; },
@@ -339,7 +398,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 get summary() { return { events: events(), dropped, dropped_range: this.droppedRange }; }
             })
         });
-        function __traceRecord(entry, elapsed) {
+        function __traceRecord(entry, elapsed, ruleVersion) {
             if (!entry || typeof entry !== "object") return;
             if (!phases.has(entry.phase)) return;
             const target = __traceText(entry.target, 96);
@@ -413,7 +472,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 phase: entry.phase,
                 execution_order,
                 context_kind: contextKind,
-                rule_version: integer(entry.rule_version, 1),
+                rule_version: integer(ruleVersion ?? entry.rule_version, 1),
                 started_epoch_ms: integer(entry.started_epoch_ms),
                 finished_epoch_ms: integer(entry.finished_epoch_ms),
                 duration_ms: integer(entry.duration_ms),
@@ -2270,18 +2329,37 @@ pub(super) fn scriptlet_observer_overhead(raw: &Value) -> Option<Value> {
     let duration = |key: &str| raw[key].as_f64().filter(|&n| n.is_finite() && n >= 0.0);
     let record_calls = counter("record_calls")?;
     let diff_calls = counter("diff_calls")?;
+    let wrapper_calls = counter("wrapper_calls")?;
+    let snapshot_calls = counter("snapshot_calls")?;
     let aggregated_hits = counter("aggregated_hits")?;
     let total_ms = duration("total_ms")?;
     let max_call_ms = duration("max_call_ms")?;
-    if aggregated_hits > record_calls || max_call_ms > total_ms {
+    let record_ms = duration("record_ms")?;
+    let diff_ms = duration("diff_ms")?;
+    let wrapper_ms = duration("wrapper_ms")?;
+    let snapshot_ms = duration("snapshot_ms")?;
+    let breakdown_ms = record_ms + diff_ms + wrapper_ms + snapshot_ms;
+    // Each bucket and the longest call accumulate intervals in a different order.
+    let tolerance = total_ms.max(1.0) * 1e-9;
+    if !breakdown_ms.is_finite()
+        || (breakdown_ms - total_ms).abs() > tolerance
+        || aggregated_hits > record_calls
+        || max_call_ms - total_ms > tolerance
+    {
         return None;
     }
     Some(json!({
         "record_calls": record_calls,
         "diff_calls": diff_calls,
+        "wrapper_calls": wrapper_calls,
+        "snapshot_calls": snapshot_calls,
         "aggregated_hits": aggregated_hits,
         "total_ms": total_ms,
         "max_call_ms": max_call_ms,
+        "record_ms": record_ms,
+        "diff_ms": diff_ms,
+        "wrapper_ms": wrapper_ms,
+        "snapshot_ms": snapshot_ms,
     }))
 }
 
@@ -3061,14 +3139,14 @@ mod tests {
     fn scriptlet_observability_and_aggregation_survive_normalization() {
         let partial = scriptlet_trace_event(&json!({
             "scriptlet":"fixture","phase":"handler_executed","status":"partial",
-            "observation_scope":"async_return_value","observability_reason":"depth_limit_reached",
+            "observation_scope":"async_return_value","observability_reason":"accessor_or_proxy_skipped",
             "arg_changed":false,"target_changed":"false","return_changed":null,
             "caller":"readPayload:12:7","caller_source":"page_or_scriptlet"
         }))
         .unwrap();
         assert_eq!(partial["status"], "partial");
         assert_eq!(partial["observation_scope"], "async_return_value");
-        assert_eq!(partial["observability_reason"], "depth_limit_reached");
+        assert_eq!(partial["observability_reason"], "accessor_or_proxy_skipped");
         assert_eq!(partial["arg_changed"], false);
         assert!(partial["target_changed"].is_null());
         assert!(partial["return_changed"].is_null());
@@ -3077,14 +3155,17 @@ mod tests {
 
         let unknown = scriptlet_trace_event(&json!({
             "scriptlet":"fixture","phase":"handler_executed","status":"unknown",
-            "observation_scope":"unobservable","observability_reason":"opaque_stream",
+            "observation_scope":"unobservable","observability_reason":"proxy_or_exotic_unobservable",
             "caller":"__qaRecord:10:2","caller_source":"observer_filtered_out",
             "repeat_count":0,"first_epoch_ms":100,"last_epoch_ms":99
         }))
         .unwrap();
         assert_eq!(unknown["status"], "unknown");
         assert_eq!(unknown["observation_scope"], "unobservable");
-        assert_eq!(unknown["observability_reason"], "opaque_stream");
+        assert_eq!(
+            unknown["observability_reason"],
+            "proxy_or_exotic_unobservable"
+        );
         assert_eq!(unknown["caller_source"], "observer_filtered_out");
         for key in ["caller", "repeat_count", "first_epoch_ms", "last_epoch_ms"] {
             assert!(unknown[key].is_null());
@@ -3136,19 +3217,21 @@ mod tests {
 
     #[test]
     fn scriptlet_observer_overhead_validates_the_complete_sample() {
-        let valid = json!({"record_calls":512,"diff_calls":3,"aggregated_hits":510,
-            "total_ms":2.125,"max_call_ms":0.625});
+        let valid = json!({"record_calls":512,"diff_calls":3,"wrapper_calls":5,"snapshot_calls":7,
+            "aggregated_hits":510,"total_ms":2.125,"max_call_ms":0.625,
+            "record_ms":0.5,"diff_ms":0.625,"wrapper_ms":0.75,"snapshot_ms":0.25});
         let mut with_extra = valid.clone();
         with_extra["extra"] = json!("discarded");
         assert_eq!(
             scriptlet_observer_overhead(&with_extra),
             Some(valid.clone())
         );
-        assert!(
-            scriptlet_observer_overhead(&json!({"record_calls":0,"diff_calls":0,
-            "aggregated_hits":0,"total_ms":0,"max_call_ms":0}))
-            .is_some()
-        );
+        assert!(scriptlet_observer_overhead(
+            &json!({"record_calls":0,"diff_calls":0,"wrapper_calls":0,"snapshot_calls":0,
+            "aggregated_hits":0,"total_ms":0,"max_call_ms":0,
+            "record_ms":0,"diff_ms":0,"wrapper_ms":0,"snapshot_ms":0})
+        )
+        .is_some());
         assert!(scriptlet_observer_overhead(&Value::Null).is_none());
         for (key, value) in [
             ("record_calls", json!(0)),
@@ -3159,6 +3242,12 @@ mod tests {
             ("total_ms", json!(-1)),
             ("total_ms", json!(f64::INFINITY)),
             ("max_call_ms", json!(2.5)),
+            ("snapshot_calls", Value::Null),
+            ("wrapper_calls", json!(-1)),
+            ("record_ms", json!(0.625)),
+            ("diff_ms", json!(-0.625)),
+            ("wrapper_ms", json!("0.75")),
+            ("snapshot_ms", Value::Null),
         ] {
             let mut invalid = valid.clone();
             invalid[key] = value;

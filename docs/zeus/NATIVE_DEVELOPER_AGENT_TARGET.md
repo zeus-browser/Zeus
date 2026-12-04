@@ -681,21 +681,32 @@ their sanitized URL, optional method, and occurrence time. Ambiguous matches
 expose up to six `candidate_request_ids` and leave `request_id` unset.
 Windows QA tracing records `hook_installed` with status `installed` for
 generic filter hooks added during initialization. Subsequent calls to
-wrappable hooks emit `handler_executed` with the call's start time, finish
-time, duration, and bounded structural comparisons. `arg_changed`,
-`target_changed`, and `return_changed` each report true, false, or null.
-`observation_scope` identifies the affected surface, and diff paths start
-with `arg[n]`, `target`, or `return`. Argument and target comparisons cover
-the synchronous call. A promise returned by a body hook can be compared
-against the already requested result of a single body read delegated
-synchronously on the same receiver. The observer returns the exact value
-or promise and leaves streams untouched. `no_change` means the sampled
-surfaces were comparable and unchanged. `partial` indicates some coverage
-with no observed change and remaining gaps. `unknown` indicates no usable
-comparison. `observability_reason` identifies gaps such as an opaque stream,
-missing baseline, or a snapshot limit. The proxy has a distinct QA function
-identity. Attaching a native promise reaction can affect unhandled-rejection
-reporting.
+wrappable hooks emit `handler_executed` with start time, finish time, duration,
+and bounded evidence. Snapshots compare primitive arguments in an
+observer-owned argument array. Unknown objects, callable values and receivers
+are opaque because prototype and descriptor lookups can run Proxy traps.
+`observability_reason` reports `proxy_or_exotic_unobservable` for these values
+and `accessor_or_proxy_skipped` if an accessor is encountered on a known
+snapshot container. An accessor is never called for observation. The
+`arg_changed`, `target_changed`, and `return_changed` fields are nullable.
+`partial` indicates some comparison coverage with remaining gaps.
+`unknown` indicates that usable comparison evidence was unavailable.
+Generic request hints use absolute URL strings and explicit XHR methods.
+
+The observer returns the original result, including Promise and stream
+objects, and delegates the original throw. The QA hook and the lazy
+`Promise.prototype.then` observer have distinct function identities.
+For a tracked return, settlement is recorded only through callable
+handlers the page supplies to the observed `then`, including native
+`catch` calls that delegate to it. It adds no reactions or microtasks and
+leaves missing handlers untouched. The settlement row uses
+`observation_scope:"async_return_value"` and records a consumed rejection
+as `failed`. An unconsumed rejection, a same-realm native Promise consumed
+only by `await`, or a consumer calling a previously captured original
+`then` provides no settlement evidence. A resolved object remains opaque.
+Generic body hooks use the same passive policy and no longer sample a
+delegated body result to establish a baseline. Native adapter mutation
+traces retain their explicit evidence.
 
 The document-local trace uses independent protected buckets for registration
 and hook installation (32 rows), mutations and invocations or handlers with
@@ -719,11 +730,15 @@ group's full retained span. `caller_source` reports a page or scriptlet
 frame, filtered observer frames, or unknown attribution.
 
 Observe and experiment results expose `observer_diagnostics.scriptlet_observer_overhead`.
-Its document-lifetime counters report `record_calls`, `diff_calls`, and
-`aggregated_hits`. The cumulative `total_ms` and longest `max_call_ms` measure
-synchronous time inside the QA observer's `record` and `diffValues` calls.
-These counters cover the document lifetime even when an experiment filters
-trace rows by time. A missing or invalid sample is reported as null.
+Its document-lifetime counters are `wrapper_calls`, `snapshot_calls`,
+`diff_calls`, `record_calls`, and `aggregated_hits`. The exclusive duration
+buckets are `wrapper_ms`, `snapshot_ms`, `diff_ms`, and `record_ms`.
+Their sum is `total_ms`. The largest measured call and its nested observer
+work contribute to `max_call_ms`. Timing pauses while executing the original
+hook, scriptlet, or page callback. Independently reentrant observer work
+still contributes to the total. These counters cover the document lifetime
+even when an experiment filters trace rows by time. A missing or invalid
+sample is reported as null.
 
 Both operations return run metadata and
 expand retained network responses, network failures, scriptlet traces, SPA

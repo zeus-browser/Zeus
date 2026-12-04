@@ -166,8 +166,10 @@ fn bundled_scriptlet_source<'a>(
         // adapters only in top-level HTTPS documents on the exact reviewed
         // hosts; Amazon also requires its /gp/video route.
         #[cfg(feature = "zeus-qa-trace")]
-        let trace_fn = r#"const __qaRecord = (entry) => {
-    try { window.__zeusQaScriptletTrace?.record({ ...entry, rule_version: __qaVersion }); } catch {}
+        let trace_fn = r#"const __qaTrace = window.__zeusQaScriptletTrace;
+const __qaMeasure = (fn) => __qaTrace ? __qaTrace.measure('wrapper', fn) : fn();
+const __qaRecord = (entry) => {
+    try { __qaTrace?.record(entry, __qaVersion); } catch {}
 };
 const __qaAdapters = ['prime', 'zeta', 'twitch', 'abema', 'tver', 'spotify', 'youtube-midroll'];
 const __qaVisited = new Set();
@@ -183,11 +185,6 @@ const __zt = (scriptlet, phase, reason) => {
         __qaRecord({ scriptlet, phase: 'invoked', status: 'not_executed', reason });
     }
 };
-const __qaNow = () => {
-    try {
-        return Math.round(performance.timeOrigin + performance.now());
-    } catch {}
-};
 const __qaSlots = ['fetch', 'XMLHttpRequest', 'DOMParser', 'Audio', 'Worker', 'setTimeout',
     'setInterval', 'ytcfg', '__LiminalTverMainV0712',
     '__zeusMidrollFallbackV1'];
@@ -195,56 +192,22 @@ const __qaDescriptor = Object.getOwnPropertyDescriptor;
 const __qaHasOwn = Object.hasOwn;
 const __qaSame = Object.is;
 const __qaApply = Reflect.apply;
+const __qaConstruct = Reflect.construct;
 const __qaDefine = Object.defineProperty;
-const __qaGetPrototype = Object.getPrototypeOf;
-const __qaPromiseConstructor = Promise;
-const __qaPromise = __qaPromiseConstructor.prototype;
-const __qaThen = __qaPromise.then;
-const __qaSpecies = __qaDescriptor(__qaPromiseConstructor, Symbol.species)?.get;
-const __qaParse = JSON.parse;
-const __qaGetter = (prototype, name) => {
-    try { return __qaDescriptor(prototype(), name)?.get; } catch {}
-};
-const __qaUrlHref = __qaGetter(() => URL.prototype, 'href');
-const __qaResponseUrl = __qaGetter(() => Response.prototype, 'url');
-const __qaRequestUrl = __qaGetter(() => Request.prototype, 'url');
-const __qaRequestMethod = __qaGetter(() => Request.prototype, 'method');
+const __qaProxy = Proxy;
 const __qaXhrRequests = new WeakMap();
 const __qaTrackedOpen = new WeakSet();
-const __qaBodyMethods = ['json', 'text'];
-const __qaHookTargets = () => [
-    [JSON, 'parse', 'JSON.parse'], [JSON, 'stringify', 'JSON.stringify'],
-    ...(typeof Response === 'function' ? __qaBodyMethods.map(key =>
-        [Response.prototype, key, 'Response.prototype.' + key]) : []),
-    ...(typeof XMLHttpRequest === 'function' ? ['open', 'send'].map(key =>
-        [XMLHttpRequest.prototype, key, 'XMLHttpRequest.prototype.' + key]) : [])
-];
 const __qaRequestHint = (target, receiver, args) => {
     let url, method;
-    if (target === 'fetch') {
-        const [input, init] = args;
-        if (typeof input === 'string') url = input;
-        else {
-            try {
-                if (__qaRequestUrl) {
-                    url = __qaApply(__qaRequestUrl, input, []);
-                    if (init == null && __qaRequestMethod) method = __qaApply(__qaRequestMethod, input, []);
-                }
-            } catch {}
-            if (url == null && __qaUrlHref) url = __qaApply(__qaUrlHref, input, []);
-        }
-        if (init != null) method = __qaDescriptor(init, 'method')?.value;
-    } else if (target.startsWith('Response.prototype.')) {
-        if (__qaResponseUrl) url = __qaApply(__qaResponseUrl, receiver, []);
-    } else if (target === 'XMLHttpRequest.prototype.open') {
-        [method, url] = args;
-        if (typeof url !== 'string' && __qaUrlHref) url = __qaApply(__qaUrlHref, url, []);
+    if (target === 'fetch' && args.length) url = args[0];
+    else if (target === 'XMLHttpRequest.prototype.open' && args.length >= 2) {
+        method = args[0];
+        url = args[1];
     } else if (target === 'XMLHttpRequest.prototype.send') {
         return __qaXhrRequests.get(receiver);
     }
-    if (typeof url !== 'string' || !url || url.length > 4096) return;
-    const resolved = new URL(url, document.baseURI || location.href);
-    const hint = window.__zeusQaScriptletTrace.requestUrlHint(resolved.href);
+    // Coercing a URL/Request or reflecting on fetch init can run page code.
+    const hint = __qaTrace.requestUrlHint(url);
     if (hint) return { request_url_hint: hint, request_method: typeof method === 'string' ? method.slice(0, 17) : null };
 };
 const __qaTrackOpen = (receiver, hint) => {
@@ -254,121 +217,68 @@ const __qaTrackOpen = (receiver, hint) => {
 const __qaEnsureXhrOpen = (prototype) => {
     const descriptor = __qaDescriptor(prototype, 'open');
     if (typeof descriptor?.value !== 'function' || __qaTrackedOpen.has(descriptor.value)) return;
-    const proxy = new Proxy(descriptor.value, { apply(fn, receiver, args) {
-        const result = __qaApply(fn, receiver, args);
-        try { __qaTrackOpen(receiver, __qaRequestHint('XMLHttpRequest.prototype.open', receiver, args)); }
-        catch { __qaXhrRequests.delete(receiver); }
-        return result;
+    const proxy = new __qaProxy(descriptor.value, { apply(fn, receiver, args) {
+        return __qaMeasure(() => {
+            const result = __qaTrace.delegate(fn, receiver, args);
+            try { __qaTrackOpen(receiver, __qaRequestHint('XMLHttpRequest.prototype.open', receiver, args)); }
+            catch { __qaXhrRequests.delete(receiver); }
+            return result;
+        });
     } });
     __qaDefine(prototype, 'open', { ...descriptor, value: proxy });
     __qaTrackedOpen.add(proxy);
 };
-const __qaObservePromise = (promise, onFulfilled, onRejected) => {
-    try {
-        if (promise === null || typeof promise !== 'object'
-            || __qaGetPrototype(promise) !== __qaPromise || __qaHasOwn(promise, 'constructor')
-            || __qaDescriptor(__qaPromise, 'constructor')?.value !== __qaPromiseConstructor
-            || __qaDescriptor(__qaPromiseConstructor, Symbol.species)?.get !== __qaSpecies) return false;
-        __qaApply(__qaThen, promise, [onFulfilled, onRejected]);
-        return true;
-    } catch { return false; }
-};
-// Capture the already requested result of a delegated body read before the hook's
-// continuation runs. Never read a body again or acquire its stream.
-let __qaBodyCall;
-const __qaBaselineHook = (owner, key, target, original, trace) => {
-    if (!target.startsWith('Response.prototype.') || typeof original?.value !== 'function') return original;
-    const value = new Proxy(original.value, { apply(fn, receiver, args) {
-        const call = __qaBodyCall;
-        const delegated = call?.target === target && call.receiver === receiver;
-        if (delegated) call.delegations++;
-        const result = __qaApply(fn, receiver, args);
-        if (delegated && call.delegations === 1) __qaObservePromise(result, function __qaBaselineResolved(value) {
-            try { call.baseline = trace.snapshotValue(value); call.identity = value; } catch {}
-        }, function __qaBaselineRejected() {});
-        return result;
-    } });
-    const descriptor = { ...original, value };
-    __qaDefine(owner, key, descriptor);
-    return descriptor;
-};
-const __qaObserveHook = (scriptlet, target, op, receiver, args, call) => {
-    const started_epoch_ms = __qaNow();
-    const trace = window.__zeusQaScriptletTrace;
-    let hint, attribution, beforeArgs, beforeTarget, beforeReturn, arg, object;
-    const parse = target === 'JSON.parse';
-    const bodyCall = target.startsWith('Response.prototype.') ? { target, receiver, delegations: 0 } : undefined;
-    const observeTarget = !parse && receiver !== window && receiver !== null && typeof receiver === 'object';
-    if (!observeTarget && (op === 'get' || op === 'set')) object = { reason: 'uninspectable_target' };
+const __qaObserveHook = (scriptlet, target, op, receiver, args, call) => __qaMeasure(function __qaObservedCall() {
+    const started_epoch_ms = __qaTrace.now();
+    let hint, attribution, beforeArgs, arg;
+    const observeTarget = receiver !== window && receiver !== null
+        && (typeof receiver === 'object' || typeof receiver === 'function');
+    const object = observeTarget ? { reason: 'proxy_or_exotic_unobservable' }
+        : (op === 'get' || op === 'set') ? { reason: 'uninspectable_target' } : undefined;
     try { hint = __qaRequestHint(target, receiver, args); } catch {}
-    try { attribution = trace.captureCaller(); } catch {}
+    try { attribution = __qaTrace.captureCaller(); } catch {}
     try {
-        if (args.length) beforeArgs = trace.snapshotValue(args);
-        if (observeTarget) beforeTarget = trace.snapshotValue(receiver, true);
-        if (parse && typeof args[0] === 'string' && args[0].length <= 4096 && typeof args[1] !== 'function') {
-            beforeReturn = trace.snapshotValue(__qaApply(__qaParse, JSON, [args[0]]));
-        }
+        if (args.length) beforeArgs = __qaApply(__qaTrace.snapshotArguments, undefined, args);
     } catch {}
     const __qaFinish = (failed, result, async = false) => {
-        const finished_epoch_ms = __qaNow();
+        const finished_epoch_ms = __qaTrace.now();
         try {
-            let returned;
-            if (!failed && op !== 'set') {
-                const baseline = async && bodyCall?.delegations === 1 ? bodyCall.baseline : beforeReturn;
-                const after = trace.snapshotValue(result);
-                if (baseline) {
-                    const replaced = async && bodyCall?.baseline === baseline && !__qaSame(bodyCall.identity, result);
-                    returned = trace.compareSnapshots(baseline, after, 'return', replaced);
-                    if (replaced && returned.changed_count) returned.reason ??= 'async_response_replaced';
-                } else {
-                    returned = { reason: after.reason ?? (async ? 'async_return_baseline_unavailable' : 'return_baseline_unavailable') };
-                }
-            }
-            const scopes = ['argument', 'target_object', async ? 'async_return_value' : 'return_value'];
-            const observations = [arg, object, returned];
-            const changed = observations.map(item => item?.changed_count > 0 ? true
-                : item?.comparable && !item.reason ? false : null);
-            const observedScopes = scopes.filter((_, i) => changed[i] === true);
-            const comparable = observations.some(item => item?.comparable);
-            const reason = (returned?.reason !== 'async_response_replaced' ? returned?.reason : undefined)
-                ?? arg?.reason ?? object?.reason;
-            const changed_count = observations.reduce((sum, item) => sum + (item?.changed_count ?? 0), 0);
-            const diff = observations.flatMap(item => item?.diff ?? []).slice(0, 24);
-            const observed = observedScopes.length ? observedScopes : scopes.filter((_, i) => observations[i]?.comparable);
-            const observation_scope = observed.length > 1 ? 'multiple' : observed[0] ?? 'unobservable';
+            const returned = !failed && op !== 'set' ? {
+                reason: __qaTrace.snapshotValue(result).reason
+                    ?? (async ? 'async_return_baseline_unavailable' : 'return_baseline_unavailable')
+            } : undefined;
+            const comparable = arg?.comparable === true;
+            const reason = returned?.reason ?? arg?.reason ?? object?.reason;
+            const changed_count = arg?.changed_count ?? 0;
+            const diff = arg?.diff ?? [];
+            const observation_scope = async ? 'async_return_value' : comparable ? 'argument' : 'unobservable';
             const status = failed ? 'failed' : changed_count ? 'applied'
                 : comparable ? reason ? 'partial' : 'no_change' : 'unknown';
             __qaRecord({ scriptlet, phase: 'handler_executed', target, op, status, observation_scope,
-                observability_reason: returned?.reason === 'async_response_replaced' && changed_count
-                    ? returned.reason : reason ?? (failed ? 'hook_threw_or_rejected' : comparable ? undefined : 'uninspectable_value'),
-                arg_changed: changed[0], target_changed: changed[1], return_changed: changed[2],
+                observability_reason: failed ? 'hook_threw_or_rejected' : reason ?? (comparable ? undefined : 'uninspectable_value'),
+                arg_changed: changed_count > 0 ? true : comparable && !arg.reason ? false : null,
+                target_changed: null, return_changed: null,
                 diff, changed_count: comparable ? changed_count : null,
                 diff_truncated: !!reason || changed_count > diff.length, ...hint, ...attribution,
                 epoch_ms: started_epoch_ms, started_epoch_ms, finished_epoch_ms,
-                duration_ms: started_epoch_ms == null || finished_epoch_ms == null
-                    ? undefined : Math.max(0, finished_epoch_ms - started_epoch_ms) });
+                duration_ms: Math.max(0, finished_epoch_ms - started_epoch_ms) });
         } catch {}
     };
     let result, failed = false, thrown;
-    const previous = __qaBodyCall;
-    __qaBodyCall = bodyCall;
-    try { result = call(); }
+    try { result = __qaTrace.delegate(call, undefined, []); }
     catch (error) { failed = true; thrown = error; }
-    finally { __qaBodyCall = previous; }
     try {
-        if (args.length) arg = beforeArgs
-            ? trace.compareSnapshots(beforeArgs, trace.snapshotValue(args), 'arg') : { reason: 'uninspectable_value' };
-        if (observeTarget) object = beforeTarget
-            ? trace.compareSnapshots(beforeTarget, trace.snapshotValue(receiver, true), 'target') : { reason: 'uninspectable_value' };
+        if (beforeArgs) arg = __qaTrace.compareSnapshots(beforeArgs,
+            __qaApply(__qaTrace.snapshotArguments, undefined, args), 'arg');
     } catch {}
     if (failed) { __qaFinish(true); throw thrown; }
     try {
         if (target === 'XMLHttpRequest.prototype.open') __qaTrackOpen(receiver, hint);
+        if (op !== 'set') __qaTrace.observeReturn(result, (rejected, value) => __qaFinish(rejected, value, true));
     } catch {}
-    if (!__qaObservePromise(result, function __qaResolved(value) { __qaFinish(false, value, true); },
-        function __qaRejected() { __qaFinish(true, undefined, true); })) __qaFinish(false, result);
+    __qaFinish(false, result);
     return result;
-};
+});
 const __qaInstallHook = (scriptlet, owner, key, target, before, after, started_epoch_ms, finished_epoch_ms) => {
     if (!after) return false;
     const fields = ['value', 'get', 'set'].filter(field =>
@@ -380,13 +290,13 @@ const __qaInstallHook = (scriptlet, owner, key, target, before, after, started_e
     const wrapped = { ...after };
     for (const field of fields) {
         const op = field === 'value' ? 'call' : field;
-        wrapped[field] = new Proxy(after[field], {
+        wrapped[field] = new __qaProxy(after[field], {
             apply(fn, receiver, args) {
                 return __qaObserveHook(scriptlet, target, op, receiver, args, () => __qaApply(fn, receiver, args));
             },
             construct(fn, args, newTarget) {
                 return __qaObserveHook(scriptlet, target, 'construct', undefined, args, () =>
-                    Reflect.construct(fn, args, newTarget === wrapped[field] ? fn : newTarget));
+                    __qaConstruct(fn, args, newTarget === wrapped[field] ? fn : newTarget));
             }
         });
     }
@@ -397,36 +307,26 @@ const __qaInstallHook = (scriptlet, owner, key, target, before, after, started_e
     } catch {}
     return true;
 };
-const __qaInvoke = (scriptlet, fn, key, generic = true) => {
+const __qaInvoke = (scriptlet, fn, key, generic = true) => __qaMeasure(() => {
     __qaVisited.add(scriptlet);
     const run = { scriptlet, changed: false };
     const previous = __qaActive;
     __qaActive = run;
-    let slots, before, observe;
-    const originals = new Map();
+    let slots, before;
     try {
-        observe = !!window.__zeusQaScriptletTrace;
-        if (observe) {
+        if (__qaTrace) {
             slots = __qaSlots.map(key => [window, key, key]);
             if (key && !__qaSlots.includes(key)) slots.push([window, key, 'window.' + key]);
-            if (generic) slots.push(...__qaHookTargets());
-            before = slots.map(([owner, key, target], index) => {
-                const original = __qaDescriptor(owner, key);
-                if (!generic) return original;
-                try {
-                    const descriptor = __qaBaselineHook(owner, key, target, original, window.__zeusQaScriptletTrace);
-                    if (descriptor !== original) originals.set(index, { original, wrapped: descriptor.value });
-                    return descriptor;
-                } catch { return original; }
-            });
+            if (generic) slots.push(...__qaTrace.hookTargets());
+            before = slots.map(([owner, key]) => __qaDescriptor(owner, key));
         }
     } catch {}
-    const started_epoch_ms = observe ? __qaNow() : undefined;
+    const started_epoch_ms = __qaTrace?.now();
     let failed = false;
-    try { return fn(); }
+    try { return __qaTrace ? __qaTrace.delegate(fn, undefined, []) : fn(); }
     catch { failed = true; }
     finally {
-        const finished_epoch_ms = observe ? __qaNow() : undefined;
+        const finished_epoch_ms = __qaTrace?.now();
         try {
             if (before) for (let i = 0; i < slots.length; i++) {
                 const [owner, key, target] = slots[i];
@@ -442,15 +342,6 @@ const __qaInvoke = (scriptlet, fn, key, generic = true) => {
                     reason: 'own_property_descriptor_changed' });
             }
         } catch { before = undefined; }
-        finally {
-            for (const [index, { original, wrapped }] of originals) {
-                try {
-                    const [owner, key] = slots[index];
-                    const descriptor = __qaDescriptor(owner, key);
-                    if (descriptor?.value === wrapped) __qaDefine(owner, key, { ...descriptor, value: original.value });
-                } catch {}
-            }
-        }
         __qaActive = previous;
         if (run.guardExit) __qaRecord({
             scriptlet, phase: 'invoked', status: 'not_executed', reason: 'adapter_entry_guard'
@@ -463,8 +354,8 @@ const __qaInvoke = (scriptlet, fn, key, generic = true) => {
                 ? undefined : Math.max(0, finished_epoch_ms - started_epoch_ms)
         });
     }
-};
-const __ztMutation = (scriptlet, target, op, before_preview, after_preview, meta = undefined) => {
+});
+const __ztMutation = (scriptlet, target, op, before_preview, after_preview, meta = undefined) => __qaMeasure(() => {
     try {
         let details;
         if (meta && typeof meta === 'object') {
@@ -487,7 +378,7 @@ const __ztMutation = (scriptlet, target, op, before_preview, after_preview, meta
             scriptlet, phase: 'mutation', target, op, before_preview, after_preview, ...details
         });
     } catch {}
-};
+});
 "#;
         #[cfg(not(feature = "zeus-qa-trace"))]
         let trace_fn = "const __zt = () => {}; const __ztMutation = null;\n";
