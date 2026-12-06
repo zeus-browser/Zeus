@@ -28,6 +28,8 @@ pub const KEYS: &[&str] = &[
     "work.screenshots",
     "work.native-diagnostics",
     "work.native-control",
+    "work.multi-tab-concurrency",
+    "work.parallel-workers",
     "ui.language",
     "ui.density",
     "ui.text-size",
@@ -290,6 +292,8 @@ pub fn value_allowed(key: &str, value: &str) -> bool {
         "onboarding" => matches!(value, "pending" | "done"),
         "work.native-diagnostics" => matches!(value, "ask" | "always" | "full"),
         "work.native-control" => matches!(value, "off" | "confirm"),
+        "work.multi-tab-concurrency" => work_concurrency_value(value, b'8').is_some(),
+        "work.parallel-workers" => work_concurrency_value(value, b'6').is_some(),
         "time.retention" => matches!(value, "30" | "90" | "365"),
         "focus.minutes" => value.parse::<u16>().is_ok_and(|minutes| {
             value == minutes.to_string()
@@ -362,6 +366,23 @@ pub fn value_allowed(key: &str, value: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn work_concurrency_value(value: &str, max_digit: u8) -> Option<usize> {
+    match value.as_bytes() {
+        [digit] if (b'1'..=max_digit).contains(digit) => Some(usize::from(*digit - b'0')),
+        _ => None,
+    }
+}
+
+pub fn work_multi_tab_concurrency(raw: Option<&str>) -> usize {
+    raw.and_then(|value| work_concurrency_value(value, b'8'))
+        .unwrap_or(4)
+}
+
+pub fn work_parallel_workers(raw: Option<&str>) -> usize {
+    raw.and_then(|value| work_concurrency_value(value, b'6'))
+        .unwrap_or(4)
 }
 
 #[cfg(test)]
@@ -594,6 +615,32 @@ mod tests {
         ] {
             assert!(!value_allowed(key, value));
         }
+    }
+
+    #[test]
+    fn work_concurrency_preferences_accept_only_supported_counts() {
+        let multi_tab = "work.multi-tab-concurrency";
+        let workers = "work.parallel-workers";
+        assert!(KEYS.contains(&multi_tab));
+        assert!(KEYS.contains(&workers));
+        for count in 1..=8 {
+            let value = count.to_string();
+            assert!(value_allowed(multi_tab, &value));
+            assert_eq!(work_multi_tab_concurrency(Some(&value)), count);
+            assert_eq!(value_allowed(workers, &value), count <= 6);
+            assert_eq!(
+                work_parallel_workers(Some(&value)),
+                if count <= 6 { count } else { 4 }
+            );
+        }
+        for value in ["0", "9", "abc", "01", "+1", " 1"] {
+            assert!(!value_allowed(multi_tab, value));
+            assert!(!value_allowed(workers, value));
+            assert_eq!(work_multi_tab_concurrency(Some(value)), 4);
+            assert_eq!(work_parallel_workers(Some(value)), 4);
+        }
+        assert_eq!(work_multi_tab_concurrency(None), 4);
+        assert_eq!(work_parallel_workers(None), 4);
     }
 
     #[test]

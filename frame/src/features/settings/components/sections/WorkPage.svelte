@@ -68,6 +68,54 @@
           onchange={(on) => void preferences.set("work.native-control", on ? "confirm" : "off")}
         />
       </SettingsRow>
+      <SettingsRow
+        settingId="work.multi-tab-concurrency"
+        title="複数タブの同時実行数"
+        description="裏タブの一括観測・操作の最大並列数（1〜8、既定 4）"
+      >
+        <Select
+          label="複数タブの同時実行数"
+          labelHidden
+          bind:value={
+            () => preferences.value("work.multi-tab-concurrency"),
+            (next) => void preferences.set("work.multi-tab-concurrency", next)
+          }
+          disabled={preferences.saving()}
+          options={[
+            { value: "1", label: "1 タブ" },
+            { value: "2", label: "2 タブ" },
+            { value: "3", label: "3 タブ" },
+            { value: "4", label: "4 タブ（既定）" },
+            { value: "5", label: "5 タブ" },
+            { value: "6", label: "6 タブ" },
+            { value: "7", label: "7 タブ" },
+            { value: "8", label: "8 タブ" },
+          ]}
+        />
+      </SettingsRow>
+      <SettingsRow
+        settingId="work.parallel-workers"
+        title="作業の並列ワーカー上限"
+        description="サブタスクを同時に実行するワーカー数（1〜6、既定 4）"
+      >
+        <Select
+          label="作業の並列ワーカー上限"
+          labelHidden
+          bind:value={
+            () => preferences.value("work.parallel-workers"),
+            (next) => void preferences.set("work.parallel-workers", next)
+          }
+          disabled={preferences.saving()}
+          options={[
+            { value: "1", label: "1 ワーカー" },
+            { value: "2", label: "2 ワーカー" },
+            { value: "3", label: "3 ワーカー" },
+            { value: "4", label: "4 ワーカー（既定）" },
+            { value: "5", label: "5 ワーカー" },
+            { value: "6", label: "6 ワーカー" },
+          ]}
+        />
+      </SettingsRow>
     {/if}
     <SettingsRow
       settingId="work.screenshots"

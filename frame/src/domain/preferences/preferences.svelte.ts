@@ -31,6 +31,8 @@ const defaults = {
   "work.screenshots": "true",
   "work.native-diagnostics": "ask",
   "work.native-control": "off",
+  "work.multi-tab-concurrency": "4",
+  "work.parallel-workers": "4",
   "ui.language": "system",
   "ui.density": "comfortable",
   "ui.contrast": "false",

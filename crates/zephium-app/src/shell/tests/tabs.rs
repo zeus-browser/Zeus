@@ -412,6 +412,47 @@ fn zeus_browsing_dispatches_from_new_and_lazy_tabs_without_a_document() {
 
 #[cfg(feature = "zeus")]
 #[test]
+fn zeus_background_scope_continues_on_regular_web_tab_while_settings_open_and_blocks_settings_tab()
+{
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    shell.handle(Command::SetWindowFocused(true));
+    let web_tab = active_id(&screen);
+    navigate_and_commit(&mut shell, web_tab, "https://example.test/ordinary");
+    shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+        id: web_tab,
+        loading: false,
+    }));
+    let scope = shell.zeus_selected_browse_scope(true).unwrap();
+
+    for page in [
+        crate::BrowserPage::Settings,
+        crate::BrowserPage::History,
+        crate::BrowserPage::Downloads,
+    ] {
+        shell.handle(Command::ShowBrowserPage(Some(page)));
+        assert_eq!(shell.active_browser_page(), Some(page));
+        let owned_tab = active_id(&screen);
+        assert_ne!(owned_tab, web_tab);
+        assert_eq!(
+            shell.zeus_browse_scope_for_tab(scope.profile, web_tab),
+            Some(scope)
+        );
+        assert_eq!(shell.zeus_selected_browse_scope(false), Some(scope));
+        assert_eq!(shell.zeus_selected_browse_scope(true), None);
+        assert_eq!(
+            shell.zeus_browse_scope_for_tab(scope.profile, owned_tab),
+            None
+        );
+        assert!(!shell.zeus_focus_browse_tab(scope.profile, owned_tab));
+    }
+
+    shell.residency.recent.clear();
+    assert_eq!(shell.zeus_selected_browse_scope(false), Some(scope));
+}
+
+#[cfg(feature = "zeus")]
+#[test]
 fn zeus_browse_profile_resolves_ordinary_tabs_when_new_tab_is_selected() {
     let (mut shell, _engine, screen) = setup();
     shell.handle(Command::Bootstrap);

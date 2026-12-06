@@ -2,6 +2,11 @@
 
 use super::*;
 
+#[cfg(feature = "zeus")]
+use crate::BrowserPage;
+#[cfg(feature = "zeus")]
+use zephium_core::item::{BrowserOwnedTab, TabContent};
+
 impl Shell {
     /// QA-only authoritative selected ordinary Browse scope, with no page
     /// bytes, URL, navigation identity, consent or model-visible output.
@@ -26,6 +31,50 @@ impl Shell {
         }
         let window = self.zeus_preferred_main_window(None, require_foreground)?;
         self.zeus_browse_window(window.profile)?;
+        let page = self.active_browser_page();
+        if require_foreground && !matches!(page, None | Some(BrowserPage::Work)) {
+            return None;
+        }
+        let active_content = window
+            .active
+            .and_then(|tab| self.items.tab(tab))
+            .map(|state| state.content);
+        if !require_foreground
+            && active_content != Some(TabContent::Web)
+            && (page.is_some_and(zeus_allows_background_browse)
+                || matches!(
+                    active_content,
+                    Some(TabContent::BrowserOwned(
+                        BrowserOwnedTab::Work
+                            | BrowserOwnedTab::Settings
+                            | BrowserOwnedTab::History
+                            | BrowserOwnedTab::Downloads
+                    ))
+                ))
+        {
+            let candidate_scope = |tab| {
+                if self
+                    .work_pane
+                    .as_ref()
+                    .is_some_and(|pane| pane.owned && pane.tab == tab)
+                {
+                    return None;
+                }
+                self.zeus_browse_tab_scope(window, window.space, tab, allow_uncommitted)
+            };
+            return self
+                .residency
+                .recent
+                .iter()
+                .rev()
+                .copied()
+                .find_map(candidate_scope)
+                .or_else(|| {
+                    self.keyboard_tabs(window.space)
+                        .into_iter()
+                        .find_map(candidate_scope)
+                });
+        }
         let tab = window.active?;
         if self
             .work_pane
@@ -211,7 +260,11 @@ impl Shell {
             return false;
         };
         let (Placement::Favorites { space } | Placement::Space { space, .. }) = item.placement;
-        if !self.item_in_scope(tab, profile, space) {
+        if !self.item_in_scope(tab, profile, space)
+            || item
+                .tab()
+                .is_none_or(|state| state.content != TabContent::Web)
+        {
             return false;
         }
         let effects = if window.space == space {
@@ -230,9 +283,8 @@ impl Shell {
     fn zeus_browse_window(&self, profile: ProfileId) -> Option<&zephium_core::windows::Window> {
         self.zeus_preferred_main_window(Some(profile), false)
             .filter(|_| {
-                // Work chrome may sit above the Browse tab.
                 self.active_browser_page()
-                    .is_none_or(|page| page == crate::BrowserPage::Work)
+                    .is_none_or(zeus_allows_background_browse)
             })
     }
 
@@ -436,6 +488,14 @@ impl Shell {
             .filter(|id| self.items.tab(*id).is_some())
             .collect()
     }
+}
+
+#[cfg(feature = "zeus")]
+fn zeus_allows_background_browse(page: BrowserPage) -> bool {
+    matches!(
+        page,
+        BrowserPage::Work | BrowserPage::Settings | BrowserPage::History | BrowserPage::Downloads
+    )
 }
 
 #[cfg(feature = "zeus-qa-trace")]
