@@ -658,24 +658,35 @@ A `measure_now` snapshot has no native network collection window.
 `async_causality.initialization_diagnostics` records setup failures with
 `init_phase` (`debugger_enable`, `set_async_depth` or `session_attach`),
 `cdp_error_code`, `cdp_error_message`, `hresult_or_transport_error`,
-`retry_attempted` and `recovered`. The native report retains up to 96 inline
-async stack segments from scoped network initiators, with up to three source
-coordinates per segment. Unresolved protocol parent references and absent
-callback lifecycle coverage remain visible in that report.
+`retry_attempted` and `recovered`. The native collector retains up to 2,048
+unique async stack segments from scoped network initiators, deduplicated by
+description, top frame and parent segment ID. It stores up to three source
+coordinates per segment. The inline report includes `cdp_segments_retained`,
+`cdp_segments_deduplicated`, `cdp_segments_dropped` and
+`cdp_segments_truncated`. Retained segment rows are available through SQLite.
+Unresolved protocol parent references and coverage gaps remain visible.
 
-The page observer keeps up to 8,192 pending events. Windows drains batches of
-up to 256 rows about every 200 ms, drains a backlog without waiting for the
-next interval, and stops and drains again at capture completion. A subsequent
-poll acknowledges the previous batch. A failed response can replay that batch.
-The scoped run commits all retained rows to SQLite at settlement. The native
-collector limits the serialized page stream to 64 MiB and counts rows it
-cannot retain. The page report in `runtime_diagnostics.async_lifecycle` stays
-small. It includes `total_events`, `persisted_count` (also
-`persisted_event_count`), `dropped_count`, `dropped_range`,
-`truncated`, `capture_complete`, and a `cursor_hint`. The counters describe
-the last observed page total when a final sample is unavailable.
-`unpersisted_event_count` reports rows that reached Zeus but had no confirmed
-SQLite commit at settlement. An unavailable count or loss interval is null.
+The page observer holds 32,768 pending rows. Windows polls about every 200 ms
+and repeats immediately while a backlog remains. Batches scale between 256,
+1,024 and 4,096 rows according to queue depth, subject to a 1 MiB event
+payload budget. The next poll acknowledges the previous batch, which can be
+replayed after an RPC failure. A separate registry retains up to 2,048
+registration and parent rows for long-lived listeners, intervals and local
+MessageChannel handlers. Unacknowledged anchors can be recovered after the
+transient ring overwrites their slots.
+
+Each settled run or job segment writes page and native async rows in a single
+SQLite transaction. The native collector caps its accumulated page stream
+at 64 MiB. `runtime_diagnostics.async_lifecycle` includes `pending_count`,
+`drain_rate_per_sec` (cumulative rows drained per second since capture start),
+`max_dwell_ms`, `drain_batches_count`, `max_batch_size`, and native RPC timings
+`avg_drain_latency_ms` and `max_drain_latency_ms`. It also reports the observed
+total, dropped count and range, persisted counts and a cursor hint.
+`capture_completed` records whether the window and final drain finished
+cleanly. For the accounted evidence, `lossless` requires zero known page or CDP drops, no
+truncation or native cap loss, and successful persistence of acquired rows.
+Counts or loss ranges that could not be observed are null. The counters
+describe the last observed page total if the final sample is unavailable.
 Use `zeus_data` with `op: "cursor_events"`, the returned `run_id` and
 `layer: "async_causality"`. Rows from page and CDP sources share the layer
 and carry their own `async_stack_source`.
@@ -686,6 +697,8 @@ methods and scriptlet calls record `parent_event_id`, `async_context_id`
 and `causal_certainty: "direct"`. A listener execution retains its registration
 ID, parent and caller separately from the dispatch ID, parent and caller. An
 explicit dispatch event links the triggering callback to the listener.
+Indexed reverse traversal follows both the dispatch and the registration,
+including the registration's parent, when the explicit IDs resolve.
 A reload benchmark can observe listeners from document start. Live and SPA
 requests report the coverage gap when that instrumentation was unavailable.
 MessageChannel links require a tracked local pair, an existing handler and

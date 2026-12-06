@@ -4,10 +4,11 @@ use super::{CleanupDiagnostics, Target};
 use crate::ZeusAsyncCapture;
 use serde_json::{json, Value};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 
 const DEPTH: usize = 16;
-const MAX_SEGMENTS: usize = 96;
+const MAX_SEGMENTS: usize = 2048;
 const DEBUGGER: &str = "Debugger.setAsyncCallStackDepth";
 const RUNTIME: &str = "Runtime.setAsyncCallStackDepth";
 
@@ -247,7 +248,7 @@ pub(super) fn enable(
     );
 }
 
-const DRAIN_ROWS: usize = 256;
+const DRAIN_ROWS: usize = 4096;
 const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
@@ -260,6 +261,11 @@ struct PageStream {
     drop_range: Value,
     unknown_drop_range: bool,
     reasons: Value,
+    metrics: Value,
+    native_cap_dropped: bool,
+    rpc_count: u64,
+    rpc_total_ms: f64,
+    rpc_max_ms: f64,
 }
 
 impl PageStream {
@@ -273,19 +279,22 @@ impl PageStream {
             read("remaining")?,
         );
         let rows = batch["events"].as_array()?;
-        if first < self.cursor
-            || first.checked_add(rows.len() as u64)? != next
+        let skipped = read("skipped").unwrap_or(0);
+        if first != self.cursor
+            || first.checked_add(rows.len() as u64)?.checked_add(skipped)? != next
             || next.checked_add(remaining)? != total
             || rows.len() > DRAIN_ROWS
             || self.total.is_some_and(|prior| total < prior)
         {
             return None;
         }
-        let mut sanitized = super::super::zeus_developer_telemetry::async_lifecycle(batch, None);
+        let mut sanitized = super::super::zeus_developer_telemetry::sanitize_async_lifecycle(
+            batch, None, DRAIN_ROWS,
+        );
         let mut valid = std::mem::take(sanitized["events"].as_array_mut()?)
             .into_iter()
             .peekable();
-        if first > self.cursor {
+        if skipped > 0 {
             let range = &sanitized["dropped_range"];
             match (
                 json_u64_ms(&range["from_epoch_ms"]),
@@ -310,6 +319,7 @@ impl PageStream {
                     self.rows.push(row);
                     continue;
                 }
+                self.native_cap_dropped = true;
             }
             if let Some(epoch) = json_u64_ms(&raw["epoch_ms"]) {
                 super::include_dropped_epoch(&mut self.drop_range, epoch);
@@ -320,6 +330,13 @@ impl PageStream {
         self.reasons = sanitized["unobserved_reasons"].take();
         self.total = Some(total);
         self.cursor = next;
+        self.metrics = json!({
+            "pending_count":remaining,
+            "drain_rate_per_sec":batch["drain_rate_per_sec"].as_f64().filter(|n| *n >= 0.0),
+            "max_dwell_ms":batch["max_dwell_ms"].as_f64().filter(|n| *n >= 0.0),
+            "drain_batches_count":read("drain_batches_count"),
+            "max_batch_size":read("max_batch_size").filter(|n| *n <= DRAIN_ROWS as u64),
+        });
         Some(remaining != 0)
     }
 
@@ -328,13 +345,21 @@ impl PageStream {
             .total
             .map(|total| total.saturating_sub(self.rows.len() as u64));
         let known_range = !self.unknown_drop_range && self.total == Some(self.cursor);
-        payload["runtime_diagnostics"]["async_lifecycle"] = json!({
+        let mut report = json!({
             "total_events":self.total,"dropped_count":dropped,
             "dropped_range":if known_range {self.drop_range} else {Value::Null},
             "truncated":!complete || dropped.is_some_and(|count| count > 0),
-            "capture_complete":complete,
+            "capture_completed":complete,
+            "native_cap_dropped":self.native_cap_dropped,
+            "avg_drain_latency_ms":(self.rpc_count > 0).then(|| self.rpc_total_ms / self.rpc_count as f64),
+            "max_drain_latency_ms":(self.rpc_count > 0).then_some(self.rpc_max_ms),
             "unobserved_reasons":if self.total.is_some() { self.reasons } else { json!(["page_observer_unavailable"]) }
         });
+        report
+            .as_object_mut()
+            .expect("report object")
+            .extend(self.metrics.as_object().cloned().unwrap_or_default());
+        payload["runtime_diagnostics"]["async_lifecycle"] = report;
         payload["_async_lifecycle_events"] = json!(self.rows);
     }
 }
@@ -445,11 +470,14 @@ impl PageDrain {
         );
         self.pending.set(true);
         let next = self.clone();
-        self.target.command(
+        let started = std::time::Instant::now();
+        Target::command_on_with_reply_limit(
+            &self.target.core,
             "Runtime.evaluate",
             json!({
                 "expression":expression,"returnByValue":true,"silent":true,"timeout":250
             }),
+            super::MAX_RUNTIME_REPLY_BYTES,
             move |reply| {
                 next.pending.set(false);
                 if next.closed.get() {
@@ -459,6 +487,13 @@ impl PageDrain {
                     next.settle(false);
                     return;
                 }
+                let latency = started.elapsed().as_secs_f64() * 1000.0;
+                {
+                    let mut stream = next.stream.borrow_mut();
+                    stream.rpc_count += 1;
+                    stream.rpc_total_ms += latency;
+                    stream.rpc_max_ms = stream.rpc_max_ms.max(latency);
+                }
                 let valid = reply
                     .as_ref()
                     .filter(|reply| reply.get("exceptionDetails").is_none())
@@ -466,6 +501,8 @@ impl PageDrain {
                     .and_then(|batch| next.stream.borrow_mut().ingest(batch));
                 let received = next.stream.borrow().cursor != ack;
                 match (end, valid) {
+                    // An end request may replay a pre-stop batch. Require a
+                    // fresh empty reply after acknowledging its cursor.
                     (true, Some(false)) if !received => next.settle(true),
                     (true, None) if !next.final_retry.replace(true) => next.read(),
                     (true, None) => next.settle(false),
@@ -484,11 +521,20 @@ pub(super) struct Evidence {
     pub(super) setup_status: Option<&'static str>,
     pub(super) initialization_diagnostics: Vec<Value>,
     events: Vec<Value>,
+    segments: HashMap<SegmentKey, String>,
+    deduplicated: usize,
     dropped: usize,
     dropped_range: Value,
     unresolved_stacks: usize,
     requests_without_async_stack: usize,
     truncated_frames: usize,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct SegmentKey {
+    description: Option<String>,
+    top_frame: Option<(String, u64, u64)>,
+    parent_id: Option<String>,
 }
 
 impl Evidence {
@@ -517,17 +563,29 @@ impl Evidence {
         if parents.is_empty() {
             self.requests_without_async_stack += 1;
         }
-        // Keep the entire observed chain or omit it. A partial chain could be
-        // mistaken for a complete ancestry when it is traversed by itself.
-        if self.events.len() + parents.len() > MAX_SEGMENTS {
-            self.dropped += parents.len();
-            super::include_dropped_epoch(&mut self.dropped_range, collected_epoch_ms);
-            return None;
-        }
+        let mut staged = Vec::new();
+        let mut deduplicated = 0;
         let mut parent_id: Option<String> = None;
         for parent in parents.into_iter().rev() {
-            let event_id = super::super::zeus_developer_telemetry::next_event_id();
             let raw_frames = parent["callFrames"].as_array();
+            let key = SegmentKey {
+                description: parent["description"].as_str().map(str::to_owned),
+                top_frame: raw_frames.and_then(|frames| {
+                    let frame = frames.first()?;
+                    Some((
+                        frame["scriptId"].as_str().unwrap_or_default().to_owned(),
+                        frame["lineNumber"].as_u64()?,
+                        frame["columnNumber"].as_u64()?,
+                    ))
+                }),
+                parent_id: parent_id.clone(),
+            };
+            if let Some(id) = self.segments.get(&key) {
+                parent_id = Some(id.clone());
+                deduplicated += 1;
+                continue;
+            }
+            let event_id = super::super::zeus_developer_telemetry::next_event_id();
             let frames: Vec<_> = raw_frames
                 .into_iter()
                 .flatten()
@@ -540,20 +598,32 @@ impl Evidence {
                 })
                 .collect();
             self.truncated_frames += raw_frames.map_or(0, Vec::len).saturating_sub(frames.len());
-            self.events.push(json!({
+            let row = json!({
                 "event_id":event_id,"parent_event_id":parent_id,"nav_id":nav_id,
                 "collected_epoch_ms":collected_epoch_ms,
                 "sub_kind":"native_async_stack_segment","caller_stack":frames,
                 "causal_certainty":if parent_id.is_some() {"confirmed"} else {"unknown"},
                 "async_stack_source":"cdp_native",
                 "async_id":null,"async_kind":null,"phase":null,"delay_ms":null
-            }));
+            });
+            staged.push((key, event_id.clone(), row));
             parent_id = Some(event_id);
+        }
+        self.deduplicated += deduplicated;
+        // Do not publish a partially retained chain.
+        if self.events.len() + staged.len() > MAX_SEGMENTS {
+            self.dropped += staged.len();
+            super::include_dropped_epoch(&mut self.dropped_range, collected_epoch_ms);
+            return None;
+        }
+        for (key, id, row) in staged {
+            self.segments.insert(key, id);
+            self.events.push(row);
         }
         parent_id
     }
 
-    pub(super) fn report(self, options: ZeusAsyncCapture) -> Value {
+    pub(super) fn attach(self, options: ZeusAsyncCapture, payload: &mut Value) {
         let mut reasons = vec![
             "promise_then_uses_native_stacks_only",
             "native_stacks_do_not_expose_callback_lifecycle_or_timer_delay",
@@ -568,7 +638,8 @@ impl Evidence {
         if self.unresolved_stacks > 0 {
             reasons.push("native_stack_continuation_unresolved");
         }
-        json!({
+        let truncated = self.dropped > 0 || self.unresolved_stacks > 0 || self.truncated_frames > 0;
+        payload["async_causality"] = json!({
             "async_stack_source":if self.depth_enabled {"cdp_native"} else {"unavailable"},
             "cdp_async_depth":self.depth_enabled.then_some(DEPTH),
             "initialization_diagnostics":self.initialization_diagnostics,
@@ -576,13 +647,45 @@ impl Evidence {
             "total_registered":null,"total_executed":null,"unobserved_count":null,
             "dropped_count":self.dropped,"dropped_range":self.dropped_range,
             "dropped_range_timestamp_source":"collection",
-            "truncated":self.dropped > 0 || self.unresolved_stacks > 0 || self.truncated_frames > 0,
+            "truncated":truncated,
+            "cdp_segments_retained":self.events.len(),
+            "cdp_segments_deduplicated":self.deduplicated,
+            "cdp_segments_dropped":self.dropped,
+            "cdp_segments_truncated":truncated,
             "unresolved_stack_continuations":self.unresolved_stacks,
             "omitted_frame_count":self.truncated_frames,
             "requests_without_async_stack":self.requests_without_async_stack,
-            "unobserved_reasons":reasons,"events":self.events
-        })
+            "unobserved_reasons":reasons
+        });
+        if options.enabled {
+            payload["_async_cdp_segments"] = json!(self.events);
+            finalize_status(payload);
+        }
     }
+}
+
+pub(super) fn finalize_status(payload: &mut Value) {
+    let completed = payload["ok"] == true
+        && payload["runtime_diagnostics"]["async_lifecycle"]["capture_completed"] == true;
+    let cdp_dropped = payload["async_causality"]["cdp_segments_dropped"].as_u64();
+    let cdp_truncated = payload["async_causality"]["cdp_segments_truncated"] == true;
+    let lifecycle = &mut payload["runtime_diagnostics"]["async_lifecycle"];
+    let native_cap_dropped = lifecycle["native_cap_dropped"] == true;
+    let lossless = lifecycle["dropped_count"].as_u64() == Some(0)
+        && lifecycle["truncated"] == false
+        && cdp_dropped == Some(0)
+        && !cdp_truncated
+        && !native_cap_dropped;
+    let truncated = lifecycle["truncated"] != false || cdp_truncated;
+    lifecycle["capture_completed"] = json!(completed);
+    lifecycle["lossless"] = json!(lossless);
+    lifecycle["cdp_segments_dropped"] = json!(cdp_dropped);
+    lifecycle["cdp_segments_truncated"] = json!(cdp_truncated);
+    let evidence = &mut payload["async_causality"];
+    evidence["capture_completed"] = json!(completed);
+    evidence["lossless"] = json!(lossless);
+    evidence["truncated"] = json!(truncated);
+    evidence["native_cap_dropped"] = json!(native_cap_dropped);
 }
 
 #[cfg(test)]
@@ -639,7 +742,7 @@ mod tests {
         );
         assert_eq!(
             stream.ingest(&json!({
-                "first_index":3,"next_index":5,"total_events":5,"remaining":0,
+                "first_index":1,"next_index":5,"total_events":5,"remaining":0,"skipped":2,
                 "dropped_range":{"from_epoch_ms":11,"to_epoch_ms":12},
                 "events":[row(4, 13),{"event_id":"invalid","epoch_ms":14}]
             })),
@@ -655,9 +758,51 @@ mod tests {
             json!({"from_epoch_ms":11,"to_epoch_ms":14})
         );
         assert_eq!(report["truncated"], true);
+        assert_eq!(report["capture_completed"], true);
         assert_eq!(
             payload["_async_lifecycle_events"].as_array().unwrap().len(),
             2
+        );
+    }
+
+    #[test]
+    fn zeus_developer_page_stream_accepts_full_adaptive_batches() {
+        let mut stream = PageStream::default();
+        let total = 6 * DRAIN_ROWS;
+        for first in (0..total).step_by(DRAIN_ROWS) {
+            let next = first + DRAIN_ROWS;
+            let events: Vec<_> = (first..next)
+                .map(|id| {
+                    json!({
+                        "event_id":format!("pg_1_test:{}", id + 1),
+                        "parent_event_id":null,"async_kind":"event_dispatch","phase":"invoked",
+                        "epoch_ms":id,"t_ms":id,"causal_certainty":"direct"
+                    })
+                })
+                .collect();
+            assert_eq!(stream.ingest(&json!({
+                "first_index":first,"next_index":next,"remaining":total - next,"total_events":total,
+                "max_batch_size":DRAIN_ROWS,"drain_batches_count":next / DRAIN_ROWS,"events":events
+            })), Some(next != total));
+        }
+        let mut payload = json!({"ok":true});
+        stream.attach(true, &mut payload);
+        Evidence::default().attach(
+            ZeusAsyncCapture {
+                enabled: true,
+                ..Default::default()
+            },
+            &mut payload,
+        );
+        let report = &payload["runtime_diagnostics"]["async_lifecycle"];
+        assert_eq!(report["dropped_count"], 0);
+        assert_eq!(report["pending_count"], 0);
+        assert_eq!(report["max_batch_size"], DRAIN_ROWS);
+        assert_eq!(report["capture_completed"], true);
+        assert_eq!(report["lossless"], true);
+        assert_eq!(
+            payload["_async_lifecycle_events"].as_array().unwrap().len(),
+            total
         );
     }
 
@@ -671,12 +816,17 @@ mod tests {
                 "parent":{"description":"Promise.then","parentId":{"id":"unresolved"}}
             }
         }), "nav1", 500).unwrap();
-        let report = evidence.report(ZeusAsyncCapture {
-            enabled: true,
-            min_timer_ms: 0,
-            ..ZeusAsyncCapture::default()
-        });
-        let events = report["events"].as_array().unwrap();
+        let mut payload = json!({});
+        evidence.attach(
+            ZeusAsyncCapture {
+                enabled: true,
+                min_timer_ms: 0,
+                ..ZeusAsyncCapture::default()
+            },
+            &mut payload,
+        );
+        let report = &payload["async_causality"];
+        let events = payload["_async_cdp_segments"].as_array().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!(events[1]["event_id"], parent);
         assert_eq!(events[1]["parent_event_id"], events[0]["event_id"]);
@@ -694,17 +844,40 @@ mod tests {
         let mut evidence = Evidence::default();
         for epoch in 0..MAX_SEGMENTS {
             assert!(evidence
-                .record(&json!({"parent":{}}), "nav1", epoch as u64)
+                .record(
+                    &json!({"parent":{"description":epoch.to_string()}}),
+                    "nav1",
+                    epoch as u64
+                )
                 .is_some());
         }
+        assert!(evidence
+            .record(&json!({"parent":{"description":"0"}}), "nav1", 998)
+            .is_some());
         assert!(evidence
             .record(&json!({"parent":{"parent":{}}}), "nav1", 999)
             .is_none());
         assert!(evidence
             .record(&json!({"parentId":{"id":"opaque"}}), "nav1", 1000)
             .is_none());
-        let report = evidence.report(ZeusAsyncCapture::default());
-        assert_eq!(report["events"].as_array().unwrap().len(), MAX_SEGMENTS);
+        let mut payload = json!({"ok":true,"runtime_diagnostics":{"async_lifecycle":{
+            "capture_completed":true,"dropped_count":0,"truncated":false
+        }}});
+        evidence.attach(
+            ZeusAsyncCapture {
+                enabled: true,
+                ..Default::default()
+            },
+            &mut payload,
+        );
+        let report = &payload["async_causality"];
+        assert_eq!(
+            payload["_async_cdp_segments"].as_array().unwrap().len(),
+            MAX_SEGMENTS
+        );
+        assert_eq!(report["cdp_segments_deduplicated"], 1);
+        assert_eq!(report["capture_completed"], true);
+        assert_eq!(report["lossless"], false);
         assert_eq!(report["dropped_count"], 2);
         assert_eq!(report["dropped_range"]["from_epoch_ms"], 999);
         assert_eq!(report["requests_without_async_stack"], 1);

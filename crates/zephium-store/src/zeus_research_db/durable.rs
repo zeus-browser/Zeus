@@ -461,14 +461,22 @@ impl ZeusResearchDb {
                     "UPDATE observe_jobs SET completeness_json=json_set(completeness_json,
                         '$.async_lifecycle.persisted_count', a.page_rows,
                         '$.async_lifecycle.persisted_event_count', a.page_rows,
+                        '$.async_lifecycle.cdp_segments_persisted', a.cdp_rows,
                         '$.async_lifecycle.unpersisted_event_count',
                             max(0,coalesce(json_extract(completeness_json,'$.async_lifecycle.acquired_count'),0)-a.page_rows),
                         '$.async_lifecycle.truncated',json(CASE WHEN
                             json_extract(completeness_json,'$.async_lifecycle.truncated')=1 OR
-                            json_extract(completeness_json,'$.async_lifecycle.acquired_count')>a.page_rows
+                            json_extract(completeness_json,'$.async_lifecycle.acquired_count')>a.page_rows OR
+                            json_extract(completeness_json,'$.async_lifecycle.cdp_segments_retained')>a.cdp_rows
+                            THEN 'true' ELSE 'false' END),
+                        '$.async_lifecycle.lossless',json(CASE WHEN
+                            json_extract(completeness_json,'$.async_lifecycle.lossless')=1 AND
+                            json_extract(completeness_json,'$.async_lifecycle.acquired_count')=a.page_rows AND
+                            json_extract(completeness_json,'$.async_lifecycle.cdp_segments_retained')=a.cdp_rows
                             THEN 'true' ELSE 'false' END))
-                    FROM (SELECT count(*) AS page_rows FROM events WHERE scope_key=?1 AND run_id=?2
-                        AND layer='async_causality' AND sub_kind!='native_async_stack_segment') a
+                    FROM (SELECT count(*) FILTER (WHERE sub_kind!='native_async_stack_segment') AS page_rows,
+                        count(*) FILTER (WHERE sub_kind='native_async_stack_segment') AS cdp_rows
+                        FROM events WHERE scope_key=?1 AND run_id=?2 AND layer='async_causality') a
                     WHERE scope_key=?1 AND job_id=?2",
                     params![scope,job.job_id],
                 )?;

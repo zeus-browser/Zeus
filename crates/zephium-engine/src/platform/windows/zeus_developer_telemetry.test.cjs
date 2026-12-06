@@ -1836,10 +1836,11 @@ test("timer-only capture preserves native behavior and reports ring overflow at 
     assert.equal(baseline.thrown, true);
 });
 
-test("opt-in lifecycle links native callbacks and preserves observable results", () => {
+test("adaptive drains retain more than 20,000 events and preserve native behavior", () => {
     // Isolate native EventTarget/MessagePort prototype changes and unhandled rejection.
     const child = spawnSync(process.execPath, ["-"], { input:`
         const { runInNewContext } = require("node:vm");
+        const assert = require("node:assert/strict");
         const { MessageChannel, MessagePort } = require("node:worker_threads");
         const installProbe = ${installProbe};
         const preload = ${JSON.stringify(preload)};
@@ -1851,14 +1852,31 @@ test("opt-in lifecycle links native callbacks and preserves observable results",
             class BrowserEvent extends Event {
                 get isTrusted() { return this instanceof MessageEvent; }
             }
-            const { page, fire } = installProbe({
+            const { page, fire, at } = installProbe({
                 Event: BrowserEvent, AbortSignal, MessageChannel, MessagePort, queueMicrotask,
                 requestAnimationFrame(callback) { frames.set(++rafId, callback); return rafId; },
                 cancelAnimationFrame(id) { frames.delete(id); },
                 flushRaf() { for (const fn of frames.values()) fn(16); frames.clear(); },
                 runTimer: id => fire(id),
-                nextRejection: () => new Promise(resolve => process.once("unhandledRejection", resolve))
+                nextRejection: () => new Promise(resolve => process.once("unhandledRejection", resolve)),
+                drainAt: (time, stop = false) => {
+                    at(time);
+                    if (!observed) return;
+                    let batch;
+                    do {
+                        batch = page.__zeusQaRuntimeDiag.drainAsyncLifecycle("test", 4096, stop, cursor);
+                        cursor = batch.next_index;
+                        rows.push(...batch.events);
+                        if (batch.events.length) sizes.push(batch.events.length);
+                        assert.equal(batch.dropped_count, 0);
+                        assert.equal(batch.skipped, 0);
+                        assert.ok(Buffer.byteLength(JSON.stringify(batch)) < 1024 * 1024 + 4096);
+                    } while (batch.pending_count);
+                    final = batch;
+                },
             }, "top_frame", observed);
+            const rows = [], sizes = [];
+            let cursor = 0, final;
             if (observed) page.__zeusQaRuntimeDiag.configure("test", 0, true, 500, true);
             const value = await runInNewContext(${JSON.stringify(String.raw`
                 (async () => {
@@ -1869,6 +1887,9 @@ test("opt-in lifecycle links native callbacks and preserves observable results",
                     const target = new EventTarget();
                     const ch = new MessageChannel();
                     try {
+                        runTimer(setTimeout(function registerLongLived() {
+                            returns.push(target.addEventListener("last", () => order.push("last")));
+                        }, 0));
                         const finish = new Promise(resolve => {
                             ch.port2.onmessage = event => {
                                 order.push(event.data.byteLength);
@@ -1917,30 +1938,71 @@ test("opt-in lifecycle links native callbacks and preserves observable results",
                         try { ch.port1.postMessage({ get value() { throw error; } }); }
                         catch (thrown) { order.push(thrown === error); }
                         await finish;
+                        const transientOrder = [];
+                        let offset = 0;
+                        for (const [size, time] of [[5400,10],[480,30],[110,50],[20,70]]) {
+                            for (let i = 0; i < size; i++) {
+                                const sequence = offset++;
+                                returns.push(queueMicrotask(() => transientOrder.push(sequence)));
+                            }
+                            await Promise.resolve();
+                            drainAt(time);
+                        }
+                        // Cross a full ring rotation while the initial registration stays active.
+                        for (let i = 0; i < 5050; i++) {
+                            const sequence = offset++;
+                            returns.push(queueMicrotask(() => transientOrder.push(sequence)));
+                        }
+                        await Promise.resolve();
+                        drainAt(90);
+                        returns.push(target.dispatchEvent(new Event("last")));
                         const rejected = nextRejection();
                         returns.push(queueMicrotask(() => Promise.reject(error)));
                         order.push((await rejected) === error, originalThen === Promise.prototype.then);
-                        return { order, returns };
+                        drainAt(100, true);
+                        return { order, returns, transientOrder };
                     } finally {
                         ch.port1.close();
                         ch.port2.close();
                     }
                 })()
             `)}, page);
-            return [value, page.__zeusQaRuntimeDiag?.async_lifecycle];
+            if (!observed) return [value];
+            assert.ok(final.total_events > 33000);
+            assert.equal(final.total_events, rows.length);
+            assert.equal(new Set(rows.map(row => row.event_id)).size, rows.length);
+            assert.equal(final.capture_completed, true);
+            assert.equal(final.lossless, true);
+            assert.equal(final.pending_count, 0);
+            assert.equal(final.drain_rate_per_sec, rows.length * 10);
+            assert.equal(final.max_dwell_ms, 20);
+            assert.equal(final.drain_batches_count, sizes.length);
+            assert.equal(final.max_batch_size, Math.max(...sizes));
+            assert.ok(sizes.some(size => size > 1024));
+            assert.ok(sizes.includes(1024));
+            assert.ok(sizes.includes(256));
+            const last = rows.findLast(row => row.async_kind === "event_listener" && row.phase === "executed");
+            const registration = rows.find(row => row.event_id === last.registration_event_id);
+            const parent = rows.find(row => row.event_id === last.registration_parent_event_id);
+            assert.equal(registration.parent_event_id, parent.event_id);
+            assert.equal(parent.t_ms, 0);
+            assert.equal(parent.phase, "executed");
+            assert.match(last.registration_caller.fn_name, /registerLongLived/);
+            // Only the small initial chain is needed outside the child.
+            return [value, {...final, events:rows.slice(0, 100).filter(row => row.t_ms === 0)}];
         }
         (async () => {
             const off = await run(false);
             const on = await run(true);
+            assert.deepEqual(Array.from(on[0].returns), Array.from(off[0].returns));
             process.stdout.write(JSON.stringify([off, on]));
         })().catch(error => { process.stderr.write(String(error.stack)); process.exitCode = 1; });
-    `, encoding:"utf8", timeout:5000 });
+    `, encoding:"utf8", timeout:15000 });
     assert.equal(child.status, 0, child.stderr || String(child.error));
     const [[off], [on, lifecycle]] = JSON.parse(child.stdout);
     assert.deepEqual(on, off);
-    assert.deepEqual(on.order, [true, true, true, 1, "DataCloneError", true, 0, 8, "first", "second", 16, true, true, true]);
+    assert.deepEqual(on.order, [true, true, true, 1, "DataCloneError", true, 0, 8, "first", "second", 16, true, "last", true, true]);
     const rows = new Map(lifecycle.events.map(row => [row.event_id, row]));
-    assert.equal(rows.size, lifecycle.total_events);
     assert.equal(lifecycle.dropped_count, 0);
     assert.ok(lifecycle.unobserved_reasons.includes("native_promise_then_unpatched_use_cdp_async_stack"));
     assert.ok(lifecycle.events.some(row => row.phase === "threw" && row.async_kind === "timer"));
@@ -1961,19 +2023,19 @@ test("async lifecycle reports dropped events and stops admitting work for an exp
     const diag = page.__zeusQaRuntimeDiag;
     assert.equal(diag.configure("run1", 0, true, 20, false), true);
     assert.equal(diag.configure("run2", 0, true, 20, false), false);
-    for (let i = 0; i < 2800; i++) page.queueMicrotask(() => {});
+    for (let i = 0; i < 11000; i++) page.queueMicrotask(() => {});
     for (const callback of pending) callback();
     const report = diag.async_lifecycle;
-    assert.equal(report.total_events, 8400);
-    assert.equal(report.events.length, 8192);
-    assert.equal(report.dropped_count, 208);
+    assert.equal(report.total_events, 33000);
+    assert.equal(report.events.length, 32768);
+    assert.equal(report.dropped_count, 232);
     assert.deepEqual({ ...report.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1000 });
     assert.equal(report.truncated, true);
     assert.ok(report.unobserved_reasons.includes("event_listeners_require_document_start"));
     at(21);
     page.queueMicrotask(() => {});
     pending.at(-1)();
-    assert.equal(diag.async_lifecycle.total_events, 8400);
+    assert.equal(diag.async_lifecycle.total_events, 33000);
     assert.equal(diag.configure("run2", 0, true, 20, false), true);
     diag.stop("run1");
     page.queueMicrotask(() => {});
@@ -2087,9 +2149,12 @@ test("incremental batches retain the timer, microtask, dispatch and media causal
 
 test("a native drain retry preserves its unacknowledged batch across overflow", () => {
     const pending = [];
-    const { page, at } = installProbe({ queueMicrotask: callback => pending.push(callback) });
+    class Target extends EventTarget {}
+    const { page, at, fire } = installProbe({
+        EventTarget:Target, Event, queueMicrotask: callback => pending.push(callback)
+    });
     const diag = page.__zeusQaRuntimeDiag;
-    assert.equal(diag.configure("capture", 0, true, 100, false), true);
+    assert.equal(diag.configure("capture", 0, true, 100, true), true);
     const burst = size => {
         for (let i = 0; i < size; i++) page.queueMicrotask(() => {});
         for (const callback of pending.splice(0)) callback();
@@ -2097,13 +2162,26 @@ test("a native drain retry preserves its unacknowledged batch across overflow", 
     burst(4);
     const first = diag.drainAsyncLifecycle("capture", 3, false, 0);
     assert.equal(first.next_index, 3);
+    const target = new Target();
+    fire(page.setTimeout(function registerAnchor() {
+        target.addEventListener("last", () => {}, { once:true });
+    }, 0));
     at(5);
-    burst(2730);
+    burst(10925);
+    target.dispatchEvent(new Event("last"));
     const retry = diag.drainAsyncLifecycle("capture", 3, true, 0);
     assert.deepEqual(retry.events, first.events);
     const next = diag.drainAsyncLifecycle("capture", 3, true, 3);
-    assert.equal(next.first_index, 10);
-    assert.equal(next.first_index - first.next_index, 7);
-    assert.equal(next.total_events, 8202);
-    assert.deepEqual({ ...next.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1000 });
+    assert.equal(next.first_index, 3);
+    assert.equal(next.skipped, next.total_events - 32768 - next.first_index - 2);
+    assert.deepEqual({ ...next.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1005 });
+    const [parent, registration] = next.events;
+    const listener = diag.async_lifecycle.events.findLast(row =>
+        row.async_kind === "event_listener" && row.phase === "executed");
+    assert.equal(parent.async_kind, "timer");
+    assert.equal(parent.t_ms, 0);
+    assert.equal(registration.parent_event_id, parent.event_id);
+    assert.equal(listener.registration_event_id, registration.event_id);
+    assert.equal(listener.registration_parent_event_id, parent.event_id);
+    assert.equal(next.lossless, false);
 });

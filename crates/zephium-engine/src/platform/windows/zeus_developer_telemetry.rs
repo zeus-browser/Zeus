@@ -837,12 +837,16 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const incoming = new __WeakMap();
         const deliveries = new __WeakMap();
         const rafs = new __Map();
-        const ASYNC_CAP = 8192;
+        const ASYNC_CAP = 32768;
+        const ASYNC_DRAIN_BYTES = 1024 * 1024;
+        const ASYNC_ANCHOR_CAP = 2048;
+        const asyncEncoder = new TextEncoder();
+        const encodeAsync = asyncEncoder.encode.bind(asyncEncoder);
         const RAF_CAP = 256;
         const dispatch = targetPrototype.dispatchEvent;
         const eventType = __getter(window.Event?.prototype, "type");
         const dispatches = new __WeakMap();
-        let capture, currentEvent, currentAsyncId, sequence = 0;
+        let capture, currentEvent, currentAsyncId, currentRow, sequence = 0;
         let asyncInstalled = false, intervalInstalled = false, listenersInstalled = false;
         const activeCapture = () => capture && __elapsed() <= capture.until ? capture : null;
         const eventId = () => pageSessionId + ":" + ++sequence;
@@ -867,10 +871,12 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const index = session.total++ % ASYNC_CAP;
             if (session.rows[index]) {
                 session.drained++;
-                session.dropped++;
+                session.snapshotDropped++;
                 const lostEpoch = session.rows[index].epoch_ms;
                 session.droppedRange = includeDroppedEpoch(session.droppedRange, lostEpoch);
-                if (session.total - 1 - ASYNC_CAP >= (session.nativeReply?.next_index ?? session.nativeAck)) {
+                const lostIndex = session.total - 1 - ASYNC_CAP;
+                if (!__traceMapHas(session.long_lived_registrations, lostIndex) &&
+                    lostIndex >= (session.nativeReply?.next_index ?? session.nativeAck)) {
                     session.nativeDropRange = includeDroppedEpoch(session.nativeDropRange, lostEpoch);
                 }
             }
@@ -893,23 +899,35 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 parent_event_id:parent ?? null, async_id:entry.id, async_kind:entry.kind,
                 phase, delay_ms:entry.delay,
                 caller_stack:phase === "registered" ? entry.stack : null,
-                ...(execution ? { registration_event_id:entry.registered } : null),
-                ...(listener ? {
+                ...(execution ? {
+                    registration_event_id:entry.registered,
                     registration_parent_event_id:entry.parent ?? null,
-                    registration_caller:entry.caller,
+                    registration_caller:entry.caller
+                } : null),
+                ...(listener ? {
                     dispatch_event_id:origin?.id ?? null,
                     dispatch_parent_event_id:origin?.parent ?? null,
                     dispatch_caller:origin?.caller ?? null
                 } : null)
             });
         };
-        const register = (kind, delay = null, caller = null) => {
+        const register = function __traceRegister(kind, delay = null, caller = null, longLived = false) {
             const session = activeCapture();
             if (!session?.enabled) return null;
             const attribution = caller ?? __traceCaller();
             const entry = { __proto__:null, captureId:session.id, id:eventId(), kind, delay,
                 parent:currentEvent, stack:attribution.caller_stack && __arraySlice(attribution.caller_stack, 0, 1), caller:attribution.primary_caller };
             entry.registered = emit(entry, "registered", currentEvent);
+            if (longLived) {
+                const anchors = session.long_lived_registrations;
+                const parent = currentRow?.session === session ? currentRow : null;
+                const needed = parent && !__traceMapHas(anchors, parent.index) ? 2 : 1;
+                if (__mapSize(anchors) + needed <= ASYNC_ANCHOR_CAP) {
+                    if (parent) __traceMapSet(anchors, parent.index, parent.row);
+                    const index = session.total - 1;
+                    __traceMapSet(anchors, index, session.rows[index % ASYNC_CAP]);
+                }
+            }
             return entry;
         };
         const cancel = entry => emit(entry, "cancelled", entry?.registered);
@@ -920,7 +938,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 execution = emit(entry, "executed", origin?.id ?? scheduledBy ?? entry?.registered, origin);
             } catch {}
             if (!execution) return apply(callback, receiver, args);
-            const previous = currentEvent, previousAsync = currentAsyncId;
+            const previous = currentEvent, previousAsync = currentAsyncId, previousRow = currentRow;
+            const index = capture.total - 1;
+            currentRow = { session:capture, index, row:capture.rows[index % ASYNC_CAP] };
             currentEvent = execution;
             currentAsyncId = entry.id;
             let phase = "completed";
@@ -932,6 +952,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             } finally {
                 currentEvent = previous;
                 currentAsyncId = previousAsync;
+                currentRow = previousRow;
                 try { emit(entry, phase, execution); } catch {}
             }
         };
@@ -997,7 +1018,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                             const call = typeof listener === "function" ? listener : function __traceHandleEvent(...args) {
                                 return apply(listener.handleEvent, listener, args);
                             };
-                            return deliver ? invoke(deliver, call, this, arguments)
+                            return deliver ? invoke(slot.entry ?? deliver, call, this, arguments,
+                                { id:deliver.registered, parent:deliver.parent, caller:deliver.caller })
                                 : invoke(slot.entry, call, this, arguments, __traceWeakGet(dispatches, event));
                         }};
                         // A getter for once/passive/signal may reenter add/remove.
@@ -1024,7 +1046,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                                     if (queue && !slot.added) queue.listeners++;
                                     if (queue && signal) loseDelivery(queue);
                                     slot.added = true;
-                                    slot.entry = register("event_listener");
+                                    // A one-shot listener can also remain registered for the whole capture.
+                                    slot.entry = register("event_listener", null, null, true);
                                     if (signal) note(gaps.abort);
                                 }
                             }
@@ -1173,10 +1196,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                             __traceWeakDelete(handlers, this);
                             return result;
                         }
+                        let entry;
                         const wrapper = function __tracePortMessage(event) {
-                            return invoke(messageEntry(this, event), callback, this, arguments);
+                            const delivery = messageEntry(this, event);
+                            return invoke(entry ?? delivery, callback, this, arguments,
+                                delivery && { id:delivery.registered, parent:delivery.parent, caller:delivery.caller });
                         };
                         const result = apply(onmessage.set, this, [wrapper]);
+                        try { entry = register("message_channel", null, null, true); } catch {}
                         queue.handler = true;
                         __traceWeakSet(handlers, this, { callback, wrapper });
                         return result;
@@ -1197,12 +1224,68 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             if (drain) capture.drained += count;
             return {
                 events:__traceBudgetCallers(events, 8 * 1024),
-                total_events:capture.total, dropped_count:capture.dropped, truncated:capture.dropped > 0,
+                total_events:capture.total, dropped_count:capture.snapshotDropped, truncated:capture.snapshotDropped > 0,
                 first_index, next_index:first_index + count,
                 remaining:capture.total - first_index - count,
                 dropped_range:capture.droppedRange && { ...capture.droppedRange },
                 unobserved_reasons:__arrayMap(__arrayFilter(reasons, reason =>
                     __traceWeakSetHas(capture.reasons, reason)), reason => reason.name)
+            };
+        };
+        const nativeBatch = (ack, limit, stop) => {
+            const session = capture;
+            const depth = session.total - ack;
+            const cap = __min(limit, depth >= 4096 ? 4096 : depth >= 1024 ? 1024 : 256);
+            const events = [];
+            let cursor = ack, bytes = 0, dwell = session.maxDwell;
+            const now = __elapsed();
+            const append = row => {
+                const size = encodeAsync(__stringify(row)).length + 1;
+                if (events.length === cap || bytes + size > ASYNC_DRAIN_BYTES) return false;
+                bytes += size;
+                dwell = __max(dwell, now - row.t_ms);
+                __arrayPush(events, { ...row });
+                return true;
+            };
+            if (cursor < session.drained) {
+                const anchors = __arraySort(__mapRows(session.long_lived_registrations, (_, index) => index),
+                    (a, b) => a - b);
+                let blocked = false;
+                for (let i = 0; i < anchors.length; i++) {
+                    const index = anchors[i];
+                    if (index < cursor || index >= session.drained) continue;
+                    cursor = index;
+                    if (!append(__traceMapGet(session.long_lived_registrations, index))) {
+                        blocked = true;
+                        break;
+                    }
+                    cursor++;
+                }
+                // A full reply can resume at the next recoverable anchor.
+                if (!blocked) cursor = session.drained;
+            }
+            while (cursor >= session.drained && cursor < session.total &&
+                   append(session.rows[cursor % ASYNC_CAP])) cursor++;
+            const skipped = cursor - ack - events.length;
+            session.nativeDropped += skipped;
+            session.nativeDelivered += events.length;
+            session.maxDwell = dwell;
+            if (events.length) {
+                session.batches++;
+                session.maxBatch = __max(session.maxBatch, events.length);
+            }
+            const remaining = session.total - cursor;
+            const dropped = session.nativeDropped;
+            return {
+                events, first_index:ack, next_index:cursor, skipped, remaining, pending_count:remaining,
+                total_events:session.total, dropped_count:dropped, truncated:dropped > 0,
+                capture_completed:stop && remaining === 0,
+                lossless:remaining === 0 && dropped === 0,
+                drain_rate_per_sec:now > session.started ? session.nativeDelivered * 1000 / (now - session.started) : 0,
+                max_dwell_ms:dwell, drain_batches_count:session.batches, max_batch_size:session.maxBatch,
+                dropped_range:skipped ? session.nativeDropRange && { ...session.nativeDropRange } : null,
+                unobserved_reasons:__arrayMap(__arrayFilter(reasons, reason =>
+                    __traceWeakSetHas(session.reasons, reason)), reason => reason.name)
             };
         };
         const PINNED_TIMERS = 128;
@@ -1238,8 +1321,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     if (!__traceId(id) || !__safeInteger(minimum) || minimum < 0 || minimum > 60000 ||
                         !__finite(lifetime) || lifetime <= 0 || lifetime > 120000) return false;
                     if (activeCapture()) return false;
-                    capture = { __proto__:null, id, minimum, enabled:enabled === true, until:__elapsed() + lifetime,
-                        total:0, drained:0, dropped:0, nativeAck:0, nativeDropRange:null,
+                    const started = __elapsed();
+                    capture = { __proto__:null, id, minimum, enabled:enabled === true, started, until:started + lifetime,
+                        total:0, drained:0, snapshotDropped:0, nativeAck:0, nativeDropRange:null,
+                        nativeDropped:0, nativeDelivered:0, maxDwell:0, batches:0, maxBatch:0,
+                        long_lived_registrations:new __Map(),
                         timerTotal:0, timerDropped:0, rows:__setPrototype(new __Array(ASYNC_CAP), null),
                         reasons:new __WeakSet(), droppedRange:null };
                     if (!intervalInstalled) {
@@ -1267,8 +1353,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         truncated:capture.timerDropped > 0 };
                 },
                 get async_lifecycle() { return lifecycle(ASYNC_CAP, false); },
-                drainAsyncLifecycle(id, limit = 256, stop = false, ack = null) {
-                    if (id !== capture?.id || !__safeInteger(limit) || limit < 1 || limit > ASYNC_CAP) return null;
+                drainAsyncLifecycle(id, limit = 4096, stop = false, ack = null) {
+                    if (id !== capture?.id || !capture.enabled || !__safeInteger(limit) ||
+                        limit < 1 || limit > ASYNC_CAP) return null;
                     if (stop) capture.until = -1;
                     if (ack === null) return lifecycle(limit, true);
                     if (!__safeInteger(ack) || ack < 0 || ack > capture.total) return null;
@@ -1282,10 +1369,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     }
                     capture.nativeAck = ack;
                     while (capture.drained < ack) capture.rows[capture.drained++ % ASYNC_CAP] = undefined;
-                    const batch = lifecycle(limit, false);
-                    if (batch && batch.next_index > ack) {
-                        batch.dropped_range = capture.nativeDropRange && { ...capture.nativeDropRange };
-                        capture.nativeDropRange = null;
+                    const batch = nativeBatch(ack, limit, stop);
+                    if (batch.next_index > ack) {
+                        if (batch.next_index >= capture.drained) capture.nativeDropRange = null;
                         capture.nativeReply = batch;
                     }
                     return batch;
@@ -1375,7 +1461,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     id = apply(native, receiver, args);
                     try {
                         if (wrapped && __safeInteger(id) && id > 0) {
-                            entry = register("timer", delayMs);
+                            entry = register("timer", delayMs, attribution, interval);
                             const row = {
                                 timer_id:id, scheduled_epoch_ms:__round(__origin + scheduled),
                                 t_ms:scheduled, delay_ms:delayMs, caller:attribution.caller ?? "unknown",
@@ -3846,7 +3932,15 @@ fn add_async_context(item: &Value, row: &mut Value) {
 
 #[cfg(feature = "zeus-qa-trace")]
 pub(super) fn async_lifecycle(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
-    const CAP: usize = 256;
+    sanitize_async_lifecycle(raw, window_ms, 256)
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) fn sanitize_async_lifecycle(
+    raw: &Value,
+    window_ms: Option<(f64, f64)>,
+    cap: usize,
+) -> Value {
     const REASONS: &[&str] = &[
         "native_promise_then_unpatched_use_cdp_async_stack",
         "callbacks_registered_before_capture_unobserved",
@@ -3863,7 +3957,7 @@ pub(super) fn async_lifecycle(raw: &Value, window_ms: Option<(f64, f64)>) -> Val
     }
     let mut rejected = 0u64;
     let mut seen = std::collections::HashSet::new();
-    let events: Vec<_> = recent_rows(&raw["events"], CAP, window_ms)
+    let events: Vec<_> = recent_rows(&raw["events"], cap, window_ms)
         .filter_map(|item| {
             let validate = || {
                 let (session, id) = page_async_id(&item["event_id"])?;
@@ -3929,14 +4023,13 @@ pub(super) fn async_lifecycle(raw: &Value, window_ms: Option<(f64, f64)>) -> Val
                 }
                 if phase == "executed" {
                     row["registration_event_id"] = json!(related_id("registration_event_id"));
+                    row["registration_parent_event_id"] = json!(related_id("registration_parent_event_id"));
+                    row["registration_caller"] = json!(sanitized_caller_frame(&item["registration_caller"]));
+                    row["dispatch_event_id"] = json!(related_id("dispatch_event_id"));
                 }
                 if kind == "event_listener" && phase == "executed" {
-                    for key in ["registration_parent_event_id","dispatch_event_id","dispatch_parent_event_id"] {
-                        row[key] = json!(related_id(key));
-                    }
-                    for key in ["registration_caller","dispatch_caller"] {
-                        row[key] = json!(sanitized_caller_frame(&item[key]));
-                    }
+                    row["dispatch_parent_event_id"] = json!(related_id("dispatch_parent_event_id"));
+                    row["dispatch_caller"] = json!(sanitized_caller_frame(&item["dispatch_caller"]));
                 }
                 Some(row)
             };
@@ -3951,7 +4044,7 @@ pub(super) fn async_lifecycle(raw: &Value, window_ms: Option<(f64, f64)>) -> Val
         .saturating_add(
             raw["events"]
                 .as_array()
-                .map_or(0, |rows| rows.len().saturating_sub(CAP)) as u64,
+                .map_or(0, |rows| rows.len().saturating_sub(cap)) as u64,
         );
     let unobserved_reasons: Vec<_> = REASONS
         .iter()

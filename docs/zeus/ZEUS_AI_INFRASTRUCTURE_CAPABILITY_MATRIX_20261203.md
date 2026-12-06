@@ -307,13 +307,13 @@ for the counter, duration and scope semantics.
 | Capability | Source coverage |
 | --- | --- |
 | Flat async capture options | `capture_async_causality` and `min_timer_ms` on `zeus_page_cdp_observe`, `zeus_page_experiment` and `zeus_observe_job` in Windows Native QA. |
-| Native async stack ancestry | Depth 16 with one Debugger enable/depth recovery attempt for eligible failures. Structured setup errors and teardown ownership accompany the retained stack evidence. |
+| Native async stack ancestry | Depth 16 with one Debugger enable/depth recovery attempt for eligible failures. Up to 2,048 structurally unique segments are persisted, with inline retained, deduplicated, dropped and truncated diagnostics. |
 | Timer collection | `min_timer_ms` accepts 0 through 60000 and defaults to 250. Configured timeouts and intervals include cancellation and explicit overflow counts. |
-| Page callback lifecycle | Opt-in timer, rAF, microtask, local MessageChannel and document-start listener evidence. The 8,192-row page buffer drains in batches. Each settled run or job segment commits its retained rows. SQLite cursors page the async layer by run or job ID. |
-| Direct operation and listener evidence | Callback context links to synchronous media/MSE, fetch/XHR, selected DOM mutations and scriptlet calls. Listener rows retain separate registration and explicit dispatch origins. |
+| Page callback lifecycle | Opt-in timer, rAF, microtask, local MessageChannel and document-start listener evidence. A 32,768-row transient queue drains in acknowledged batches of up to 4,096 rows and 1 MiB of event JSON. Queue depth, rate, dwell, batch sizes and RPC latency accompany separate `capture_completed` and `lossless` flags. SQLite persists page and CDP rows in one transaction per settled run or job segment and offers cursor paging by ID. |
+| Direct operation and listener evidence | Callback context links to synchronous media/MSE, fetch/XHR, selected DOM mutations and scriptlet calls. Long-lived registrations and their direct parents have a separate 2,048-row registry. Listener rows retain separate registration and explicit dispatch origins, both accessible through indexed reverse traversal. |
 | Direct graph traversal | Scope and run indexes resolve parents and children beyond the chronological neighborhood. Explicit seed traversal with correlations disabled uses indexed lookups throughout. |
 | Evidence certainty | Explicit native links are confirmed and observed page callback links are direct. Time-window timer matches are inferred. Missing parents and unresolved CDP stack continuations remain unknown. |
 
-Task 084 adds a neutral callback-to-media fixture, a 7,964-row SQLite cursor
-fixture and a graph fixture with 4,500 intervening events. Live WebView2
-capture rate, setup recovery and cleanup still require qualification.
+Task 085 exercises more than 33,000 observed events in a neutral Node VM and
+a 21,004-row SQLite reverse graph across two transactional flushes. Live
+WebView2 capture rate, setup recovery and cleanup still require qualification.

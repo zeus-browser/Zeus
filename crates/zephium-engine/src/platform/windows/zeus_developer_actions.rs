@@ -830,6 +830,16 @@ impl Target {
             }
             _ => MAX_REPLY_BYTES,
         };
+        Self::command_on_with_reply_limit(core, method, params, limit, done);
+    }
+
+    fn command_on_with_reply_limit(
+        core: &ICoreWebView2,
+        method: &'static str,
+        params: Value,
+        limit: usize,
+        done: impl FnOnce(Option<Value>) + 'static,
+    ) {
         Self::command_raw(core, method, params, move |result| {
             let value = result
                 .ok()
@@ -2750,10 +2760,6 @@ impl Observation {
                 let nav_id = trace.nav_id().to_owned();
                 let network = self.network_enabled.get().then(|| trace.completeness());
                 let (events, failures) = trace.take();
-                if self.async_capture != crate::ZeusAsyncCapture::default() {
-                    payload["async_causality"] =
-                        std::mem::take(&mut trace.async_evidence).report(self.async_capture);
-                }
                 drop(trace);
                 payload["nav_id"] = json!(nav_id);
                 payload["network_events"] = json!(events);
@@ -2805,6 +2811,14 @@ impl Observation {
             }
         }
         if let Some(payload) = &mut result {
+            if self.async_capture != crate::ZeusAsyncCapture::default() {
+                let evidence = if payload["ok"] == true || self.retain_partial {
+                    std::mem::take(&mut self.network_trace.borrow_mut().async_evidence)
+                } else {
+                    async_trace::Evidence::default()
+                };
+                evidence.attach(self.async_capture, payload);
+            }
             self.cleanup.report(&mut payload["observer_diagnostics"]);
         }
         self.bodies.take();
@@ -3072,10 +3086,6 @@ impl Observation {
         runtime["retry_summary"] = trace.retry_summary();
         let nav_id = trace.nav_id().to_owned();
         let (events, failures) = trace.take();
-        if self.async_capture != crate::ZeusAsyncCapture::default() {
-            payload["async_causality"] =
-                std::mem::take(&mut trace.async_evidence).report(self.async_capture);
-        }
         drop(trace);
         correlate_data_consumptions_with_network(&mut runtime, &events);
         payload["runtime_diagnostics"] = runtime;

@@ -2153,6 +2153,98 @@ mod tests {
     }
 
     #[test]
+    fn high_volume_async_job_persists_registration_ancestry_across_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("async-burst.sqlite");
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let event = |id: &str, parent: Option<&str>, epoch, kind| {
+            json!({
+                "layer":"async_causality","sub_kind":kind,"event_id":id,
+                "parent_event_id":parent,"epoch_ms":epoch,"causal_certainty":"direct"
+            })
+        };
+        let mut registration = event(
+            "registration",
+            Some("registration-parent"),
+            0,
+            "event_listener",
+        );
+        registration["phase"] = json!("registered");
+        registration["async_kind"] = json!("event_listener");
+        registration["async_id"] = json!("listener");
+        let mut first = vec![event("registration-parent", None, 0, "timer"), registration];
+        let mut second = Vec::new();
+        for i in 0..21_000 {
+            let row = event(&format!("transient-{i}"), None, i + 1, "microtask");
+            if i < 10_000 {
+                first.push(row);
+            } else {
+                second.push(row);
+            }
+        }
+        second.push(event("dispatch", None, 21_001, "event_dispatch"));
+        let mut callback = event("final", Some("dispatch"), 21_001, "event_listener");
+        callback["registration_event_id"] = json!("registration");
+        callback["registration_parent_event_id"] = json!("registration-parent");
+        callback["phase"] = json!("executed");
+        callback["async_kind"] = json!("event_listener");
+        callback["async_id"] = json!("listener");
+        second.push(callback);
+        let total = first.len() + second.len();
+        let job = |state: &str, count| ObserveJob {
+            job_id: "burst".into(),
+            state: state.into(),
+            started_epoch_ms: 0,
+            updated_epoch_ms: 21_001,
+            tab_id: Some("tab".into()),
+            nav_id: Some("nav".into()),
+            completeness: json!({"async_lifecycle":{
+                "total_events":count,"acquired_count":count,"dropped_count":0,
+                "capture_completed":state == "completed","lossless":true,
+                "truncated":false,"cdp_segments_retained":0
+            }}),
+            meta: json!({}),
+        };
+        db.upsert_job_with_async("scope", job("running", first.len()), vec![], first)
+            .unwrap();
+        db.upsert_job_with_async("scope", job("completed", total), vec![], second)
+            .unwrap();
+        drop(db);
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let job = db.get_job("scope", "burst").unwrap().unwrap();
+        let report = &job["completeness"]["async_lifecycle"];
+        assert_eq!(report["persisted_event_count"], total);
+        assert_eq!(report["unpersisted_event_count"], 0);
+        assert_eq!(report["lossless"], true);
+        let graph = db
+            .traverse_event_graph(
+                "scope",
+                Some("burst"),
+                Some("final"),
+                None,
+                None,
+                "reverse",
+                6,
+                20,
+                false,
+            )
+            .unwrap();
+        let nodes = graph["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 4);
+        assert!(nodes
+            .iter()
+            .any(|node| node["event_id"] == "registration-parent"));
+        let edges = graph["edges"].as_array().unwrap();
+        assert!(edges
+            .iter()
+            .any(|edge| edge["from"] == "registration" && edge["to"] == "final"));
+        assert!(edges
+            .iter()
+            .any(|edge| edge["from"] == "registration-parent" && edge["to"] == "registration"));
+        assert_eq!(graph["truncated"], false);
+    }
+
+    #[test]
     fn event_graph_traverses_scoped_evidence_in_both_directions() {
         let db = ZeusResearchDb::open_in_memory().unwrap();
         let events = [

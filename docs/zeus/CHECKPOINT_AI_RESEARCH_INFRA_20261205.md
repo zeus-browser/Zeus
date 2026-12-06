@@ -162,3 +162,31 @@ Start-Process "C:\Users\user\AppData\Local\Temp\zeus-cargo-ascii-target\debug\ze
   configuration, `zeus_research_db` passed 23, `zeus_developer` passed 94,
   `zeus_model` passed 130 including the flat MCP schema gate, and
   `zeus_owner_mcp_bridge` passed 7. Formatting and scoped diff checks passed.
+
+## Task 085 / Async causality after the e3fda48 live QA
+
+- The page drain scales with backlog and keeps each event payload within
+  1 MiB. The 32,768-row transient ring and independent 2,048-row registration
+  and parent registry retain evidence across ring rotation. The previous RPC
+  batch remains replayable until acknowledged.
+- Native CDP async ancestry retains up to 2,048 structurally unique segments.
+  The scoped SQLite writer commits retained page and CDP rows together at
+  run or segment settlement. A reverse graph lookup follows explicit
+  registration IDs through the existing event index.
+- The inline response carries queue and drain metrics, CDP retention metrics,
+  separate `capture_completed` and `lossless` flags, and SQLite cursor hints.
+  Collection remains opt-in in Windows Native QA. The page observer leaves
+  `Promise.prototype.then` intact.
+- The neutral Node VM compares callback order, return values, exception
+  identity and unhandled rejection with the observer enabled and disabled.
+  The SQLite fixture tests 21,004 rows across two flushes, reopens the database
+  and resolves a late listener execution back to its initial registration
+  and parent.
+- Windows verification on the working tree at `d19f317` passed the Node
+  telemetry suite (36), `zeus_research_db` (24), `zeus_developer` (95),
+  `zeus_model` (130, including the flat MCP schema test), and
+  `zeus_owner_mcp_bridge` (7). Rust 1.95.0 used the ASCII Cargo target and
+  QA Tauri config. The pinned Node 24.18.0 and installed Node 24.15.0 both passed.
+- The managed workspace permits this repository checkpoint. Its Git metadata
+  and the external Obsidian vault are outside the writable scope. Live
+  WebView2 load and macOS remain unverified.

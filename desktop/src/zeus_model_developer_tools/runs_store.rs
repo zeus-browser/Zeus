@@ -161,11 +161,13 @@ impl RunsStore {
     pub(super) fn record_capture(&self, scope: Scope, kind: Kind, reply: &mut Value) -> String {
         let run_id = self.reserve_id();
         let persisted = self.insert(scope, run_id.clone(), kind, TrialMetadata::default(), reply);
-        let streamed = reply
-            .as_object_mut()
-            .and_then(|fields| fields.remove("_async_lifecycle_events"));
-        if let Some(rows) = streamed.as_ref().and_then(Value::as_array) {
-            write_async_receipt(reply, &run_id, rows.len(), persisted);
+        let counts = async_row_counts(reply);
+        if let Some(fields) = reply.as_object_mut() {
+            fields.remove("_async_lifecycle_events");
+            fields.remove("_async_cdp_segments");
+        }
+        if let Some((page, cdp)) = counts {
+            write_async_receipt(reply, &run_id, page, cdp, persisted);
         }
         run_id
     }
@@ -218,11 +220,11 @@ impl RunsStore {
         let url = result["url"].as_str().and_then(origin_path);
         let captured_body_ids = body_ids(result);
         let mut summary = bounded_summary(result, url.as_deref());
-        let streamed = result["_async_lifecycle_events"].as_array().map(Vec::len);
-        if let Some(count) = streamed {
+        let streamed = async_row_counts(result);
+        if let Some((page, cdp)) = streamed {
             summary["runtime_diagnostics"]["async_lifecycle"] =
                 result["runtime_diagnostics"]["async_lifecycle"].clone();
-            write_async_receipt(&mut summary, &run_id, count, true);
+            write_async_receipt(&mut summary, &run_id, page, cdp, true);
         }
         let summary_bytes = summary.to_string().len();
         let mut run = Run {
@@ -283,8 +285,8 @@ impl RunsStore {
             Ok(true)
         });
         run.persisted = matches!(persisted, Ok(true));
-        if let Some(count) = streamed.filter(|_| !run.persisted) {
-            write_async_receipt(&mut run.summary, &run.metadata.run_id, count, false);
+        if let Some((page, cdp)) = streamed.filter(|_| !run.persisted) {
+            write_async_receipt(&mut run.summary, &run.metadata.run_id, page, cdp, false);
         }
         run.summary_bytes = run.summary.to_string().len();
         let summary_bytes = run.summary_bytes;
@@ -558,6 +560,7 @@ impl Run {
                 "async_lifecycle",
             ),
             (&summary["_async_lifecycle_events"], "async_lifecycle"),
+            (&summary["_async_cdp_segments"], "async_causality"),
             (&summary["async_causality"]["events"], "async_causality"),
         ] {
             for event in events.as_array().into_iter().flatten() {
@@ -653,7 +656,13 @@ fn body_ids(result: &Value) -> Vec<String> {
     ids
 }
 
-fn write_async_receipt(reply: &mut Value, run_id: &str, count: usize, persisted: bool) {
+fn async_row_counts(reply: &Value) -> Option<(usize, usize)> {
+    let page = reply["_async_lifecycle_events"].as_array();
+    let cdp = reply["_async_cdp_segments"].as_array();
+    (page.is_some() || cdp.is_some()).then(|| (page.map_or(0, Vec::len), cdp.map_or(0, Vec::len)))
+}
+
+fn write_async_receipt(reply: &mut Value, run_id: &str, count: usize, cdp: usize, persisted: bool) {
     let report = &mut reply["runtime_diagnostics"]["async_lifecycle"];
     let committed = if persisted { count } else { 0 };
     report["persisted_count"] = json!(committed);
@@ -661,12 +670,23 @@ fn write_async_receipt(reply: &mut Value, run_id: &str, count: usize, persisted:
     report["unpersisted_event_count"] = json!(count - committed);
     if !persisted && count > 0 {
         report["truncated"] = json!(true);
+        report["lossless"] = json!(false);
     }
     report["cursor_hint"] = if persisted {
         json!({"op":"cursor_events","run_id":run_id,"layer":"async_causality"})
     } else {
         Value::Null
     };
+    if reply["async_causality"].is_object() {
+        reply["async_causality"]["cdp_segments_persisted"] = json!(if persisted { cdp } else { 0 });
+        reply["async_causality"]["cursor_hint"] =
+            reply["runtime_diagnostics"]["async_lifecycle"]["cursor_hint"].clone();
+        if !persisted && (count > 0 || cdp > 0) {
+            reply["async_causality"]["truncated"] = json!(true);
+            reply["async_causality"]["lossless"] = json!(false);
+            reply["runtime_diagnostics"]["async_lifecycle"]["lossless"] = json!(false);
+        }
+    }
 }
 
 fn normalized_summary(result: &Value, url: Option<&str>) -> Value {
@@ -676,7 +696,12 @@ fn normalized_summary(result: &Value, url: Option<&str>) -> Value {
     // The witnessed tab and drained rows are stored separately from the run summary.
     let mut fields: serde_json::Map<_, _> = source
         .iter()
-        .filter(|(key, _)| !matches!(key.as_str(), "tab_id" | "_async_lifecycle_events"))
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "tab_id" | "_async_lifecycle_events" | "_async_cdp_segments"
+            )
+        })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     if let Some(field) = fields.get_mut("url") {
@@ -987,8 +1012,14 @@ mod tests {
             .collect();
         let mut reply = json!({
             "ok":true,"nav_id":"nav1","_async_lifecycle_events":events,
+            "_async_cdp_segments":[{
+                "event_id":"cdp-segment","sub_kind":"native_async_stack_segment",
+                "async_stack_source":"cdp_native","collected_epoch_ms":8_000
+            }],
+            "async_causality":{"cdp_segments_retained":1,"capture_completed":true,"lossless":true},
             "runtime_diagnostics":{"async_lifecycle":{
-                "total_events":7_964,"dropped_count":0,"dropped_range":null,"truncated":false
+                "total_events":7_964,"dropped_count":0,"dropped_range":null,"truncated":false,
+                "capture_completed":true,"lossless":true
             }}
         });
         let run_id = runs.record_capture(scope, Kind::Observe, &mut reply);
@@ -1000,14 +1031,24 @@ mod tests {
             json!({"op":"cursor_events","run_id":run_id,"layer":"async_causality"})
         );
         assert!(reply.get("_async_lifecycle_events").is_none());
+        assert!(reply.get("_async_cdp_segments").is_none());
+        assert_eq!(reply["async_causality"]["cdp_segments_persisted"], 1);
+        assert_eq!(report["capture_completed"], true);
+        assert_eq!(report["lossless"], true);
         assert!(reply.to_string().len() < 1024);
         let mut count = 0;
+        let mut native_count = 0;
         let mut cursor = None;
         loop {
             let page = database
                 .query_events_cursor(&key, Some("async_causality"), Some(&run_id), cursor, 200)
                 .unwrap();
             for item in page["items"].as_array().unwrap() {
+                if item["data"]["async_stack_source"] == "cdp_native" {
+                    native_count += 1;
+                    assert_eq!(item["data"]["event_id"], "cdp-segment");
+                    continue;
+                }
                 count += 1;
                 assert_eq!(item["data"]["event_id"], format!("pg_1_test:{count}"));
             }
@@ -1017,6 +1058,7 @@ mod tests {
             cursor = page["next_cursor"].as_i64();
         }
         assert_eq!(count, 7_964);
+        assert_eq!(native_count, 1);
     }
 
     #[test]

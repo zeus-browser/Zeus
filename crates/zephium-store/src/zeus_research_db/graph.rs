@@ -258,6 +258,7 @@ impl Event {
 enum Basis {
     Parent,
     AsyncRegistration,
+    RegistrationEvent,
     Request,
     CorrelatedRequest,
     Timer,
@@ -271,6 +272,7 @@ impl Basis {
         match self {
             Self::Parent => ("direct", "high", "parent_event_id"),
             Self::AsyncRegistration => ("direct", "high", "async_id"),
+            Self::RegistrationEvent => ("direct", "high", "registration_event_id"),
             Self::Request => ("direct", "high", "request_id"),
             Self::CorrelatedRequest => ("correlated", "medium", "unconfirmed_request_id"),
             Self::Timer => ("correlated", "medium", "timer_triggered_request"),
@@ -492,6 +494,18 @@ fn direct_parent(conn: &Connection, scope: &str, child: &Event) -> Result<Option
     let Some(id) = child.parent_event_id.as_deref() else {
         return Ok(None);
     };
+    indexed_parent(conn, scope, child, id, |candidate| {
+        is_direct_parent(candidate, child)
+    })
+}
+
+fn indexed_parent(
+    conn: &Connection,
+    scope: &str,
+    child: &Event,
+    id: &str,
+    matches: impl Fn(&Event) -> bool,
+) -> Result<Option<Event>, String> {
     let sql = format!(
         "SELECT {EVENT_COLUMNS} FROM events e
         WHERE e.scope_key=?1 AND e.run_id IS ?2 AND e.event_id=?3"
@@ -503,7 +517,7 @@ fn direct_parent(conn: &Connection, scope: &str, child: &Event) -> Result<Option
     let mut parent = None;
     while let Some(row) = rows.next().map_err(db_error)? {
         let candidate = event_row(row).map_err(db_error)?;
-        if is_direct_parent(&candidate, child) {
+        if matches(&candidate) {
             if parent.is_some() {
                 return Ok(None);
             }
@@ -650,6 +664,27 @@ fn directly_related(
         }
     }
     Ok(links)
+}
+
+fn registration_event(
+    conn: &Connection,
+    scope: &str,
+    event: &Event,
+) -> Result<Option<Event>, String> {
+    let Some(id) = event.payload["registration_event_id"].as_str().filter(|_| {
+        event.async_event()
+            && event.payload["phase"] == "executed"
+            && event.payload["async_id"].is_string()
+    }) else {
+        return Ok(None);
+    };
+    indexed_parent(conn, scope, event, id, |candidate| {
+        candidate.async_event()
+            && candidate.payload["phase"] == "registered"
+            && candidate.payload["async_id"] == event.payload["async_id"]
+            && candidate.payload["async_kind"] == event.payload["async_kind"]
+            && is_direct_parent(candidate, event)
+    })
 }
 
 impl ZeusResearchDb {
@@ -852,6 +887,12 @@ impl ZeusResearchDb {
                     .into_iter()
                     .map(|event| (event, Basis::Parent))
                     .collect();
+                if !forward {
+                    indexed.extend(
+                        registration_event(&tx, scope_key, event)?
+                            .map(|event| (event, Basis::RegistrationEvent)),
+                    );
+                }
                 if exact {
                     let related = directly_related(&tx, scope_key, event, forward, max_nodes + 1)?;
                     truncated |= related.len() > max_nodes;

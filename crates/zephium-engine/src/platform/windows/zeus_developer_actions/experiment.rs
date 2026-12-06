@@ -1705,6 +1705,7 @@ pub(crate) fn sample(
                     drain.finish(move || {
                         if let Some(payload) = &mut result {
                             capture.attach(payload);
+                            async_trace::finalize_status(payload);
                         }
                         done(result);
                     });
@@ -2247,9 +2248,6 @@ fn collect_sample(
             payload["early_network_events"] = json!(events);
             payload["network_failures"] = json!(failures);
         }
-        if experiment.async_capture != crate::ZeusAsyncCapture::default() {
-            payload["async_causality"] = async_evidence.report(experiment.async_capture);
-        }
         let bodies = match &trial {
             Trial::Reload(witness) => Some((witness.body_scope, &witness.bodies)),
             Trial::Spa(spa) => Some((spa.body_scope, &spa.network.bodies)),
@@ -2334,7 +2332,7 @@ fn collect_sample(
             payload["stop_condition_matched_ms"] = json!(ms);
             payload["completeness"]["stop_reason"] = json!("stop_condition_matched");
         }
-        done(bounded(
+        let mut result = bounded(
             payload,
             &[
                 "slow_resources",
@@ -2347,7 +2345,13 @@ fn collect_sample(
                 "early_network_events",
             ],
             super::MAX_CAPTURE_BYTES - super::CLEANUP_REPORT_RESERVE,
-        ));
+        );
+        if let Some(payload) = &mut result {
+            if experiment.async_capture != crate::ZeusAsyncCapture::default() {
+                async_evidence.attach(experiment.async_capture, payload);
+            }
+        }
+        done(result);
     });
     let (since, cutoff) = window;
     let expression = format!("({SNAPSHOT})({since},{cutoff},{is_youtube})");

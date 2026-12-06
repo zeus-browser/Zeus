@@ -207,12 +207,24 @@ struct AsyncTotals {
     dropped_range: Option<(u64, u64)>,
     unknown_range: bool,
     incomplete: bool,
+    lossy: bool,
+    cdp_retained: u64,
+    cdp_deduplicated: u64,
+    cdp_dropped: u64,
+    cdp_truncated: bool,
+    native_cap_dropped: bool,
 }
 
 impl AsyncTotals {
-    fn record(&mut self, report: &Value, count: usize) {
+    fn record(&mut self, report: &Value, cdp: &Value, count: usize) {
         self.acquired += count;
-        self.incomplete |= report["capture_complete"] != true;
+        self.incomplete |= report["capture_completed"] != true;
+        self.lossy |= report["lossless"] != true;
+        self.cdp_retained += cdp["cdp_segments_retained"].as_u64().unwrap_or(0);
+        self.cdp_deduplicated += cdp["cdp_segments_deduplicated"].as_u64().unwrap_or(0);
+        self.cdp_dropped += cdp["cdp_segments_dropped"].as_u64().unwrap_or(0);
+        self.cdp_truncated |= cdp["cdp_segments_truncated"] == true;
+        self.native_cap_dropped |= report["native_cap_dropped"] == true;
         if let Some(count) = report["total_events"].as_u64() {
             *self.total.get_or_insert(0) += count;
         }
@@ -233,15 +245,21 @@ impl AsyncTotals {
         }
     }
 
-    fn report(&self, id: &str, finished: bool) -> Value {
+    fn report(&self, id: &str, completed: bool) -> Value {
         json!({
             "total_events":self.total,"acquired_count":self.acquired,
             "persisted_count":null,"persisted_event_count":null,"unpersisted_event_count":null,
             "dropped_count":self.dropped,
             "dropped_range":self.dropped_range.filter(|_| !self.unknown_range)
                 .map(|(from,to)| json!({"from_epoch_ms":from,"to_epoch_ms":to})),
-            "capture_complete":finished && !self.incomplete && self.total.is_some(),
-            "truncated":self.incomplete || self.dropped.is_some_and(|count| count > 0),
+            "capture_completed":completed && !self.incomplete && self.total.is_some(),
+            "lossless":self.dropped == Some(0) && !self.lossy,
+            "truncated":self.lossy,
+            "cdp_segments_retained":self.cdp_retained,
+            "cdp_segments_deduplicated":self.cdp_deduplicated,
+            "cdp_segments_dropped":self.cdp_dropped,
+            "cdp_segments_truncated":self.cdp_truncated,
+            "native_cap_dropped":self.native_cap_dropped,
             "cursor_hint":{"op":"cursor_events","run_id":id,"layer":"async_causality"}
         })
     }
@@ -510,7 +528,9 @@ impl Job {
             finished,
         );
         if self.async_capture.enabled {
-            completeness["async_lifecycle"] = state.async_totals.report(&self.id, finished);
+            completeness["async_lifecycle"] = state
+                .async_totals
+                .report(&self.id, state.status == Status::Completed);
         }
         completeness
     }
@@ -681,6 +701,11 @@ pub(super) async fn execute(
                     let state = job.state.lock().ok()?;
                     row["storage_error"] = json!(state.storage_error);
                     row["status"] = json!(state.status.name());
+                    if state.storage_error.is_some() && job.async_capture.enabled {
+                        let mut report = job.completeness(&state)["async_lifecycle"].take();
+                        report["lossless"] = json!(false);
+                        row["completeness"]["async_lifecycle"] = report;
+                    }
                 } else {
                     mark_interrupted(&mut row);
                 }
@@ -692,12 +717,16 @@ pub(super) async fn execute(
                 return None;
             }
             let (total, items) = state.store.page(&filter);
+            let mut completeness = job.completeness(&state);
+            if state.storage_error.is_some() && job.async_capture.enabled {
+                completeness["async_lifecycle"]["lossless"] = json!(false);
+            }
             Some(json!({
                 "ok":true,"job_id":id,"status":state.status.name(),
                 "elapsed_ms":state.elapsed.unwrap_or_else(|| job.started.elapsed()).as_millis(),
                 "counts":state.store.counts(),"total_matched":total,"offset":filter.offset,"items":items,
                 "storage_error":state.storage_error,
-                "completeness":job.completeness(&state)
+                "completeness":completeness
             }))
         }
         Request::Events { id, cursor, limit } => {
@@ -936,20 +965,24 @@ async fn collect(
                     async_events = rows;
                 }
                 let lifecycle = sample["runtime_diagnostics"]["async_lifecycle"].take();
-                state.async_totals.record(&lifecycle, async_events.len());
+                state.async_totals.record(
+                    &lifecycle,
+                    &sample["async_causality"],
+                    async_events.len(),
+                );
                 for row in &mut async_events {
                     row["layer"] = json!("async_causality");
                     row["sub_kind"] = json!(super::runs_store::async_sub_kind(row));
                 }
-                let evidence = &mut sample["async_causality"];
-                if let Some(native) = evidence["events"].as_array_mut() {
-                    for mut row in native.drain(..) {
+                if let Value::Array(native) = sample["_async_cdp_segments"].take() {
+                    for mut row in native {
                         row["layer"] = json!("async_causality");
                         async_events.push(row);
                     }
                 }
                 segment["async_lifecycle"] = lifecycle;
-                segment["native_async_setup"] = evidence["initialization_diagnostics"].take();
+                segment["native_async_setup"] =
+                    sample["async_causality"]["initialization_diagnostics"].take();
             }
             events.push(json!({"kind":"segment","data":segment}));
             job.archive(&mut state, events, async_events);
