@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, type Snippet } from "svelte";
-  import { BriefcaseBusiness, History, Moon, Settings2, Sun } from "@lucide/svelte";
+  import { BriefcaseBusiness, History, Moon, Settings, Sun } from "@lucide/svelte";
   import { commands } from "$shared/ipc/bindings";
   import { surface as browserPage } from "$domain/surface";
   import { preferences } from "$domain/preferences";
@@ -54,8 +54,8 @@
           strokeWidth={1.5}
         />{/if}
     </button>
-    <button type="button" title="Zeusの外観設定" aria-label="Zeusの外観設定" onclick={oncustomize}>
-      <Settings2 size={16} strokeWidth={1.5} />
+    <button type="button" title="外観設定" aria-label="外観設定" onclick={oncustomize}>
+      <Settings size={16} strokeWidth={1.5} />
     </button>
   </div>
   <div class="zeus-native-hero">

@@ -37,8 +37,8 @@
     {#if regular && nativeDiagnosticsSupported}
       <SettingsRow
         settingId="work.native-diagnostics"
-        title="AIページ診断の許可"
-        description="ページ診断で AI へ渡す情報の範囲を選びます（パスワード・Cookie は除外）。"
+        title="AI ページ診断の許可"
+        description="パスワード・Cookie は除外"
       >
         <Select
           label="AIページ診断の許可"
@@ -58,7 +58,7 @@
       <SettingsRow
         settingId="work.native-control"
         title="AI によるページ操作"
-        description="開発者フル権限時に AI のページ操作・計測を許可します（パスワード・Cookie は除外）。"
+        description="開発者フル権限時のみ有効（パスワード・Cookie は除外）"
       >
         <Switch
           label="AI によるページ操作"

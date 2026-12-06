@@ -61,10 +61,10 @@
   <SettingsRow
     title="作業の調査データ"
     description={confirming
-      ? "すべてのプロフィールの調査データを消去します。ピン留めしたデータも消去されます。"
+      ? "すべてのプロフィールの調査データ（ピン留め含む）を消去します。"
       : stats?.supported
-        ? `観測ログ・スクリーンショット・解析データを保存します（使用量: ${formatBytes(stats.total_bytes)} / 上限 ${formatBytes(stats.max_db_bytes)}・自動ローテーション）。`
-        : "観測ログ・スクリーンショット・解析データを保存します。"}
+        ? `使用量: ${formatBytes(stats.total_bytes)} / 上限 ${formatBytes(stats.max_db_bytes)}（自動ローテーション）`
+        : ""}
   >
     <div class="actions">
       {#if confirming}

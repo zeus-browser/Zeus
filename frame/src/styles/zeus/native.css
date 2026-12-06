@@ -319,6 +319,12 @@
   color: var(--color-text);
 }
 
+.zeus-top-action[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--zeus-native-glow) 45%, transparent);
+  background: color-mix(in srgb, var(--zeus-native-glow) 16%, transparent);
+  color: var(--zeus-native-glow);
+}
+
 .zeus-top-action:disabled {
   opacity: 0.34;
   cursor: default;

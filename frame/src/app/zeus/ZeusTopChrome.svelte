@@ -9,6 +9,7 @@
     BriefcaseBusiness,
     History,
     Download,
+    Settings,
     Ellipsis,
     UserRound,
   } from "@lucide/svelte";
@@ -33,6 +34,7 @@
   let active = $derived(tabs.activeTab());
   let all = $derived(tabs.tabs());
   let inWork = $derived(surface.currentPage() === "work");
+  let inSettings = $derived(surface.currentPage() === "settings");
   let reduced = $derived(
     !zeusNativeAppearance.effectiveMotion || preferences.value("ui.reduce-motion") === "true",
   );
@@ -149,7 +151,7 @@
           animate:flip={{ duration: reduced ? 0 : 160, easing: cubicOut }}
           in:tabWidth={{ duration: 160 }}
           out:tabWidth={{ duration: 140 }}
-          data-active={tab.id === tabs.activeId()}
+          data-active={!inSettings && tab.id === tabs.activeId()}
           data-zephium-tab-id={tab.id}
           data-zephium-tab-url={tab.url ?? ""}
           data-zephium-projection-revision={tab.projection_revision}
@@ -273,8 +275,18 @@
       <button
         class="zeus-top-action"
         type="button"
-        aria-label="ツールと設定"
-        title="ツールと設定"
+        aria-label={inSettings ? "設定を閉じる" : "設定"}
+        title={inSettings ? "設定を閉じる" : "設定"}
+        aria-pressed={inSettings}
+        onclick={() => void surface.open(inSettings ? null : "settings")}
+      >
+        <Settings size={16} />
+      </button>
+      <button
+        class="zeus-top-action"
+        type="button"
+        aria-label="メニュー"
+        title="メニュー"
         aria-haspopup="menu"
         onclick={(event) => popup(event, "tools")}><Ellipsis size={18} /></button
       >

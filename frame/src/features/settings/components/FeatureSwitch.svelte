@@ -101,7 +101,9 @@
   <span class="tile" aria-hidden="true"><Icon icon={item.icon} size={card ? 20 : 17} /></span>
   <div class="copy">
     <h3>{item.title()}</h3>
-    <p>{on ? item.on() : item.off()}</p>
+    {#if (on ? item.on() : item.off())}
+      <p>{on ? item.on() : item.off()}</p>
+    {/if}
   </div>
   <Switch
     label={item.title()}
