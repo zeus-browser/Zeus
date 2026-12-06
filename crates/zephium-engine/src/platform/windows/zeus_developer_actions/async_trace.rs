@@ -7,8 +7,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 
-const DEPTH: usize = 16;
-const MAX_SEGMENTS: usize = 2048;
+const DEPTH: usize = 64;
+const MAX_INLINE_SEGMENTS: usize = 256;
+const MAX_SEGMENTS: usize = 8192;
 const DEBUGGER: &str = "Debugger.setAsyncCallStackDepth";
 const RUNTIME: &str = "Runtime.setAsyncCallStackDepth";
 
@@ -515,26 +516,89 @@ impl PageDrain {
     }
 }
 
+#[derive(Clone)]
+pub(super) struct PendingContinuation {
+    pub stack_trace_id: String,
+    pub debugger_id: Option<String>,
+    pub child_event_id: Option<String>,
+    pub nav_id: String,
+    pub target_id: Option<String>,
+    pub session_id: Option<String>,
+    pub execution_context_id: Option<String>,
+    pub collected_epoch_ms: u64,
+    pub attempts: u8,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)] // Constructed by the continuation resolver.
+pub(super) enum ContinuationFailure {
+    CdpEvictedOrUnavailable(String),
+    UnsupportedMethod(String),
+    CrossTargetUnavailable(String),
+    Timeout(String),
+    TransportOrRetryExhausted(String),
+}
+
+type ContinuationKey = (Option<String>, String);
+type ContinuationResult = Result<String, ContinuationFailure>;
+
+impl PendingContinuation {
+    fn key(&self) -> ContinuationKey {
+        (self.debugger_id.clone(), self.stack_trace_id.clone())
+    }
+}
+
+enum ContinuationState {
+    Pending(Vec<PendingContinuation>),
+    Finished(ContinuationResult, u8),
+}
+
+#[derive(Clone, Default, Eq, Hash, PartialEq)]
+pub(super) struct StackContext {
+    pub target_id: Option<String>,
+    pub session_id: Option<String>,
+    pub execution_context_id: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
     pub(super) depth_enabled: bool,
     pub(super) setup_status: Option<&'static str>,
     pub(super) initialization_diagnostics: Vec<Value>,
     events: Vec<Value>,
+    event_positions: HashMap<String, usize>,
     segments: HashMap<SegmentKey, String>,
+    pending: Vec<PendingContinuation>,
+    continuations: HashMap<ContinuationKey, ContinuationState>,
+    unresolved_references: Vec<Value>,
+    unresolved_cdp_count: usize,
     deduplicated: usize,
     dropped: usize,
     dropped_range: Value,
-    unresolved_stacks: usize,
+    depth_cap_hit: usize,
     requests_without_async_stack: usize,
-    truncated_frames: usize,
 }
 
 #[derive(Eq, Hash, PartialEq)]
 struct SegmentKey {
+    nav_id: String,
+    context: StackContext,
     description: Option<String>,
-    top_frame: Option<(String, u64, u64)>,
+    frames: Vec<Value>,
     parent_id: Option<String>,
+    continuation: Option<ContinuationKey>,
+}
+
+fn safe_frame_url(raw: &Value) -> Option<String> {
+    let url = url::Url::parse(raw.as_str()?).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    Some(format!(
+        "{}{}",
+        url.origin().ascii_serialization(),
+        super::super::zeus_developer_telemetry::diagnostic_path(&url)
+    ))
 }
 
 impl Evidence {
@@ -544,86 +608,289 @@ impl Evidence {
         nav_id: &str,
         collected_epoch_ms: u64,
     ) -> Option<String> {
-        let mut cursor = stack;
-        let mut parents = Vec::new();
-        loop {
-            if cursor.get("parentId").is_some() {
-                self.unresolved_stacks += 1;
-            }
-            let Some(parent) = cursor.get("parent").filter(|parent| parent.is_object()) else {
-                break;
-            };
-            if parents.len() == DEPTH {
-                self.unresolved_stacks += 1;
-                break;
-            }
-            parents.push(parent);
-            cursor = parent;
-        }
-        if parents.is_empty() {
+        self.record_with_context(stack, nav_id, collected_epoch_ms, None)
+    }
+
+    pub(super) fn record_with_context(
+        &mut self,
+        stack: &Value,
+        nav_id: &str,
+        collected_epoch_ms: u64,
+        context: Option<&StackContext>,
+    ) -> Option<String> {
+        let context = context.cloned().unwrap_or_default();
+        if !stack["parent"].is_object() {
             self.requests_without_async_stack += 1;
         }
-        let mut staged = Vec::new();
-        let mut deduplicated = 0;
-        let mut parent_id: Option<String> = None;
-        for parent in parents.into_iter().rev() {
-            let raw_frames = parent["callFrames"].as_array();
-            let key = SegmentKey {
-                description: parent["description"].as_str().map(str::to_owned),
-                top_frame: raw_frames.and_then(|frames| {
-                    let frame = frames.first()?;
-                    Some((
-                        frame["scriptId"].as_str().unwrap_or_default().to_owned(),
-                        frame["lineNumber"].as_u64()?,
-                        frame["columnNumber"].as_u64()?,
-                    ))
-                }),
-                parent_id: parent_id.clone(),
-            };
-            if let Some(id) = self.segments.get(&key) {
-                parent_id = Some(id.clone());
-                deduplicated += 1;
-                continue;
+        self.record_chain(stack, nav_id, collected_epoch_ms, &context, false)
+    }
+
+    fn record_chain(
+        &mut self,
+        stack: &Value,
+        nav_id: &str,
+        collected_epoch_ms: u64,
+        context: &StackContext,
+        include_root: bool,
+    ) -> Option<String> {
+        fn inline_parent(segment: &Value) -> Option<&Value> {
+            segment.get("parent").filter(|parent| parent.is_object())
+        }
+
+        let first = if include_root {
+            Some(stack)
+        } else {
+            inline_parent(stack)
+        };
+        let mut chain = Vec::new();
+        let mut cursor = first;
+        while let Some(segment) = cursor {
+            if chain.len() == MAX_INLINE_SEGMENTS {
+                self.depth_cap_hit += 1;
+                break;
             }
-            let event_id = super::super::zeus_developer_telemetry::next_event_id();
-            let frames: Vec<_> = raw_frames
+            chain.push(segment);
+            cursor = inline_parent(segment);
+        }
+
+        let continuation = |segment: &Value| {
+            segment.get("parentId").map(|id| PendingContinuation {
+                stack_trace_id: id["id"].as_str().unwrap_or_default().to_owned(),
+                debugger_id: id["debuggerId"].as_str().map(str::to_owned),
+                child_event_id: None,
+                nav_id: nav_id.to_owned(),
+                target_id: context.target_id.clone(),
+                session_id: context.session_id.clone(),
+                execution_context_id: context.execution_context_id.clone(),
+                collected_epoch_ms,
+                attempts: 0,
+            })
+        };
+        let mut staged = Vec::new();
+        let mut references = Vec::new();
+        let mut parent_id: Option<String> = None;
+        for segment in chain.into_iter().rev() {
+            let reference = continuation(segment);
+            let frames: Vec<_> = segment["callFrames"]
+                .as_array()
                 .into_iter()
                 .flatten()
-                .take(3)
-                .filter_map(|frame| {
-                    Some(json!({
-                        "line":frame["lineNumber"].as_u64()?,
-                        "col":frame["columnNumber"].as_u64()?
-                    }))
+                .map(|frame| {
+                    json!({
+                        "line":frame["lineNumber"].as_u64(),
+                        "col":frame["columnNumber"].as_u64(),
+                        "script_id":frame["scriptId"].as_str(),
+                        "function_name":frame["functionName"].as_str(),
+                        "url":safe_frame_url(&frame["url"])
+                    })
                 })
                 .collect();
-            self.truncated_frames += raw_frames.map_or(0, Vec::len).saturating_sub(frames.len());
-            let row = json!({
-                "event_id":event_id,"parent_event_id":parent_id,"nav_id":nav_id,
-                "collected_epoch_ms":collected_epoch_ms,
-                "sub_kind":"native_async_stack_segment","caller_stack":frames,
-                "causal_certainty":if parent_id.is_some() {"confirmed"} else {"unknown"},
-                "async_stack_source":"cdp_native",
-                "async_id":null,"async_kind":null,"phase":null,"delay_ms":null
-            });
-            staged.push((key, event_id.clone(), row));
+            let key = SegmentKey {
+                nav_id: nav_id.to_owned(),
+                context: context.clone(),
+                description: segment["description"].as_str().map(str::to_owned),
+                frames,
+                parent_id: parent_id.clone(),
+                continuation: reference.as_ref().map(PendingContinuation::key),
+            };
+            let event_id = if let Some(id) = self.segments.get(&key) {
+                self.deduplicated += 1;
+                id.clone()
+            } else {
+                let id = super::super::zeus_developer_telemetry::next_event_id();
+                let script_id = key
+                    .frames
+                    .first()
+                    .and_then(|frame| frame["script_id"].as_str());
+                let row = json!({
+                    "event_id":id,"parent_event_id":parent_id,"nav_id":nav_id,
+                    "target_id":context.target_id,"session_id":context.session_id,
+                    "execution_context_id":context.execution_context_id,"script_id":script_id,
+                    "collected_epoch_ms":collected_epoch_ms,
+                    "sub_kind":"native_async_stack_segment","caller_stack":key.frames,
+                    "causal_certainty":if parent_id.is_some() {"confirmed"} else {"unknown"},
+                    "async_stack_source":"cdp_native",
+                    "async_id":null,"async_kind":null,"phase":null,"delay_ms":null
+                });
+                staged.push((key, id.clone(), row));
+                id
+            };
+            if let Some(mut reference) = reference {
+                reference.child_event_id = Some(event_id.clone());
+                references.push(reference);
+            }
             parent_id = Some(event_id);
         }
-        self.deduplicated += deduplicated;
+
+        if !include_root {
+            references.extend(continuation(stack));
+        }
         // Do not publish a partially retained chain.
         if self.events.len() + staged.len() > MAX_SEGMENTS {
             self.dropped += staged.len();
             super::include_dropped_epoch(&mut self.dropped_range, collected_epoch_ms);
+            for mut reference in references {
+                if reference
+                    .child_event_id
+                    .as_ref()
+                    .is_some_and(|id| !self.event_positions.contains_key(id))
+                {
+                    reference.child_event_id = None;
+                }
+                self.enqueue_continuation(reference);
+            }
             return None;
         }
         for (key, id, row) in staged {
+            self.event_positions.insert(id.clone(), self.events.len());
             self.segments.insert(key, id);
             self.events.push(row);
+        }
+        for reference in references {
+            self.enqueue_continuation(reference);
         }
         parent_id
     }
 
-    pub(super) fn attach(self, options: ZeusAsyncCapture, payload: &mut Value) {
+    fn enqueue_continuation(&mut self, pending: PendingContinuation) {
+        let key = pending.key();
+        match self.continuations.get_mut(&key) {
+            Some(ContinuationState::Pending(waiting)) => {
+                if !waiting.iter().any(|other| {
+                    other.child_event_id == pending.child_event_id
+                        && other.nav_id == pending.nav_id
+                        && other.target_id == pending.target_id
+                        && other.session_id == pending.session_id
+                        && other.execution_context_id == pending.execution_context_id
+                }) {
+                    waiting.push(pending);
+                }
+            }
+            Some(ContinuationState::Finished(result, attempts)) => {
+                let (result, attempts) = (result.clone(), *attempts);
+                self.finish_reference(pending, &result, attempts);
+            }
+            None => {
+                self.pending.push(pending.clone());
+                self.continuations
+                    .insert(key, ContinuationState::Pending(vec![pending]));
+            }
+        }
+    }
+
+    #[allow(dead_code)] // Resolver entry point.
+    pub(super) fn take_pending_continuations(&mut self) -> Vec<PendingContinuation> {
+        std::mem::take(&mut self.pending)
+    }
+
+    #[allow(dead_code)] // Resolver entry point.
+    pub(super) fn apply_resolved_continuation(
+        &mut self,
+        pending: PendingContinuation,
+        result: Result<Value, ContinuationFailure>,
+    ) {
+        let key = pending.key();
+        if !matches!(
+            self.continuations.get(&key),
+            Some(ContinuationState::Pending(_))
+        ) {
+            return;
+        }
+        let result = result.and_then(|stack| {
+            let context = StackContext {
+                target_id: pending.target_id.clone(),
+                session_id: pending.session_id.clone(),
+                execution_context_id: pending.execution_context_id.clone(),
+            };
+            self.record_chain(
+                &stack,
+                &pending.nav_id,
+                pending.collected_epoch_ms,
+                &context,
+                true,
+            )
+            .ok_or_else(|| {
+                ContinuationFailure::TransportOrRetryExhausted("segment_budget_exhausted".into())
+            })
+        });
+        let Some(ContinuationState::Pending(waiting)) = self.continuations.insert(
+            key,
+            ContinuationState::Finished(result.clone(), pending.attempts),
+        ) else {
+            return;
+        };
+        for reference in waiting {
+            self.finish_reference(reference, &result, pending.attempts);
+        }
+    }
+
+    fn finish_reference(
+        &mut self,
+        pending: PendingContinuation,
+        result: &ContinuationResult,
+        attempts: u8,
+    ) {
+        match result {
+            Ok(parent) => {
+                let Some(child) = pending.child_event_id.as_deref() else {
+                    return;
+                };
+                let mut ancestor = Some(parent.as_str());
+                while let Some(id) = ancestor {
+                    if id == child {
+                        self.record_unresolved(pending, attempts, "cyclic_stack_trace_id", true);
+                        return;
+                    }
+                    ancestor = self
+                        .event_positions
+                        .get(id)
+                        .and_then(|&index| self.events[index]["parent_event_id"].as_str());
+                }
+                let row = &mut self.events[self.event_positions[child]];
+                row["parent_event_id"] = json!(parent);
+                row["causal_certainty"] = json!("confirmed");
+            }
+            Err(error) => {
+                let (reason, cdp) = match error {
+                    ContinuationFailure::CdpEvictedOrUnavailable(reason)
+                    | ContinuationFailure::UnsupportedMethod(reason)
+                    | ContinuationFailure::CrossTargetUnavailable(reason) => (reason, true),
+                    ContinuationFailure::Timeout(reason)
+                    | ContinuationFailure::TransportOrRetryExhausted(reason) => (reason, false),
+                };
+                self.record_unresolved(pending, attempts, reason, cdp);
+            }
+        }
+    }
+
+    fn record_unresolved(
+        &mut self,
+        pending: PendingContinuation,
+        attempts: u8,
+        reason: &str,
+        cdp: bool,
+    ) {
+        self.unresolved_cdp_count += usize::from(cdp);
+        self.unresolved_references.push(json!({
+            "kind":"cdp_async_stack_continuation",
+            "reference_id":pending.stack_trace_id,"debugger_id":pending.debugger_id,
+            "child_event_id":pending.child_event_id,"nav_id":pending.nav_id,
+            "target_id":pending.target_id,"session_id":pending.session_id,
+            "execution_context_id":pending.execution_context_id,"attempts":attempts,
+            "reason":reason,"category":if cdp {"cdp_boundary_limit"} else {"impl_loss"}
+        }));
+    }
+
+    pub(super) fn attach(mut self, options: ZeusAsyncCapture, payload: &mut Value) {
+        for state in std::mem::take(&mut self.continuations).into_values() {
+            if let ContinuationState::Pending(waiting) = state {
+                for reference in waiting {
+                    let attempts = reference.attempts;
+                    self.record_unresolved(reference, attempts, "drain_not_completed", false);
+                }
+            }
+        }
+        let unresolved_stacks = self.unresolved_references.len();
         let mut reasons = vec![
             "promise_then_uses_native_stacks_only",
             "native_stacks_do_not_expose_callback_lifecycle_or_timer_delay",
@@ -635,10 +902,10 @@ impl Evidence {
         } else if self.setup_status.is_none() {
             reasons.push("network_not_sampled");
         }
-        if self.unresolved_stacks > 0 {
+        if unresolved_stacks > 0 {
             reasons.push("native_stack_continuation_unresolved");
         }
-        let truncated = self.dropped > 0 || self.unresolved_stacks > 0 || self.truncated_frames > 0;
+        let truncated = self.dropped > 0 || unresolved_stacks > 0 || self.depth_cap_hit > 0;
         payload["async_causality"] = json!({
             "async_stack_source":if self.depth_enabled {"cdp_native"} else {"unavailable"},
             "cdp_async_depth":self.depth_enabled.then_some(DEPTH),
@@ -652,8 +919,18 @@ impl Evidence {
             "cdp_segments_deduplicated":self.deduplicated,
             "cdp_segments_dropped":self.dropped,
             "cdp_segments_truncated":truncated,
-            "unresolved_stack_continuations":self.unresolved_stacks,
-            "omitted_frame_count":self.truncated_frames,
+            "unresolved_stack_continuations":unresolved_stacks,
+            "omitted_frame_count":0,
+            "impl_loss":{
+                "dropped_segments":self.dropped,"truncated_frames":0,
+                "depth_cap_hit":self.depth_cap_hit,
+                "unresolved_impl_count":unresolved_stacks - self.unresolved_cdp_count
+            },
+            "cdp_boundary_limits":{
+                "requests_without_async_stack":self.requests_without_async_stack,
+                "unresolved_cdp_count":self.unresolved_cdp_count
+            },
+            "unresolved_references":self.unresolved_references,
             "requests_without_async_stack":self.requests_without_async_stack,
             "unobserved_reasons":reasons
         });
@@ -804,6 +1081,138 @@ mod tests {
             payload["_async_lifecycle_events"].as_array().unwrap().len(),
             total
         );
+    }
+
+    #[test]
+    fn zeus_developer_async_evidence_captures_deep_chain_without_frame_truncation() {
+        let frames: Vec<_> = (0..6)
+            .map(|i| {
+                json!({
+                    "lineNumber":i,"columnNumber":i + 1,"scriptId":"script",
+                    "functionName":format!("frame_{i}"),
+                    "url":"https://user:password@example.test/code.js?secret#fragment"
+                })
+            })
+            .collect();
+        let mut stack = json!({"description":"0","callFrames":frames});
+        for i in 1..24 {
+            stack = json!({"description":i.to_string(),"callFrames":frames,"parent":stack});
+        }
+        let mut evidence = Evidence::default();
+        let context = StackContext {
+            target_id: Some("target".into()),
+            session_id: Some("session".into()),
+            execution_context_id: Some("context".into()),
+        };
+        evidence.record_with_context(&json!({"parent":stack}), "nav", 500, Some(&context));
+        let payload = evidence_payload(evidence);
+        let report = &payload["async_causality"];
+        assert_eq!(report["omitted_frame_count"], 0);
+        assert_eq!(report["impl_loss"]["truncated_frames"], 0);
+        assert_eq!(report["cdp_segments_retained"], 24);
+        let rows = payload["_async_cdp_segments"].as_array().unwrap();
+        assert_eq!(rows.len(), 24);
+        for row in rows {
+            assert_eq!(row["target_id"], "target");
+            assert_eq!(row["session_id"], "session");
+            assert_eq!(row["execution_context_id"], "context");
+            assert_eq!(row["script_id"], "script");
+            let frames = row["caller_stack"].as_array().unwrap();
+            assert_eq!(frames.len(), 6);
+            for (i, frame) in frames.iter().enumerate() {
+                assert_eq!(
+                    *frame,
+                    json!({
+                        "line":i,"col":i + 1,"script_id":"script",
+                        "function_name":format!("frame_{i}"),"url":"https://example.test/code.js"
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zeus_developer_async_evidence_resolves_parent_id_continuations_recursively() {
+        let mut evidence = Evidence::default();
+        let child = evidence.record(&json!({
+            "parent":{"description":"child","parentId":{"id":"first","debuggerId":"debugger"}}
+        }), "nav", 500).unwrap();
+        let first = evidence.take_pending_continuations().pop().unwrap();
+        assert_eq!(first.stack_trace_id, "first");
+        assert_eq!(first.child_event_id.as_deref(), Some(child.as_str()));
+        evidence.apply_resolved_continuation(
+            first,
+            Ok(json!({
+                "description":"middle","parentId":{"id":"second","debuggerId":"debugger"}
+            })),
+        );
+        let second = evidence.take_pending_continuations().pop().unwrap();
+        assert_eq!(second.stack_trace_id, "second");
+        evidence.apply_resolved_continuation(second, Ok(json!({"description":"ancestor"})));
+        assert!(evidence.take_pending_continuations().is_empty());
+        let payload = evidence_payload(evidence);
+        let rows = payload["_async_cdp_segments"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["event_id"], child);
+        assert_eq!(rows[0]["parent_event_id"], rows[1]["event_id"]);
+        assert_eq!(rows[1]["parent_event_id"], rows[2]["event_id"]);
+        assert_eq!(rows[0]["causal_certainty"], "confirmed");
+        let report = &payload["async_causality"];
+        assert_eq!(report["unresolved_references"], json!([]));
+        assert_eq!(report["unresolved_stack_continuations"], 0);
+    }
+
+    #[test]
+    fn zeus_developer_async_evidence_separates_impl_loss_and_cdp_boundary_limits() {
+        let mut evidence = Evidence::default();
+        for id in ["expired", "slow"] {
+            evidence.record(
+                &json!({"parentId":{"id":id,"debuggerId":"debugger"}}),
+                "nav",
+                500,
+            );
+        }
+        for mut pending in evidence.take_pending_continuations() {
+            pending.attempts = 1;
+            let error = if pending.stack_trace_id == "expired" {
+                ContinuationFailure::CdpEvictedOrUnavailable("evicted".into())
+            } else {
+                ContinuationFailure::Timeout("timeout".into())
+            };
+            evidence.apply_resolved_continuation(pending, Err(error));
+        }
+        let payload = evidence_payload(evidence);
+        let report = &payload["async_causality"];
+        assert_eq!(report["impl_loss"]["unresolved_impl_count"], 1);
+        assert_eq!(report["cdp_boundary_limits"]["unresolved_cdp_count"], 1);
+        assert_eq!(report["unresolved_stack_continuations"], 2);
+        let references = report["unresolved_references"].as_array().unwrap();
+        assert_eq!(references.len(), 2);
+        for (reference, (id, reason, category)) in references.iter().zip([
+            ("expired", "evicted", "cdp_boundary_limit"),
+            ("slow", "timeout", "impl_loss"),
+        ]) {
+            assert_eq!(
+                *reference,
+                json!({
+                    "kind":"cdp_async_stack_continuation","reference_id":id,"debugger_id":"debugger",
+                    "child_event_id":null,"nav_id":"nav","target_id":null,"session_id":null,
+                    "execution_context_id":null,"attempts":1,"reason":reason,"category":category
+                })
+            );
+        }
+    }
+
+    fn evidence_payload(evidence: Evidence) -> Value {
+        let mut payload = json!({});
+        evidence.attach(
+            ZeusAsyncCapture {
+                enabled: true,
+                ..Default::default()
+            },
+            &mut payload,
+        );
+        payload
     }
 
     #[test]
