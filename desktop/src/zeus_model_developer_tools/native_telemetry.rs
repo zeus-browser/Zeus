@@ -13,7 +13,8 @@ const CAPACITY: usize = 512;
 const LAYER: &str = "native_telemetry";
 pub(super) const DEFAULT_LIMIT: usize = 50;
 pub(super) const MAX_LIMIT: usize = 200;
-const ETW: &str = "out_of_process_future_owner_os_layer";
+pub(super) const ETW: &str = "out_of_process_future_owner_os_layer";
+const PROCESS_METRICS_SCOPE: &str = "current_zeus_process_and_descendants";
 pub(super) static TELEMETRY: NativeTelemetryStore = NativeTelemetryStore {
     ring: Mutex::new(Ring {
         spans: VecDeque::new(),
@@ -131,6 +132,7 @@ impl NativeTelemetryStore {
             "total_recorded": ring.total_recorded,
             "dropped_spans": ring.dropped_spans(),
             "sqlite_write_failures": ring.sqlite_write_failures,
+            "process_metrics_scope": PROCESS_METRICS_SCOPE,
             "etw_kernel_tracing": ETW,
         })
     }
@@ -152,6 +154,7 @@ impl NativeTelemetryStore {
         json!({
             "provenance": BuildProvenance::current(),
             "process_metrics": zephium_engine::zeus_native_process_metrics(),
+            "process_metrics_scope": PROCESS_METRICS_SCOPE,
             "span_summary_by_kind": summary,
             "recent_spans": &spans[..spans.len().min(limit.min(MAX_LIMIT))],
             "total_recorded": total_recorded,
@@ -420,12 +423,39 @@ mod tests {
             "cpu_user_ms",
             "cpu_kernel_ms",
             "handle_count",
+            "thread_count",
+            "io_read_bytes",
+            "io_write_bytes",
         ] {
             let value = metrics.get(key).unwrap();
             assert!(value.is_null() || value.is_u64(), "{key}");
             available |= value.is_u64();
         }
         assert_eq!(metrics["available"], available);
+        assert!(metrics.get("child_processes").is_some());
+        assert!(metrics.get("child_process_summary").is_some());
+        if let Some(rows) = metrics["child_processes"].as_array() {
+            let summary = &metrics["child_process_summary"];
+            let total_count = summary["total_count"].as_u64().unwrap();
+            assert_eq!(rows.len() as u64, total_count.min(32));
+            assert!(summary["accessible_count"].as_u64().unwrap() <= total_count);
+            for row in rows {
+                for field in [
+                    "thread_count",
+                    "working_set_bytes",
+                    "private_bytes",
+                    "cpu_user_ms",
+                    "cpu_kernel_ms",
+                    "handle_count",
+                ] {
+                    let value = &row[field];
+                    assert!(value.is_null() || (row["accessible"] == true && value.is_u64()));
+                }
+            }
+        } else {
+            assert!(metrics["child_processes"].is_null());
+            assert!(metrics["child_process_summary"].is_null());
+        }
         assert_eq!(
             metrics["status"],
             if available {

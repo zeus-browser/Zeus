@@ -232,8 +232,8 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   evidence is classified as pre-transition. The sequence reflects SPA
   transitions observed by the page probe. Captures report the scoped
   `server_raw` body metadata and `body_capture_failures` separately from
-  `page_state` and `media_pipeline`. Binary body IDs expose paged summaries
-  with UMP framing counts and numeric server timing fields where available.
+  `page_state` and `media_pipeline`. Body IDs expose versioned structural
+  summaries, including UMP framing counts and numeric server timing fields.
   Observations and experiments stop admitting new body candidates at the
   collection cutoff. Matched responses still awaiting `Network.loadingFinished`
   and outstanding `Network.getResponseBody` calls can settle during a grace
@@ -518,6 +518,39 @@ metadata by URL, MIME type or body ID. `get` and `diff` read or compare
 captured bodies. `list` merges the live ring with archived body metadata.
 `get` also reads archived redacted text and binary summaries by the same
 `body_id`. Captured binary bytes remain private to the engine.
+
+### Structural body analysis
+
+`binary_summary` reports `format`, `parser_version` (currently 1),
+`total_bytes`, `parsed_bytes`, and `unparsed_bytes` for the analyzed input.
+`unparsed_ranges` uses zero-based byte offsets with exclusive ends. It
+identifies the bytes left after the last structurally parsed unit.
+`malformed` identifies a detected structural error and `truncated` identifies
+an incomplete structure. `parse_error` uses fixed codes where applicable.
+`media_bytes`, `control_bytes`, and `metadata_bytes` count classified
+payload bytes without framing headers and are null where inapplicable.
+`unknown_fields_count` counts unclassified UMP parts or BMFF boxes, or
+schema-free Protobuf fields. It is null where the parser has no such count.
+
+| Format | Structural evidence |
+| --- | --- |
+| `ump` | Existing declared MIME and request hint, framing counts, and numeric next-request policy fields. Legacy fields and paths such as `binary_summary.next_request_policy.backoff_time_ms` are retained, with the same fields also available under `summary`. Invalid declared streams still produce a body-capture failure. |
+| `mp4_bmff` | Top-level box walk with normal, extended, and end-of-input lengths. Counts include media payload from `mdat`, control payload from boxes such as `moof`, `sidx`, and `emsg`, and metadata payload from `ftyp`, `moov`, and `styp`. |
+| `webm_ebml` | EBML header signature and top-level element count. An unknown-size Segment leaves its payload boundary unparsed. |
+| `hls_m3u8` | Segment, variant, discontinuity, key, and map counts, plus target duration in seconds. |
+| `dash_mpd` | Counts of adaptation sets, representations, segment templates, and segment lists. |
+| `json` | Root kind, top-level object key count, or array length. Existing redacted JSON body reads remain available. |
+| `protobuf_wire` | Field-number and wire-type histograms without values, capped at 64 distinct field numbers. A full, nonempty wire parse is heuristic evidence when MIME gives no format. |
+| `opaque_binary` | Unknown input with its length and unparsed byte range. |
+
+The registry uses MIME, signatures, and structural evidence. HLS and DASH
+return summary-only evidence on both the text and base64 CDP paths. Manifest
+URIs, attributes, keys, and text are excluded from previews, paging and the
+archive. The registry inspects framing within the acquired bytes. Existing
+archived body metadata keeps the fields recorded at acquisition time.
+[HLS](https://www.rfc-editor.org/rfc/rfc8216.html),
+[EBML](https://www.rfc-editor.org/rfc/rfc8794.html),
+[Protobuf wire encoding](https://protobuf.dev/programming-guides/encoding/).
 `list_runs` filters lightweight run metadata by kind,
 `parent_run_id`, `nav_id`, and substring. The kinds are `observe`,
 `experiment`, `ab_experiment`, and `trial`.
@@ -994,6 +1027,11 @@ accepts integers from 1 through 200 and defaults to 50. The read remains
 available during A/B runs. `zeus_capabilities` includes `provenance`,
 `native_telemetry` health, and the currently permitted `native_control_ops`.
 
+For Windows desktop tests using `--features zeus-native-qa`, set
+`TAURI_CONFIG` to the UTF-8 contents of
+`desktop/tauri.zeus-qa.conf.json`. The build validates the QA identity
+before compiling the test binary.
+
 `provenance` reports `pkg_version`, `git_commit`, `git_dirty`, `build_id`,
 `build_timestamp` (UTC epoch seconds), `feature_fingerprint`, `api_version`
 (`2.0`), `catalog_hash`, `webview2_runtime_version`, `target_os`,
@@ -1003,13 +1041,24 @@ permissions and stays stable as runtime permissions change. The runtime
 version is null until a native WebView2 environment is verified. Git metadata
 uses `unknown` when Git is unavailable. Uptime is elapsed wall time since
 Win32 process creation. Unavailable process timestamps and uptime are null.
-`process_metrics` samples
-the current Zeus process: working set, private usage, pagefile usage,
-cumulative user and kernel CPU time in milliseconds, and handle count.
+`process_metrics` samples the current Zeus process. It reports PID,
+working set, private usage, pagefile usage, cumulative user and kernel CPU
+time in milliseconds, handle count, thread count, and cumulative read/write
+I/O bytes.
 Each unavailable counter is null. `available` is true if at least one counter
-was read, and `status` is `unsupported` when none was read. The ETW field is
-`out_of_process_future_owner_os_layer`. WebView2 child processes require
-separate instrumentation.
+was read, and `status` is `unsupported` when none was read.
+`child_processes` reports up to 32 rows from the process snapshot's Zeus
+descendants, including WebView2. It uses non-inheritable limited query
+handles. Each row carries PID, parent PID, executable basename,
+accessibility and available counters. An inaccessible row has
+null metric fields. `child_process_summary` counts all sampled descendants,
+including rows beyond the output cap. Each aggregate is null when any
+descendant's corresponding counter is unavailable. A successful empty
+snapshot yields an empty child list and zero totals. An unavailable child
+snapshot yields null for both child fields. The ETW field is
+`out_of_process_future_owner_os_layer`.
+[Win32 process memory counters](https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo),
+[Win32 handle count](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesshandlecount).
 
 The process-wide ring retains 512 settled dispatches from Work and the owner
 MCP bridge for `zeus_page_action`, `zeus_page_cdp_observe`,
@@ -1038,6 +1087,22 @@ FROM v_events
 WHERE layer = 'native_telemetry'
 ORDER BY epoch_ms DESC, id DESC;
 ```
+
+### Acquisition limits
+
+`zeus_capabilities.limits_and_boundaries` maps each acquisition domain to
+a machine-readable `status` and `alternatives` with tool names, operations,
+or evidence sources. Current permissions still govern the suggested tools.
+
+| Boundary | Status | Alternative evidence |
+| --- | --- | --- |
+| `remote_server_internals` | `unobservable` | Correlate network requests, responses, and timings. |
+| `drm_cdm_decrypted_frames` | `unobservable` | Use non-secret EME diagnostics and HTMLMediaElement or MSE telemetry. |
+| `credentials_cookies_auth_payments` | `intentionally_blocked_for_security` | Use redacted headers, response status, and structural summaries. |
+| `webview2_cdp_boundaries` | `partial` | Discover live support with `zeus_cdp` operations `discover_domains` and `list_contexts`. |
+| `windows_etw_kernel_tracing` | `out_of_process_future_owner_os_layer` | Read process metrics and dispatch latency with `zeus_native_control` telemetry. |
+| `unobserved_async_promises_and_opaque_proxies` | `intentionally_unobserved_for_non_interference` | Use CDP Debugger or Runtime, or explicitly instrument with `eval_js` or `probe_name`. |
+| `pre_observation_and_evicted_history` | `bounded` | Inspect retained evidence with `zeus_data` operations `sql`, `cursor_events`, or `verify_integrity`. Read `completeness` and `dropped_range` for coverage. |
 
 ### Probe registry
 

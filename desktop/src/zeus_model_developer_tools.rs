@@ -1895,6 +1895,45 @@ fn capabilities_report(
             "server_side_internal_state_out_of_boundary","no_arbitrary_os_shell_or_filesystem_via_mcp"
         ]
     });
+    report["limits_and_boundaries"] = json!({
+        "remote_server_internals": {
+            "status":"unobservable",
+            "alternatives":[{"tool":OBSERVE,"signals":["network_request","network_response","timing"]}]
+        },
+        "drm_cdm_decrypted_frames": {
+            "status":"unobservable",
+            "alternatives":[{"tool":OBSERVE,"signals":["non_secret_eme_diagnostics","HTMLMediaElement","MSE"]}]
+        },
+        "credentials_cookies_auth_payments": {
+            "status":"intentionally_blocked_for_security",
+            "alternatives":[{"tool":OBSERVE,"signals":["redacted_headers","status_codes","structural_summaries"]}]
+        },
+        "webview2_cdp_boundaries": {
+            "status":"partial",
+            "alternatives":[{"tool":CDP,"op":"discover_domains"},{"tool":CDP,"op":"list_contexts"}]
+        },
+        "windows_etw_kernel_tracing": {
+            "status":native_telemetry::ETW,
+            "alternatives":[{"tool":NATIVE_CONTROL,"op":"telemetry","signals":["zeus_process_metrics","webview2_child_process_metrics","dispatch_latency_spans"]}]
+        },
+        "unobserved_async_promises_and_opaque_proxies": {
+            "status":"intentionally_unobserved_for_non_interference",
+            "alternatives":[
+                {"tool":CDP,"op":"call","domains":["Debugger","Runtime"]},
+                {"tool":ACTION,"action":"eval_js"},
+                {"tool":EXPERIMENT,"parameter":"probe_name"}
+            ]
+        },
+        "pre_observation_and_evicted_history": {
+            "status":"bounded",
+            "alternatives":[
+                {"tool":data::NAME,"op":"sql"},
+                {"tool":data::NAME,"op":"cursor_events"},
+                {"tool":data::NAME,"op":"verify_integrity"}
+            ],
+            "coverage_fields":["completeness","dropped_range"]
+        }
+    });
     report["probe_ops"] = json!(probes::OPS);
     report["probe_composition"] =
         json!({"max_requested_names":probes::MAX_COMPOSE,"max_resolved_probes":probes::MAX_CHAIN});
@@ -4345,6 +4384,30 @@ mod tests {
         runs.record(scope, runs_store::Kind::Observe, &json!({}));
         let report =
             capabilities_report("full", true, true, Some((2, 3, false, runs.stats(scope))));
+        let boundaries = report["limits_and_boundaries"].as_object().unwrap();
+        for (name, status) in [
+            ("remote_server_internals", "unobservable"),
+            ("drm_cdm_decrypted_frames", "unobservable"),
+            (
+                "credentials_cookies_auth_payments",
+                "intentionally_blocked_for_security",
+            ),
+            ("webview2_cdp_boundaries", "partial"),
+            ("windows_etw_kernel_tracing", native_telemetry::ETW),
+            (
+                "unobserved_async_promises_and_opaque_proxies",
+                "intentionally_unobserved_for_non_interference",
+            ),
+            ("pre_observation_and_evicted_history", "bounded"),
+        ] {
+            assert_eq!(boundaries[name]["status"], status);
+            for alternative in boundaries[name]["alternatives"].as_array().unwrap() {
+                assert!(report["tools"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&alternative["tool"]));
+            }
+        }
         assert_eq!(
             report["observability_health"]["runs_store"],
             json!({

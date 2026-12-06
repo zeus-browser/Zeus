@@ -6,6 +6,9 @@ use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use zephium_core::ids::{ProfileId, WorkId};
 
+mod binary_parsers;
+pub(super) use binary_parsers::summary_only_text;
+
 const MAX_STORED_BODIES: usize = 32;
 #[cfg(debug_assertions)]
 pub(super) const MAX_SINGLE_BODY_BYTES: usize = crate::ZeusBodyCaptureLimits::PROPERTIES[2].2;
@@ -286,6 +289,9 @@ fn prepare(
     max_body_bytes: usize,
 ) -> Option<StoredBody> {
     let mut parsed_json = serde_json::from_str::<Value>(text).ok();
+    let binary_summary = parsed_json
+        .as_ref()
+        .map(|value| binary_parsers::json_summary(value, text.len()));
     let mut raw_text = if let Some(value) = &mut parsed_json {
         redact_sensitive_json(value);
         serde_json::to_string(value).ok()?
@@ -314,6 +320,7 @@ fn prepare(
         + request_id.capacity()
         + nav_id.as_ref().map_or(0, String::capacity)
         + response_summary.as_ref().map_or(0, json_heap_bytes)
+        + binary_summary.as_ref().map_or(0, json_heap_bytes)
         + 24;
     let cache_charge = parsed_json.as_ref().map_or(0, json_heap_bytes);
     if charge + cache_charge <= MAX_TOTAL_STORE_BYTES {
@@ -338,8 +345,12 @@ fn prepare(
         stored_full,
         is_json,
         raw_binary: None,
-        detected_format: if is_json { "json" } else { "text" },
-        binary_summary: None,
+        detected_format: if binary_summary.is_some() {
+            "json"
+        } else {
+            "text"
+        },
+        binary_summary,
         response_summary,
         transition_phase: None,
         spa_nav_seq: None,
@@ -476,21 +487,10 @@ fn capture_binary(
     if bytes.len() > max_body_bytes {
         return None;
     }
-    let declared_ump = response.mime_type.to_ascii_lowercase().contains("ump");
-    let ump = (declared_ump || response.ump_query).then(|| parse_ump_summary(&bytes));
-    let ump = ump.filter(|summary| declared_ump || summary["parse_ok"] == true);
-    let detected_format = if ump.is_some() {
-        "ump"
-    } else {
-        "binary_unknown"
-    };
+    let (detected_format, summary) =
+        binary_parsers::analyze(&bytes, &response.mime_type, response.ump_query);
     // Keep binary bytes private and charge them to the same ring budget.
     // The public read paths only project metadata and scalar framing evidence.
-    let summary = ump.unwrap_or_else(|| {
-        json!({
-            "byte_length":bytes.len(), "parse_ok":false, "reason":"unknown_binary_format"
-        })
-    });
     let mut body = prepare(
         scope,
         epoch_ms,
@@ -579,9 +579,11 @@ fn parse_ump_summary(bytes: &[u8]) -> Value {
     let mut input = bytes;
     let mut media_count = 0;
     let mut media_bytes = 0;
+    let mut control_bytes = 0;
     let mut controls = std::collections::BTreeMap::new();
     let mut unknown = std::collections::BTreeSet::new();
     let mut unknown_truncated = false;
+    let mut unknown_count = 0;
     let mut policy = None;
     let mut invalid_policies = 0;
     let mut offset = 0;
@@ -623,6 +625,7 @@ fn parse_ump_summary(bytes: &[u8]) -> Value {
             58 => "STREAM_PROTECTION_STATUS",
             59 => "SABR_CONTEXT_SENDING_POLICY",
             _ => {
+                unknown_count += 1;
                 if unknown.len() < 64 {
                     unknown.insert(part_type);
                 } else if !unknown.contains(&part_type) {
@@ -631,15 +634,17 @@ fn parse_ump_summary(bytes: &[u8]) -> Value {
                 continue;
             }
         };
+        control_bytes += part.len();
         *controls.entry(control).or_insert(0) += 1;
     }
-    json!({
+    let legacy = json!({
         "byte_length":bytes.len(), "parse_ok":error.is_none(), "parse_error":error,
         "parsed_bytes":offset, "media_part_count":media_count, "media_bytes":media_bytes,
         "control_parts":controls, "unknown_part_types":unknown,
         "unknown_part_types_truncated":unknown_truncated,
         "next_request_policy":policy, "invalid_next_request_policies":invalid_policies
-    })
+    });
+    binary_parsers::ump_envelope(legacy, bytes.len(), control_bytes, unknown_count)
 }
 
 fn project<'a>(mut value: &'a Value, path: Option<&str>) -> Option<&'a Value> {
@@ -866,6 +871,11 @@ mod tests {
             assert_eq!(metadata["detected_format"], "ump");
             let summary = &metadata["binary_summary"];
             assert_eq!(summary["parse_ok"], true);
+            assert_eq!(summary["parser_version"], 1);
+            assert_eq!(
+                summary["summary"]["next_request_policy"]["backoff_time_ms"],
+                4200
+            );
             assert_eq!(summary["media_part_count"], 1);
             assert_eq!(summary["media_bytes"], 3);
             assert_eq!(
@@ -916,22 +926,253 @@ mod tests {
             assert_eq!(summary["parse_error"], error);
             assert_eq!(summary["parsed_bytes"], 3);
             assert_eq!(summary["media_bytes"], 1);
-            let unknown = binary("application/octet-stream", true, &bytes).metadata();
-            assert_eq!(unknown["detected_format"], "binary_unknown");
+            assert_eq!(summary["truncated"], true);
+            assert_eq!(summary["unparsed_bytes"], suffix.len());
             assert_eq!(
-                unknown["binary_summary"],
-                json!({
-                    "byte_length":bytes.len(),"parse_ok":false,"reason":"unknown_binary_format"
-                })
+                summary["unparsed_ranges"],
+                json!([{"start":3,"end":bytes.len(),"reason":error}])
             );
+            let unknown = binary("application/octet-stream", true, &bytes).metadata();
+            assert_ne!(unknown["detected_format"], "ump");
         }
         let unknown = binary("application/octet-stream", false, &[0xff]).metadata();
-        assert_eq!(unknown["detected_format"], "binary_unknown");
+        assert_eq!(unknown["detected_format"], "opaque_binary");
         assert_eq!(unknown["binary_summary"]["parse_ok"], false);
+        assert_eq!(unknown["binary_summary"]["unparsed_bytes"], 1);
+        assert_eq!(unknown["binary_summary"]["malformed"], false);
         let invalid_policy = parse_ump_summary(&[35, 2, 0x20, 0x80, 22, 0]);
         assert_eq!(invalid_policy["parse_ok"], true);
         assert_eq!(invalid_policy["invalid_next_request_policies"], 1);
         assert_eq!(invalid_policy["control_parts"]["MEDIA_END"], 1);
+        assert_eq!(invalid_policy["malformed"], true);
+    }
+
+    #[test]
+    fn streaming_registry_walks_bmff_and_preserves_incomplete_ranges() {
+        let mut bytes = Vec::new();
+        for (name, payload) in [
+            (b"styp", &[1, 2][..]),
+            (b"moof", &[3][..]),
+            (b"sidx", &[4][..]),
+            (b"emsg", &[5][..]),
+            (b"mdat", &[6, 7, 8][..]),
+        ] {
+            bytes.extend(((8 + payload.len()) as u32).to_be_bytes());
+            bytes.extend(name);
+            bytes.extend(payload);
+        }
+        let summary = binary("application/octet-stream", false, &bytes)
+            .binary_summary
+            .unwrap();
+        assert_eq!(summary["format"], "mp4_bmff");
+        assert_eq!(summary["summary"]["box_count"], 5);
+        assert_eq!(summary["media_bytes"], 3);
+        assert_eq!(summary["control_bytes"], 3);
+        assert_eq!(summary["metadata_bytes"], 2);
+        assert_eq!(summary["unparsed_bytes"], 0);
+        let valid_len = bytes.len();
+        for (suffix, malformed) in [
+            (&b"\0\0\0\x04mdat"[..], true),
+            (&b"\0\0\0\x0amdat\0"[..], false),
+            (&b"\0\0\0\x01mdat\0"[..], false),
+        ] {
+            let bytes = [&bytes, suffix].concat();
+            let summary = binary("video/mp4", false, &bytes).binary_summary.unwrap();
+            assert_eq!(summary["parsed_bytes"], valid_len);
+            assert_eq!(summary["unparsed_bytes"], suffix.len());
+            assert_eq!(summary["malformed"], malformed);
+            assert_eq!(summary["truncated"], !malformed);
+        }
+        let extended = b"\0\0\0\x01mdat\0\0\0\0\0\0\0\x11X\0\0\0\0mdatYZ";
+        let (_, summary) = binary_parsers::analyze(extended, "", false);
+        assert_eq!(summary["media_bytes"], 3);
+        assert_eq!(summary["parsed_bytes"], extended.len());
+    }
+
+    #[test]
+    fn streaming_registry_summarizes_ebml_and_manifests_without_content() {
+        let webm = b"\x1a\x45\xdf\xa3\x80\x18\x53\x80\x67\x82ab";
+        let (_, summary) = binary_parsers::analyze(webm, "", false);
+        assert_eq!(summary["format"], "webm_ebml");
+        assert_eq!(summary["summary"]["top_level_element_count"], 2);
+        assert_eq!(summary["unparsed_bytes"], 0);
+        let (_, summary) = binary_parsers::analyze(&webm[..webm.len() - 1], "", false);
+        assert_eq!(summary["unparsed_bytes"], 6);
+        assert_eq!(summary["truncated"], true);
+        let (_, summary) =
+            binary_parsers::analyze(b"\x1a\x45\xdf\xa3\x80\x18\x53\x80\x67\xffxy", "", false);
+        assert_eq!(summary["summary"]["unknown_size_element_count"], 1);
+        assert_eq!(summary["unparsed_bytes"], 2);
+
+        let hls = b"#EXTM3U\r\n#EXT-X-TARGETDURATION:6\n#EXT-X-KEY:URI=\"key?opaque=PRIVATE\"\n#EXT-X-MAP:URI=\"init\"\n#EXT-X-DISCONTINUITY\n#EXTINF:6,\nhttps://example.test/segment?opaque=PRIVATE\n";
+        let dash = br#"<?xml version="1.0"?><m:MPD xmlns:m="urn:mpeg:dash:schema:mpd:2011">
+            <!-- <Representation/> --><m:AdaptationSet label="a > b"><m:Representation/>
+            <SegmentTemplate media="s?opaque=PRIVATE"/><SegmentList> <![CDATA[<Representation/>]]>
+            </SegmentList></m:AdaptationSet></m:MPD>"#;
+        for (bytes, format, expected) in [
+            (
+                &hls[..],
+                "hls_m3u8",
+                json!({
+                    "segment_count":1,"variant_stream_count":0,"target_duration_seconds":6,
+                    "discontinuity_count":1,"key_tag_count":1,"map_tag_count":1,
+                }),
+            ),
+            (
+                &dash[..],
+                "dash_mpd",
+                json!({
+                    "adaptation_set_count":1,"representation_count":1,
+                    "segment_template_count":1,"segment_list_count":1,
+                }),
+            ),
+        ] {
+            assert!(summary_only_text(bytes, "text/plain"));
+            let body = binary("text/plain", false, bytes);
+            assert_eq!(body.detected_format, format);
+            let metadata = body.inline(MAX_PAGE_BYTES);
+            assert_eq!(metadata["binary_summary"]["summary"], expected);
+            assert_eq!(metadata["binary_summary"]["unparsed_bytes"], 0);
+            assert!(metadata.get("body").is_none());
+            assert!(!metadata.to_string().contains("PRIVATE"));
+            assert!(body.raw_text.is_empty());
+        }
+        let (_, master) = binary_parsers::analyze(
+            b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nchild.m3u8\n#EXT-X-I-FRAME-STREAM-INF:URI=\"x\"\n",
+            "", false,
+        );
+        assert_eq!(master["summary"]["variant_stream_count"], 2);
+        assert_eq!(master["summary"]["segment_count"], 0);
+        let (_, malformed) = binary_parsers::analyze(b"<MPD><Period></MPD>", "", false);
+        assert_eq!(malformed["malformed"], true);
+        assert_eq!(malformed["unparsed_bytes"], 6);
+    }
+
+    #[test]
+    fn streaming_registry_decodes_cdp_text_and_base64_manifests_as_summary_only() {
+        use base64::Engine as _;
+        let scope = (ProfileId::from(931), None);
+        for (manifest, mime, format) in [
+            (
+                "#EXTM3U\n#EXTINF:1,\nseg?access_token=PRIVATE\n",
+                "text/plain",
+                "hls_m3u8",
+            ),
+            (
+                "<MPD><SegmentTemplate media=\"seg?access_token=PRIVATE\"/></MPD>",
+                "application/dash+xml",
+                "dash_mpd",
+            ),
+        ] {
+            for encoded in [false, true] {
+                let mut evidence = BodyEvidence::default();
+                let response = TrackedResponse {
+                    url: "https://example.test/resource".into(),
+                    status: 200,
+                    mime_type: mime.into(),
+                    ump_query: false,
+                };
+                let body = if encoded {
+                    base64::engine::general_purpose::STANDARD.encode(manifest)
+                } else {
+                    manifest.to_owned()
+                };
+                let data = super::super::decode_response_body(
+                    json!({"body":body,"base64Encoded":encoded}),
+                    &response,
+                    &mut evidence,
+                    MAX_SINGLE_BODY_BYTES,
+                )
+                .unwrap();
+                let outcome = capture_response(
+                    (scope, 1, "nav931"),
+                    response,
+                    "1".into(),
+                    data,
+                    (None, None),
+                    (MAX_PAGE_BYTES, MAX_SINGLE_BODY_BYTES, evidence),
+                )
+                .unwrap();
+                assert_eq!(outcome["detected_format"], format);
+                assert_eq!(outcome["decoded_body_bytes"], manifest.len());
+                assert_eq!(outcome["binary_summary"]["unparsed_bytes"], 0);
+                assert!(outcome.get("body").is_none());
+                assert!(!outcome.to_string().contains("PRIVATE"));
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_registry_summarizes_json_and_protobuf_shapes() {
+        let normal_json = store_body(&mut Store::default(), r#"{"private":"value","items":[1]}"#);
+        let binary_json = binary(
+            "application/octet-stream",
+            false,
+            br#"{"private":"value","items":[1]}"#,
+        )
+        .metadata();
+        assert_eq!(normal_json["binary_summary"], binary_json["binary_summary"]);
+        assert_eq!(
+            binary_json["binary_summary"]["summary"]["top_level_key_count"],
+            2
+        );
+        assert_eq!(
+            binary_json["binary_summary"]["summary"]["root_kind"],
+            "object"
+        );
+        let (_, array) = binary_parsers::analyze(b"[1,2]", "", false);
+        assert_eq!(array["summary"]["array_length"], 2);
+        let (_, proto) = binary_parsers::analyze(b"\x08\x01\x12\x03xyz\x1b\x20\x05\x1c", "", false);
+        assert_eq!(proto["format"], "protobuf_wire");
+        assert_eq!(proto["unknown_fields_count"], 4);
+        assert_eq!(proto["summary"]["field_number_wire_type_counts"]["2"][2], 1);
+        assert!(!proto.to_string().contains("xyz"));
+        for (bytes, malformed) in [
+            (&b"\x08\x01\x12\x04x"[..], false),
+            (&b"\x08\x01\x00"[..], true),
+        ] {
+            let (_, proto) = binary_parsers::analyze(bytes, "application/x-protobuf", false);
+            assert_eq!(proto["unparsed_bytes"], bytes.len() - 2);
+            assert_eq!(proto["malformed"], malformed);
+            assert_eq!(proto["truncated"], !malformed);
+        }
+    }
+
+    #[test]
+    fn streaming_registry_random_bytes_preserve_byte_accounting() {
+        let mut state = 0x7835_017au32;
+        for len in 0..256 {
+            let bytes: Vec<_> = (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as u8
+                })
+                .collect();
+            for mime in [
+                "",
+                "application/vnd.yt-ump",
+                "video/mp4",
+                "video/webm",
+                "application/x-mpegurl",
+                "application/dash+xml",
+                "application/json",
+                "application/protobuf",
+            ] {
+                let (format, summary) = binary_parsers::analyze(&bytes, mime, false);
+                assert_eq!(summary["total_bytes"], len, "{format}");
+                let parsed = summary["parsed_bytes"].as_u64().unwrap();
+                let unparsed = summary["unparsed_bytes"].as_u64().unwrap();
+                assert_eq!(parsed + unparsed, len, "{format}");
+                let ranges = summary["unparsed_ranges"].as_array().unwrap();
+                assert_eq!(ranges.len(), usize::from(unparsed != 0));
+                if let Some(range) = ranges.first() {
+                    assert_eq!(range["start"], parsed);
+                    assert_eq!(range["end"], len);
+                }
+            }
+        }
     }
 
     #[test]

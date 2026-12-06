@@ -2642,20 +2642,20 @@ fn body_reply(result: RawReply, current: bool) -> Result<Value, BodyReadError> {
 
 fn decode_response_body(
     mut reply: Value,
-    candidate: &mut BodyCandidate,
+    response: &TrackedResponse,
+    evidence: &mut BodyEvidence,
     max_body_bytes: usize,
 ) -> Result<body_store::ResponseBody, BodyFailure> {
     use body_store::ResponseBody;
     let Some(Value::String(text)) = reply.get_mut("body").map(Value::take) else {
         return Err(BodyFailure::Unknown);
     };
-    let response = &candidate.response;
     let declared_ump = response.mime_type.to_ascii_lowercase().contains("ump");
     let data = if reply["base64Encoded"] == true {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(text)
             .map_err(|_| BodyFailure::ParseFailed)?;
-        candidate.evidence.decoded_body_bytes = Some(bytes.len());
+        evidence.decoded_body_bytes = Some(bytes.len());
         if bytes.len() > max_body_bytes {
             return Err(BodyFailure::SizeOrCountLimitExceeded);
         }
@@ -2671,7 +2671,7 @@ fn decode_response_body(
             ResponseBody::Binary(bytes)
         }
     } else {
-        candidate.evidence.decoded_body_bytes = Some(text.len());
+        evidence.decoded_body_bytes = Some(text.len());
         if text.len() > max_body_bytes {
             return Err(BodyFailure::SizeOrCountLimitExceeded);
         }
@@ -2681,12 +2681,20 @@ fn decode_response_body(
             ResponseBody::Text(text)
         }
     };
-    if let ResponseBody::Text(text) = &data {
-        if body_store::text_has_credentials(text) && serde_json::from_str::<Value>(text).is_err() {
-            return Err(BodyFailure::CredentialRedacted);
+    match data {
+        ResponseBody::Text(text)
+            if body_store::summary_only_text(text.as_bytes(), &response.mime_type) =>
+        {
+            Ok(ResponseBody::Binary(text.into_bytes()))
         }
+        ResponseBody::Text(text)
+            if body_store::text_has_credentials(&text)
+                && serde_json::from_str::<Value>(&text).is_err() =>
+        {
+            Err(BodyFailure::CredentialRedacted)
+        }
+        data => Ok(data),
     }
-    Ok(data)
 }
 
 struct BodyCandidate {
@@ -2825,8 +2833,13 @@ impl BodyCaptures {
         };
         candidate.evidence.body_fetch_finished_epoch_ms = Some(epoch);
         match reply.and_then(|reply| {
-            decode_response_body(reply, &mut candidate, self.limits.max_body_bytes)
-                .map_err(Into::into)
+            decode_response_body(
+                reply,
+                &candidate.response,
+                &mut candidate.evidence,
+                self.limits.max_body_bytes,
+            )
+            .map_err(Into::into)
         }) {
             Ok(data) => self.captured.push((epoch, id, candidate, data)),
             Err(reason) => self.failed(id, candidate, reason, None),
