@@ -554,11 +554,11 @@ fn capture_limit_schema(mut schema: Value) -> Value {
 fn page_capture_schema(schema: Value) -> Value {
     let mut schema = capture_limit_schema(schema);
     schema["properties"]["capture_async_causality"] = json!({
-        "type":"boolean","default":false,"description":"Collect bounded CDP native async stack evidence when available."
+        "type":"boolean","default":false,"description":"Collect bounded native async stacks and page callback lifecycle. Page listener tracking requires a fresh document."
     });
     schema["properties"]["min_timer_ms"] = json!({
-        "type":"integer","minimum":0,"maximum":i32::MAX,"default":250,
-        "description":"Filter the legacy timer sample. Values below 250 request shorter delays, which the current collector reports as unobserved."
+        "type":"integer","minimum":0,"maximum":60000,"default":250,
+        "description":"Minimum requested delay for page timer collection. Use 0 to include zero-delay timers."
     });
     schema
 }
@@ -2057,7 +2057,7 @@ fn capabilities_report(
             "spa_transitions":"Navigation API currententrychange, history and URL changes. Transitions can report trigger=navigation_api and query_changed=true for a same-path query change.",
             "runtime_diagnostics":{
                 "data_consumptions":"xhr_binary includes byte_length. fetch_arraybuffer and stream_read record calls with outcome_status=unobserved and null byte_length. stream_read aggregates read_count and first and last epoch. A unique overlapping response yields correlation_status=confirmed and request_id. Inferred matches have up to six candidate_request_ids. Unknown matches have null IDs.",
-                "long_timers":"Up to 1000 timeouts with delay_ms >= 250, with the first 128 pinned and the newest 872 rotating. total_long_timers counts observed timers. dropped_long_timers and dropped_long_timers_range report the count and scheduled epoch range of evicted middle timers. Timeouts under 250 ms pass directly to the native timer without wrapping or stack capture. A WeakMap caches the sanitized caller per callback function. Each timer can link up to 8 synchronous fetch or XHR sends in triggered_requests. triggered_requests_truncated marks rows shortened by the request output budget.",
+                "long_timers":"Up to 1000 timer rows, with the first 128 pinned and the newest 872 rotating. The default timeout threshold is 250 ms. Configured capture includes intervals and uses min_timer_ms. The timers metadata reports capture totals and overflow. Each timer can link up to 8 synchronous fetch or XHR sends in triggered_requests. triggered_requests_truncated marks rows shortened by the request output budget.",
                 "retry_summary":"Repeated network attempts grouped by method and redacted URL path."
             },
             "timeline_run_event_kinds":["network_response","network_failure","scriptlet_trace","media_pipeline","spa_transition","data_consumption","buffer_append","long_timer"],
@@ -2107,9 +2107,9 @@ fn capabilities_report(
     report["async_causality"] = json!({
         "tools":[OBSERVE,EXPERIMENT],
         "options":["capture_async_causality","min_timer_ms"],
-        "sources":["cdp_native","unavailable"],
-        "native_depth":16,"legacy_timer_capture_floor_ms":250,
-        "lifecycle_coverage":"unobserved",
+        "sources":["cdp_native","page_observer","unavailable"],
+        "native_depth":16,"default_min_timer_ms":250,
+        "lifecycle_coverage":"opt_in",
         "event_graph_seed":"seed_event_id"
     });
     report["limits_and_boundaries"] = json!({
@@ -3799,6 +3799,7 @@ mod tests {
             assert_eq!(props["capture_async_causality"]["default"], false);
             assert_eq!(props["min_timer_ms"]["default"], 250);
             assert_eq!(props["min_timer_ms"]["minimum"], 0);
+            assert_eq!(props["min_timer_ms"]["maximum"], 60_000);
         }
         let data = catalog
             .iter()
@@ -3823,6 +3824,8 @@ mod tests {
             options
         );
         assert!(parse_observe(&json!({"min_timer_ms": -1})).is_none());
+        assert!(parse_observe(&json!({"min_timer_ms": 60_000})).is_some());
+        assert!(parse_observe(&json!({"min_timer_ms": 60_001})).is_none());
         assert!(parse_observe(&json!({"capture_async_causality": "true"})).is_none());
     }
 

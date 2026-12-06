@@ -165,9 +165,6 @@ impl Evidence {
         } else if self.setup_status.is_none() {
             reasons.push("network_not_sampled");
         }
-        if options.min_timer_ms < 250 {
-            reasons.push("legacy_timers_below_250ms_unobserved");
-        }
         if self.unresolved_stacks > 0 {
             reasons.push("native_stack_continuation_unresolved");
         }
@@ -184,22 +181,6 @@ impl Evidence {
             "requests_without_async_stack":self.requests_without_async_stack,
             "unobserved_reasons":reasons,"events":self.events
         })
-    }
-}
-
-pub(super) fn filter_legacy_timers(runtime: &mut Value, options: ZeusAsyncCapture) {
-    if options.min_timer_ms != 250 {
-        runtime["legacy_timer_capture_floor_ms"] = json!(250);
-        runtime["legacy_timer_filter_ms"] = json!(options.min_timer_ms);
-        if let Some(timers) = runtime["long_timers"].as_array_mut() {
-            let before = timers.len();
-            timers.retain(|row| {
-                row["delay_ms"]
-                    .as_f64()
-                    .is_some_and(|delay| delay >= options.min_timer_ms as f64)
-            });
-            runtime["legacy_timers_filtered"] = json!(before - timers.len());
-        }
     }
 }
 
@@ -220,6 +201,7 @@ mod tests {
         let report = evidence.report(ZeusAsyncCapture {
             enabled: true,
             min_timer_ms: 0,
+            ..ZeusAsyncCapture::default()
         });
         let events = report["events"].as_array().unwrap();
         assert_eq!(events.len(), 2);

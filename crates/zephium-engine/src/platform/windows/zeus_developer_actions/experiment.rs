@@ -1,17 +1,18 @@
 //! Fixed startup sampling and a one-shot native reload witness.
 
 use super::super::zeus_developer_telemetry::{
-    clock_skew_ms, correlate_data_consumptions_with_network,
-    correlate_scriptlet_trace_with_network, media_pipeline, navigation_transitions, next_nav_id,
-    page_session_id, runtime_diagnostics, scriptlet_observer_overhead,
+    capture_runtime_diagnostics, clock_skew_ms, correlate_data_consumptions_with_network,
+    correlate_scriptlet_trace_with_network, media_pipeline, navigation_transitions, next_event_id,
+    next_nav_id, page_capture_script, page_session_id, scriptlet_observer_overhead,
     scriptlet_trace_dropped_range, MAX_SCRIPTLET_TRACE_EVENTS,
 };
 use super::async_trace;
+use super::timeline_expression;
 use super::{
     add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
     http_url, mark_zero_events, network, redact_sensitive_json, runtime_evaluation, sample_failure,
-    script_evaluation, scriptlet_trace_event, unavailable, youtube_timeline_event, BodyCaptures,
-    CleanupDiagnostics, Receiver, Target,
+    script_evaluation, scriptlet_trace_event, start_page_capture, stop_page_capture, unavailable,
+    youtube_timeline_event, BodyCaptures, CleanupDiagnostics, Receiver, Target,
 };
 use crate::navigation_epoch::NavigationEpochTracker;
 use crate::ZeusPageExperiment;
@@ -156,6 +157,7 @@ impl ZeusPageExperiment {
             capture_body_url_patterns,
             body_capture_limits: crate::ZeusBodyCaptureLimits::parse(args)?,
             async_capture: crate::ZeusAsyncCapture::parse(args)?,
+            page_capture_id: None,
             metric_script: trial_script("metric_script", 16 * 1024)?,
             target_ok_script: trial_script("target_ok_script", MAX_TARGET_SCRIPT_BYTES)?,
             stop_condition_script: trial_script("stop_condition_script", 8 * 1024)?,
@@ -209,7 +211,7 @@ struct BlockRules {
     has_blocks: bool,
     disable_cache: bool,
     network: Option<super::NetworkLease>,
-    preload_id: RefCell<Option<String>>,
+    preload_ids: RefCell<Vec<String>>,
     timeout: Cell<Option<super::super::ContentPolicyTimeout>>,
 }
 
@@ -226,7 +228,11 @@ impl BlockRules {
         target: Target,
         attempt: Arc<AtomicBool>,
         lifetime: Duration,
-        (experiment, cleanup_diagnostics): (ZeusPageExperiment, CleanupDiagnostics),
+        (experiment, cleanup_diagnostics, capture_preload): (
+            ZeusPageExperiment,
+            CleanupDiagnostics,
+            Option<String>,
+        ),
         done: impl FnOnce(bool) + 'static,
     ) {
         if !target.active() || Self::occupied(&target.core) {
@@ -244,6 +250,7 @@ impl BlockRules {
             disable_cache,
             ..
         } = experiment;
+        let preloads = capture_preload.into_iter().chain(preload_script).collect();
         let has_blocks = !patterns.is_empty();
         let needs_network = has_blocks || clear_cache || disable_cache;
         let rules = Rc::new(Self {
@@ -257,7 +264,7 @@ impl BlockRules {
             has_blocks,
             disable_cache,
             network: needs_network.then(|| super::NetworkLease::acquire(&target.core, buffers)),
-            preload_id: RefCell::new(None),
+            preload_ids: RefCell::default(),
             timeout: Cell::new(None),
         });
         let weak = Rc::downgrade(&rules);
@@ -285,42 +292,33 @@ impl BlockRules {
 
         let apply_preload = move |rules: Rc<Self>,
                                   target: Target,
-                                  preload: Option<String>,
+                                  preloads: std::collections::VecDeque<String>,
                                   done: Box<dyn FnOnce(bool)>| {
-            let Some(source) = preload else {
+            if preloads.is_empty() {
                 finish_install(rules, target, true, done);
                 return;
-            };
+            }
             let t2 = target.clone();
             target.command("Page.enable", json!({}), move |reply| {
                 if reply.is_none() || !t2.active() {
                     finish_install(rules, t2, false, done);
                     return;
                 }
-                let t3 = t2.clone();
-                t2.command(
-                    "Page.addScriptToEvaluateOnNewDocument",
-                    json!({"source": source}),
-                    move |reply| {
-                        let id = reply
-                            .as_ref()
-                            .and_then(|r| r.get("identifier"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                        if let Some(identifier) = id {
-                            *rules.preload_id.borrow_mut() = Some(identifier);
-                            finish_install(rules, t3, true, done);
-                        } else {
-                            finish_install(rules, t3, false, done);
-                        }
-                    },
+                let installing = rules.clone();
+                let target = t2.clone();
+                rules.install_preloads(
+                    t2,
+                    preloads,
+                    Box::new(move |ok| {
+                        finish_install(installing, target, ok, done);
+                    }),
                 );
             });
         };
 
         let done: Box<dyn FnOnce(bool)> = Box::new(done);
         if !needs_network {
-            apply_preload(rules, target, preload_script, done);
+            apply_preload(rules, target, preloads, done);
             return;
         }
         let mut commands = std::collections::VecDeque::new();
@@ -345,7 +343,7 @@ impl BlockRules {
                 }
                 apply_network_settings(target, commands, move |target, ok| {
                     if ok {
-                        apply_preload(applying, target, preload_script, done);
+                        apply_preload(applying, target, preloads, done);
                     } else {
                         finish_install(applying, target, false, done);
                     }
@@ -369,15 +367,44 @@ impl BlockRules {
         }
     }
 
+    fn install_preloads(
+        self: &Rc<Self>,
+        target: Target,
+        mut sources: std::collections::VecDeque<String>,
+        done: Box<dyn FnOnce(bool)>,
+    ) {
+        let Some(source) = sources.pop_front() else {
+            done(true);
+            return;
+        };
+        let rules = self.clone();
+        let pending = target.clone();
+        target.command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({"source":source}),
+            move |reply| {
+                let id = reply.as_ref().and_then(|r| r["identifier"].as_str());
+                if let Some(id) = id {
+                    rules.preload_ids.borrow_mut().push(id.to_owned());
+                }
+                if id.is_some() && pending.active() && rules.phase.get() == BlockPhase::Applying {
+                    rules.install_preloads(pending, sources, done);
+                } else {
+                    done(false);
+                }
+            },
+        );
+    }
+
     fn clear(self: &Rc<Self>) {
-        let preload_id = self.preload_id.borrow_mut().take();
-        // CDP can call back synchronously on dispatch failure. Reserve both
-        // slots before either command can retire these rules.
+        let preload_ids = self.preload_ids.take();
+        // CDP can call back synchronously on dispatch failure. Reserve all
+        // slots before a command can retire these rules.
         self.pending_clears.set(
             self.pending_clears.get()
                 + u8::from(self.has_blocks)
                 + u8::from(self.disable_cache)
-                + u8::from(preload_id.is_some()),
+                + preload_ids.len() as u8,
         );
         if self.has_blocks {
             let rules = self.clone();
@@ -402,10 +429,17 @@ impl BlockRules {
                 move |reply| rules.clear_done(reply.is_some()),
             );
         }
-        if let Some(identifier) = preload_id {
-            self.remove_preload(identifier, || {});
-        }
+        self.remove_preloads(preload_ids, Box::new(|| {}));
         self.retire_if_cleared();
+    }
+
+    fn remove_preloads(self: &Rc<Self>, mut ids: Vec<String>, done: Box<dyn FnOnce()>) {
+        if let Some(id) = ids.pop() {
+            let rules = self.clone();
+            self.remove_preload(id, move || rules.remove_preloads(ids, done));
+        } else {
+            done();
+        }
     }
 
     fn remove_preload(self: &Rc<Self>, identifier: String, done: impl FnOnce() + 'static) {
@@ -470,10 +504,12 @@ fn retire_preload(attempt: &Arc<AtomicBool>, done: impl FnOnce() + 'static) {
                 .push(Box::new(|_| done()));
             return;
         }
-        let identifier = rules.preload_id.take();
-        if let Some(identifier) = identifier {
-            rules.pending_clears.set(rules.pending_clears.get() + 1);
-            rules.remove_preload(identifier, done);
+        let ids = rules.preload_ids.take();
+        if !ids.is_empty() {
+            rules
+                .pending_clears
+                .set(rules.pending_clears.get() + ids.len() as u8);
+            rules.remove_preloads(ids, Box::new(done));
             return;
         }
     }
@@ -528,6 +564,7 @@ pub struct ZeusReloadWitness {
     body_scope: body_store::Scope,
     cleanup: CleanupDiagnostics,
     attempt: Arc<AtomicBool>,
+    page_capture_id: Option<String>,
 }
 
 impl Drop for ZeusReloadWitness {
@@ -913,6 +950,7 @@ struct PendingReload {
     url: url::Url,
     body_scope: body_store::Scope,
     revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    page_capture_id: Option<String>,
 }
 
 type ReloadResult = Result<ZeusReloadWitness, Value>;
@@ -960,6 +998,7 @@ impl PendingReload {
                     body_scope: self.body_scope,
                     cleanup: self.cleanup.clone(),
                     attempt: self.revoked.clone(),
+                    page_capture_id: self.page_capture_id,
                 }));
             }
             _ => {
@@ -1036,18 +1075,23 @@ const SNAPSHOT: &str = r#"(since, cutoff, isYouTube) => {
         resource_count:entries.length, video_count:videos.length, sampled_at_ms:elapsed};
 }"#;
 
-pub(super) const STARTUP_TIMELINE: &str = r#"(() => {
+pub(super) const STARTUP_TIMELINE: &str = r#"((captureId) => {
     const qa = window.__zeusQaYtTimeline;
     const st = window.__zeusQaScriptletTrace;
     const pipeline = window.__zeusQaMediaPipeline;
     const nav = window.__zeusQaNavTransitions;
     const runtime = window.__zeusQaRuntimeDiag;
+    const configured = captureId !== null && runtime?.capture_id === captureId;
     return {
         events: qa?.events,
         startup: qa?.startup,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events},
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
+                              capture_id:configured ? captureId : null,
+                              min_timer_ms:configured ? runtime.min_timer_ms : null,
+                              async_lifecycle:configured ? runtime.async_lifecycle : null,
+                              captured_timers:configured ? runtime.captured_timers : null,
                               dropped_long_timers:runtime?.dropped_long_timers,
                               dropped_long_timers_range:runtime?.dropped_long_timers_range,
                               data_consumptions:runtime?.data_consumptions},
@@ -1059,7 +1103,7 @@ pub(super) const STARTUP_TIMELINE: &str = r#"(() => {
         scriptlet_dropped_range: st?.droppedRange,
         scriptlet_observer_overhead: st?.overhead
     };
-})()"#;
+})"#;
 
 fn nonnegative(value: &Value) -> Option<f64> {
     value.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
@@ -1208,7 +1252,8 @@ fn payload(
         "navigation":navigation,"media":media,"youtube_timeline":timeline,
         "page_state":{"source":"page_observed","media":media},
         "media_pipeline":pipeline,
-        "runtime_diagnostics":runtime_diagnostics(&qa["runtime_diagnostics"], Some((since, cutoff))),
+        "runtime_diagnostics":capture_runtime_diagnostics(&qa["runtime_diagnostics"], Some((since, cutoff)),
+            experiment.async_capture, experiment.page_capture_id.as_deref()),
         "youtube_timeline_available":events.is_some(),
         "youtube_timeline_may_be_truncated":events.is_some_and(|events| events.len() >= TIMELINE_LIMIT),
         "scriptlet_trace":scriptlet_trace,
@@ -1571,7 +1616,7 @@ impl Trial {
 
 pub(crate) fn sample(
     view: &wry::WebView,
-    (experiment, body_scope): (ZeusPageExperiment, body_store::Scope),
+    (mut experiment, body_scope): (ZeusPageExperiment, body_store::Scope),
     reload: Option<ZeusReloadWitness>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
@@ -1605,34 +1650,26 @@ pub(crate) fn sample(
     };
     let adblock = super::super::content_filter::AdblockViewScope::new(view);
     let is_youtube = matches!(url.host_str(), Some("www.youtube.com" | "m.youtube.com"));
-    if experiment.is_spa() {
-        let pending = target.clone();
-        target.main_frame(&url, move |frame| {
-            if let Some(frame) = frame.filter(|_| pending.active()) {
-                start_spa(
-                    (pending, adblock),
-                    (experiment, body_scope),
-                    frame,
-                    is_youtube,
-                    done,
-                );
-            } else {
-                done(sample_failure(
-                    &pending,
-                    "cdp_enable",
-                    "spa_loader_unavailable",
-                ));
-            }
-        });
-        return;
-    }
+    experiment.page_capture_id = match &reload {
+        Some(witness) => witness.page_capture_id.clone(),
+        None => {
+            (experiment.async_capture != crate::ZeusAsyncCapture::default()).then(next_event_id)
+        }
+    };
+    let setup_id = reload
+        .is_none()
+        .then(|| experiment.page_capture_id.clone())
+        .flatten();
+    let cleanup_id = experiment.page_capture_id.clone();
+    let cleanup_target = target.clone();
     let current = target.current.clone();
     let (diagnostics, attempt) = reload.as_ref().map_or_else(
         || (CleanupDiagnostics::default(), None),
         |witness| (witness.cleanup.clone(), Some(witness.attempt.clone())),
     );
     let collector = reload.as_ref().and_then(ReloadNetwork::for_witness);
-    let done = Box::new(move |result| {
+    let done: super::Done = Box::new(move |result| {
+        stop_page_capture(&cleanup_target, cleanup_id.as_deref());
         if let Some(collector) = collector {
             collector.stop();
         }
@@ -1650,8 +1687,38 @@ pub(crate) fn sample(
             deliver();
         }
     });
-    let trial = reload.map_or(Trial::Measure, Trial::Reload);
-    sample_window((target, adblock), experiment, trial, is_youtube, done);
+    let pending = target.clone();
+    start_page_capture(
+        &target,
+        setup_id.as_deref(),
+        experiment.async_capture,
+        deadline.saturating_duration_since(Instant::now()),
+        move || {
+            if experiment.is_spa() {
+                let target = pending.clone();
+                target.main_frame(&url, move |frame| {
+                    if let Some(frame) = frame.filter(|_| pending.active()) {
+                        start_spa(
+                            (pending, adblock),
+                            (experiment, body_scope),
+                            frame,
+                            is_youtube,
+                            done,
+                        );
+                    } else {
+                        done(sample_failure(
+                            &pending,
+                            "cdp_enable",
+                            "spa_loader_unavailable",
+                        ));
+                    }
+                });
+            } else {
+                let trial = reload.map_or(Trial::Measure, Trial::Reload);
+                sample_window((pending, adblock), experiment, trial, is_youtube, done);
+            }
+        },
+    );
 }
 
 fn with_cleanup(mut result: Option<Value>, cleanup: &CleanupDiagnostics) -> Option<Value> {
@@ -1962,7 +2029,7 @@ fn start_spa(
             target,
             attempt,
             lifetime,
-            (overrides, diagnostics),
+            (overrides, diagnostics, None),
             after_install,
         );
     } else {
@@ -2165,10 +2232,6 @@ fn collect_sample(
         if experiment.async_capture != crate::ZeusAsyncCapture::default() {
             payload["async_causality"] = async_evidence.report(experiment.async_capture);
         }
-        async_trace::filter_legacy_timers(
-            &mut payload["runtime_diagnostics"],
-            experiment.async_capture,
-        );
         let bodies = match &trial {
             Trial::Reload(witness) => Some((witness.body_scope, &witness.bodies)),
             Trial::Spa(spa) => Some((spa.body_scope, &spa.network.bodies)),
@@ -2298,7 +2361,8 @@ fn collect_sample(
             timeline.command(
                 "Runtime.evaluate",
                 json!({
-                    "expression":STARTUP_TIMELINE,"returnByValue":true,"silent":true,
+                    "expression":timeline_expression(STARTUP_TIMELINE, experiment.page_capture_id.as_deref()),
+                    "returnByValue":true,"silent":true,
                     "timeout":deadline.saturating_duration_since(Instant::now()).as_millis() as u64
                 }),
                 move |mut reply| {
@@ -2468,6 +2532,11 @@ pub(crate) fn start_reload(
     let patterns = experiment.capture_body_url_patterns.clone();
     let limits = experiment.body_capture_limits;
     let async_capture = experiment.async_capture;
+    let page_capture_id = (async_capture != crate::ZeusAsyncCapture::default()).then(next_event_id);
+    let capture_preload = page_capture_id.as_ref().map(|id| {
+        let lifetime = window.min(deadline.saturating_duration_since(Instant::now()));
+        page_capture_script(id, async_capture, lifetime, true)
+    });
     let diagnostics = CleanupDiagnostics::default();
     let reload = {
         let target = target.clone();
@@ -2476,12 +2545,17 @@ pub(crate) fn start_reload(
         move |installed: bool| {
             let attempt = revoked.clone();
             let reply_diagnostics = diagnostics.clone();
+            let cleanup_target = target.clone();
+            let cleanup_id = page_capture_id.clone();
             let done = move |result: ReloadResult| match result {
                 Ok(witness) => done(Ok(witness)),
-                Err(mut failure) => retire_preload(&attempt, move || {
-                    reply_diagnostics.report(&mut failure["observer_diagnostics"]);
-                    done(Err(failure));
-                }),
+                Err(mut failure) => {
+                    stop_page_capture(&cleanup_target, cleanup_id.as_deref());
+                    retire_preload(&attempt, move || {
+                        reply_diagnostics.report(&mut failure["observer_diagnostics"]);
+                        done(Err(failure));
+                    });
+                }
             };
             if !installed {
                 done(Err(super::failure_payload(
@@ -2496,18 +2570,34 @@ pub(crate) fn start_reload(
                 url,
                 original,
                 (ignore_cache, window),
-                (patterns, revoked, limits, diagnostics, async_capture),
+                (
+                    patterns,
+                    revoked,
+                    limits,
+                    diagnostics,
+                    async_capture,
+                    page_capture_id,
+                ),
                 done,
             );
         }
     };
-    if !experiment.has_block_url_patterns() && !experiment.clear_cache && !experiment.disable_cache
+    if capture_preload.is_none()
+        && !experiment.has_block_url_patterns()
+        && !experiment.clear_cache
+        && !experiment.disable_cache
     {
         reload(true);
     } else {
         let lifetime =
             deadline.saturating_duration_since(Instant::now()) + window + Duration::from_secs(10);
-        BlockRules::install(target, revoked, lifetime, (experiment, diagnostics), reload);
+        BlockRules::install(
+            target,
+            revoked,
+            lifetime,
+            (experiment, diagnostics, capture_preload),
+            reload,
+        );
     }
 }
 
@@ -2520,12 +2610,13 @@ fn reload_document(
     url: url::Url,
     original: NavigationEpochTracker,
     (ignore_cache, window): (bool, Duration),
-    (patterns, revoked, limits, diagnostics, async_capture): (
+    (patterns, revoked, limits, diagnostics, async_capture, page_capture_id): (
         Vec<String>,
         Arc<AtomicBool>,
         crate::ZeusBodyCaptureLimits,
         CleanupDiagnostics,
         crate::ZeusAsyncCapture,
+        Option<String>,
     ),
     done: impl FnOnce(ReloadResult) + 'static,
 ) {
@@ -2602,6 +2693,7 @@ fn reload_document(
                 .with_borrow_mut(|collectors| collectors.push(Rc::downgrade(&network)));
             let ack = Rc::new(Cell::new(None));
             let pending = PendingReload {
+                page_capture_id,
                 target: reload.clone(),
                 ack: ack.clone(),
                 network,

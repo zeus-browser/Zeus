@@ -130,6 +130,7 @@ pub const ZEUS_MAX_OBSERVE_MS: u64 = 60_000;
 pub struct ZeusAsyncCapture {
     pub enabled: bool,
     pub min_timer_ms: u64,
+    timer_threshold_requested: bool,
 }
 
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
@@ -138,6 +139,7 @@ impl Default for ZeusAsyncCapture {
         Self {
             enabled: false,
             min_timer_ms: 250,
+            timer_threshold_requested: false,
         }
     }
 }
@@ -151,9 +153,10 @@ impl ZeusAsyncCapture {
                 None => false,
             },
             min_timer_ms: match args.get("min_timer_ms") {
-                Some(value) => value.as_u64().filter(|value| *value <= i32::MAX as u64)?,
+                Some(value) => value.as_u64().filter(|value| *value <= 60_000)?,
                 None => Self::default().min_timer_ms,
             },
+            timer_threshold_requested: args.get("min_timer_ms").is_some(),
         })
     }
 }
@@ -170,6 +173,7 @@ pub struct ZeusPageExperiment {
     pub capture_body_url_patterns: Vec<String>,
     pub body_capture_limits: ZeusBodyCaptureLimits,
     pub async_capture: ZeusAsyncCapture,
+    page_capture_id: Option<String>,
     pub metric_script: Option<String>,
     /// Optional reload-trial predicate (up to 8 KiB of JavaScript).
     pub target_ok_script: Option<String>,

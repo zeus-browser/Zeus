@@ -1784,3 +1784,198 @@ test("page preload preserves uninstrumented async APIs and transferable delivery
     assert.equal(baseline.exceptionIdentity, true);
     assert.equal(baseline.optionReads, 1);
 });
+
+test("timer-only capture preserves native behavior and reports ring overflow at a zero threshold", () => {
+    function run(observed) {
+        let id = 0;
+        const live = new Map();
+        const set = (callback, delay, ...args) => {
+            Number(delay);
+            live.set(++id, () => callback(...args));
+            return id;
+        };
+        const sentinel = {};
+        const { page } = installProbe({
+            setTimeout: set, setInterval: set,
+            clearTimeout: key => live.delete(Number(key)),
+            clearInterval: key => live.delete(Number(key)),
+        }, "top_frame", observed);
+        live.clear();
+        id = 0;
+        const diag = page.__zeusQaRuntimeDiag;
+        if (observed) assert.equal(diag.configure("test", 0, false, 500, true), true);
+        const order = [];
+        const ids = [page.setTimeout((...args) => order.push(args), 0, 1, 2),
+            page.setTimeout(() => order.push("ten"), 10),
+            page.setTimeout(() => assert.fail("cancelled"), 16),
+            page.setInterval(() => order.push("interval"), 16)];
+        const cleared = page.clearTimeout(ids[2]);
+        for (const key of ids) live.get(key)?.();
+        const intervalCleared = page.clearInterval(ids[3]);
+        let thrown;
+        try { page.setTimeout(() => {}, { valueOf() { throw sentinel; } }); }
+        catch (error) { thrown = error === sentinel; }
+        if (observed) {
+            assert.equal(diag.async_lifecycle, null);
+            const rows = diag.long_timers;
+            assert.deepEqual(Array.from(rows, row => [row.delay_ms, row.status]), [
+                [0, "fired"], [10, "fired"], [16, "cleared"], [16, "fired"],
+            ]);
+            assert.equal(rows[3].timer_kind, "interval");
+            assert.equal(rows[3].cleared_epoch_ms, 1000);
+            const callback = () => {};
+            for (let i = 0; i < 1100; i++) page.setTimeout(callback, 0);
+            assert.equal(diag.long_timers.length, 1000);
+            assert.deepEqual({ ...diag.captured_timers }, { total_events:1104, dropped_count:104, truncated:true });
+        }
+        return { order, ids, cleared, intervalCleared, thrown };
+    }
+    const baseline = run(false);
+    assert.deepEqual(run(true), baseline);
+    assert.deepEqual(baseline.order, [[1, 2], "ten", "interval"]);
+    assert.equal(baseline.thrown, true);
+});
+
+test("opt-in lifecycle links native callbacks and preserves observable results", () => {
+    // Isolate native EventTarget/MessagePort prototype changes and unhandled rejection.
+    const child = spawnSync(process.execPath, ["-"], { input:`
+        const { runInNewContext } = require("node:vm");
+        const { MessageChannel, MessagePort } = require("node:worker_threads");
+        const installProbe = ${installProbe};
+        const preload = ${JSON.stringify(preload)};
+        async function run(observed) {
+            let rafId = 0;
+            const frames = new Map();
+            // Node marks worker_threads deliveries untrusted. Model the browser's
+            // trusted delivery bit while retaining native clone/transfer and dispatch.
+            class BrowserEvent extends Event {
+                get isTrusted() { return this instanceof MessageEvent; }
+            }
+            const { page, fire } = installProbe({
+                Event: BrowserEvent, AbortSignal, MessageChannel, MessagePort, queueMicrotask,
+                requestAnimationFrame(callback) { frames.set(++rafId, callback); return rafId; },
+                cancelAnimationFrame(id) { frames.delete(id); },
+                flushRaf() { for (const fn of frames.values()) fn(16); frames.clear(); },
+                runTimer: id => fire(id),
+                nextRejection: () => new Promise(resolve => process.once("unhandledRejection", resolve))
+            }, "top_frame", observed);
+            if (observed) page.__zeusQaRuntimeDiag.configure("test", 0, true, 500, true);
+            const value = await runInNewContext(${JSON.stringify(String.raw`
+                (async () => {
+                    const originalThen = Promise.prototype.then;
+                    const order = [];
+                    const returns = [];
+                    const error = {};
+                    const target = new EventTarget();
+                    const ch = new MessageChannel();
+                    try {
+                        const finish = new Promise(resolve => {
+                            ch.port2.onmessage = event => {
+                                order.push(event.data.byteLength);
+                                const id = setTimeout((first, second) => {
+                                    order.push(first, second);
+                                    const cancelled = requestAnimationFrame(() => order.push("cancelled"));
+                                    returns.push(cancelAnimationFrame(cancelled));
+                                    returns.push(requestAnimationFrame(t => { order.push(t); resolve(); }));
+                                    flushRaf();
+                                    throw error;
+                                }, 5, "first", "second");
+                                returns.push(id);
+                                try { runTimer(id); } catch (thrown) { order.push(thrown === error); }
+                            };
+                        });
+                        const callback = { handleEvent() {
+                            order.push(this === callback);
+                            returns.push(queueMicrotask(() => {
+                                const buffer = new ArrayBuffer(8);
+                                returns.push(ch.port1.postMessage(buffer, [buffer]));
+                                order.push(buffer.byteLength);
+                            }));
+                        } };
+                        returns.push(target.addEventListener("go", callback, { once:true, passive:true }));
+                        target.addEventListener("go", callback);
+                        returns.push(target.dispatchEvent(new Event("go")));
+                        target.dispatchEvent(new Event("go"));
+                        target.addEventListener("go", callback);
+                        returns.push(target.removeEventListener("go", callback));
+                        target.dispatchEvent(new Event("go"));
+                        const captureListener = event => {
+                            order.push(event.cancelable);
+                            event.preventDefault();
+                        };
+                        target.addEventListener("captured", captureListener, { capture:true, passive:true });
+                        target.addEventListener("captured", captureListener, { capture:false });
+                        target.removeEventListener("captured", captureListener, { capture:true });
+                        returns.push(target.dispatchEvent(new Event("captured", { cancelable:true })));
+                        target.removeEventListener("captured", captureListener);
+                        target.dispatchEvent(new Event("captured"));
+                        let reads = 0;
+                        try {
+                            target.addEventListener("bad", callback, { get capture() { reads++; throw error; } });
+                        } catch (thrown) { order.push(thrown === error, reads); }
+                        try { ch.port1.postMessage(() => {}); } catch (thrown) { order.push(thrown.name); }
+                        try { ch.port1.postMessage({ get value() { throw error; } }); }
+                        catch (thrown) { order.push(thrown === error); }
+                        await finish;
+                        const rejected = nextRejection();
+                        returns.push(queueMicrotask(() => Promise.reject(error)));
+                        order.push((await rejected) === error, originalThen === Promise.prototype.then);
+                        return { order, returns };
+                    } finally {
+                        ch.port1.close();
+                        ch.port2.close();
+                    }
+                })()
+            `)}, page);
+            return [value, page.__zeusQaRuntimeDiag?.async_lifecycle];
+        }
+        (async () => {
+            const off = await run(false);
+            const on = await run(true);
+            process.stdout.write(JSON.stringify([off, on]));
+        })().catch(error => { process.stderr.write(String(error.stack)); process.exitCode = 1; });
+    `, encoding:"utf8", timeout:5000 });
+    assert.equal(child.status, 0, child.stderr || String(child.error));
+    const [[off], [on, lifecycle]] = JSON.parse(child.stdout);
+    assert.deepEqual(on, off);
+    assert.deepEqual(on.order, [true, true, true, 1, "DataCloneError", true, 0, 8, "first", "second", 16, true, true, true]);
+    const rows = new Map(lifecycle.events.map(row => [row.event_id, row]));
+    assert.equal(rows.size, lifecycle.total_events);
+    assert.equal(lifecycle.dropped_count, 0);
+    assert.ok(lifecycle.unobserved_reasons.includes("native_promise_then_unpatched_use_cdp_async_stack"));
+    assert.ok(lifecycle.events.some(row => row.phase === "threw" && row.async_kind === "timer"));
+    assert.ok(lifecycle.events.some(row => row.phase === "cancelled" && row.async_kind === "raf"));
+    let row = lifecycle.events.find(row => row.async_kind === "raf" && row.phase === "executed");
+    const kinds = [];
+    while (row) {
+        assert.equal(row.causal_certainty, "direct");
+        if (row.phase === "executed") kinds.push(row.async_kind);
+        row = rows.get(row.parent_event_id);
+    }
+    assert.deepEqual(kinds, ["raf", "timer", "message_channel", "microtask", "event_listener"]);
+});
+
+test("async lifecycle reports dropped events and stops admitting work for an expired capture", () => {
+    const pending = [];
+    const { page, at } = installProbe({ queueMicrotask: callback => pending.push(callback) });
+    const diag = page.__zeusQaRuntimeDiag;
+    assert.equal(diag.configure("run1", 0, true, 20, false), true);
+    assert.equal(diag.configure("run2", 0, true, 20, false), false);
+    for (let i = 0; i < 100; i++) page.queueMicrotask(() => {});
+    for (const callback of pending) callback();
+    const report = diag.async_lifecycle;
+    assert.equal(report.total_events, 300);
+    assert.equal(report.events.length, 256);
+    assert.equal(report.dropped_count, 44);
+    assert.equal(report.truncated, true);
+    assert.ok(report.unobserved_reasons.includes("event_listeners_require_document_start"));
+    at(21);
+    page.queueMicrotask(() => {});
+    pending.at(-1)();
+    assert.equal(diag.async_lifecycle.total_events, 300);
+    assert.equal(diag.configure("run2", 0, true, 20, false), true);
+    diag.stop("run1");
+    page.queueMicrotask(() => {});
+    pending.at(-1)();
+    assert.equal(diag.async_lifecycle.total_events, 3);
+});

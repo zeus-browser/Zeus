@@ -518,6 +518,10 @@ impl Run {
                 "data_consumption",
             ),
             (&summary["runtime_diagnostics"]["long_timers"], "long_timer"),
+            (
+                &summary["runtime_diagnostics"]["async_lifecycle"]["events"],
+                "async_lifecycle",
+            ),
             (&summary["async_causality"]["events"], "async_causality"),
         ] {
             for event in events.as_array().into_iter().flatten() {
@@ -525,9 +529,10 @@ impl Run {
                     continue;
                 };
                 fields.insert("run_id".into(), json!(self.metadata.run_id));
-                if sub_kind == "async_causality" {
-                    let kind = match event["sub_kind"].as_str() {
-                        Some("native_async_stack_segment") => "native_async_stack_segment",
+                if matches!(sub_kind, "async_causality" | "async_lifecycle") {
+                    let kind = match (sub_kind, event["sub_kind"].as_str()) {
+                        ("async_lifecycle", _) => "async_lifecycle",
+                        (_, Some("native_async_stack_segment")) => "native_async_stack_segment",
                         _ => "async_causality",
                     };
                     fields.insert("layer".into(), json!("async_causality"));
@@ -842,6 +847,74 @@ mod tests {
         assert_eq!(stack["collected_epoch_ms"], 15);
         assert!(stack["event_epoch_ms"].is_null());
         assert_eq!(graph["edges"][0]["from"], "stack");
+    }
+
+    #[test]
+    fn zeus_model_runs_store_archives_page_lifecycle_for_reverse_graphs() {
+        let database = Arc::new(ZeusResearchDb::open_in_memory().unwrap());
+        let runs = RunsStore::with_test_database(database.clone());
+        let scope = (ProfileId::from(1), None);
+        let mut events = Vec::new();
+        let mut parent = None;
+        for (index, kind) in [
+            "event_listener",
+            "microtask",
+            "message_channel",
+            "timer",
+            "raf",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for phase in ["registered", "executed"] {
+                let id = format!("pg_1_test:{}", events.len() + 1);
+                events.push(json!({
+                    "event_id":id,"parent_event_id":parent,"phase":phase,"async_kind":kind,
+                    "async_id":format!("pg_1_test:{}", index + 11),"epoch_ms":10 + index,
+                    "async_stack_source":"page_observer","causal_certainty":"direct"
+                }));
+                parent = Some(id);
+            }
+        }
+        runs.record(
+            scope,
+            Kind::Experiment,
+            &json!({
+                "nav_id":"nav12","runtime_diagnostics":{"async_lifecycle":{"events":events}}
+            }),
+        );
+        let key = research_scope_key(scope);
+        let counts = database.query_sql(
+            &key,
+            "SELECT COUNT(*) FROM v_events WHERE layer='async_causality' AND sub_kind='async_lifecycle'",
+            20,
+            0,
+        ).unwrap();
+        assert_eq!(counts["rows"], json!([[10]]));
+        let reverse = |seed| {
+            database
+                .traverse_event_graph(&key, None, seed, None, None, "reverse", 6, 20, false)
+                .unwrap()
+        };
+        let first = reverse(parent.as_deref());
+        let first_nodes = first["nodes"].as_array().unwrap();
+        assert_eq!(first_nodes.len(), 7);
+        let second = reverse(first_nodes.last().unwrap()["event_id"].as_str());
+        let second_nodes = second["nodes"].as_array().unwrap();
+        let nodes: Vec<_> = first_nodes
+            .iter()
+            .chain(second_nodes.iter().skip(1))
+            .collect();
+        assert_eq!(nodes.len(), 10);
+        for (actual, expected) in nodes.iter().zip(events.iter().rev()) {
+            assert_eq!(actual["event_id"], expected["event_id"]);
+            assert_eq!(actual["parent_event_id"], expected["parent_event_id"]);
+            assert_eq!(actual["layer"], "async_causality");
+            assert_eq!(actual["sub_kind"], "async_lifecycle");
+            assert_eq!(actual["async_stack_source"], "page_observer");
+        }
+        assert_eq!(first["edges"].as_array().unwrap().len(), 6);
+        assert_eq!(second["edges"].as_array().unwrap().len(), 3);
     }
 
     #[test]

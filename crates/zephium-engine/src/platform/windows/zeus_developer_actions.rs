@@ -17,11 +17,13 @@ use webview2_com::{
 use windows::core::{Interface, HSTRING};
 use wry::WebViewExtWindows;
 
+#[cfg(test)]
+use super::zeus_developer_telemetry::runtime_diagnostics;
 use super::zeus_developer_telemetry::{
-    clock_skew_ms, correlate_data_consumptions_with_network,
+    capture_runtime_diagnostics, clock_skew_ms, correlate_data_consumptions_with_network,
     correlate_scriptlet_trace_with_network, diagnostic_path, drop_media_pipeline_event, epoch_ms,
     include_dropped_epoch, media_pipeline, media_pipeline_drop_field, navigation_transitions,
-    origin_path, page_session_id, runtime_diagnostics, scriptlet_observer_overhead,
+    next_event_id, origin_path, page_capture_script, page_session_id, scriptlet_observer_overhead,
     scriptlet_trace_dropped_range, scriptlet_trace_event, youtube_timeline_event,
     MAX_SCRIPTLET_TRACE_EVENTS,
 };
@@ -817,7 +819,10 @@ impl Target {
             "Page.captureScreenshot" => MAX_SCREENSHOT_REPLY_BYTES,
             "Runtime.evaluate"
                 if matches!(
-                    params["expression"].as_str(),
+                    params["expression"]
+                        .as_str()
+                        .and_then(|expression| expression.rsplit_once("\n("))
+                        .map(|(source, _)| source),
                     Some(TIMELINE | experiment::STARTUP_TIMELINE)
                 ) =>
             {
@@ -2420,25 +2425,34 @@ async duration => {
 }
 "#;
 
-const TIMELINE: &str = r#"(() => {
+const TIMELINE: &str = r#"((captureId) => {
     const yt = window.__zeusQaYtTimeline?.events;
     const st = window.__zeusQaScriptletTrace;
     const scriptlet = st?.events;
     const pipeline = window.__zeusQaMediaPipeline;
     const nav = window.__zeusQaNavTransitions;
     const runtime = window.__zeusQaRuntimeDiag;
+    const configured = captureId !== null && runtime?.capture_id === captureId;
     return { yt, scriptlet, scriptlet_dropped: st?.dropped, scriptlet_dropped_range: st?.droppedRange,
         scriptlet_observer_overhead: st?.overhead,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events},
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
+                              capture_id:configured ? captureId : null,
+                              min_timer_ms:configured ? runtime.min_timer_ms : null,
+                              async_lifecycle:configured ? runtime.async_lifecycle : null,
+                              captured_timers:configured ? runtime.captured_timers : null,
                               dropped_long_timers:runtime?.dropped_long_timers,
                               dropped_long_timers_range:runtime?.dropped_long_timers_range,
                               data_consumptions:runtime?.data_consumptions},
         media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped,
                          dropped_range:pipeline?.dropped_range, buffer_appends_dropped:pipeline?.buffer_appends_dropped,
                          buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary} };
-})()"#;
+})"#;
+
+fn timeline_expression(source: &str, capture_id: Option<&str>) -> String {
+    format!("{source}\n({})", json!(capture_id))
+}
 
 fn metrics(raw: Value) -> Option<Value> {
     let mut metrics = serde_json::Map::new();
@@ -2651,6 +2665,43 @@ struct TrackedResponse {
     ump_query: bool,
 }
 
+fn start_page_capture(
+    target: &Target,
+    id: Option<&str>,
+    options: crate::ZeusAsyncCapture,
+    duration: Duration,
+    done: impl FnOnce() + 'static,
+) {
+    let Some(id) = id else {
+        done();
+        return;
+    };
+    let duration = duration.min(target.deadline.saturating_duration_since(Instant::now()));
+    target.command(
+        "Runtime.evaluate",
+        json!({
+            "expression":page_capture_script(id, options, duration, false),
+            "returnByValue":true,"silent":true,"timeout":duration.as_millis().max(1)
+        }),
+        move |_| done(),
+    );
+}
+
+fn stop_page_capture(target: &Target, id: Option<&str>) {
+    if let Some(id) = id {
+        // A revoked observation may retire its exact capture, without reading
+        // data or stopping a newer observation in the current document.
+        Target::command_on(
+            &target.core,
+            "Runtime.evaluate",
+            json!({"expression":format!(
+                "void window.__zeusQaRuntimeDiag?.stop({})", json!(id)
+            ),"returnByValue":true,"silent":true,"timeout":100}),
+            |_| {},
+        );
+    }
+}
+
 struct Observation {
     target: Target,
     done: Completion,
@@ -2671,6 +2722,7 @@ struct Observation {
     network: RefCell<Option<Rc<NetworkLease>>>,
     network_trace: RefCell<network::Trace>,
     async_capture: crate::ZeusAsyncCapture,
+    page_capture_id: Option<String>,
     async_lease: RefCell<Option<async_trace::Lease>>,
     adblock_scope: super::content_filter::AdblockViewScope,
     loading_failed: Cell<u16>,
@@ -2745,6 +2797,7 @@ impl Observation {
         self.snapshot.take();
         drop(self.receivers.take());
         drop(self.async_lease.take());
+        stop_page_capture(&self.target, self.page_capture_id.as_deref());
         if let Some(payload) = &mut result {
             self.cleanup.report(&mut payload["observer_diagnostics"]);
         }
@@ -2909,7 +2962,8 @@ impl Observation {
             payload["metrics"] = json!(reply.and_then(metrics));
             let last = sample.clone();
             sample.target.command("Runtime.evaluate", json!({
-                "expression":TIMELINE,"returnByValue":true,"silent":true,
+                "expression":timeline_expression(TIMELINE, sample.page_capture_id.as_deref()),
+                "returnByValue":true,"silent":true,
                 "timeout":sample.target.deadline.saturating_duration_since(Instant::now()).as_millis() as u64
             }), move |reply| last.deliver(payload, reply, is_youtube, started, drain));
         });
@@ -2990,9 +3044,11 @@ impl Observation {
             .then(|| self.loading_failed.get()));
         let mut trace = self.network_trace.borrow_mut();
         let network_completeness = self.network_enabled.get().then(|| trace.completeness());
-        let mut runtime = runtime_diagnostics(
+        let mut runtime = capture_runtime_diagnostics(
             val.map_or(&Value::Null, |v| &v["runtime_diagnostics"]),
             None,
+            self.async_capture,
+            self.page_capture_id.as_deref(),
         );
         runtime["retry_summary"] = trace.retry_summary();
         let nav_id = trace.nav_id().to_owned();
@@ -3002,7 +3058,6 @@ impl Observation {
                 std::mem::take(&mut trace.async_evidence).report(self.async_capture);
         }
         drop(trace);
-        async_trace::filter_legacy_timers(&mut runtime, self.async_capture);
         correlate_data_consumptions_with_network(&mut runtime, &events);
         payload["runtime_diagnostics"] = runtime;
         correlate_scriptlet_trace_with_network(&mut scriptlet_events, &events);
@@ -3850,6 +3905,7 @@ pub(crate) fn observe(
         capture_patterns: effective_patterns,
         body_scope,
         async_capture,
+        page_capture_id: (async_capture != crate::ZeusAsyncCapture::default()).then(next_event_id),
         async_lease: RefCell::default(),
         bodies: RefCell::new(BodyCaptures {
             limits,
@@ -3957,7 +4013,23 @@ fn start_observation(pending: Rc<Observation>, duration_ms: u64, is_youtube: boo
             let after_runtime = after_performance.clone();
             let enable_network = move || {
                 let after_network = after_runtime.clone();
-                let start = move || after_network.start(context, duration_ms, is_youtube);
+                let start = move || {
+                    let target = after_network.target.clone();
+                    start_page_capture(
+                        &target,
+                        after_network.page_capture_id.as_deref(),
+                        after_network.async_capture,
+                        Duration::from_millis(duration_ms),
+                        {
+                            let sample = after_network.clone();
+                            move || {
+                                if sample.done.borrow().is_some() && sample.target.active() {
+                                    sample.start(context, duration_ms, is_youtube);
+                                }
+                            }
+                        },
+                    );
+                };
                 if network {
                     after_runtime.enable("Network", start);
                 } else {

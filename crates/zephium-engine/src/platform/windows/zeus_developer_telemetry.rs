@@ -485,7 +485,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         for (let i = rows.length - 1; i >= 0; i--) {
             const row = rows[i];
             if (!row.caller_stack) continue;
-            const bytes = __stringify(row.caller_stack).length + __stringify(row.primary_caller).length + 35;
+            const bytes = __stringify(row.caller_stack).length + (__stringify(row.primary_caller)?.length ?? 0) + 35;
             if (bytes <= remaining) remaining -= bytes;
             else rows[i] = __traceFreeze({ ...row, caller_stack: null, primary_caller: null });
         }
@@ -810,6 +810,302 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     }
 
     if (!window.__zeusQaRuntimeDiag) {
+        const nativeInterval = window.setInterval;
+        const nativeRaf = window.requestAnimationFrame;
+        const nativeCancelRaf = window.cancelAnimationFrame;
+        const nativeMicrotask = window.queueMicrotask;
+        const NativeChannel = window.MessageChannel;
+        const channelPort1 = __getter(NativeChannel?.prototype, "port1");
+        const channelPort2 = __getter(NativeChannel?.prototype, "port2");
+        const portPrototype = window.MessagePort?.prototype;
+        const nativePost = portPrototype?.postMessage;
+        const onmessage = portPrototype && __traceDescriptor(portPrototype, "onmessage");
+        const reflectGet = Reflect.get;
+        const construct = Reflect.construct;
+        const targetPrototype = EventTarget.prototype;
+        const listen = targetPrototype.addEventListener;
+        const unlisten = targetPrototype.removeEventListener;
+        const aborted = __getter(window.AbortSignal?.prototype, "aborted");
+        // Chromium exposes isTrusted as an unforgeable own accessor.
+        const trusted = (() => {
+            try { return __getter(new window.Event(""), "isTrusted"); } catch {}
+        })();
+        const outgoing = new __WeakMap();
+        const incoming = new __WeakMap();
+        const deliveries = new __WeakMap();
+        const rafs = new __Map();
+        const ASYNC_CAP = 256;
+        let capture, currentEvent, sequence = 0;
+        let asyncInstalled = false, intervalInstalled = false, listenersInstalled = false;
+        const activeCapture = () => capture && __elapsed() <= capture.until ? capture : null;
+        const eventId = () => pageSessionId + ":" + ++sequence;
+        const note = (reason, session = activeCapture()) => {
+            if (session) __traceWeakSetAdd(session.reasons, reason);
+        };
+        const gaps = {
+            promise:{ name:"native_promise_then_unpatched_use_cdp_async_stack" },
+            late:{ name:"callbacks_registered_before_capture_unobserved" },
+            listeners:{ name:"event_listeners_require_document_start" },
+            timerArguments:{ name:"native_timer_argument_coercion_unobserved" },
+            delivery:{ name:"message_port_peer_or_delivery_unobserved" },
+            api:{ name:"async_api_unavailable_or_replaced" },
+            abort:{ name:"abort_signal_listener_removal_unobserved" },
+            crossRealm:{ name:"message_port_cross_realm_or_unwrapped_sends_unobserved" }
+        };
+        const reasons = __arrayMap(__keys(gaps), key => gaps[key]);
+        const emit = (entry, phase, parent) => {
+            const session = activeCapture();
+            if (!entry || entry.captureId !== session?.id) return null;
+            const event_id = eventId();
+            const t_ms = __round(__elapsed());
+            const epoch_ms = __round(__origin + t_ms);
+            const index = session.total++ % ASYNC_CAP;
+            if (session.rows[index]) {
+                session.droppedRange = includeDroppedEpoch(session.droppedRange, session.rows[index].epoch_ms);
+            }
+            session.rows[index] = {
+                event_id, parent_event_id:parent ?? null, async_id:entry.id, async_kind:entry.kind,
+                phase, delay_ms:entry.delay, epoch_ms, t_ms, causal_certainty:"direct",
+                caller_stack:phase === "registered" ? entry.stack : null
+            };
+            return event_id;
+        };
+        const register = (kind, delay = null, caller = null) => {
+            const session = activeCapture();
+            if (!session?.enabled) return null;
+            const entry = { __proto__:null, captureId:session.id, id:eventId(), kind, delay,
+                stack:(caller ?? __traceCaller()).caller_stack };
+            entry.registered = emit(entry, "registered", currentEvent);
+            return entry;
+        };
+        const cancel = entry => emit(entry, "cancelled", entry?.registered);
+        const invoke = (entry, callback, receiver, args) => {
+            let execution;
+            try { execution = emit(entry, "executed", entry?.registered); } catch {}
+            if (!execution) return apply(callback, receiver, args);
+            const previous = currentEvent;
+            currentEvent = execution;
+            let phase = "completed";
+            try {
+                return apply(callback, receiver, args);
+            } catch (error) {
+                phase = "threw";
+                throw error;
+            } finally {
+                currentEvent = previous;
+                try { emit(entry, phase, execution); } catch {}
+            }
+        };
+        const loseDelivery = queue => {
+            if (!queue) return;
+            queue.lost = true;
+            queue.pending = null;
+            note(gaps.delivery);
+        };
+        const messageEntry = (receiver, event) => {
+            const queue = __traceWeakGet(incoming, receiver);
+            if (!queue || !trusted || !apply(trusted, event, [])) return null;
+            if (__traceWeakHas(deliveries, event)) return __traceWeakGet(deliveries, event);
+            const entry = queue.pending;
+            queue.pending = null;
+            __traceWeakSet(deliveries, event, entry);
+            if (!entry) note(gaps.delivery);
+            return entry;
+        };
+        // Keep native dispatch, options conversion, and callback identity in charge.
+        const installListeners = () => {
+            const owners = new __WeakMap();
+            const proto = targetPrototype;
+            if (proto.addEventListener !== listen || proto.removeEventListener !== unlisten) return false;
+            const listenerProxy = (native, adding) => new __Proxy(native, {
+                apply: function __traceListenerApply(fn, owner, args) {
+                    const listener = args[1];
+                    if (!__traceReference(listener) || !__traceReference(owner)) return apply(fn, owner, args);
+                    // Check the native receiver before performing observable Web IDL conversions.
+                    apply(unlisten, owner, ["", null]);
+                    const type = `${args[0]}`;
+                    const options = args[2];
+                    const dictionary = __traceReference(options);
+                    const capture = dictionary ? !!reflectGet(options, "capture") : !!options;
+                    let once = false, signal;
+                    if (dictionary) {
+                        args[2] = new __Proxy({ __proto__:null }, {
+                            get(_, key) {
+                                if (key === "capture") return capture;
+                                const value = reflectGet(options, key);
+                                if (key === "once") once = !!value;
+                                if (key === "signal") signal = value;
+                                return value;
+                            }
+                        });
+                    }
+                    args[0] = type;
+                    let types = __traceWeakGet(owners, owner);
+                    if (!types && adding) __traceWeakSet(owners, owner, types = new __WeakMap());
+                    let keys = types && __traceWeakGet(types, listener);
+                    if (!keys && adding) __traceWeakSet(types, listener, keys = new __Map());
+                    const key = (capture ? "1" : "0") + type;
+                    const queue = type === "message" ? __traceWeakGet(incoming, owner) : null;
+                    let slot = keys && __traceMapGet(keys, key);
+                    if (!slot && adding) {
+                        slot = { __proto__:null, pending:0, added:false, wrapper:function __traceEventListener(event) {
+                            const deliver = queue && messageEntry(this, event);
+                            if (slot.once && __traceMapGet(keys, key) === slot) {
+                                slot.added = false;
+                                if (slot.pending === 0) __traceMapDelete(keys, key);
+                                if (queue && --queue.listeners === 0 && !queue.handler) loseDelivery(queue);
+                            }
+                            const call = typeof listener === "function" ? listener : function __traceHandleEvent(...args) {
+                                return apply(listener.handleEvent, listener, args);
+                            };
+                            return deliver ? invoke(deliver, call, this, arguments)
+                                : invoke(slot.entry, call, this, arguments);
+                        }};
+                        // A getter for once/passive/signal may reenter add/remove.
+                        // Native deduplication must see the same callback during that call.
+                        __traceMapSet(keys, key, slot);
+                    }
+                    if (!slot) return apply(fn, owner, args);
+                    args[1] = slot.wrapper;
+                    slot.pending++;
+                    try {
+                        const result = apply(fn, owner, args);
+                        try {
+                            if (!adding && slot.added) {
+                                if (queue && --queue.listeners === 0 && !queue.handler) loseDelivery(queue);
+                                slot.added = false;
+                                cancel(slot.entry);
+                            }
+                            if (adding && !(signal && aborted && apply(aborted, signal, []))) {
+                                const duplicate = slot.added && (!slot.signal || !aborted ||
+                                    !apply(aborted, slot.signal, []));
+                                if (!duplicate) {
+                                    slot.once = once;
+                                    slot.signal = signal;
+                                    if (queue && !slot.added) queue.listeners++;
+                                    if (queue && signal) loseDelivery(queue);
+                                    slot.added = true;
+                                    slot.entry = register("event_listener");
+                                    if (signal) note(gaps.abort);
+                                }
+                            }
+                        } catch {}
+                        return result;
+                    } finally {
+                        if (--slot.pending === 0 && !slot.added) __traceMapDelete(keys, key);
+                    }
+                }
+            });
+            proto.addEventListener = listenerProxy(listen, true);
+            proto.removeEventListener = listenerProxy(unlisten, false);
+            return true;
+        };
+        const installAsync = () => {
+            if (asyncInstalled) return;
+            asyncInstalled = true;
+            const install = (key, native, kind) => {
+                if (typeof native !== "function" || window[key] !== native) {
+                    note(gaps.api);
+                    return;
+                }
+                window[key] = new __Proxy(native, {
+                    apply: function __traceSchedule(fn, receiver, args) {
+                        const callback = args[0];
+                        if (!activeCapture()?.enabled || typeof callback !== "function") return apply(fn, receiver, args);
+                        let entry, id;
+                        args[0] = function __traceScheduledCallback(...params) {
+                            if (kind === "raf") __traceMapDelete(rafs, id);
+                            return invoke(entry, callback, this, params);
+                        };
+                        id = apply(fn, receiver, args);
+                        try {
+                            entry = register(kind);
+                            if (kind === "raf" && entry && __mapSize(rafs) < ASYNC_CAP) __traceMapSet(rafs, id, entry);
+                        } catch {}
+                        return id;
+                    }
+                });
+            };
+            install("requestAnimationFrame", nativeRaf, "raf");
+            install("queueMicrotask", nativeMicrotask, "microtask");
+            if (window.cancelAnimationFrame === nativeCancelRaf) {
+                wrap(window, "cancelAnimationFrame", (_, args) => {
+                    if (typeof args[0] !== "number" && typeof args[0] !== "string") return;
+                    const id = __Number(args[0]) >>> 0;
+                    const entry = __traceMapGet(rafs, id);
+                    __traceMapDelete(rafs, id);
+                    cancel(entry);
+                });
+            }
+            if (typeof NativeChannel !== "function" || window.MessageChannel !== NativeChannel ||
+                !nativePost || portPrototype.postMessage !== nativePost) {
+                note(gaps.api);
+                return;
+            }
+            window.MessageChannel = new __Proxy(NativeChannel, {
+                construct: function __traceChannel(fn, args, newTarget) {
+                    const channel = construct(fn, args, newTarget);
+                    try {
+                        if (activeCapture()?.enabled) {
+                            const a = channelPort1 ? apply(channelPort1, channel, []) : __traceDescriptor(channel, "port1")?.value;
+                            const b = channelPort2 ? apply(channelPort2, channel, []) : __traceDescriptor(channel, "port2")?.value;
+                            const pair = (sender, receiver) => {
+                                const queue = { __proto__:null, pending:null, lost:false, listeners:0, handler:false };
+                                __traceWeakSet(outgoing, sender, queue);
+                                __traceWeakSet(incoming, receiver, queue);
+                            };
+                            pair(a, b);
+                            pair(b, a);
+                        }
+                    } catch { note(gaps.delivery); }
+                    return channel;
+                }
+            });
+            wrap(portPrototype, "postMessage", sender => {
+                const queue = __traceWeakGet(outgoing, sender);
+                const entry = register("message_channel");
+                // A missed delivery (including messageerror) must never shift the
+                // parent of a later message. Observe a single outstanding send
+                // with an existing page handler. Attach no observer listeners.
+                if (!entry || !queue || queue.lost || queue.pending ||
+                    (!queue.handler && queue.listeners === 0)) {
+                    loseDelivery(queue);
+                    if (entry) note(gaps.delivery);
+                    return;
+                }
+                queue.pending = entry;
+            });
+            const currentOnmessage = __traceDescriptor(portPrototype, "onmessage");
+            if (onmessage?.get && onmessage?.set && currentOnmessage?.configurable &&
+                currentOnmessage.get === onmessage.get && currentOnmessage.set === onmessage.set) {
+                const handlers = new __WeakMap();
+                __traceDefine(portPrototype, "onmessage", { ...currentOnmessage,
+                    get() {
+                        const callback = apply(onmessage.get, this, []);
+                        const handler = __traceWeakGet(handlers, this);
+                        return handler && handler.wrapper === callback ? handler.callback : callback;
+                    },
+                    set(callback) {
+                        const queue = __traceWeakGet(incoming, this);
+                        if (!queue) return apply(onmessage.set, this, [callback]);
+                        if (typeof callback !== "function") {
+                            const result = apply(onmessage.set, this, [callback]);
+                            queue.handler = false;
+                            if (queue.listeners === 0) loseDelivery(queue);
+                            __traceWeakDelete(handlers, this);
+                            return result;
+                        }
+                        const wrapper = function __tracePortMessage(event) {
+                            return invoke(messageEntry(this, event), callback, this, arguments);
+                        };
+                        const result = apply(onmessage.set, this, [wrapper]);
+                        queue.handler = true;
+                        __traceWeakSet(handlers, this, { callback, wrapper });
+                        return result;
+                    }
+                });
+            }
+        };
         const PINNED_TIMERS = 128;
         const TAIL_TIMERS = 872;
         const initialTimers = [];
@@ -822,7 +1118,6 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const timersById = new __Map();
         const timerCallerCache = new __WeakMap();
         const dataConsumptions = [];
-        const listen = EventTarget.prototype.addEventListener;
         let totalLongTimers = 0;
         const record = (rows, fields) => {
             const t = __elapsed();
@@ -840,6 +1135,50 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         };
         __traceDefine(window, "__zeusQaRuntimeDiag", {
             value: __traceFreeze({
+                configure(id, minimum, enabled, lifetime, early) {
+                    if (!__traceId(id) || !__safeInteger(minimum) || minimum < 0 || minimum > 60000 ||
+                        !__finite(lifetime) || lifetime <= 0 || lifetime > 120000) return false;
+                    if (activeCapture()) return false;
+                    capture = { __proto__:null, id, minimum, enabled:enabled === true, until:__elapsed() + lifetime,
+                        total:0, timerTotal:0, timerDropped:0, rows:__setPrototype(new __Array(ASYNC_CAP), null),
+                        reasons:new __WeakSet(), droppedRange:null };
+                    if (!intervalInstalled) {
+                        intervalInstalled = window.setInterval === nativeInterval && installTimer("setInterval");
+                    }
+                    if (capture.enabled) {
+                        note(gaps.promise);
+                        note(gaps.crossRealm);
+                        if (!early) note(gaps.late);
+                        if (early && !listenersInstalled) {
+                            try { listenersInstalled = installListeners(); } catch {}
+                        }
+                        if (!listenersInstalled) note(gaps.listeners);
+                        if (!intervalInstalled) note(gaps.api);
+                        try { installAsync(); } catch { note(gaps.api); }
+                    }
+                    return true;
+                },
+                stop(id) { if (capture?.id === id) capture.until = -1; },
+                get capture_id() { return capture?.id; },
+                get min_timer_ms() { return capture?.minimum ?? 250; },
+                get captured_timers() {
+                    if (!capture) return null;
+                    return { total_events:capture.timerTotal, dropped_count:capture.timerDropped,
+                        truncated:capture.timerDropped > 0 };
+                },
+                get async_lifecycle() {
+                    if (!capture?.enabled) return null;
+                    const count = __min(capture.total, ASYNC_CAP);
+                    const start = capture.total - count;
+                    const events = __snap({length:count}, (_, i) => ({ ...capture.rows[(start + i) % ASYNC_CAP] }));
+                    return {
+                        events:__traceBudgetCallers(events, 8 * 1024),
+                        total_events:capture.total, dropped_count:start, truncated:start > 0,
+                        dropped_range:capture.droppedRange && { ...capture.droppedRange },
+                        unobserved_reasons:__arrayMap(__arrayFilter(reasons, reason =>
+                            __traceWeakSetHas(capture.reasons, reason)), reason => reason.name)
+                    };
+                },
                 get long_timers() {
                     const rows = __arraySlice(initialTimers);
                     const start = (nextTimer + recentTimers.length - recentTimerCount) % recentTimers.length;
@@ -870,19 +1209,26 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 get data_consumptions() { return __arrayMap(dataConsumptions, row => ({ ...row })); }
             })
         });
-        try {
-            window.setTimeout = new __Proxy(window.setTimeout, {
+        const installTimer = method => {
+            const original = window[method];
+            if (typeof original !== "function") return false;
+            const interval = method === "setInterval";
+            window[method] = new __Proxy(original, {
                 apply: function __traceTimerApply(native, receiver, args) {
+                    const session = activeCapture();
+                    if (interval && !session) return apply(native, receiver, args);
                     const callback = args[0];
                     const delay = args[1];
                     // Native handles string callbacks and delays with custom coercion.
                     if (typeof callback !== "function" ||
-                        (typeof delay !== "number" && typeof delay !== "string")) {
+                        (delay !== undefined && delay !== null && typeof delay !== "boolean" &&
+                         typeof delay !== "number" && typeof delay !== "string")) {
+                        if (session?.enabled) note(gaps.timerArguments, session);
                         return apply(native, receiver, args);
                     }
-                    const delayMs = delay | 0;
-                    if (delayMs < 250) return apply(native, receiver, args);
-                    let scheduled, attribution, wrapped, id;
+                    const delayMs = __max(0, delay | 0);
+                    if (delayMs < (session?.minimum ?? 250)) return apply(native, receiver, args);
+                    let scheduled, attribution, wrapped, id, entry, observedRow;
                     try {
                         scheduled = __elapsed();
                         if (__traceWeakHas(timerCallerCache, callback)) {
@@ -896,16 +1242,19 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                             activeTimerId = null;
                             try {
                                 const row = __traceMapGet(timersById, id);
-                                if (row?.t_ms === scheduled && row.status === "pending") {
+                                if (row && row === observedRow && (row.status === "pending" ||
+                                    (interval && row.status === "fired"))) {
                                     const now = __elapsed();
-                                    row.status = "fired";
-                                    row.fired_epoch_ms = __round(__origin + now);
-                                    row.actual_delay_ms = __round(now - scheduled);
+                                    if (row.status === "pending") {
+                                        row.status = "fired";
+                                        row.fired_epoch_ms = __round(__origin + now);
+                                        row.actual_delay_ms = __round(now - scheduled);
+                                    }
                                     activeTimerId = id;
                                 }
                             } catch {}
                             try {
-                                return apply(callback, this, params);
+                                return invoke(entry, callback, this, params);
                             } finally {
                                 activeTimerId = prev;
                             }
@@ -914,18 +1263,25 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     } catch {}
                     id = apply(native, receiver, args);
                     try {
-                        if (wrapped) {
+                        if (wrapped && __safeInteger(id) && id > 0) {
+                            entry = register("timer", delayMs);
                             const row = {
                                 timer_id:id, scheduled_epoch_ms:__round(__origin + scheduled),
                                 t_ms:scheduled, delay_ms:delayMs, caller:attribution.caller ?? "unknown",
                                 caller_stack:attribution.caller_stack, primary_caller:attribution.primary_caller, status:"pending",
-                                fired_epoch_ms:null, actual_delay_ms:null, cleared_epoch_ms:null
+                                fired_epoch_ms:null, actual_delay_ms:null, cleared_epoch_ms:null,
+                                ...(session ? { capture_id:session.id } : {}),
+                                ...(interval ? { timer_kind:"interval" } : {})
                             };
+                            observedRow = row;
+                            if (session) session.timerTotal++;
+                            __traceDefine(row, "entry", {value:entry});
                             if (initialTimers.length < PINNED_TIMERS) {
                                 __arrayPush(initialTimers, row);
                             } else {
                                 const oldest = recentTimers[nextTimer];
                                 if (oldest) {
+                                    if (capture && oldest.capture_id === capture.id) capture.timerDropped++;
                                     if (__traceMapGet(timersById, oldest.timer_id) === oldest) __traceMapDelete(timersById, oldest.timer_id);
                                     droppedLongTimers++;
                                     droppedLongTimersRange = includeDroppedEpoch(
@@ -943,16 +1299,21 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     return id;
                 }
             });
-        } catch {}
+            return true;
+        };
+        try { installTimer("setTimeout"); } catch {}
         // Both native clear methods accept IDs returned by setTimeout.
         for (const method of ["clearTimeout", "clearInterval"]) {
             wrap(window, method, (_, args) => {
                 const id = args[0];
                 if (typeof id !== "number" && typeof id !== "string") return;
                 const row = __traceMapGet(timersById, __Number(id) | 0);
-                if (row?.status === "pending") {
-                    row.status = "cleared";
+                if (row?.status === "pending" ||
+                    (row?.status === "fired" && __traceHasOwn(row, "timer_kind"))) {
+                    if (row.status === "pending") row.status = "cleared";
+                    if (row.cleared_epoch_ms !== null) return;
                     row.cleared_epoch_ms = __round(__origin + __elapsed());
+                    cancel(row.entry);
                 }
             });
         }
@@ -3292,9 +3653,146 @@ pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
 }
 
 #[cfg(feature = "zeus-qa-trace")]
+pub(super) fn page_capture_script(
+    id: &str,
+    options: crate::ZeusAsyncCapture,
+    lifetime: std::time::Duration,
+    early: bool,
+) -> String {
+    let args = format!(
+        "{},{},{},{},{}",
+        json!(id),
+        options.min_timer_ms,
+        options.enabled,
+        lifetime.as_millis().clamp(1, 120_000),
+        early
+    );
+    let configure = format!("window.__zeusQaRuntimeDiag?.configure({args})");
+    if early {
+        format!(
+            "if (window === window.top && !window.__zeusQaRuntimeDiag) {{ {YOUTUBE_TIMELINE_PRELOAD}; }}\nif (window === window.top) {{ {configure}; }} "
+        )
+    } else {
+        configure
+    }
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+fn async_lifecycle(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
+    const CAP: usize = 256;
+    const REASONS: &[&str] = &[
+        "native_promise_then_unpatched_use_cdp_async_stack",
+        "callbacks_registered_before_capture_unobserved",
+        "event_listeners_require_document_start",
+        "native_timer_argument_coercion_unobserved",
+        "message_port_peer_or_delivery_unobserved",
+        "async_api_unavailable_or_replaced",
+        "abort_signal_listener_removal_unobserved",
+        "message_port_cross_realm_or_unwrapped_sends_unobserved",
+    ];
+    if !raw.is_object() {
+        return json!({"events":[], "total_events":null, "dropped_count":null, "truncated":null,
+            "unobserved_reasons":["page_observer_unavailable","native_promise_then_unpatched_use_cdp_async_stack"]});
+    }
+    let mut rejected = 0u64;
+    let mut seen = std::collections::HashSet::new();
+    let events: Vec<_> = recent_rows(&raw["events"], CAP, window_ms)
+        .filter_map(|item| {
+            let validate = || {
+                let (session, serial) = item["event_id"].as_str()?.split_once(':')?;
+                page_session_id(&json!(session))?;
+                serial.parse::<u64>().ok().filter(|n| *n > 0)?;
+                let id = item["event_id"].as_str()?;
+                let related_id = |key: &str| {
+                    let (other, serial) = item[key].as_str()?.split_once(':')?;
+                    (session == other && serial.parse::<u64>().ok()? > 0
+                        && serial != id.split_once(':')?.1)
+                        .then_some(item[key].as_str()?)
+                };
+                let parent = if item["parent_event_id"].is_null() {
+                    None
+                } else {
+                    Some(related_id("parent_event_id")?)
+                };
+                let kind = item["async_kind"].as_str()?;
+                let phase = item["phase"].as_str()?;
+                if !matches!(kind, "timer" | "raf" | "microtask" | "message_channel" | "event_listener")
+                    || !matches!(phase, "registered" | "executed" | "completed" | "threw" | "cancelled")
+                    || item["causal_certainty"] != "direct"
+                {
+                    return None;
+                }
+                let delay = if kind == "timer" {
+                    Some(opt_u64(item, "delay_ms").filter(|n| *n <= i32::MAX as u64)?)
+                } else {
+                    None
+                };
+                let (stack, _) = sanitized_caller_attribution(item);
+                Some(json!({
+                    "event_id":id,"parent_event_id":parent,"async_id":related_id("async_id")?,
+                    "async_kind":kind,"phase":phase,"delay_ms":delay,
+                    "epoch_ms":opt_u64(item, "epoch_ms")?,"t_ms":opt_u64(item, "t_ms")?,
+                    "causal_certainty":"direct","async_stack_source":"page_observer","caller_stack":stack
+                }))
+            };
+            let row = validate().filter(|_| seen.insert(item["event_id"].as_str().unwrap_or_default()));
+            rejected += u64::from(row.is_none());
+            row
+        })
+        .collect();
+    let dropped_count = opt_u64(raw, "dropped_count")
+        .unwrap_or_default()
+        .saturating_add(rejected)
+        .saturating_add(
+            raw["events"]
+                .as_array()
+                .map_or(0, |rows| rows.len().saturating_sub(CAP)) as u64,
+        );
+    let unobserved_reasons: Vec<_> = REASONS
+        .iter()
+        .copied()
+        .filter(|reason| {
+            raw["unobserved_reasons"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(REASONS.len())
+                .any(|value| value == *reason)
+        })
+        .collect();
+    json!({
+        "events":events,"total_events":opt_u64(raw, "total_events"),"dropped_count":dropped_count,
+        "truncated":dropped_count > 0 || raw["truncated"] == true,"unobserved_reasons":unobserved_reasons,
+        "dropped_range":sanitized_dropped_range(&raw["dropped_range"])
+    })
+}
+
+#[cfg(all(feature = "zeus-qa-trace", test))]
 pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
+    capture_runtime_diagnostics(raw, window_ms, crate::ZeusAsyncCapture::default(), None)
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) fn capture_runtime_diagnostics(
+    raw: &Value,
+    window_ms: Option<(f64, f64)>,
+    options: crate::ZeusAsyncCapture,
+    capture_id: Option<&str>,
+) -> Value {
+    let configured = capture_id
+        .is_some_and(|id| raw["capture_id"] == id && raw["min_timer_ms"] == options.min_timer_ms);
+    let minimum = if configured {
+        options.min_timer_ms
+    } else {
+        250
+    };
     let long_timers: Vec<_> = recent_rows(&raw["long_timers"], 1000, window_ms)
         .filter_map(|item| {
+            if configured && raw["capture_id"] != item["capture_id"]
+                || !configured && item["timer_kind"] == "interval"
+            {
+                return None;
+            }
             let caller = item["caller"].as_str().and_then(|value| {
                 let (function, coords) = value.split_once(':')?;
                 let (line, column) = coords.split_once(':')?;
@@ -3312,7 +3810,9 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
                 "fired" => (
                     Some(opt_u64(item, "fired_epoch_ms").filter(|epoch| *epoch >= scheduled)?),
                     Some(opt_u64(item, "actual_delay_ms")?),
-                    None,
+                    (item["timer_kind"] == "interval")
+                        .then(|| opt_u64(item, "cleared_epoch_ms").filter(|epoch| *epoch >= scheduled))
+                        .flatten(),
                 ),
                 "cleared" => (
                     None,
@@ -3326,11 +3826,14 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
                 "timer_id":opt_u64(item, "timer_id").filter(|id| (1..=i32::MAX as u64).contains(id))?,
                 "epoch_ms":scheduled, "scheduled_epoch_ms":scheduled,
                 "t_ms":opt_u64(item, "t_ms")?,
-                "delay_ms":opt_u64(item, "delay_ms").filter(|delay| (250..=i32::MAX as u64).contains(delay))?,
+                "delay_ms":opt_u64(item, "delay_ms").filter(|delay| (minimum..=i32::MAX as u64).contains(delay))?,
                 "caller":caller, "caller_stack":caller_stack, "primary_caller":primary_caller,
                 "status":status, "fired_epoch_ms":fired,
                 "actual_delay_ms":actual_delay, "cleared_epoch_ms":cleared
             });
+            if item["timer_kind"] == "interval" {
+                row["timer_kind"] = json!("interval");
+            }
             let triggered_requests: Vec<_> = item["triggered_requests"]
                 .as_array()
                 .into_iter()
@@ -3386,13 +3889,44 @@ pub(super) fn runtime_diagnostics(raw: &Value, window_ms: Option<(f64, f64)>) ->
         })
         .collect();
     let dropped_long_timers = opt_u64(raw, "dropped_long_timers").unwrap_or(0);
-    json!({
+    let mut result = json!({
         "long_timers":long_timers, "total_long_timers":opt_u64(raw, "total_long_timers").unwrap_or(0),
         "dropped_long_timers":dropped_long_timers,
         "dropped_long_timers_range":(dropped_long_timers > 0)
             .then(|| sanitized_dropped_range(&raw["dropped_long_timers_range"])).flatten(),
         "data_consumptions":data_consumptions, "retry_summary":[]
-    })
+    });
+    let (total, dropped) = if configured {
+        let totals = &raw["captured_timers"];
+        (
+            opt_u64(totals, "total_events"),
+            opt_u64(totals, "dropped_count"),
+        )
+    } else {
+        (
+            opt_u64(raw, "total_long_timers"),
+            opt_u64(raw, "dropped_long_timers"),
+        )
+    };
+    let available = (capture_id.is_none() || configured) && total.is_some();
+    result["timers"] = json!({
+        "min_timer_ms":minimum,"requested_min_timer_ms":options.min_timer_ms,
+        "status":if available {"available"} else {"page_observer_unavailable"},
+        "rows_field":"long_timers",
+        "total_events":total,
+        "dropped_count":dropped,"truncated":dropped.map(|n| n > 0)
+    });
+    if options.enabled {
+        result["async_lifecycle"] = async_lifecycle(
+            if configured {
+                &raw["async_lifecycle"]
+            } else {
+                &Value::Null
+            },
+            window_ms,
+        );
+    }
+    result
 }
 
 #[cfg(feature = "zeus-qa-trace")]
@@ -3829,6 +4363,51 @@ mod tests {
     }
 
     #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn zeus_developer_page_capture_checks_session_ids_and_sanitizes_lifecycle() {
+        let options = crate::ZeusAsyncCapture {
+            min_timer_ms: 0,
+            enabled: true,
+            ..crate::ZeusAsyncCapture::default()
+        };
+        let raw = json!({
+            "capture_id":"run1","min_timer_ms":0,"captured_timers":{"total_events":2,"dropped_count":1},
+            "long_timers":[
+                {"capture_id":"run1","timer_id":1,"scheduled_epoch_ms":10,"t_ms":10,"delay_ms":0,"status":"pending"},
+                {"capture_id":"old","timer_id":2,"scheduled_epoch_ms":11,"t_ms":11,"delay_ms":10,"status":"pending"}
+            ],
+            "async_lifecycle":{
+                "total_events":3,"dropped_count":1,
+                "unobserved_reasons":["native_promise_then_unpatched_use_cdp_async_stack","untrusted"],
+                "events":[
+                    {"event_id":"pg_1_test:1","async_id":"pg_1_test:2","async_kind":"timer","phase":"registered",
+                        "delay_ms":0,"epoch_ms":10,"t_ms":10,"causal_certainty":"direct","secret":"hidden"},
+                    {"event_id":"pg_1_test:3","async_id":"pg_1_test:2","async_kind":"timer","phase":"executed",
+                        "parent_event_id":"pg_2_test:1","delay_ms":0,"epoch_ms":10,"t_ms":10,"causal_certainty":"direct"}
+                ]
+            }
+        });
+        let result = capture_runtime_diagnostics(&raw, None, options, Some("run1"));
+        assert_eq!(result["timers"]["dropped_count"], 1);
+        assert_eq!(result["timers"]["truncated"], true);
+        assert_eq!(result["long_timers"].as_array().unwrap().len(), 1);
+        assert_eq!(result["long_timers"][0]["delay_ms"], 0);
+        let lifecycle = &result["async_lifecycle"];
+        assert_eq!(lifecycle["dropped_count"], 2);
+        assert_eq!(lifecycle["events"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            lifecycle["events"][0]["async_stack_source"],
+            "page_observer"
+        );
+        assert!(lifecycle["events"][0].get("secret").is_none());
+        assert_eq!(lifecycle["unobserved_reasons"].as_array().unwrap().len(), 1);
+
+        let absent = capture_runtime_diagnostics(&raw, None, options, Some("expired"));
+        assert_eq!(absent["timers"]["status"], "page_observer_unavailable");
+        assert_eq!(absent["long_timers"], json!([]));
+        assert!(absent["async_lifecycle"]["total_events"].is_null());
+    }
+
     #[test]
     fn runtime_rows_are_windowed_and_redacted_with_document_timer_total() {
         let rows = runtime_diagnostics(

@@ -231,13 +231,13 @@ overlapping timing yields `correlation_status: "confirmed"`, a
 yield `"inferred"`, null `request_id`, and up to six candidate request IDs
 with ambiguous graph edges. Missing or unmatched evidence yields
 `"unknown"` with null request and candidate IDs.
-`runtime_diagnostics.long_timers` retains up to 1000 timeouts with
-`delay_ms >= 250`, pinning the first 128 per document and rotating the newest
+`runtime_diagnostics.long_timers` retains up to 1000 timer rows,
+pinning the first 128 per document and rotating the newest
 872. `total_long_timers` counts observed timers and `dropped_long_timers`
 counts evicted middle entries. `dropped_long_timers_range` spans their
 scheduled epochs, or is null before any eviction. Each dropped range uses
-`from_epoch_ms` and `to_epoch_ms`. Timeouts under 250 ms pass through
-without a wrapper, record or stack capture. A `WeakMap` caches each
+`from_epoch_ms` and `to_epoch_ms`. Configured timer captures use the
+requested `min_timer_ms` threshold. A `WeakMap` caches each
 callback's first sanitized caller and stack. Capture windows and output limits still apply.
 Each `timer_id` ties `scheduled_epoch_ms` and `caller` to a
 `status` of `pending`, `fired`, or `cleared`. Fired timers record
@@ -302,14 +302,15 @@ for the counter, duration and scope semantics.
 - `screenshot` reports MIME, image bytes, pixel dimensions when known and a typed failure when refused or unsuccessful. Oversized inline images and all batch images use scoped `get_blob` paging.
 - Page actions report `duration_ms` and `completed_epoch_ms`. Batch steps report their own duration.
 
-## Task 082 async evidence
+## Async evidence
 
 | Capability | Source coverage |
 | --- | --- |
 | Flat async capture options | `capture_async_causality` and `min_timer_ms` on `zeus_page_cdp_observe` and `zeus_page_experiment` in Windows Native QA. |
 | Native async stack ancestry | Best-effort depth 16. Retained inline network initiator parents are archived in `async_causality` and are traversable with `event_graph` in reverse. |
-| Lifecycle and timers under 250 ms | Unobserved. The page timer collector still captures from 250 ms. Smaller requested values report the gap. |
-| Evidence certainty | Explicit native links are confirmed. Time-window timer matches are inferred. Missing parents and unresolved CDP stack continuations remain unknown. |
+| Timer collection | `min_timer_ms` accepts 0 through 60000 and defaults to 250. Configured timeouts and intervals include cancellation and explicit overflow counts. |
+| Page callback lifecycle | Opt-in timer, rAF, microtask, local MessageChannel and document-start listener evidence. Lifecycle rows enter the same SQLite layer and graph as native CDP stacks. |
+| Evidence certainty | Explicit native links are confirmed and observed page callback links are direct. Time-window timer matches are inferred. Missing parents and unresolved CDP stack continuations remain unknown. |
 
 The runtime delivery and teardown behavior of CDP async stacks still needs
 verification on live WebView2.

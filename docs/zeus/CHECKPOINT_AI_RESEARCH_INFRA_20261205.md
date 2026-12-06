@@ -109,3 +109,28 @@ Start-Process "C:\Users\user\AppData\Local\Temp\zeus-cargo-ascii-target\debug\ze
   `zeus_owner_mcp_bridge` 7/7. Formatting and scoped diff checks passed.
   This repository checkpoint is the handoff because the Obsidian vault is
   outside the writable workspace.
+
+## Task 083 / Batch C Part 2
+
+- Baseline `c4698d6`. The embedded preload in `zeus_developer_telemetry.rs`
+  consumes the requested `min_timer_ms` from observe and experiment.
+  Configured timeouts and intervals retain schedule, execution and cancellation
+  evidence in `runtime_diagnostics.long_timers`. The `timers` report carries
+  the capture's total and ring overflow counts.
+- Explicit opt-in starts a bounded page lifecycle capture. Reloads use a
+  separate document-start registration so caller preload directives are
+  preserved. Current-document capture reports the listener coverage gap
+  if document-start listener tracking was unavailable. Stopping collection
+  leaves existing wrapped listeners removable through their original callback.
+- MessagePort correlation uses a tracked local pair, a page handler and one
+  outstanding send. The observer adds no port listeners or payload markers.
+  Native Promise chains use CDP. Page lifecycle and native stack events
+  share the SQLite async layer and use their explicit parent IDs.
+- Windows verification passed with pinned Node 24.18.0 and Rust 1.95.0.
+  Node telemetry passed 34 tests. With the ASCII Cargo target and QA
+  Tauri configuration, `zeus_research_db` passed 22, `zeus_developer`
+  passed 92, `zeus_model` passed 129, and `zeus_owner_mcp_bridge`
+  passed 7. Format and diff checks passed.
+- Live WebView2 and macOS qualification remain open. The managed workspace
+  denied topic branch creation and allows writes only inside the workspace.
+  This entry is the handoff for the external Obsidian vault.

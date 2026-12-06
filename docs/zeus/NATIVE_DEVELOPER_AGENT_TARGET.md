@@ -223,14 +223,14 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   `request_id`. Multiple matches yield `"inferred"` and up to six distinct
   `candidate_request_ids`. Missing or unmatched evidence yields `"unknown"`.
   The latter two statuses leave `request_id` null.
-  `runtime_diagnostics.long_timers` retains up to 1000 timeouts
-  with `delay_ms >= 250`, pinning the first 128 per document and rotating the
+  `runtime_diagnostics.long_timers` retains up to 1000 timer rows,
+  pinning the first 128 per document and rotating the
   newest 872. `total_long_timers` counts observed timers.
   `dropped_long_timers` counts evicted middle entries, and
   `dropped_long_timers_range` spans their scheduled epochs with
   `from_epoch_ms` and `to_epoch_ms`. The range is null before the first
-  eviction. Timeouts under 250 ms pass directly to the native timer without
-  a wrapper, record or stack capture. A `WeakMap` caches the sanitized caller
+  eviction. The default timeout threshold is 250 ms. An explicit capture
+  can include shorter timeouts and intervals. A `WeakMap` caches the sanitized caller
   and its stack from the first recorded use of each callback. Capture windows and output
   limits still apply. Each `timer_id` ties `scheduled_epoch_ms` and `caller`
   to a `status` of `pending`, `fired`, or `cleared`. Fired timers record
@@ -670,12 +670,22 @@ If the depth limit truncates a chain, continue from the deepest returned node.
 `parent_status` reports unresolved or unknown ancestry. A unique scoped registration can also link
 to a certified execution or cancellation that shares its `async_id`.
 
-The page APIs, including `Promise.prototype.then`, get no new wrappers.
-Full timer, rAF, microtask, MessageChannel and EventTarget lifecycle coverage
-requires a native evidence source that reports those operations. The
-existing page timer collector starts at 250 ms. `min_timer_ms` defaults to
-250 and can filter that sample. Requesting 0 surfaces the coverage gap in
-`unobserved_reasons`.
+`min_timer_ms` controls page timer collection and accepts 0 through 60000.
+It defaults to 250. Setting it to 0 includes zero-delay timeouts and
+intervals. Read the rows in `runtime_diagnostics.long_timers` and their
+configured capture totals, overflow count and truncation flag in
+`runtime_diagnostics.timers`.
+
+With `capture_async_causality: true`, the bounded page report in
+`runtime_diagnostics.async_lifecycle` records lifecycle phases and exact
+parent IDs within its observed callbacks. A reload benchmark can instrument
+listeners before page code registers them. Live and SPA requests can
+instrument new schedules with the document-start references and report
+the listener coverage gap if listener tracking was never installed.
+MessageChannel delivery links require a tracked local pair, an existing
+handler and a single outstanding send. The observer leaves native Promise
+chains to CDP. Page lifecycle and CDP evidence enter the same SQLite layer
+and graph. Each source follows its own explicit parent IDs.
 
 `first_divergence` compares two scoped runs supplied as `left_run_id` and
 `right_run_id`. It compares events in timestamp order, using SQLite row
