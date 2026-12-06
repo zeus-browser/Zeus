@@ -2019,3 +2019,48 @@ fn links_from_other_apps_follow_new_tabs_unless_placed_on_their_own() {
     shell.handle(Command::OpenExternal(vec!["https://next.example/".into()]));
     assert!(follows(&screen, active_id(&screen)));
 }
+
+#[cfg(feature = "zeus")]
+#[test]
+fn zeus_internal_pages_open_as_independent_tabs_and_survive_tab_switch() {
+    use crate::BrowserPage;
+    use zephium_core::item::{BrowserOwnedTab, TabContent};
+
+    let (mut shell, _, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let web = active_id(&screen);
+    navigate_and_commit(&mut shell, web, "internal-tabs.example");
+
+    let mut tabs = Vec::new();
+    for (page, owned) in [
+        (BrowserPage::Settings, BrowserOwnedTab::Settings),
+        (BrowserPage::History, BrowserOwnedTab::History),
+        (BrowserPage::Downloads, BrowserOwnedTab::Downloads),
+        (BrowserPage::Work, BrowserOwnedTab::Work),
+    ] {
+        shell.handle_operation(Command::ShowBrowserPage(Some(page)));
+        let id = active_id(&screen);
+        assert_ne!(id, web);
+        assert!(!tabs.contains(&id));
+        assert_eq!(
+            shell.items.tab(id).unwrap().content,
+            TabContent::BrowserOwned(owned)
+        );
+        assert_eq!(shell.active_browser_page(), Some(page));
+        shell.handle_operation(Command::ShowBrowserPage(Some(page)));
+        assert_eq!(active_id(&screen), id);
+        tabs.push(id);
+    }
+    assert_eq!(shell.items_snapshot().unwrap().tabs.len(), 5);
+
+    shell.handle_operation(Command::Activate(web));
+    assert_eq!(active_id(&screen), web);
+    assert_eq!(shell.active_browser_page(), None);
+    for &id in &tabs {
+        assert!(shell.items.tab(id).is_some());
+    }
+
+    shell.handle_operation(Command::Activate(tabs[0]));
+    assert_eq!(active_id(&screen), tabs[0]);
+    assert_eq!(shell.active_browser_page(), Some(BrowserPage::Settings));
+}

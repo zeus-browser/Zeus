@@ -155,9 +155,13 @@ impl Shell {
             }
         }
         // The authoritative Store must decode the earlier QA Settings-tab
-        // snapshot byte-exactly before any mutation. Settings is window-scoped
-        // again; retire only those inert typed rows before first projection.
-        let retired_settings = self.items.retired_settings_tab_ids();
+        // snapshot byte-exactly before any mutation. Retire those typed rows
+        // only in builds where Settings is still window-scoped.
+        let retired_settings = if cfg!(feature = "zeus") {
+            Vec::new()
+        } else {
+            self.items.retired_settings_tab_ids()
+        };
         for id in &retired_settings {
             if active_item == Some(*id) {
                 active_item = None;

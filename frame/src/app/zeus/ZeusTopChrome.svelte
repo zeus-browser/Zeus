@@ -38,7 +38,12 @@
     !zeusNativeAppearance.effectiveMotion || preferences.value("ui.reduce-motion") === "true",
   );
 
-  function tabLabel(tab: { title: string; url: string | null }): string {
+  function tabLabel(tab: { title: string; url: string | null; content?: string }): string {
+    if (tab.content === "settings") return "設定";
+    if (tab.content === "history") return "履歴";
+    if (tab.content === "downloads") return "ダウンロード";
+    if (tab.content === "work") return "作業";
+    if (tab.content === "extensions") return "拡張機能";
     if (tab.title && tab.title !== "New Tab") return tab.title;
     if (tab.url) return tab.url.replace(/^https?:\/\//, "");
     return "新しいタブ";
@@ -147,7 +152,7 @@
           animate:flip={{ duration: reduced ? 0 : 160, easing: cubicOut }}
           in:tabWidth={{ duration: 160 }}
           out:tabWidth={{ duration: 140 }}
-          data-active={!inSettings && tab.id === tabs.activeId()}
+          data-active={tab.id === tabs.activeId() && (!inSettings || tab.content === "settings")}
           data-zephium-tab-id={tab.id}
           data-zephium-tab-url={tab.url ?? ""}
           data-zephium-projection-revision={tab.projection_revision}
@@ -163,7 +168,15 @@
             title={tabLabel(tab)}
             onclick={() => onSelect(tab.id)}
           >
-            {#if favicons.image(tab.icon) || tab.loading}
+            {#if tab.content === "settings"}
+              <Settings size={13} aria-hidden="true" />
+            {:else if tab.content === "history"}
+              <History size={13} aria-hidden="true" />
+            {:else if tab.content === "downloads"}
+              <Download size={13} aria-hidden="true" />
+            {:else if tab.content === "work"}
+              <BriefcaseBusiness size={13} aria-hidden="true" />
+            {:else if favicons.image(tab.icon) || tab.loading}
               <FavIcon
                 image={favicons.image(tab.icon)}
                 tone={favicons.tone(tab.icon)}

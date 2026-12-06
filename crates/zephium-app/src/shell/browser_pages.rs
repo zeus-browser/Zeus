@@ -1,5 +1,6 @@
 //! Browser-owned pages borrow chrome's full-window presentation, never a page bridge.
 use super::*;
+use zephium_core::item::BrowserOwnedTab;
 
 pub(super) struct PendingBrowserReturn {
     revision: u64,
@@ -109,8 +110,7 @@ impl Shell {
         }
     }
 
-    fn open_extensions_tab(&mut self) -> OperationDisposition {
-        let page = zephium_core::item::BrowserOwnedTab::Extensions;
+    fn open_browser_owned_tab(&mut self, page: BrowserOwnedTab) -> OperationDisposition {
         let Some((profile, space)) = self
             .windows
             .focused()
@@ -160,6 +160,10 @@ impl Shell {
         self.browser_page = None;
         self.browser_return = None;
         self.browser_after_return = None;
+        #[cfg(feature = "zeus")]
+        if page != BrowserOwnedTab::Work {
+            self.retire_work_pane();
+        }
         let effects = self.focus_tab(id);
         let native = self.commit(effects);
         if native.rejected {
@@ -179,6 +183,8 @@ impl Shell {
             self.schedule_persist();
             self.project_items();
             self.project_browser_page();
+        } else {
+            self.project_browser_page_if_changed();
         }
         mutation_result(native)
     }
@@ -198,8 +204,27 @@ impl Shell {
         {
             return operation_result(OperationOutcome::Rejected, OperationReason::FeatureDisabled);
         }
-        if let Some(crate::BrowserPage::Extensions) = page {
-            return self.open_extensions_tab();
+        match page {
+            Some(crate::BrowserPage::Extensions) => {
+                return self.open_browser_owned_tab(BrowserOwnedTab::Extensions);
+            }
+            #[cfg(feature = "zeus")]
+            Some(crate::BrowserPage::Settings) => {
+                return self.open_browser_owned_tab(BrowserOwnedTab::Settings);
+            }
+            #[cfg(feature = "zeus")]
+            Some(crate::BrowserPage::History) => {
+                return self.open_browser_owned_tab(BrowserOwnedTab::History);
+            }
+            #[cfg(feature = "zeus")]
+            Some(crate::BrowserPage::Downloads) => {
+                return self.open_browser_owned_tab(BrowserOwnedTab::Downloads);
+            }
+            #[cfg(feature = "zeus")]
+            Some(crate::BrowserPage::Work) => {
+                return self.open_browser_owned_tab(BrowserOwnedTab::Work);
+            }
+            _ => {}
         }
         // A source tab brings its own page; nothing opens it by name.
         if page == Some(crate::BrowserPage::Source) {
