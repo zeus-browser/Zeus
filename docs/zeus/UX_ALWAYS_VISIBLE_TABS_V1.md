@@ -35,16 +35,17 @@ use the whole surface.
 ## Implementation
 
 - `ZeusTopChrome.svelte` consumes the authoritative `tabs` projection.
-  Its tab buttons use the existing `tabs.activate` / Work tab request
-  behavior, `tabs.close`, `tabs.open`, `tabs.backActive`,
+  Selecting a top tab uses native `tabs.activate` from Browse and Work.
+  The other controls use `tabs.close`, `tabs.open`, `tabs.backActive`,
   `tabs.forwardActive` and `tabs.reloadActive`.
 - One real `AddressField` stays mounted in the top strip, preserving its
   security/origin display and the site menu, blocker controls, extension
   actions and address editing. No duplicate omnibox is rendered in the
   left rail.
-- The native trusted presentation barrier requires exactly one
-  `[data-zephium-tab-id]` for the current tab, its URL/revision and an
-  exact-title `[data-zephium-tab-label]` plus the address input.
+- The native trusted presentation barrier requires exactly one matching
+  `[data-zephium-tab-id]` within `.zeus-top-tabstrip` for the current tab,
+  its URL/revision, an exact-title `[data-zephium-tab-label]` and the
+  address input. Other surfaces can show the same tab.
   The top strip carries those values directly from the native projection;
   do not remove them or invent client-generated IDs.
 - **Historical 2026-11-14 behavior (superseded):**

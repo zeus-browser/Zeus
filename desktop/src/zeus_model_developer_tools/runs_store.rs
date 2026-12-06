@@ -142,6 +142,16 @@ impl RunsStore {
         }
     }
 
+    pub(crate) fn clear_research_data(&self) -> Result<Value, String> {
+        // Use the same cache-to-database lock order as insert so a concurrent
+        // run cannot repopulate the cache with a pre-clear database entry.
+        let mut store = self.lock();
+        let database = self.database()?.ok_or("Research SQLite unavailable.")?;
+        let result = database.clear_all_research_data();
+        store.scopes.clear();
+        result
+    }
+
     pub(super) fn record(&self, scope: Scope, kind: Kind, result: &Value) -> String {
         let run_id = self.reserve_id();
         self.record_reserved(scope, run_id.clone(), kind, result);
@@ -214,6 +224,7 @@ impl RunsStore {
             summary_bytes,
             persisted: false,
         };
+        let mut store = self.lock();
         let persisted = self.database().and_then(|database| {
             let Some(database) = database else {
                 return Ok(false);
@@ -257,7 +268,6 @@ impl RunsStore {
                 "Zeus QA run persistence unavailable; retained in the run cache"
             ));
         }
-        let mut store = self.lock();
         let mut history = store
             .scopes
             .iter()
@@ -638,6 +648,25 @@ fn bounded_summary(result: &Value, url: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeus_model_runs_store_clear_removes_persisted_and_cached_runs() {
+        let db = Arc::new(ZeusResearchDb::open_in_memory().unwrap());
+        let runs = RunsStore::with_test_database(db.clone());
+        let scope = (ProfileId::from(1), Some(WorkId::from(2)));
+        let id = runs.record(scope, Kind::Observe, &json!({}));
+        assert_eq!(db.storage_stats().unwrap()["run_count"], 1);
+        assert_eq!(runs.list(scope).len(), 1);
+
+        assert_eq!(runs.clear_research_data().unwrap()["ok"], true);
+        assert_eq!(db.storage_stats().unwrap()["run_count"], 0);
+        assert!(runs.list(scope).is_empty());
+        assert!(runs.get(scope, &id).is_none());
+
+        let next = runs.record(scope, Kind::Observe, &json!({}));
+        assert_ne!(id, next);
+        assert_eq!(db.storage_stats().unwrap()["run_count"], 1);
+    }
 
     #[test]
     fn zeus_model_runs_store_isolates_profile_work_and_bridge_scopes() {

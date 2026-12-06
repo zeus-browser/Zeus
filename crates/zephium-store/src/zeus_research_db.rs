@@ -5,6 +5,7 @@ mod durable;
 mod graph;
 mod research;
 mod sql;
+mod storage;
 
 pub use durable::ObserveJob;
 use durable::{checksum, PendingWrites};
@@ -17,6 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
 use zephium_core::time::json_u64_ms;
+
+pub const DEFAULT_MAX_DB_BYTES: u64 = 15 * 1024 * 1024 * 1024;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs (
@@ -70,6 +73,7 @@ pub struct ZeusResearchDb {
     conn: Mutex<Connection>,
     path: Option<PathBuf>,
     pending: Mutex<PendingWrites>,
+    max_db_bytes: u64,
 }
 
 fn db_error(error: rusqlite::Error) -> String {
@@ -229,6 +233,7 @@ impl ZeusResearchDb {
         }
         durable::migrate(&tx).map_err(db_error)?;
         tx.execute_batch(research::SCHEMA).map_err(db_error)?;
+        tx.execute_batch(storage::INDEXES).map_err(db_error)?;
         tx.commit().map_err(db_error)?;
         conn.busy_timeout(Duration::from_millis(50))
             .map_err(db_error)?;
@@ -236,6 +241,7 @@ impl ZeusResearchDb {
             conn: Mutex::new(conn),
             path,
             pending: Mutex::default(),
+            max_db_bytes: DEFAULT_MAX_DB_BYTES,
         })
     }
 
@@ -867,6 +873,198 @@ fn encode_base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn storage_test_job() -> ObserveJob {
+        ObserveJob {
+            job_id: "job".into(),
+            state: "stopped".into(),
+            started_epoch_ms: 2,
+            updated_epoch_ms: 2,
+            tab_id: None,
+            nav_id: None,
+            completeness: json!({}),
+            meta: json!({}),
+        }
+    }
+
+    #[test]
+    fn storage_stats_counts_files_and_research_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("research.db");
+        let db = ZeusResearchDb::open(&path).unwrap();
+        db.upsert_run("a", "run", "observe", 1, None, None, None, "{}", &[])
+            .unwrap();
+        db.put_blob(
+            "b",
+            "screenshot",
+            None,
+            None,
+            None,
+            None,
+            &json!({}),
+            b"image",
+        )
+        .unwrap();
+        db.put_captured_body("a", "body", &json!({}), b"response")
+            .unwrap();
+        db.upsert_job("a", storage_test_job(), vec![]).unwrap();
+        db.pin_item("a", "run", "run", true).unwrap();
+
+        let db_bytes = path.metadata().unwrap().len();
+        let wal_bytes = dir.path().join("research.db-wal").metadata().unwrap().len();
+        assert!(wal_bytes > 0);
+        assert_eq!(
+            db.storage_stats().unwrap(),
+            json!({
+                "db_bytes": db_bytes, "wal_bytes": wal_bytes, "total_bytes": db_bytes + wal_bytes,
+                "max_db_bytes": 15_u64 * 1024 * 1024 * 1024,
+                "run_count": 1, "blob_count": 1, "body_count": 1, "job_count": 1, "pinned_count": 1,
+            })
+        );
+    }
+
+    #[test]
+    fn storage_rotation_reclaims_space_in_age_order_and_keeps_pinned_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ZeusResearchDb::open(dir.path().join("research.db")).unwrap();
+        db.clear_all_research_data().unwrap();
+        let baseline = db.storage_stats().unwrap()["total_bytes"].as_u64().unwrap();
+        let event = json!({"layer":"runs","epoch_ms":1});
+        for (id, epoch) in [("pinned", 0), ("old", 1)] {
+            db.upsert_run(
+                "a",
+                id,
+                "observe",
+                epoch,
+                None,
+                None,
+                None,
+                "{}",
+                &[event.clone()],
+            )
+            .unwrap();
+        }
+        db.pin_item("a", "run", "pinned", true).unwrap();
+        db.upsert_job(
+            "a",
+            storage_test_job(),
+            vec![json!({"kind":"resources","data":{"epoch_ms":2}})],
+        )
+        .unwrap();
+        db.write_blob(
+            "a",
+            "old",
+            "screenshot",
+            None,
+            None,
+            3,
+            None,
+            None,
+            &json!({}),
+            &vec![0; 96 * 1024],
+        )
+        .unwrap();
+        db.put_captured_body("b", "pinned-body", &json!({"epoch_ms":0}), b"body")
+            .unwrap();
+        db.pin_item("b", "blob", "pinned-body", true).unwrap();
+
+        let budget = baseline + 125 * 1024;
+        let db = db.with_max_db_bytes(budget);
+        db.put_captured_body("b", "new", &json!({"epoch_ms":4}), &vec![0; 64 * 1024])
+            .unwrap();
+        let stats = db.storage_stats().unwrap();
+        assert!(stats["total_bytes"].as_u64().unwrap() < budget * 9 / 10);
+        assert_eq!(stats["wal_bytes"], 0);
+        assert_eq!(stats["run_count"], 1);
+        assert_eq!(stats["job_count"], 0);
+        assert_eq!(stats["blob_count"], 0);
+        assert_eq!(stats["body_count"], 2);
+        assert_eq!(stats["pinned_count"], 2);
+        assert!(db.get_run_json("a", "pinned").unwrap().is_some());
+        assert_eq!(db.stats("a")["events_count"], 1);
+
+        // The schema itself can exceed a tiny budget. Terminate at pinned data.
+        let db = db.with_max_db_bytes(64 * 1024);
+        db.flush_pending_writes("b").unwrap();
+        assert_eq!(db.storage_stats().unwrap()["body_count"], 1);
+        assert!(db.has_captured_body("b", "pinned-body").unwrap());
+    }
+
+    #[test]
+    fn storage_clear_removes_all_rows_and_discards_queued_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("research.db");
+        let db = ZeusResearchDb::open(&path).unwrap();
+        db.upsert_run(
+            "a",
+            "run",
+            "observe",
+            1,
+            None,
+            None,
+            None,
+            "{}",
+            &[json!({"epoch_ms":1})],
+        )
+        .unwrap();
+        db.pin_item("a", "run", "run", true).unwrap();
+        db.put_blob(
+            "b",
+            "screenshot",
+            None,
+            None,
+            None,
+            None,
+            &json!({}),
+            &vec![0; 128 * 1024],
+        )
+        .unwrap();
+        db.put_captured_body("a", "body", &json!({}), b"response")
+            .unwrap();
+        db.upsert_job("a", storage_test_job(), vec![]).unwrap();
+        db.connection().unwrap().execute_batch(
+            "INSERT INTO snapshots VALUES ('snapshot','a',NULL,1,NULL,NULL,'{}');
+             INSERT INTO saved_queries VALUES ('query','a','SELECT 1',NULL,1);
+             INSERT INTO hypotheses VALUES ('hyp','a','title','statement','open',NULL,'[]','[]','[]',1,1);
+             INSERT INTO evidence VALUES ('ev','a','hyp','observed_fact','neutral','summary',NULL,NULL,NULL,NULL,'{}',1);
+             CREATE TABLE probe_history (payload TEXT);
+             INSERT INTO probe_history VALUES ('probe');"
+        ).unwrap();
+        let blocker = Connection::open(path).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(db
+            .put_captured_body("a", "queued", &json!({}), b"pending")
+            .unwrap_err()
+            .contains("queued"));
+        blocker.execute_batch("ROLLBACK").unwrap();
+
+        let before = db.storage_stats().unwrap()["total_bytes"].as_u64().unwrap();
+        let clear = db.clear_all_research_data().unwrap();
+        let remaining = clear["remaining_bytes"].as_u64().unwrap();
+        assert_eq!(clear["ok"], true);
+        assert!(remaining < before);
+        assert_eq!(clear["freed_bytes"], before - remaining);
+        db.flush_pending_writes("a").unwrap();
+        let conn = db.connection().unwrap();
+        for table in [
+            "events",
+            "runs",
+            "blobs",
+            "observe_jobs",
+            "snapshots",
+            "saved_queries",
+            "hypotheses",
+            "evidence",
+            "probe_history",
+        ] {
+            let count: u64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+    }
 
     #[test]
     fn research_registry_migrates_and_preserves_refuted_hypotheses_and_typed_evidence() {

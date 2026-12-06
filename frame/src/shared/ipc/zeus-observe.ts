@@ -8,6 +8,8 @@ type ZeusObserveQaCommand =
   | "zeus_observe_qa_arm"
   | "zeus_observe_qa_status"
   | "zeus_observe_qa_snapshot"
-  | "zeus_observe_qa_stop";
+  | "zeus_observe_qa_stop"
+  | "zeus_research_db_stats"
+  | "zeus_research_db_clear";
 
 export const zeusObserveQa = <T>(command: ZeusObserveQaCommand): Promise<T> => invoke<T>(command);

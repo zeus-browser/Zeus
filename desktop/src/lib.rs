@@ -3423,6 +3423,53 @@ fn zeus_observe_qa_supported(caller: WebviewWindow) -> bool {
     }
 }
 
+#[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+#[tauri::command]
+async fn zeus_research_db_stats(caller: WebviewWindow) -> Result<serde_json::Value, String> {
+    if !authorize(&caller, CallerPolicy::Main, "zeus_research_db_stats")
+        || shutdown_started(caller.app_handle())
+        || caller
+            .app_handle()
+            .try_state::<work_product::WorkProductState>()
+            .is_none()
+    {
+        return Ok(serde_json::json!({
+            "supported": false, "total_bytes": 0, "max_db_bytes": 0,
+            "run_count": 0, "blob_count": 0, "body_count": 0, "job_count": 0,
+        }));
+    }
+    tauri::async_runtime::spawn_blocking(|| {
+        let stats = zeus_model_developer_tools::research_db()?.storage_stats()?;
+        Ok(serde_json::json!({
+            "supported": true,
+            "total_bytes": stats["total_bytes"],
+            "max_db_bytes": stats["max_db_bytes"],
+            "run_count": stats["run_count"],
+            "blob_count": stats["blob_count"],
+            "body_count": stats["body_count"],
+            "job_count": stats["job_count"],
+        }))
+    })
+    .await
+    .map_err(|_| "Research SQLite stats unavailable.".to_owned())?
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+#[tauri::command]
+async fn zeus_research_db_clear(caller: WebviewWindow) -> Result<serde_json::Value, String> {
+    let app = caller.app_handle();
+    if !authorize(&caller, CallerPolicy::Main, "zeus_research_db_clear") || shutdown_started(app) {
+        return Err("Research SQLite clear unavailable.".into());
+    }
+    let work = app
+        .try_state::<work_product::WorkProductState>()
+        .ok_or("Research SQLite clear unavailable.")?;
+    let runs = work.developer_runs.clone();
+    tauri::async_runtime::spawn_blocking(move || runs.clear_research_data())
+        .await
+        .map_err(|_| "Research SQLite clear unavailable.".to_owned())?
+}
+
 /// Explicit Work UI **readiness check**, NOT Observe Start. It never issues
 /// an ObserveReceipt, reads page data or invokes a provider. Return values
 /// are fixed status codes without any tab/profile/URL/document identifiers.
@@ -7504,8 +7551,18 @@ pub fn run() {
         let target = app.clone();
         let _ = app.run_on_main_thread(move || renderer_recovery::failed(&target, &label, false));
     });
+    let invoke = specta.invoke_handler();
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    let invoke = {
+        let research: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool =
+            tauri::generate_handler![zeus_research_db_stats, zeus_research_db_clear];
+        move |request: tauri::ipc::Invoke<tauri::Wry>| match request.message.command() {
+            "zeus_research_db_stats" | "zeus_research_db_clear" => research(request),
+            _ => invoke(request),
+        }
+    };
     let app = builder
-        .invoke_handler(specta.invoke_handler())
+        .invoke_handler(invoke)
         // This state must predate the setup hook: every environmental failure
         // is contained inside that native Ready callback and converted into a
         // correlated event-loop exit instead of escaping as Tauri's panic.

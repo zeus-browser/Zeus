@@ -10,6 +10,7 @@
   import Select from "$shared/ui/Select";
   import FeatureSwitch from "../FeatureSwitch.svelte";
   import WorkWebsiteData from "../WorkWebsiteData.svelte";
+  import WorkResearchData from "../WorkResearchData.svelte";
   import WorkScreenshotSites from "../WorkScreenshotSites.svelte";
   import * as settings from "../../lib/settings-state.svelte";
   let profile = $derived(tabs.profile());
@@ -83,6 +84,7 @@
     {#if profile && regular}
       <WorkScreenshotSites profile={profile.id} />
       <WorkWebsiteData profile={profile.id} />
+      {#if nativeDiagnosticsSupported}<WorkResearchData />{/if}
     {/if}
   </SettingsGroup>
   {#if !regular}<p class="work-note">{m.work_regular_profile()}</p>{/if}

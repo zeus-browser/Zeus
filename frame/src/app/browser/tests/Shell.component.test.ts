@@ -243,3 +243,62 @@ test("the new tab settings button opens General after another section was select
   await expect.poll(() => surface.currentPage()).toBe("settings");
   await expect.element(screen.getByRole("heading", { name: "General", exact: true })).toBeVisible();
 });
+
+test("projected title changes keep tab widths and the new-tab button stable", async () => {
+  await page.viewport(1200, 640);
+  await surface.init();
+  await tabs.init();
+  const all = ["a", "b"].map((id) => tabFixture({ id, title: "X" }));
+  const items = {
+    profile: null,
+    spaces: [],
+    active_space_id: null,
+    nodes: [],
+    active: "a",
+    split_group: null,
+  };
+  const project = (rev: number, itemsTabs: typeof all) =>
+    emitNativeEvent("itemsChanged", {
+      ...items,
+      projection_revision: revision(rev),
+      tabs: itemsTabs.map((tab) => ({ ...tab, projection_revision: revision(rev) })),
+    });
+  project(61, all);
+  const screen = await render(Shell);
+  const strip = screen.container.querySelector(".zeus-top-tabstrip")!;
+  const add = strip.nextElementSibling!;
+  const widths = () => Array.from(strip.children, (tab) => tab.getBoundingClientRect().width);
+  await expect.poll(widths).toEqual([182, 182]);
+  const checkTitleChange = async (rev: number, entries: typeof all) => {
+    const layout = () => [
+      strip.getBoundingClientRect().width,
+      add.getBoundingClientRect().left,
+      ...widths(),
+    ];
+    const before = layout();
+    const title = "ツイート / X — 長いタイトル";
+    project(rev, [{ ...entries[0]!, title }, ...entries.slice(1)]);
+    await expect
+      .poll(() => strip.querySelector("[data-zephium-tab-label]")?.textContent)
+      .toBe(title);
+    expect(layout()).toEqual(before);
+    expect(
+      add.getBoundingClientRect().left - strip.lastElementChild!.getBoundingClientRect().right,
+    ).toBeCloseTo(4);
+  };
+  await checkTitleChange(62, all);
+
+  const many = [...all, ...Array.from({ length: 6 }, (_, i) => tabFixture({ id: `extra-${i}` }))];
+  project(63, many);
+  await expect
+    .poll(() => {
+      const values = widths();
+      return (
+        values.length === many.length &&
+        new Set(values).size === 1 &&
+        values.every((width) => width >= 84 && width < 182)
+      );
+    })
+    .toBe(true);
+  await checkTitleChange(64, many);
+});

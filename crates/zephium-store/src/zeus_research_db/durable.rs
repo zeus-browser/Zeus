@@ -151,7 +151,12 @@ impl ZeusResearchDb {
         pending.flush(&mut conn);
         if pending.items.is_empty() {
             match write(&mut conn, &scope) {
-                Ok(result) => return Ok(result),
+                Ok(result) => {
+                    self.enforce_storage_budget(&mut conn).map_err(|error| {
+                        format!("Research write committed; storage rotation failed. {error}")
+                    })?;
+                    return Ok(result);
+                }
                 Err(error) if retryable(&error) => {}
                 Err(WriteError::Sqlite(error)) => return Err(db_error(error)),
                 Err(WriteError::Invalid(error)) => return Err(error),
@@ -173,6 +178,7 @@ impl ZeusResearchDb {
             .lock()
             .map_err(|_| "Research write queue unavailable.")?
             .flush(&mut conn);
+        self.enforce_storage_budget(&mut conn)?;
         let mut result = json!({"ok":true});
         self.write_stats(scope_key, &mut result)?;
         Ok(result)

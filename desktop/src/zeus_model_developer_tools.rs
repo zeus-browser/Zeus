@@ -31,7 +31,8 @@ pub(crate) use probes::{Execution as ProbeExecution, ProbeStore, ProbeVersion};
 mod runs_store;
 pub(crate) use runs_store::RunsStore;
 
-fn research_db() -> Result<&'static zephium_store::zeus_research_db::ZeusResearchDb, String> {
+pub(super) fn research_db(
+) -> Result<&'static zephium_store::zeus_research_db::ZeusResearchDb, String> {
     use std::sync::{Mutex, OnceLock};
     use zephium_store::zeus_research_db::ZeusResearchDb;
 
