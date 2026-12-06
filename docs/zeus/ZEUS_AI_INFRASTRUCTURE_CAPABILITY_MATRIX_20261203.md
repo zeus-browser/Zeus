@@ -301,3 +301,15 @@ for the counter, duration and scope semantics.
 - `wait_for_condition` requires full diagnostics and browser control, including in a batch. Replies distinguish a match, a deadline with no match, a JS failure and navigation interruption.
 - `screenshot` reports MIME, image bytes, pixel dimensions when known and a typed failure when refused or unsuccessful. Oversized inline images and all batch images use scoped `get_blob` paging.
 - Page actions report `duration_ms` and `completed_epoch_ms`. Batch steps report their own duration.
+
+## Task 082 async evidence
+
+| Capability | Source coverage |
+| --- | --- |
+| Flat async capture options | `capture_async_causality` and `min_timer_ms` on `zeus_page_cdp_observe` and `zeus_page_experiment` in Windows Native QA. |
+| Native async stack ancestry | Best-effort depth 16. Retained inline network initiator parents are archived in `async_causality` and are traversable with `event_graph` in reverse. |
+| Lifecycle and timers under 250 ms | Unobserved. The page timer collector still captures from 250 ms. Smaller requested values report the gap. |
+| Evidence certainty | Explicit native links are confirmed. Time-window timer matches are inferred. Missing parents and unresolved CDP stack continuations remain unknown. |
+
+The runtime delivery and teardown behavior of CDP async stacks still needs
+verification on live WebView2.

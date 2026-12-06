@@ -168,6 +168,7 @@ pub(super) enum Request {
 pub(super) enum ResearchRequest {
     EventGraph {
         run_id: Option<String>,
+        #[serde(alias = "seed_event_id")]
         event_id: Option<String>,
         request_id: Option<String>,
         nav_id: Option<String>,
@@ -648,6 +649,10 @@ pub(super) fn definition() -> WorkModelTool {
         (
             "event_id",
             json!({"type":"string","minLength":1,"maxLength":128,"description":"Event ID for record_evidence, or event_graph seed. For event_graph supply at least one of run_id, event_id, request_id or nav_id."}),
+        ),
+        (
+            "seed_event_id",
+            json!({"type":"string","minLength":1,"maxLength":128,"description":"event_graph seed. Alias of event_id. Supply at most one."}),
         ),
         (
             "direction",
@@ -2049,7 +2054,7 @@ mod tests {
             };
             execute_research(&db, &runs, scope, request)
         };
-        let graph = json!({"op":"event_graph","run_id":"r1","event_id":"ev2"});
+        let graph = json!({"op":"event_graph","run_id":"r1","seed_event_id":"ev2"});
         let result = execute(scope, &graph).unwrap();
         assert_eq!(result["direction"], "both");
         assert_eq!(result["max_depth"], 3);

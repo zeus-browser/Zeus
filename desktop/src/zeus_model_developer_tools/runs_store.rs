@@ -232,7 +232,9 @@ impl RunsStore {
             let mut events = Vec::new();
             run.append_timeline_events(result, &mut events);
             for event in &mut events {
-                event["layer"] = json!("runs");
+                if event.get("layer").is_none() {
+                    event["layer"] = json!("runs");
+                }
             }
             // Persist the exact aggregate for large experiment plans while
             // keeping the same bounded fallback for the process-local cache.
@@ -516,13 +518,24 @@ impl Run {
                 "data_consumption",
             ),
             (&summary["runtime_diagnostics"]["long_timers"], "long_timer"),
+            (&summary["async_causality"]["events"], "async_causality"),
         ] {
             for event in events.as_array().into_iter().flatten() {
                 let Some(mut fields) = event.as_object().cloned() else {
                     continue;
                 };
                 fields.insert("run_id".into(), json!(self.metadata.run_id));
-                fields.insert("sub_kind".into(), json!(sub_kind));
+                if sub_kind == "async_causality" {
+                    let kind = match event["sub_kind"].as_str() {
+                        Some("native_async_stack_segment") => "native_async_stack_segment",
+                        _ => "async_causality",
+                    };
+                    fields.insert("layer".into(), json!("async_causality"));
+                    fields.insert("sub_kind".into(), json!(kind));
+                } else {
+                    fields.remove("layer");
+                    fields.insert("sub_kind".into(), json!(sub_kind));
+                }
                 if let Some(tab_id) = &self.metadata.tab_id {
                     fields.insert("tab_id".into(), json!(tab_id));
                 }
@@ -530,7 +543,9 @@ impl Run {
                 let occurrence = json_u64_ms(occurrence);
                 fields.insert("epoch_ms".into(), json!(occurrence));
                 fields.insert("event_epoch_ms".into(), json!(occurrence));
-                fields.insert("collected_epoch_ms".into(), json!(self.metadata.epoch_ms));
+                let collected =
+                    json_u64_ms(&event["collected_epoch_ms"]).unwrap_or(self.metadata.epoch_ms);
+                fields.insert("collected_epoch_ms".into(), json!(collected));
                 fields.insert(
                     "timestamp_source".into(),
                     json!(if occurrence.is_some() {
@@ -791,6 +806,42 @@ mod tests {
         );
         assert_eq!(total, 1);
         assert_eq!(page[0]["run_id"], prior_run);
+    }
+
+    #[test]
+    fn zeus_model_runs_store_archives_native_async_segments_and_request_links() {
+        let database = Arc::new(ZeusResearchDb::open_in_memory().unwrap());
+        let runs = RunsStore::with_test_database(database.clone());
+        let scope = (ProfileId::from(1), None);
+        runs.record(scope, Kind::Observe, &json!({
+            "nav_id":"nav12",
+            "network_events":[{"event_id":"response","parent_event_id":"stack","causal_certainty":"confirmed","epoch_ms":17}],
+            "async_causality":{"events":[{
+                "event_id":"stack","sub_kind":"native_async_stack_segment","causal_certainty":"unknown",
+                "async_stack_source":"cdp_native","collected_epoch_ms":15
+            }]}
+        }));
+        let key = research_scope_key(scope);
+        let graph = database
+            .traverse_event_graph(
+                &key,
+                None,
+                Some("response"),
+                None,
+                None,
+                "reverse",
+                3,
+                10,
+                false,
+            )
+            .unwrap();
+        let stack = &graph["nodes"][1];
+        assert_eq!(stack["layer"], "async_causality");
+        assert_eq!(stack["sub_kind"], "native_async_stack_segment");
+        assert_eq!(stack["async_stack_source"], "cdp_native");
+        assert_eq!(stack["collected_epoch_ms"], 15);
+        assert!(stack["event_epoch_ms"].is_null());
+        assert_eq!(graph["edges"][0]["from"], "stack");
     }
 
     #[test]

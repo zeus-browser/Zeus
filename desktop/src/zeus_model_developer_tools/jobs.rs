@@ -816,7 +816,13 @@ async fn collect(
         work.developer_engine().zeus_developer_cdp_observe(
             doc,
             slice,
-            (patterns.clone(), job.owner.work, Default::default(), true),
+            (
+                patterns.clone(),
+                job.owner.work,
+                Default::default(),
+                true,
+                Default::default(),
+            ),
             job.revoked.clone(),
             deadline,
             move |sample| {

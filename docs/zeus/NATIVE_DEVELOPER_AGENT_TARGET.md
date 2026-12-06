@@ -611,7 +611,8 @@ when both IDs are known and different. A null ID means the build is
 unknown. The capabilities report includes `diff_runs` in `data_ops`.
 
 `event_graph` starts from retained SQLite events in the caller's scope. Supply
-at least one of `run_id`, `event_id`, `request_id`, or `nav_id`. Multiple
+at least one of `run_id`, `event_id` (alias `seed_event_id`), `request_id`, or
+`nav_id`. Multiple
 selectors intersect. Traversal expands through the matching rows' run,
 navigation, and request neighborhoods. `direction` defaults to `both` and also
 accepts `forward` and `reverse`. The default `max_depth` is 3 (range 1–6) and
@@ -623,8 +624,9 @@ the query, depth, node, or response limits.
 
 Every edge reports `edge_kind`, `confidence`, and `basis`. Explicit parent IDs,
 request IDs observed in the same capture with explicit or uniquely matched
-scriptlet evidence, and recorded timer sends with a unique matching response
-are `direct` with `high` confidence. A timer match uses HTTP method, origin,
+scriptlet evidence are `direct` with `high` confidence. A recorded timer send
+with a unique matching response is `correlated` and `inferred`. A timer match
+uses HTTP method, origin,
 path and a request-start window of −50 to +500 ms from firing, with the
 observed response or occurrence timestamp used when start time is missing.
 Collection time is excluded from the timer window. Media-session
@@ -640,6 +642,40 @@ confidence. Native MSE and HTML media lifecycle rows expose the playback
 session as `session_id` and `playback_session_id`, respectively. Data
 consumption and network response rows carry no media session in the current
 capture, so the graph can recover a partial chain.
+
+### Async causality in Windows Native QA
+
+The flat `capture_async_causality` option is off by default. Use it with
+`zeus_page_cdp_observe` or `zeus_page_experiment`. On a live observation or
+reload/SPA benchmark, the collector requests CDP depth 16 through
+`Debugger.setAsyncCallStackDepth`, with the Runtime equivalent as a fallback.
+Capture setup may fail independently of the sample. The collector requests
+depth 0 on teardown. A `measure_now` snapshot has no network capture window.
+
+`async_causality` reports `async_stack_source`, `cdp_async_depth`, drop and
+truncation counters, and missing-coverage reasons. `cdp_native` means CDP
+accepted the depth request. Inspect `events` for actual evidence. The collector
+retains up to 96 inline native stack segments from scoped network initiators,
+with up to three source coordinates per segment. A protocol parent reference
+without inline frames remains unresolved. Registration and execution totals
+remain null because network initiator stacks expose neither a lifecycle
+stream nor operation counts.
+
+Rows in SQLite use `layer = 'async_causality'`. Native stack segments retain
+their explicit parent links, while their lifecycle fields and occurrence
+timestamps remain null. For a retained network event, use
+`zeus_data(op: "event_graph", direction: "reverse", seed_event_id: ...,
+max_depth: 6, include_correlated: false)` to follow confirmed links.
+If the depth limit truncates a chain, continue from the deepest returned node.
+`parent_status` reports unresolved or unknown ancestry. A unique scoped registration can also link
+to a certified execution or cancellation that shares its `async_id`.
+
+The page APIs, including `Promise.prototype.then`, get no new wrappers.
+Full timer, rAF, microtask, MessageChannel and EventTarget lifecycle coverage
+requires a native evidence source that reports those operations. The
+existing page timer collector starts at 250 ms. `min_timer_ms` defaults to
+250 and can filter that sample. Requesting 0 surfaces the coverage gap in
+`unobserved_reasons`.
 
 `first_divergence` compares two scoped runs supplied as `left_run_id` and
 `right_run_id`. It compares events in timestamp order, using SQLite row

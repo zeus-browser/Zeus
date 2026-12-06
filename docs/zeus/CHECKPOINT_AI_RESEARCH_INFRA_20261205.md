@@ -88,3 +88,24 @@ Start-Process "C:\Users\user\AppData\Local\Temp\zeus-cargo-ascii-target\debug\ze
     5. **Neutral ON/OFF Equivalence Verification**:
        - Add neutral Node VM tests (`zeus_developer_telemetry.test.cjs`) proving identical execution order, return values, thrown exceptions, `unhandledrejection`, and built-in non-interference with observer ON vs OFF across timers (<250ms & >=250ms), rAF, microtasks, MessageChannel, and event listeners, plus Rust SQLite/graph reverse-lookup tests.
   - **CRITICAL REMINDER FOR CODEX:** Always set `$env:CARGO_TARGET_DIR = "$env:TEMP\zeus-cargo-ascii-target"` and `$env:TAURI_CONFIG = (Get-Content -Raw "desktop\tauri.zeus-qa.conf.json")` before running `cargo test`, and never touch `Cargo.toml`, `Cargo.lock`, or `zeus/product.json`.
+
+## Task 082 / Batch C working-tree checkpoint
+
+- The identity requirement makes JavaScript API replacement unsuitable.
+  Batch C uses bounded CDP native network ancestry. The current preload
+  still resides in `zeus_developer_telemetry.rs`; the `.js` file named
+  in the Batch C plan does not exist in this checkout.
+- The flat capture options, SQLite async layer and reverse event-graph
+  traversal are wired in the Windows Native QA source. The legacy
+  timer-to-network join uses method, URL and time-window evidence and is
+  classified as inferred.
+- The remaining acquisition work is a targeted native source for lifecycle
+  phases, propagation outside sampled network initiators, and timers below
+  250 ms. Qualification still needs an isolated WebView2 host to verify
+  CDP availability, actual inline parents and depth teardown.
+- Windows verification with the ASCII target and QA Tauri configuration:
+  Node telemetry 31/31, `zeus_research_db` 22/22, `zeus_developer` 91/91,
+  `zeus_model` 128/128 including the flat schema test, and
+  `zeus_owner_mcp_bridge` 7/7. Formatting and scoped diff checks passed.
+  This repository checkpoint is the handoff because the Obsidian vault is
+  outside the writable workspace.

@@ -30,6 +30,7 @@ pub(crate) mod body_store;
 use super::zeus_network_domain::{Buffers, NetworkLease};
 use crate::ZeusBodyCaptureLimits;
 use body_store::{BodyEvidence, BodyFailure};
+mod async_trace;
 pub(crate) mod experiment;
 pub(crate) mod network;
 
@@ -943,7 +944,11 @@ impl Target {
         });
     }
 
-    fn reload_loader(&self, expected: &url::Url, done: impl FnOnce(Option<String>) + 'static) {
+    fn main_frame(
+        &self,
+        expected: &url::Url,
+        done: impl FnOnce(Option<(String, String)>) + 'static,
+    ) {
         let mut expected = expected.clone();
         expected.set_fragment(None);
         self.command("Page.getFrameTree", json!({}), move |tree| {
@@ -952,7 +957,9 @@ impl Target {
                 let mut url = http_url(frame.get("url")?.as_str()?)?;
                 url.set_fragment(None);
                 let loader = frame.get("loaderId")?.as_str()?;
-                (url == expected && !loader.is_empty()).then(|| loader.to_owned())
+                let id = frame.get("id")?.as_str()?;
+                (url == expected && !loader.is_empty() && !id.is_empty())
+                    .then(|| (id.to_owned(), loader.to_owned()))
             });
             done(loader);
         });
@@ -1361,6 +1368,9 @@ fn keep_response_rows(payload: &mut Value, key: &str, max_bytes: usize) {
         for key in [
             "request_id",
             "event_id",
+            "parent_event_id",
+            "causal_certainty",
+            "async_stack_source",
             "nav_id",
             "epoch_ms",
             "started_epoch_ms",
@@ -2660,6 +2670,8 @@ struct Observation {
     domains: RefCell<Vec<Domain>>,
     network: RefCell<Option<Rc<NetworkLease>>>,
     network_trace: RefCell<network::Trace>,
+    async_capture: crate::ZeusAsyncCapture,
+    async_lease: RefCell<Option<async_trace::Lease>>,
     adblock_scope: super::content_filter::AdblockViewScope,
     loading_failed: Cell<u16>,
     capture_patterns: Vec<String>,
@@ -2685,6 +2697,10 @@ impl Observation {
                 let nav_id = trace.nav_id().to_owned();
                 let network = self.network_enabled.get().then(|| trace.completeness());
                 let (events, failures) = trace.take();
+                if self.async_capture != crate::ZeusAsyncCapture::default() {
+                    payload["async_causality"] =
+                        std::mem::take(&mut trace.async_evidence).report(self.async_capture);
+                }
                 drop(trace);
                 payload["nav_id"] = json!(nav_id);
                 payload["network_events"] = json!(events);
@@ -2728,6 +2744,7 @@ impl Observation {
         self.window_start.take();
         self.snapshot.take();
         drop(self.receivers.take());
+        drop(self.async_lease.take());
         if let Some(payload) = &mut result {
             self.cleanup.report(&mut payload["observer_diagnostics"]);
         }
@@ -2980,7 +2997,12 @@ impl Observation {
         runtime["retry_summary"] = trace.retry_summary();
         let nav_id = trace.nav_id().to_owned();
         let (events, failures) = trace.take();
+        if self.async_capture != crate::ZeusAsyncCapture::default() {
+            payload["async_causality"] =
+                std::mem::take(&mut trace.async_evidence).report(self.async_capture);
+        }
         drop(trace);
+        async_trace::filter_legacy_timers(&mut runtime, self.async_capture);
         correlate_data_consumptions_with_network(&mut runtime, &events);
         payload["runtime_diagnostics"] = runtime;
         correlate_scriptlet_trace_with_network(&mut scriptlet_events, &events);
@@ -3771,7 +3793,12 @@ fn capture_loading_finished(sample: &Rc<Observation>, item: &Value) {
 pub(crate) fn observe(
     view: &wry::WebView,
     duration_ms: u64,
-    (capture_body_patterns, limits, retain_partial): (Vec<String>, ZeusBodyCaptureLimits, bool),
+    (capture_body_patterns, limits, retain_partial, async_capture): (
+        Vec<String>,
+        ZeusBodyCaptureLimits,
+        bool,
+        crate::ZeusAsyncCapture,
+    ),
     body_scope: body_store::Scope,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
@@ -3822,6 +3849,8 @@ pub(crate) fn observe(
         loading_failed: Cell::new(0),
         capture_patterns: effective_patterns,
         body_scope,
+        async_capture,
+        async_lease: RefCell::default(),
         bodies: RefCell::new(BodyCaptures {
             limits,
             ..BodyCaptures::default()
@@ -3832,8 +3861,49 @@ pub(crate) fn observe(
     if sample.done.borrow().is_none() {
         return;
     }
-    let pending = sample.clone();
-    sample.target.world(move |context| {
+    if async_capture.enabled {
+        let url = view.url().ok().and_then(|url| http_url(&url));
+        if let Some(url) = url {
+            let target = sample.target.clone();
+            target.main_frame(&url, move |frame| {
+                let Some(frame) = frame else {
+                    sample
+                        .network_trace
+                        .borrow_mut()
+                        .async_evidence
+                        .setup_status = Some("main_frame_unavailable");
+                    start_observation(sample, duration_ms, is_youtube);
+                    return;
+                };
+                let target = sample.target.clone();
+                async_trace::enable(&target, sample.cleanup.clone(), move |lease, status| {
+                    if sample.done.borrow().is_none() {
+                        return;
+                    }
+                    sample.network_trace.borrow_mut().async_setup(
+                        lease.is_some(),
+                        status,
+                        frame,
+                        false,
+                    );
+                    *sample.async_lease.borrow_mut() = lease;
+                    start_observation(sample, duration_ms, is_youtube);
+                });
+            });
+            return;
+        }
+        sample
+            .network_trace
+            .borrow_mut()
+            .async_evidence
+            .setup_status = Some("main_frame_unavailable");
+    }
+    start_observation(sample, duration_ms, is_youtube);
+}
+
+fn start_observation(pending: Rc<Observation>, duration_ms: u64, is_youtube: bool) {
+    let target = pending.target.clone();
+    target.world(move |context| {
         let Some(context) = context else {
             pending.fail("snapshot_eval", "isolated_world_unavailable");
             return;

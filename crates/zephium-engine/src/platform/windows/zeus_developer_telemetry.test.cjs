@@ -3,6 +3,7 @@ const { spawnSync } = require("node:child_process");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
+const { MessageChannel, MessagePort } = require("node:worker_threads");
 const { runInNewContext } = require("node:vm");
 
 const rustSource = readFileSync(join(__dirname, "zeus_developer_telemetry.rs"), "utf8");
@@ -1485,6 +1486,8 @@ test("timer observation preserves page built-in calls, IDs, callback order and t
             if (tag === "throws") throw error;
             return value;
         }
+        const zero = page.setTimeout(callback, 0, "zero", 0);
+        const ten = page.setTimeout(callback, 10, "ten", 10);
         const ids = [
             page.setTimeout(callback, 249, "short", 10),
             page.setTimeout(callback, 250, "long", 20),
@@ -1492,16 +1495,19 @@ test("timer observation preserves page built-in calls, IDs, callback order and t
             page.setTimeout(callback, 350, "throws", 40),
         ];
         const clear = page.clearTimeout(ids[2]);
+        const zeroResult = fire(zero);
+        at(10);
+        const tenResult = fire(ten);
         at(250);
-        const returned = [fire(ids[0]), fire(ids[1]), fire(ids[2])];
+        const returned = [zeroResult, tenResult, fire(ids[0]), fire(ids[1]), fire(ids[2])];
         at(350);
         assert.throws(() => fire(ids[3]), thrown => thrown === error);
         const rows = page.__zeusQaRuntimeDiag?.long_timers;
         if (observed) {
             assert.deepEqual(Array.from(rows, row => row.status), ["fired", "cleared", "fired"]);
         }
-        assert.deepEqual(order, [["short", 10], ["long", 20], ["throws", 40]]);
-        return { calls, behavior: { order, ids, clear, returned, error: error.message } };
+        assert.deepEqual(order, [["zero", 0], ["ten", 10], ["short", 10], ["long", 20], ["throws", 40]]);
+        return { calls, behavior: { order, ids: [zero, ten, ...ids], clear, returned, error: error.message } };
     };
     const off = run(false), on = run(true);
     assertBuiltinParity(on.calls, off.calls);
@@ -1701,4 +1707,80 @@ test("request output limits keep timer rows even when every timer starts eight r
     assert.equal(rows.at(-1).status, "fired");
     assert.equal(rows.at(-1).triggered_requests_truncated, true);
     assert.ok(JSON.stringify(rows).length < 192 * 1024);
+});
+
+
+test("page preload preserves uninstrumented async APIs and transferable delivery", async () => {
+    const run = async (observed) => {
+        let callback;
+        const { page } = installProbe({
+            MessageChannel, MessagePort, queueMicrotask,
+            requestAnimationFrame(fn) { callback = fn; return 27; },
+            cancelAnimationFrame() { callback = undefined; },
+            flushAnimationFrame() { callback?.(16); },
+        }, "top_frame", observed, String.raw`
+            const originalAsyncApis = [
+                [window, "requestAnimationFrame"], [window, "cancelAnimationFrame"],
+                [window, "queueMicrotask"], [window, "MessageChannel"],
+                [MessagePort.prototype, "postMessage"], [Promise.prototype, "then"],
+                [EventTarget.prototype, "addEventListener"], [EventTarget.prototype, "removeEventListener"]
+            ].map(([owner, key]) => [owner, key, Object.getOwnPropertyDescriptor(owner, key)]);
+        `);
+        const result = await runInNewContext(String.raw`
+            (async () => {
+                const identityPreserved = originalAsyncApis.every(([owner, key, before]) => {
+                    const after = Object.getOwnPropertyDescriptor(owner, key);
+                    return Object.keys(before).every(field => before[field] === after[field]);
+                });
+                const order = [];
+                const target = new EventTarget();
+                const sentinel = {};
+                let optionReads = 0;
+                let exceptionIdentity = false;
+                try {
+                    target.addEventListener("invalid", () => {}, {
+                        get capture() { optionReads++; throw sentinel; }
+                    });
+                } catch (thrown) {
+                    exceptionIdentity = thrown === sentinel;
+                }
+                const listener = { handleEvent() { order.push(this === listener ? "listener" : "bad receiver"); } };
+                const addResult = target.addEventListener("work", listener, { once: true });
+                target.addEventListener("work", listener);
+                target.dispatchEvent(new Event("work"));
+                target.dispatchEvent(new Event("work"));
+                target.addEventListener("work", listener);
+                const removeResult = target.removeEventListener("work", listener);
+                target.dispatchEvent(new Event("work"));
+                const channel = new MessageChannel();
+                try {
+                    const message = new Promise(resolve => channel.port2.once("message", resolve));
+                    const microtaskResult = queueMicrotask(() => order.push("microtask"));
+                    const buffer = new ArrayBuffer(4);
+                    const postResult = channel.port1.postMessage(buffer, [buffer]);
+                    order.push(buffer.byteLength);
+                    order.push((await message).byteLength);
+                    const cancelResult = cancelAnimationFrame(requestAnimationFrame(() => order.push("cancelled")));
+                    flushAnimationFrame();
+                    const frameId = requestAnimationFrame((time) => order.push(time));
+                    flushAnimationFrame();
+                    return JSON.stringify({
+                        order, identityPreserved, frameId, exceptionIdentity, optionReads,
+                        returnValues: [addResult, removeResult, microtaskResult, postResult, cancelResult].map(String)
+                    });
+                } finally {
+                    channel.port1.close();
+                    channel.port2.close();
+                }
+            })()
+        `, Object.assign(page, { Event }));
+        return JSON.parse(result);
+    };
+    const baseline = await run(false);
+    assert.deepEqual(await run(true), baseline);
+    assert.deepEqual(baseline.order, ["listener", 0, "microtask", 4, 16]);
+    assert.equal(baseline.identityPreserved, true);
+    assert.equal(baseline.frameId, 27);
+    assert.equal(baseline.exceptionIdentity, true);
+    assert.equal(baseline.optionReads, 1);
 });

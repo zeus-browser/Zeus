@@ -126,6 +126,39 @@ impl Default for ZeusBodyCaptureLimits {
 pub const ZEUS_MAX_OBSERVE_MS: u64 = 60_000;
 
 #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ZeusAsyncCapture {
+    pub enabled: bool,
+    pub min_timer_ms: u64,
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+impl Default for ZeusAsyncCapture {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_timer_ms: 250,
+        }
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+impl ZeusAsyncCapture {
+    pub fn parse(args: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            enabled: match args.get("capture_async_causality") {
+                Some(value) => value.as_bool()?,
+                None => false,
+            },
+            min_timer_ms: match args.get("min_timer_ms") {
+                Some(value) => value.as_u64().filter(|value| *value <= i32::MAX as u64)?,
+                None => Self::default().min_timer_ms,
+            },
+        })
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ZeusPageExperiment {
     reload: Option<(bool, std::time::Duration)>,
@@ -136,6 +169,7 @@ pub struct ZeusPageExperiment {
     pub disable_cache: bool,
     pub capture_body_url_patterns: Vec<String>,
     pub body_capture_limits: ZeusBodyCaptureLimits,
+    pub async_capture: ZeusAsyncCapture,
     pub metric_script: Option<String>,
     /// Optional reload-trial predicate (up to 8 KiB of JavaScript).
     pub target_ok_script: Option<String>,
@@ -2566,6 +2600,7 @@ impl WebviewEngine {
             Option<zephium_core::ids::WorkId>,
             ZeusBodyCaptureLimits,
             bool,
+            ZeusAsyncCapture,
         ),
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
@@ -2584,7 +2619,7 @@ impl WebviewEngine {
                 platform::windows::zeus_developer_actions::observe(
                     view,
                     duration_ms,
-                    (capture.0, capture.2, capture.3),
+                    (capture.0, capture.2, capture.3, capture.4),
                     (document.profile, capture.1),
                     deadline,
                     current,

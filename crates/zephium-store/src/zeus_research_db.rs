@@ -336,6 +336,9 @@ impl ZeusResearchDb {
                         })
                     };
                     let occurrence = event_epoch_ms(event);
+                    let collected = json_u64_ms(&event["collected_epoch_ms"])
+                        .and_then(|value| i64::try_from(value).ok())
+                        .unwrap_or(epoch_ms);
                     insert
                         .execute(params![
                             scope_key,
@@ -353,7 +356,7 @@ impl ZeusResearchDb {
                             string("evidence_kind"),
                             event.to_string(),
                             occurrence,
-                            epoch_ms
+                            collected
                         ])?;
                 }
             }
@@ -1866,6 +1869,152 @@ mod tests {
     }
 
     #[test]
+    fn async_causality_survives_reopen_and_distinguishes_reverse_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("async.sqlite");
+        let event = |id, parent, kind, phase, async_id, certainty| {
+            json!({
+                "layer":"async_causality","event_id":id,"parent_event_id":parent,
+                "async_kind":kind,"phase":phase,"async_id":async_id,"causal_certainty":certainty,
+                "async_stack_source":"page_observer","delay_ms":0,"epoch_ms":10
+            })
+        };
+        let events = [
+            event(
+                "register",
+                Some("missing"),
+                "timer",
+                "registered",
+                "t1",
+                "direct",
+            ),
+            event("timer", None, "timer", "executed", "t1", "confirmed"),
+            event(
+                "micro",
+                Some("timer"),
+                "microtask",
+                "executed",
+                "m1",
+                "direct",
+            ),
+            event("raf", Some("micro"), "raf", "executed", "f1", "direct"),
+            event(
+                "port",
+                Some("raf"),
+                "message_channel",
+                "executed",
+                "p1",
+                "direct",
+            ),
+            event(
+                "listen",
+                Some("port"),
+                "event_listener",
+                "executed",
+                "l1",
+                "direct",
+            ),
+            json!({"event_id":"response","parent_event_id":"listen","causal_certainty":"confirmed",
+                "sub_kind":"network_response","epoch_ms":20,"method":"GET","url":"https://example.test/api"}),
+            json!({"event_id":"legacy","sub_kind":"long_timer","epoch_ms":14,"fired_epoch_ms":14,
+                "triggered_requests":[{"method":"GET","url":"https://example.test/api"}]}),
+            event(
+                "guessed",
+                Some("timer"),
+                "microtask",
+                "executed",
+                "m2",
+                "inferred",
+            ),
+        ];
+        let db = ZeusResearchDb::open(&path).unwrap();
+        db.upsert_run(
+            "scope",
+            "r1",
+            "observe",
+            14,
+            Some("nav1"),
+            None,
+            None,
+            "{}",
+            &events,
+        )
+        .unwrap();
+        db.upsert_run(
+            "scope",
+            "r2",
+            "observe",
+            14,
+            Some("nav1"),
+            None,
+            None,
+            "{}",
+            &[event(
+                "missing",
+                None,
+                "timer",
+                "registered",
+                "t1",
+                "direct",
+            )],
+        )
+        .unwrap();
+        drop(db);
+        let db = ZeusResearchDb::open(&path).unwrap();
+        assert_eq!(
+            db.query_sql(
+                "scope",
+                "SELECT event_id, json_extract(payload_json,'$.async_id')
+            FROM v_events WHERE run_id='r1' AND layer='async_causality' AND event_id='timer'",
+                20,
+                0
+            )
+            .unwrap()["rows"],
+            json!([["timer", "t1"]])
+        );
+        let graph = |seed, correlated| {
+            db.traverse_event_graph(
+                "scope",
+                Some("r1"),
+                Some(seed),
+                None,
+                None,
+                "reverse",
+                6,
+                20,
+                correlated,
+            )
+            .unwrap()
+        };
+        let confirmed = graph("response", false);
+        let edges = confirmed["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 6);
+        assert!(edges
+            .iter()
+            .all(|edge| edge["causal_certainty"] == "confirmed"));
+        assert!(edges
+            .iter()
+            .any(|edge| edge["basis"] == "async_id" && edge["from"] == "register"));
+        assert!(confirmed["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["event_id"] == "register" && node["parent_status"] == "unresolved"));
+        let inferred = graph("response", true);
+        assert!(inferred["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|edge| edge["from"] == "legacy"
+                && edge["edge_kind"] == "correlated"
+                && edge["causal_certainty"] == "inferred"));
+        assert!(graph("guessed", true)["edges"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn event_graph_traverses_scoped_evidence_in_both_directions() {
         let db = ZeusResearchDb::open_in_memory().unwrap();
         let events = [
@@ -1939,8 +2088,8 @@ mod tests {
             "timer",
             "response",
             "timer_triggered_request",
-            "direct",
-            "high"
+            "correlated",
+            "medium"
         ));
         assert!(has_edge(
             &forward,
@@ -2082,12 +2231,12 @@ mod tests {
             .unwrap()
             .iter()
             .all(|edge| edge["edge_kind"] == "direct"));
-        assert_eq!(direct["completeness"]["returned_nodes"], 5);
+        assert_eq!(direct["completeness"]["returned_nodes"], 4);
         assert_eq!(
             graph(append, "reverse", 1, 2, false)["seed_node_ids"],
             json!([append])
         );
-        let limited = graph("timer", "forward", 0, 200, false);
+        let limited = graph("timer", "forward", 0, 200, true);
         assert_eq!(limited["max_depth"], 1);
         assert_eq!(limited["completeness"]["returned_nodes"], 2);
         assert_eq!(limited["truncated"], true);

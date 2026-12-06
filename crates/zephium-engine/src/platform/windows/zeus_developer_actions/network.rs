@@ -64,6 +64,8 @@ pub(super) fn listen(
 
 #[derive(Default)]
 pub(super) struct Trace {
+    pub(super) async_evidence: super::async_trace::Evidence,
+    async_frame: Option<(String, String, bool)>,
     requests: HashMap<String, Request>,
     order: VecDeque<String>,
     responses: Vec<Response>,
@@ -101,6 +103,7 @@ struct Request {
     initiator_type: &'static str,
     initiator_url: Option<String>,
     initiator_stack: Vec<Value>,
+    async_parent: Option<String>,
     request_timestamp_ms: Option<f64>,
     request_started_epoch_ms: Option<f64>,
     retry_attempt: Option<usize>,
@@ -329,12 +332,29 @@ fn initiator_stack(item: &Value) -> Vec<Value> {
 }
 
 fn attach_stack(row: &mut Value, request: Option<&Request>) {
+    if let Some(parent) = request.and_then(|entry| entry.async_parent.as_deref()) {
+        row["parent_event_id"] = json!(parent);
+        row["causal_certainty"] = json!("confirmed");
+        row["async_stack_source"] = json!("cdp_native");
+    }
     if let Some(entry) = request.filter(|entry| !entry.initiator_stack.is_empty()) {
         row["initiator_stack"] = json!(entry.initiator_stack);
     }
 }
 
 impl Trace {
+    pub(super) fn async_setup(
+        &mut self,
+        enabled: bool,
+        status: &'static str,
+        (frame, loader): (String, String),
+        reload: bool,
+    ) {
+        self.async_evidence.depth_enabled = enabled;
+        self.async_evidence.setup_status = Some(status);
+        self.async_frame = enabled.then_some((frame, loader, reload));
+    }
+
     pub(super) fn for_scope(scope: AdblockViewScope) -> Self {
         Self {
             scope: Some(scope),
@@ -468,6 +488,25 @@ impl Trace {
                             });
                             Some(index)
                         });
+                let async_parent =
+                    if self
+                        .async_frame
+                        .as_ref()
+                        .is_some_and(|(frame, loader, reload)| {
+                            item["frameId"].as_str() == Some(frame.as_str())
+                                && item["loaderId"]
+                                    .as_str()
+                                    .is_some_and(|id| !id.is_empty() && (id != loader) == *reload)
+                        })
+                    {
+                        self.async_evidence.record(
+                            &item["initiator"]["stack"],
+                            &self.nav_id,
+                            received_epoch_ms,
+                        )
+                    } else {
+                        None
+                    };
                 self.requests.insert(
                     id.to_owned(),
                     Request {
@@ -490,6 +529,7 @@ impl Trace {
                         },
                         initiator_url: source.and_then(Value::as_str).and_then(origin_path),
                         initiator_stack: initiator_stack(item),
+                        async_parent,
                         request_timestamp_ms: timestamp_ms,
                         request_started_epoch_ms: wall_time_precise(item),
                         retry_attempt,

@@ -1,10 +1,12 @@
 //! Fixed startup sampling and a one-shot native reload witness.
+
 use super::super::zeus_developer_telemetry::{
     clock_skew_ms, correlate_data_consumptions_with_network,
     correlate_scriptlet_trace_with_network, media_pipeline, navigation_transitions, next_nav_id,
     page_session_id, runtime_diagnostics, scriptlet_observer_overhead,
     scriptlet_trace_dropped_range, MAX_SCRIPTLET_TRACE_EVENTS,
 };
+use super::async_trace;
 use super::{
     add_navigation, body_store, bounded, developer_script_allowed, eval_js_expression, failure,
     http_url, mark_zero_events, network, redact_sensitive_json, runtime_evaluation, sample_failure,
@@ -83,6 +85,8 @@ impl ZeusPageExperiment {
                         | "stop_condition_script"
                         | "transition_mode"
                         | "transition_script"
+                        | "capture_async_causality"
+                        | "min_timer_ms"
                 )
         }) {
             return None;
@@ -151,6 +155,7 @@ impl ZeusPageExperiment {
             disable_cache: flag("disable_cache")?,
             capture_body_url_patterns,
             body_capture_limits: crate::ZeusBodyCaptureLimits::parse(args)?,
+            async_capture: crate::ZeusAsyncCapture::parse(args)?,
             metric_script: trial_script("metric_script", 16 * 1024)?,
             target_ok_script: trial_script("target_ok_script", MAX_TARGET_SCRIPT_BYTES)?,
             stop_condition_script: trial_script("stop_condition_script", 8 * 1024)?,
@@ -576,6 +581,7 @@ struct ReloadNetwork {
     receivers: RefCell<Vec<Receiver>>,
     navigation_listener: RefCell<Option<NavigationListener>>,
     domain: super::NetworkLease,
+    async_lease: RefCell<Option<async_trace::Lease>>,
 }
 
 thread_local! {
@@ -756,10 +762,37 @@ impl ReloadNetwork {
             receivers: RefCell::new(receivers),
             navigation_listener: RefCell::new(None),
             domain: super::NetworkLease::acquire(core, buffers),
+            async_lease: RefCell::default(),
         }))
     }
 
+    fn enable_async(
+        self: &Rc<Self>,
+        target: &Target,
+        options: crate::ZeusAsyncCapture,
+        frame: (String, String),
+        reload: bool,
+        cleanup: CleanupDiagnostics,
+        done: impl FnOnce() + 'static,
+    ) {
+        if !options.enabled {
+            done();
+            return;
+        }
+        let network = self.clone();
+        async_trace::enable(target, cleanup, move |lease, status| {
+            if !network.finished.load(Ordering::Acquire) {
+                if let Ok(mut trace) = network.trace.lock() {
+                    trace.async_setup(lease.is_some(), status, frame, reload);
+                }
+                *network.async_lease.borrow_mut() = lease;
+            }
+            done();
+        });
+    }
+
     fn stop(&self) {
+        drop(self.async_lease.take());
         self.finished.store(true, Ordering::Release);
         RELOAD_COLLECTORS.with_borrow_mut(|collectors| {
             collectors
@@ -1574,12 +1607,12 @@ pub(crate) fn sample(
     let is_youtube = matches!(url.host_str(), Some("www.youtube.com" | "m.youtube.com"));
     if experiment.is_spa() {
         let pending = target.clone();
-        target.reload_loader(&url, move |loader| {
-            if let Some(loader) = loader.filter(|_| pending.active()) {
+        target.main_frame(&url, move |frame| {
+            if let Some(frame) = frame.filter(|_| pending.active()) {
                 start_spa(
                     (pending, adblock),
                     (experiment, body_scope),
-                    loader,
+                    frame,
                     is_youtube,
                     done,
                 );
@@ -1724,7 +1757,7 @@ fn sample_window(
 fn start_spa(
     (target, adblock): (Target, super::super::content_filter::AdblockViewScope),
     (mut experiment, body_scope): (ZeusPageExperiment, body_store::Scope),
-    loader: String,
+    frame: (String, String),
     is_youtube: bool,
     done: super::Done,
 ) {
@@ -1797,7 +1830,7 @@ fn start_spa(
             (
                 experiment.capture_body_url_patterns.clone(),
                 NetworkDocument::Spa {
-                    loader,
+                    loader: frame.1.clone(),
                     target: target.clone(),
                 },
                 experiment.body_capture_limits,
@@ -1816,7 +1849,9 @@ fn start_spa(
             }
             done(result);
         });
-        installing.domain.enable(move |enabled| {
+        let ready_to_enable = installing.clone();
+        let options = experiment.async_capture;
+        let on_enabled = move |enabled: bool| {
             if !enabled || !ready.active() {
                 done(sample_failure(
                     &ready,
@@ -1906,7 +1941,17 @@ fn start_spa(
             } else {
                 trigger(done);
             }
-        });
+        };
+        installing.enable_async(
+            &target,
+            options,
+            frame,
+            false,
+            capture_diagnostics,
+            move || {
+                ready_to_enable.domain.enable(on_enabled);
+            },
+        );
     };
     if BlockRules::occupied(&target.core) {
         after_install(false);
@@ -2011,6 +2056,7 @@ fn collect_sample(
         let completeness = trace.completeness();
         let retries = trace.retry_summary();
         let (events, failures) = trace.take();
+        let async_evidence = std::mem::take(&mut trace.async_evidence);
         Some((
             trace.nav_id().to_owned(),
             trace.overhead,
@@ -2018,6 +2064,7 @@ fn collect_sample(
             events,
             failures,
             retries,
+            async_evidence,
         ))
     });
     let nav_id = network
@@ -2070,6 +2117,7 @@ fn collect_sample(
         }
         payload["adblock_decisions"] = json!(adblock.recent());
         let mut network_completeness = Value::Null;
+        let mut async_evidence = async_trace::Evidence::default();
         let mut overhead = poll_overhead;
         let mut trial = trial;
         if let Trial::Spa(spa) = &mut trial {
@@ -2084,14 +2132,22 @@ fn collect_sample(
             Trial::Spa(spa) => Some(&spa.clock),
             _ => None,
         };
-        if let Some((_, network_overhead, completeness, mut events, mut failures, retries)) =
-            network
+        if let Some((
+            _,
+            network_overhead,
+            completeness,
+            mut events,
+            mut failures,
+            retries,
+            evidence,
+        )) = network
         {
             overhead += network_overhead;
             if completeness["truncated"] == true {
                 payload["completeness"]["truncated"] = json!(true);
             }
             network_completeness = completeness;
+            async_evidence = evidence;
             payload["runtime_diagnostics"]["retry_summary"] = retries;
             if let Some(spa) = spa {
                 for row in events.iter_mut().chain(&mut failures) {
@@ -2106,6 +2162,13 @@ fn collect_sample(
             payload["early_network_events"] = json!(events);
             payload["network_failures"] = json!(failures);
         }
+        if experiment.async_capture != crate::ZeusAsyncCapture::default() {
+            payload["async_causality"] = async_evidence.report(experiment.async_capture);
+        }
+        async_trace::filter_legacy_timers(
+            &mut payload["runtime_diagnostics"],
+            experiment.async_capture,
+        );
         let bodies = match &trial {
             Trial::Reload(witness) => Some((witness.body_scope, &witness.bodies)),
             Trial::Spa(spa) => Some((spa.body_scope, &spa.network.bodies)),
@@ -2404,6 +2467,7 @@ pub(crate) fn start_reload(
     let scope = super::super::content_filter::AdblockViewScope::new(view);
     let patterns = experiment.capture_body_url_patterns.clone();
     let limits = experiment.body_capture_limits;
+    let async_capture = experiment.async_capture;
     let diagnostics = CleanupDiagnostics::default();
     let reload = {
         let target = target.clone();
@@ -2432,7 +2496,7 @@ pub(crate) fn start_reload(
                 url,
                 original,
                 (ignore_cache, window),
-                (patterns, revoked, limits, diagnostics),
+                (patterns, revoked, limits, diagnostics, async_capture),
                 done,
             );
         }
@@ -2456,20 +2520,21 @@ fn reload_document(
     url: url::Url,
     original: NavigationEpochTracker,
     (ignore_cache, window): (bool, Duration),
-    (patterns, revoked, limits, diagnostics): (
+    (patterns, revoked, limits, diagnostics, async_capture): (
         Vec<String>,
         Arc<AtomicBool>,
         crate::ZeusBodyCaptureLimits,
         CleanupDiagnostics,
+        crate::ZeusAsyncCapture,
     ),
     done: impl FnOnce(ReloadResult) + 'static,
 ) {
     let setup_started = Instant::now();
     let reload = target.clone();
-    target.reload_loader(&url, {
+    target.main_frame(&url, {
         let url = url.clone();
-        move |loader| {
-            let Some(loader) = loader.filter(|_| reload.active()) else {
+        move |frame| {
+            let Some(frame) = frame.filter(|_| reload.active()) else {
                 done(Err(super::failure_payload(
                     "snapshot_eval",
                     "reload_loader_unavailable",
@@ -2518,7 +2583,7 @@ fn reload_document(
                 (
                     patterns,
                     NetworkDocument::Reload {
-                        old_loader: loader.clone(),
+                        old_loader: frame.1.clone(),
                         start: start.clone(),
                     },
                     limits,
@@ -2540,7 +2605,7 @@ fn reload_document(
                 target: reload.clone(),
                 ack: ack.clone(),
                 network,
-                cleanup: diagnostics,
+                cleanup: diagnostics.clone(),
                 start,
                 original,
                 url,
@@ -2558,7 +2623,9 @@ fn reload_document(
                 }
                 done(result);
             };
-            installing.domain.enable(move |enabled| {
+            let ready_to_enable = installing.clone();
+            let loader = frame.1.clone();
+            let on_enabled = move |enabled: bool| {
                 if !enabled || !ready.active() || !pending.network.clone().watch(ready.deadline) {
                     done(Err(super::failure_payload(
                         "cdp_enable",
@@ -2576,7 +2643,17 @@ fn reload_document(
                     move |reply| ack.set(Some(reply.is_some())),
                 );
                 pending.finish(done);
-            });
+            };
+            installing.enable_async(
+                &reload,
+                async_capture,
+                frame,
+                true,
+                diagnostics,
+                move || {
+                    ready_to_enable.domain.enable(on_enabled);
+                },
+            );
         }
     });
 }

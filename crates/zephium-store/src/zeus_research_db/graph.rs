@@ -31,6 +31,8 @@ const SIGNATURE_FIELDS: &[&str] = &[
     "close_reason",
     "causal_certainty",
     "causal_basis",
+    "async_kind",
+    "async_stack_source",
 ];
 
 struct Event {
@@ -179,6 +181,8 @@ impl Event {
             ("media_session_id", json!(self.media_session())),
             ("tab_id", json!(self.tab_id)),
             ("context_id", json!(self.context_id)),
+            ("async_id", self.payload["async_id"].clone()),
+            ("delay_ms", self.payload["delay_ms"].clone()),
         ] {
             summary[field] = value;
         }
@@ -209,6 +213,17 @@ impl Event {
         }
     }
 
+    fn async_event(&self) -> bool {
+        self.layer == "async_causality"
+    }
+
+    fn confirms_parent(&self) -> bool {
+        matches!(
+            self.payload["causal_certainty"].as_str(),
+            Some("direct" | "confirmed")
+        )
+    }
+
     fn is_network_terminal(&self) -> bool {
         matches!(self.kind(), "network_response" | "network_failure")
     }
@@ -225,6 +240,7 @@ impl Event {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Basis {
     Parent,
+    AsyncRegistration,
     Request,
     CorrelatedRequest,
     Timer,
@@ -237,9 +253,10 @@ impl Basis {
     fn evidence(self) -> (&'static str, &'static str, &'static str) {
         match self {
             Self::Parent => ("direct", "high", "parent_event_id"),
+            Self::AsyncRegistration => ("direct", "high", "async_id"),
             Self::Request => ("direct", "high", "request_id"),
             Self::CorrelatedRequest => ("correlated", "medium", "unconfirmed_request_id"),
-            Self::Timer => ("direct", "high", "timer_triggered_request"),
+            Self::Timer => ("correlated", "medium", "timer_triggered_request"),
             Self::Media => ("correlated", "medium", "media_session_sequence"),
             Self::Navigation => ("correlated", "medium", "nav_transition_sequence"),
             Self::Candidates => ("ambiguous", "low", "ambiguous_request_candidates"),
@@ -319,11 +336,21 @@ fn observed_edges(
     let mut edges = vec![Vec::new(); events.len()];
     let mut by_event = HashMap::<&str, Vec<usize>>::new();
     let mut by_route = HashMap::<_, Vec<(u64, usize)>>::new();
+    let mut registrations = HashMap::<&str, Vec<usize>>::new();
     for (index, event) in events.iter().enumerate() {
         if let Some(event_id) = event.event_id.as_deref() {
             by_event.entry(event_id).or_default().push(index);
         }
-        if complete && event.kind() == "network_response" {
+        if event.async_event() && event.payload["phase"] == "registered" && event.confirms_parent()
+        {
+            if let Some(id) = event.payload["async_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+            {
+                registrations.entry(id).or_default().push(index);
+            }
+        }
+        if include_correlated && complete && event.kind() == "network_response" {
             let started = json_u64_ms(&event.payload["started_epoch_ms"])
                 .or_else(|| json_u64_ms(&event.payload["response_epoch_ms"]))
                 .or_else(|| {
@@ -345,21 +372,41 @@ fn observed_edges(
             .as_deref()
             .and_then(|id| by_event.get(id))
         {
-            let mut local = parents
-                .iter()
-                .copied()
-                .filter(|&parent| parent != index && events[parent].same_capture(event));
-            if let Some(parent) = local.next() {
-                if local.next().is_none() {
-                    edges[parent].push((index, Basis::Parent));
-                }
-            } else if let [parent] = parents.as_slice() {
-                if *parent != index {
-                    edges[*parent].push((index, Basis::Parent));
-                }
+            let mut local = parents.iter().copied().filter(|&parent| {
+                parent != index
+                    && events[parent].same_capture(event)
+                    && (!(event.async_event() || events[parent].async_event())
+                        || event.confirms_parent())
+            });
+            if let Some(parent) = local.next().filter(|_| local.next().is_none()) {
+                edges[parent].push((index, Basis::Parent));
+            }
+        } else if complete
+            && event.parent_event_id.is_none()
+            && event.async_event()
+            && event.confirms_parent()
+            && matches!(
+                event.payload["phase"].as_str(),
+                Some("executed" | "cancelled")
+            )
+        {
+            let id = event.payload["async_id"].as_str().unwrap_or_default();
+            let mut matches =
+                registrations
+                    .get(id)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&parent| {
+                        events[parent].same_capture(event)
+                            && events[parent].payload["async_kind"] == event.payload["async_kind"]
+                            && event.payload["async_kind"].is_string()
+                    });
+            if let Some(parent) = matches.next().filter(|_| matches.next().is_none()) {
+                edges[parent].push((index, Basis::AsyncRegistration));
             }
         }
-        if !complete || event.kind() != "long_timer" {
+        if !include_correlated || !complete || event.kind() != "long_timer" {
             continue;
         }
         let Some(fired) = json_u64_ms(&event.payload["fired_epoch_ms"]) else {
@@ -548,7 +595,20 @@ impl ZeusResearchDb {
         let mut truncated = total > events.len();
         let mut bytes = 0;
         let mut add_node = |index: usize, seed: bool| {
-            let summary = events[index].summary();
+            let event = &events[index];
+            let mut summary = event.summary();
+            if event.parent_event_id.is_some() || event.async_event() {
+                summary["parent_status"] = json!(if reverse[index]
+                    .iter()
+                    .any(|(_, basis)| matches!(basis, Basis::Parent | Basis::AsyncRegistration))
+                {
+                    "confirmed"
+                } else if event.parent_event_id.is_some() {
+                    "unresolved"
+                } else {
+                    "unknown"
+                });
+            }
             let seed_id = seed.then(|| events[index].node_id());
             let size = summary.to_string().len()
                 + seed_id.as_ref().map_or(0, |id| json!(id).to_string().len())
@@ -625,7 +685,12 @@ impl ZeusResearchDb {
             let (from, to) = (&events[from], &events[to]);
             let edge = json!({
                 "from":from.node_id(),"to":to.node_id(),"from_row_id":from.row_id,"to_row_id":to.row_id,
-                "edge_kind":edge_kind,"confidence":confidence,"basis":basis
+                "edge_kind":edge_kind,"confidence":confidence,"basis":basis,
+                "causal_certainty":match edge_kind {
+                    "direct" => "confirmed",
+                    "correlated" => "inferred",
+                    _ => "unknown",
+                }
             });
             bytes += edge.to_string().len() + 1;
             if bytes > MAX_GRAPH_BYTES {
