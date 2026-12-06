@@ -65,3 +65,26 @@ Start-Process "C:\Users\user\AppData\Local\Temp\zeus-cargo-ascii-target\debug\ze
 - Windows verification used the temporary ASCII Cargo target and QA Tauri configuration. `zeus_research_db` passed 21 tests and `zeus_model` passed 124. Rust formatting, Git diff checks, the frame build and 11 component tests passed. Component tests used cached Chromium revision 1223 because the network blocked the pinned revision 1243 download. The frame checks used available Node 24.15.0 against a repository pin of 24.18.0.
 - The frame `check` command reached Knip after type checking, lint and formatting passed. Knip reported existing unused QA files, the `motion` dependency and Work exports. The emitted CSS check reported existing shadow declarations in the theme, native internal surfaces and Work. The dependency audit could not obtain a complete registry report.
 - The separate frame unit run passed 1,361 of 1,367 tests. Three default-timeout failures passed with one worker. The Notes midnight test passed with the process `TZ` set to `Asia/Tokyo`. The two About localization cases timed out with one worker at both five and 30 seconds.
+
+## Task 081 / Batch B (COMPLETED & COMMITTED) — Resume Point for Batch C (2026-12-06)
+
+- **Branch:** `feat/zeus-ui-first-fullframe` (local commits only; NO push)
+- **Completed & Committed:**
+  - `9c37338` (Batch A / Task 080): Fixed-width Chrome-like tab strip (`182px` @ 100%, 0px jitter on X title updates), 15 GiB auto-rotation (`pinned = 1` preserved) + `clear_all_research_data` (`VACUUM`) in `ZeusResearchDb`, and Settings -> ワーク `ワークの調査データ` manual clear UI (`WorkResearchData.svelte` + QA-only Tauri IPC).
+  - Batch B / Task 081 (this commit): Scoped `close_tab` action in `zeus_page_action` (same regular profile, browser control + explicit `tab_id`, refuses closing last ordinary tab cleanly, flat MCP schema + capabilities) and updated `zeus_page_action` description to reuse the current/existing task tab via `navigate` for sequential searches/pages and clean up temporary tabs via `close_tab`.
+  - Verified locally: `zephium-app` `zeus_` 8/8, `zephium-desktop` `zeus_model` 126/126, `zeus_owner_mcp_bridge` 7/7, `cargo fmt --all -- --check`, `git diff --check` PASS.
+- **NEXT STEP ON RESUME (Batch C / Codex Task 082 — Generalized Async Causality Tracking):**
+  - Implement GPT's "Zeus Native QA — 非同期因果追跡の完全性向上" spec:
+    1. **Sub-250ms timers & async boundaries** (`crates/zephium-engine/src/platform/windows/zeus_developer_telemetry.js` + Rust collector):
+       - Configurable `min_timer_ms` (allowing `0` / sub-250ms timers, default preserved for backwards compatibility unless requested, with bounded ring & explicit overflow/drop reporting).
+       - Observe `setTimeout`/`setInterval`/`clearTimeout`/`clearInterval`, `requestAnimationFrame`/`cancelAnimationFrame`, `queueMicrotask`, `MessageChannel`/`MessagePort.postMessage`, and bounded `EventTarget.addEventListener` callbacks — **WITHOUT globally patching `Promise.prototype.then`** (strictly preserve Task 069 non-interference invariant!).
+       - Link registration -> execution -> completion -> cancellation via unique `event_id` and `parent_event_id` (propagated across active sync/async callback execution context).
+    2. **CDP Native Async Stack Priority**:
+       - Enable/use CDP `Debugger.setAsyncCallStackDepth` (bounded depth, e.g. 16–32) where available in WebView2 to link sync + native async call stacks (including native Promise chains without JS `Promise.prototype.then` mutation), recording explicit `async_stack_source: "cdp_native" | "page_observer" | "unavailable"`.
+    3. **Strict Certainty & Completeness**:
+       - Never fabricate or guess missing causality! Strictly separate `causal_certainty: "direct" | "confirmed"` vs `"inferred"` vs `"unknown"`, and always report `unobserved_reasons`, `dropped_count`, `truncated`, `dropped_range`.
+    4. **SQLite & Causal Graph Integration (`crates/zephium-store/src/zeus_research_db.rs` & `graph.rs`)**:
+       - Persist async causality events into `events` (`layer = 'async_causality'`) with `event_id` / `parent_event_id` / `causal_certainty` and support reverse ancestor traversal (`direction: "reverse"`) in `event_graph` from any target event back to its originating triggers.
+    5. **Neutral ON/OFF Equivalence Verification**:
+       - Add neutral Node VM tests (`zeus_developer_telemetry.test.cjs`) proving identical execution order, return values, thrown exceptions, `unhandledrejection`, and built-in non-interference with observer ON vs OFF across timers (<250ms & >=250ms), rAF, microtasks, MessageChannel, and event listeners, plus Rust SQLite/graph reverse-lookup tests.
+  - **CRITICAL REMINDER FOR CODEX:** Always set `$env:CARGO_TARGET_DIR = "$env:TEMP\zeus-cargo-ascii-target"` and `$env:TAURI_CONFIG = (Get-Content -Raw "desktop\tauri.zeus-qa.conf.json")` before running `cargo test`, and never touch `Cargo.toml`, `Cargo.lock`, or `zeus/product.json`.

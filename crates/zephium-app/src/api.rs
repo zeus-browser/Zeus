@@ -230,6 +230,19 @@ pub struct ZeusBrowseTab {
     pub committed: bool,
 }
 
+#[cfg(all(feature = "zeus", any(feature = "zeus-qa-trace", test)))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZeusCloseBrowseTabOutcome {
+    Closed {
+        closed_tab_id: ItemId,
+        remaining_tabs: usize,
+        active_tab_id: Option<ItemId>,
+    },
+    NotFound,
+    CannotCloseLastTab,
+    Denied,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum WorkPaneTarget {
     Tab(ItemId),
@@ -845,6 +858,14 @@ pub enum Command {
         deadline: std::time::Instant,
         done: TabCompletion,
     },
+    #[cfg(all(feature = "zeus", any(feature = "zeus-qa-trace", test)))]
+    ZeusCloseBrowseTab {
+        profile: ProfileId,
+        tab_id: ItemId,
+        revoked: Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+        done: ZeusCloseBrowseTabCompletion,
+    },
     #[cfg(feature = "zeus")]
     ZeusOpenBrowseTab {
         source: ZeusSelectedBrowseScope,
@@ -1110,6 +1131,35 @@ impl TabCompletion {
 impl fmt::Debug for TabCompletion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("TabCompletion")
+    }
+}
+
+#[cfg(all(feature = "zeus", any(feature = "zeus-qa-trace", test)))]
+#[derive(Clone)]
+pub struct ZeusCloseBrowseTabCompletion(Completion<ZeusCloseBrowseTabOutcome>);
+
+#[cfg(all(feature = "zeus", any(feature = "zeus-qa-trace", test)))]
+impl ZeusCloseBrowseTabCompletion {
+    pub fn new(done: impl FnOnce(ZeusCloseBrowseTabOutcome) + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(done)))))
+    }
+
+    pub(crate) fn finish(self, outcome: ZeusCloseBrowseTabOutcome) {
+        let done = self
+            .0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(done) = done {
+            done(outcome);
+        }
+    }
+}
+
+#[cfg(all(feature = "zeus", any(feature = "zeus-qa-trace", test)))]
+impl fmt::Debug for ZeusCloseBrowseTabCompletion {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("ZeusCloseBrowseTabCompletion")
     }
 }
 

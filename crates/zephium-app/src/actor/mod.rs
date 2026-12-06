@@ -1120,6 +1120,27 @@ impl Handle {
         reply.await.flatten()
     }
 
+    #[cfg(all(feature = "zeus", feature = "zeus-qa-trace"))]
+    pub async fn zeus_close_browse_tab(
+        &self,
+        profile: ProfileId,
+        tab_id: ItemId,
+        revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        deadline: std::time::Instant,
+    ) -> crate::ZeusCloseBrowseTabOutcome {
+        let (replier, reply) = crate::reply::channel();
+        let _ = self.queue.try_push(Command::ZeusCloseBrowseTab {
+            profile,
+            tab_id,
+            revoked,
+            deadline,
+            done: crate::ZeusCloseBrowseTabCompletion::new(move |outcome| replier.send(outcome)),
+        });
+        reply
+            .await
+            .unwrap_or(crate::ZeusCloseBrowseTabOutcome::Denied)
+    }
+
     #[cfg(feature = "zeus")]
     pub async fn zeus_navigate_browse_tab(
         &self,

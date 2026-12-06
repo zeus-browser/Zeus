@@ -274,6 +274,22 @@ impl Shell {
         }
     }
 
+    #[cfg(all(feature = "zeus", any(feature = "zeus-qa-trace", test)))]
+    pub(super) fn zeus_ordinary_browse_tabs(
+        &self,
+        space: SpaceId,
+    ) -> impl Iterator<Item = ItemId> + '_ {
+        self.keyboard_tabs(space).into_iter().filter(|&tab| {
+            self.items
+                .tab(tab)
+                .is_some_and(|state| state.content == zephium_core::item::TabContent::Web)
+                && !self
+                    .work_pane
+                    .as_ref()
+                    .is_some_and(|pane| pane.owned && pane.tab == tab)
+        })
+    }
+
     pub(super) fn close(&mut self, id: ItemId) -> NativeWork {
         if !self.item_in_focused_scope(id) || self.is_lone_new_tab(id) {
             return NativeWork::default();

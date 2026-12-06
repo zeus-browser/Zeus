@@ -227,6 +227,118 @@ fn zeus_open_tab_rechecks_scope_and_stop_at_shell_dispatch() {
     assert_eq!(open(&mut shell, source, false, false), None);
 }
 
+#[cfg(feature = "zeus")]
+#[test]
+fn zeus_close_tab_rechecks_scope_and_preserves_the_last_ordinary_tab() {
+    use crate::ZeusCloseBrowseTabOutcome::{CannotCloseLastTab, Closed, Denied, NotFound};
+    use std::sync::{atomic::AtomicBool, mpsc::sync_channel, Arc};
+    use std::time::{Duration, Instant};
+
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let first = active_id(&screen);
+    let (profile, space) = focused_scope(&shell);
+    let window = shell.windows.focused().unwrap().id;
+    let dispatch = |shell: &mut Shell, profile, tab_id, revoked, deadline| {
+        let (send, receive) = sync_channel(1);
+        shell.handle(Command::ZeusCloseBrowseTab {
+            profile,
+            tab_id,
+            revoked: Arc::new(AtomicBool::new(revoked)),
+            deadline,
+            done: crate::ZeusCloseBrowseTabCompletion::new(move |outcome| {
+                send.send(outcome).unwrap()
+            }),
+        });
+        receive.try_recv().unwrap()
+    };
+    let deadline = || Instant::now() + Duration::from_secs(5);
+
+    shell.handle(Command::Run("window.newPrivate".into()));
+    let private_profile = focused_scope(&shell).0;
+    let private_tab = active_id(&screen);
+    assert!(shell.incognito_profile(private_profile));
+    assert_eq!(
+        dispatch(&mut shell, private_profile, private_tab, false, deadline()),
+        Denied
+    );
+    assert_eq!(
+        dispatch(&mut shell, profile, private_tab, false, deadline()),
+        Denied
+    );
+    assert!(shell.items.tab(private_tab).is_some());
+    shell.handle(Command::Close(private_tab));
+
+    let foreign_profile = add_inactive_named_profile(&mut shell, 9000);
+    let foreign = ItemId::generate();
+    assert!(shell.items.insert_tab(
+        foreign,
+        Placement::Space {
+            space: SpaceId::from(9001),
+            section: SpaceSection::Today,
+        }
+    ));
+    assert_eq!(
+        dispatch(&mut shell, profile, foreign, false, deadline()),
+        NotFound
+    );
+    assert!(shell.items.tab(foreign).is_some());
+
+    let lazy = ItemId::generate();
+    assert!(shell.items.insert_tab(
+        lazy,
+        Placement::Space {
+            space,
+            section: SpaceSection::Today
+        }
+    ));
+    assert!(!shell.items.tab(lazy).unwrap().has_view());
+    assert_eq!(
+        dispatch(&mut shell, foreign_profile, lazy, false, deadline()),
+        Denied
+    );
+    assert_eq!(
+        dispatch(&mut shell, profile, lazy, true, deadline()),
+        Denied
+    );
+    assert_eq!(
+        dispatch(&mut shell, profile, lazy, false, Instant::now()),
+        Denied
+    );
+    assert_eq!(
+        dispatch(&mut shell, profile, lazy, false, deadline()),
+        Closed {
+            closed_tab_id: lazy,
+            remaining_tabs: 1,
+            active_tab_id: Some(first)
+        }
+    );
+    assert!(shell.items.tab(lazy).is_none());
+    assert_eq!(
+        dispatch(&mut shell, profile, lazy, false, deadline()),
+        NotFound
+    );
+    assert_eq!(
+        dispatch(&mut shell, profile, first, false, deadline()),
+        CannotCloseLastTab
+    );
+    assert_eq!(shell.windows.focused().unwrap().id, window);
+    assert_eq!(active_id(&screen), first);
+
+    shell.handle(Command::Open);
+    let second = active_id(&screen);
+    assert_ne!(second, first);
+    assert_eq!(
+        dispatch(&mut shell, profile, second, false, deadline()),
+        Closed {
+            closed_tab_id: second,
+            remaining_tabs: 1,
+            active_tab_id: Some(first)
+        }
+    );
+    assert_eq!(active_id(&screen), first);
+}
+
 #[cfg(all(feature = "zeus", feature = "zeus-qa-trace"))]
 #[test]
 fn zeus_browsing_dispatches_from_new_and_lazy_tabs_without_a_document() {

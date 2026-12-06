@@ -2,6 +2,67 @@
 
 use super::*;
 
+#[cfg(all(feature = "zeus", any(feature = "zeus-qa-trace", test)))]
+impl Shell {
+    pub(super) fn zeus_close_browse_tab(
+        &mut self,
+        profile: ProfileId,
+        tab_id: ItemId,
+        revoked: &std::sync::atomic::AtomicBool,
+        deadline: std::time::Instant,
+    ) -> crate::ZeusCloseBrowseTabOutcome {
+        use crate::ZeusCloseBrowseTabOutcome::{CannotCloseLastTab, Closed, Denied, NotFound};
+        use std::sync::atomic::Ordering;
+        use zephium_core::windows::WindowKind;
+
+        let denied = || revoked.load(Ordering::Acquire) || std::time::Instant::now() >= deadline;
+        if denied() || self.zeus_browse_profile().map(|(current, _)| current) != Some(profile) {
+            return Denied;
+        }
+        let Some(item) = self.items.get(tab_id) else {
+            return NotFound;
+        };
+        let (Placement::Favorites { space } | Placement::Space { space, .. }) = item.placement;
+        if !self.item_in_scope(tab_id, profile, space)
+            || !self
+                .zeus_ordinary_browse_tabs(space)
+                .any(|tab| tab == tab_id)
+        {
+            return NotFound;
+        }
+        let shows_space = |window: &&zephium_core::windows::Window| {
+            window.profile == profile && window.space == space && window.kind == WindowKind::Main
+        };
+        let window_id = self
+            .windows
+            .focused()
+            .filter(shows_space)
+            .or_else(|| self.windows.iter().find(shows_space))
+            .map(|window| window.id);
+        if window_id.is_some()
+            && !self
+                .zeus_ordinary_browse_tabs(space)
+                .any(|tab| tab != tab_id)
+        {
+            return CannotCloseLastTab;
+        }
+        if denied() {
+            return Denied;
+        }
+        self.close_in_any_space(tab_id);
+        if self.items.tab(tab_id).is_some() {
+            return Denied;
+        }
+        Closed {
+            closed_tab_id: tab_id,
+            remaining_tabs: self.zeus_ordinary_browse_tabs(space).count(),
+            active_tab_id: window_id
+                .and_then(|id| self.windows.get(id))
+                .and_then(|window| window.active),
+        }
+    }
+}
+
 impl Shell {
     pub(super) fn handle_operation(&mut self, command: Command) -> OperationDisposition {
         match command {

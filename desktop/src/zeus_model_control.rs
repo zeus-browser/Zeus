@@ -74,6 +74,7 @@ struct Pending {
     live_page_action: bool,
     benchmark_reload: bool,
     page_navigation: bool,
+    profile_scoped_tab_close: bool,
     revocation_kind: Arc<AtomicU8>,
 }
 
@@ -152,6 +153,7 @@ impl ControlState {
             live_page_action,
             benchmark_reload: false,
             page_navigation: false,
+            profile_scoped_tab_close: false,
             revocation_kind: Arc::new(AtomicU8::new(0)),
         });
         Some(revoked)
@@ -328,16 +330,17 @@ impl WorkControlOwner {
                         | EngineEvent::PresentationPending { .. }
                         | EngineEvent::PresentationReady { .. }
                 );
-                !(action.benchmark_reload && document_event
-                    || action.page_navigation
-                        && (document_event
-                            || matches!(
-                                event,
-                                EngineEvent::UrlChanged { .. }
-                                    | EngineEvent::NavigationFailed { .. }
-                                    | EngineEvent::NavigationFailureReported { .. }
-                                    | EngineEvent::NavigationBlocked { .. }
-                            )))
+                !action.profile_scoped_tab_close
+                    && !(action.benchmark_reload && document_event
+                        || action.page_navigation
+                            && (document_event
+                                || matches!(
+                                    event,
+                                    EngineEvent::UrlChanged { .. }
+                                        | EngineEvent::NavigationFailed { .. }
+                                        | EngineEvent::NavigationFailureReported { .. }
+                                        | EngineEvent::NavigationBlocked { .. }
+                                )))
                     && super::zeus_work_observe::engine_scope_affected(event, action.selected)
             },
             RevocationKind::Scope,
@@ -347,8 +350,9 @@ impl WorkControlOwner {
     pub(crate) fn shell_projection(&self, projection: &zephium_ipc::Projection) {
         self.revoke(
             |action| {
-                !((action.benchmark_reload || action.page_navigation)
-                    && matches!(projection, zephium_ipc::Projection::Tab(_)))
+                !action.profile_scoped_tab_close
+                    && !((action.benchmark_reload || action.page_navigation)
+                        && matches!(projection, zephium_ipc::Projection::Tab(_)))
                     && super::zeus_work_observe::shell_scope_affected(
                         projection,
                         action.selected,
@@ -484,6 +488,15 @@ impl ControlCall<'_> {
             .ok()?
             .action(&self.revoked)?
             .benchmark_reload = true;
+        Some(())
+    }
+
+    fn arm_tab_close(&self) -> Option<()> {
+        let mut state = self.owner.state.lock().ok()?;
+        // Closing changes the view and item projections itself. The Shell
+        // checks profile and tab ownership at dispatch; delivery rechecks the
+        // profile. Stop and permission changes still revoke this call.
+        state.action(&self.revoked)?.profile_scoped_tab_close = true;
         Some(())
     }
 
@@ -667,6 +680,7 @@ async fn wait_approval(
 /// the selected-document checks and synchronous Stop fence of QA scroll.
 pub(crate) enum LivePageOperation {
     FocusTab(ItemId),
+    CloseTab(ItemId),
     Action(serde_json::Value),
     Benchmark(ZeusPageExperiment),
     OpenTab { url: String, background: bool },
@@ -682,7 +696,11 @@ pub(crate) async fn live_page_action(
 ) -> LeadToolOutcome {
     let owner = &work.developer_control;
     let engine = work.developer_engine();
+    let closing_tab = matches!(operation, LivePageOperation::CloseTab(_));
     if !owner.enabled() {
+        if closing_tab {
+            return super::zeus_model_developer_tools::diagnostic_outcome(close_tab_denied());
+        }
         return LeadToolOutcome::error("Browser control requires work.native-control=confirm");
     }
     let run = WorkScope::from(context);
@@ -693,6 +711,9 @@ pub(crate) async fn live_page_action(
         _ => 1,
     };
     let Some(call) = owner.begin_live_action(run, steps) else {
+        if closing_tab {
+            return super::zeus_model_developer_tools::diagnostic_outcome(close_tab_denied());
+        }
         return denied("unavailable");
     };
     if let LivePageOperation::FocusTab(tab) = operation {
@@ -755,11 +776,18 @@ pub(crate) async fn live_page_action(
     };
     let result = tokio::select! {
         biased;
-        _ = context.probe().wait_cancelled() => page_scope_error("stopped"),
+        _ = context.probe().wait_cancelled() => {
+            if closing_tab { close_tab_denied() } else { page_scope_error("stopped") }
+        },
         result = dispatch_page_operation(work, shell, (run.profile, Some(run.work)), target, &call, operation, observed_tab) => result,
     };
     if context.cancelled().await {
-        return super::zeus_model_developer_tools::diagnostic_outcome(page_scope_error("stopped"));
+        let refusal = if closing_tab {
+            close_tab_denied()
+        } else {
+            page_scope_error("stopped")
+        };
+        return super::zeus_model_developer_tools::diagnostic_outcome(refusal);
     }
     super::zeus_model_developer_tools::diagnostic_outcome(result)
 }
@@ -772,6 +800,33 @@ fn page_scope_error(kind: &str) -> PageValue {
 
 fn page_failure(kind: &str, error: &str) -> PageValue {
     json!({"ok":false, "error_kind":kind,"error":error})
+}
+
+pub(super) fn close_tab_denied() -> PageValue {
+    json!({"ok":false,"action":"close_tab","error_kind":"permission_revoked",
+        "error":"Browser control is required and the request must remain in the admitted Browse scope."})
+}
+
+fn close_tab_reply(outcome: zephium_app::ZeusCloseBrowseTabOutcome) -> PageValue {
+    use zephium_app::ZeusCloseBrowseTabOutcome::*;
+
+    match outcome {
+        Closed {
+            closed_tab_id,
+            remaining_tabs,
+            active_tab_id,
+        } => json!({
+            "ok":true, "action":"close_tab", "closed_tab_id":closed_tab_id,
+            "remaining_tabs":remaining_tabs, "active_tab_id":active_tab_id
+        }),
+        CannotCloseLastTab => {
+            json!({"ok":false,"action":"close_tab","error_kind":"cannot_close_last_tab",
+            "error":"The tab is the last ordinary tab in its window."})
+        }
+        NotFound => json!({"ok":false,"action":"close_tab","error_kind":"tab_not_found",
+            "error":"The ordinary tab was not found in the admitted profile."}),
+        Denied => close_tab_denied(),
+    }
 }
 
 pub(super) fn document_id(witness: ZeusNativeDocumentWitness) -> String {
@@ -911,6 +966,34 @@ pub(super) async fn dispatch_page_operation(
     observed_tab: &mut Option<ItemId>,
 ) -> PageValue {
     let (profile, _) = research_scope;
+    if let LivePageOperation::CloseTab(tab) = operation {
+        if !live_control_allowed(work) || call.arm_tab_close().is_none() {
+            return close_tab_denied();
+        }
+        let deadline = Instant::now() + APPLY_TIMEOUT;
+        let Ok(outcome) = tokio::time::timeout_at(
+            deadline.into(),
+            shell.zeus_close_browse_tab(profile, tab, call.revocation(), deadline),
+        )
+        .await
+        else {
+            return close_tab_denied();
+        };
+        let current = super::zeus_work_observe::receive_shell(shell.zeus_browse_profile()).await;
+        if current.is_none_or(|(current_profile, _)| current_profile != profile)
+            || !live_control_allowed(work)
+            || !call.current()
+        {
+            return close_tab_denied();
+        }
+        if matches!(
+            outcome,
+            zephium_app::ZeusCloseBrowseTabOutcome::Closed { .. }
+        ) {
+            *observed_tab = Some(tab);
+        }
+        return close_tab_reply(outcome);
+    }
     let Some(scope) = target
         .query_tab_scope(shell)
         .await
@@ -1559,6 +1642,27 @@ mod tests {
             call.revocation_kind.load(Ordering::Relaxed),
             RevocationKind::Permission as u8
         );
+    }
+
+    #[test]
+    fn zeus_model_close_tab_survives_successor_loading_but_remains_revocable() {
+        use zephium_core::ports::engine::EngineEvent;
+
+        let owner = control_owner(true);
+        let call = owner.begin_owner_tab_action().unwrap();
+        call.arm_tab_close().unwrap();
+        owner.engine_event(&EngineEvent::LoadingChanged {
+            id: ItemId::generate(),
+            loading: true,
+        });
+        assert!(call.current());
+        owner.stop();
+        assert!(!call.current());
+
+        let call = owner.begin_live_action(scope(), 1).unwrap();
+        call.arm_tab_close().unwrap();
+        owner.set_enabled(false);
+        assert!(!call.current());
     }
 
     #[test]

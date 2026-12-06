@@ -96,6 +96,8 @@ pub use onboarding::{finish_onboarding, onboarding_due};
 pub mod work_context;
 #[cfg(feature = "zeus")]
 pub use api::{ZeusBrowseTab, ZeusSelectedBrowseScope};
+#[cfg(all(feature = "zeus", any(feature = "zeus-qa-trace", test)))]
+pub use api::{ZeusCloseBrowseTabCompletion, ZeusCloseBrowseTabOutcome};
 pub use shell::{Shell, WebExtensionStatus, WebExtensionTarget};
 
 #[doc(hidden)]

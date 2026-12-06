@@ -843,6 +843,19 @@ describe current view and HTTP(S) document availability. `focus_tab` selects
 the given same-profile tab in the Shell and requests a view for a lazy tab
 with a saved URL. Use `list_tabs` to check readiness after selection.
 
+For sequential searches and visits within a task, reuse the current or an
+existing task tab with `navigate`. Use `open_tab` when the task needs a
+separate background or comparison tab. Clean up temporary tabs opened for
+the task with `close_tab` and an explicit `tab_id`.
+
+`close_tab` requires Developer full permission and browser control in
+Windows Native QA. It accepts ordinary tabs in the admitted regular profile,
+including lazy tabs. The Shell refuses to close the last ordinary tab in a
+window. The receipt reports `closed_tab_id`, the ordinary `remaining_tabs`
+count in the target Space, and its window's `active_tab_id` (null when no
+window shows that Space or no tab is active). Refusals report
+`cannot_close_last_tab`, `tab_not_found`, or `permission_revoked`.
+
 ### Universal experiment plans
 
 `zeus_ab_experiment` accepts `start`, `status`, `pause`, `resume`,

@@ -1480,6 +1480,16 @@ impl Shell {
                     && self.zeus_focus_browse_tab(profile, tab);
                 done.finish(focused.then_some(tab));
             }
+            #[cfg(all(feature = "zeus", any(feature = "zeus-qa-trace", test)))]
+            Command::ZeusCloseBrowseTab {
+                profile,
+                tab_id,
+                revoked,
+                deadline,
+                done,
+            } => {
+                done.finish(self.zeus_close_browse_tab(profile, tab_id, &revoked, deadline));
+            }
             #[cfg(feature = "zeus")]
             Command::ZeusOpenBrowseTab {
                 source,
