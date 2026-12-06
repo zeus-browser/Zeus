@@ -815,11 +815,14 @@ mod tests {
             today(space),
             BrowserOwnedTab::Extensions,
         ));
-        assert!(!items.insert_browser_tab(
-            ItemId::from(34),
-            today(space),
-            BrowserOwnedTab::Settings
-        ));
+        for (id, page) in [
+            (34, BrowserOwnedTab::Settings),
+            (35, BrowserOwnedTab::History),
+            (36, BrowserOwnedTab::Downloads),
+            (37, BrowserOwnedTab::Work),
+        ] {
+            assert!(items.insert_browser_tab(ItemId::from(id), today(space), page));
+        }
         assert!(items.insert_extension_tab(extension, today(space)));
         let mut state = snapshot(
             &profiles,

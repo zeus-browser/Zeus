@@ -218,10 +218,8 @@ impl Items {
         placement: Placement,
         page: BrowserOwnedTab,
     ) -> bool {
-        // Settings is a window-scoped browser page. Keep the enum variant only
-        // to decode and discard snapshots produced by an earlier QA build.
         // A source tab carries a document, so it has its own constructor.
-        if matches!(page, BrowserOwnedTab::Settings | BrowserOwnedTab::Source) {
+        if matches!(page, BrowserOwnedTab::Source) {
             return false;
         }
         self.insert(Item {

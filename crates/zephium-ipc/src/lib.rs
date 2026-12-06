@@ -268,6 +268,9 @@ pub enum TabContentView {
     Extensions,
     ExtensionOwned,
     Source,
+    History,
+    Downloads,
+    Work,
 }
 
 /// Names a cached site icon without carrying its pixels. Chrome keeps rasters

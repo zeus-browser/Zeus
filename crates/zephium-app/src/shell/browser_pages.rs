@@ -30,6 +30,19 @@ fn restored_tab_matches_snapshot(old: &TabView, tab: &TabState) -> bool {
                 zephium_core::item::BrowserOwnedTab::Source
             )
         ) | (
+            zephium_ipc::TabContentView::History,
+            zephium_core::item::TabContent::BrowserOwned(
+                zephium_core::item::BrowserOwnedTab::History
+            )
+        ) | (
+            zephium_ipc::TabContentView::Downloads,
+            zephium_core::item::TabContent::BrowserOwned(
+                zephium_core::item::BrowserOwnedTab::Downloads
+            )
+        ) | (
+            zephium_ipc::TabContentView::Work,
+            zephium_core::item::TabContent::BrowserOwned(zephium_core::item::BrowserOwnedTab::Work)
+        ) | (
             zephium_ipc::TabContentView::ExtensionOwned,
             zephium_core::item::TabContent::ExtensionOwned
         )
@@ -60,6 +73,15 @@ impl Shell {
                         zephium_core::item::TabContent::BrowserOwned(
                             zephium_core::item::BrowserOwnedTab::Source,
                         ) => Some(crate::BrowserPage::Source),
+                        zephium_core::item::TabContent::BrowserOwned(
+                            zephium_core::item::BrowserOwnedTab::History,
+                        ) => Some(crate::BrowserPage::History),
+                        zephium_core::item::TabContent::BrowserOwned(
+                            zephium_core::item::BrowserOwnedTab::Downloads,
+                        ) => Some(crate::BrowserPage::Downloads),
+                        zephium_core::item::TabContent::BrowserOwned(
+                            zephium_core::item::BrowserOwnedTab::Work,
+                        ) => Some(crate::BrowserPage::Work),
                         zephium_core::item::TabContent::Web
                         | zephium_core::item::TabContent::ExtensionOwned => None,
                     })

@@ -39,13 +39,13 @@ export const commands = {
 	zeusObserveQaStatus: () => typedError<boolean, string>(__TAURI_INVOKE("zeus_observe_qa_status")),
 	/**
 	 *  Explicit **read-only** native diagnostic snapshot in Zeus QA. It does
-	 *  not start or extend a lease and never discloses site text, URLs, origin,
-	 *  cookies, network bodies, credentials, tab/profile IDs or a receipt.
+	 *  not start or extend a lease. Full mode adds bounded page timing, title,
+	 *  query-free paths and player state to the local QA response.
 	 *  An unavailable CDP event subscription is reported as "not_instrumented",
 	 *  never an invented zero. Counts cover only a 1.8s post-click sample, not a
-	 *  page's entire history. No AI provider sees this report.
+	 *  page's entire history. This command returns the snapshot to trusted chrome.
 	 */
-	zeusObserveQaSnapshot: () => typedError<ZeusQaSnapshotResponse, string>(__TAURI_INVOKE("zeus_observe_qa_snapshot")),
+	zeusObserveQaSnapshot: () => typedError<ZeusQaSnapshotResponse_Serialize, string>(__TAURI_INVOKE("zeus_observe_qa_snapshot")),
 	/**  Idempotent immediate native Stop and buffer revocation. */
 	zeusObserveQaStop: () => __TAURI_INVOKE<boolean>("zeus_observe_qa_stop"),
 	mediaImport: (expectedProfile: string) => typedError<MediaImportV1_Serialize, null>(__TAURI_INVOKE("media_import", { expectedProfile })),
@@ -3295,7 +3295,7 @@ export type TabChanged = TabView;
  *  Browser chrome's bounded tab renderer choice. Future extension-owned
  *  documents can add a separate variant without treating them as page URLs.
  */
-export type TabContentView = "web" | "settings" | "extensions" | "extension_owned" | "source";
+export type TabContentView = "web" | "settings" | "extensions" | "extension_owned" | "source" | "history" | "downloads" | "work";
 
 export type TabFailure = {
 	url: string,
@@ -7878,7 +7878,20 @@ export type ZeusQaNetworkCounts = {
 	failed_or_cancelled: number | null,
 };
 
-export type ZeusQaSnapshotResponse = {
+export type ZeusQaSnapshotResponse = ZeusQaSnapshotResponse_Serialize | ZeusQaSnapshotResponse_Deserialize;
+
+export type ZeusQaSnapshotResponse_Deserialize = {
+	status: string,
+	source: string,
+	dom: ZeusQaDomCount | null,
+	console: ZeusQaConsoleCounts,
+	network: ZeusQaNetworkCounts,
+	sample_window_ms: number,
+	provenance: string,
+	disclosed_to_model: boolean,
+};
+
+export type ZeusQaSnapshotResponse_Serialize = {
 	status: string,
 	source: string,
 	dom: ZeusQaDomCount | null,

@@ -71,6 +71,9 @@ pub enum BrowserOwnedTab {
     /// The source of a page, shown read-only. Transient: it holds a document
     /// the shell keeps in memory, so it is never saved with the session.
     Source,
+    History,
+    Downloads,
+    Work,
 }
 
 impl BrowserOwnedTab {
@@ -79,6 +82,9 @@ impl BrowserOwnedTab {
             Self::Settings => "Settings",
             Self::Extensions => "Extensions",
             Self::Source => "Page Source",
+            Self::History => "History",
+            Self::Downloads => "Downloads",
+            Self::Work => "Work",
         }
     }
 }

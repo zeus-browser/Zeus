@@ -737,6 +737,15 @@ fn tab_view(
             zephium_core::item::TabContent::BrowserOwned(
                 zephium_core::item::BrowserOwnedTab::Source,
             ) => zephium_ipc::TabContentView::Source,
+            zephium_core::item::TabContent::BrowserOwned(
+                zephium_core::item::BrowserOwnedTab::History,
+            ) => zephium_ipc::TabContentView::History,
+            zephium_core::item::TabContent::BrowserOwned(
+                zephium_core::item::BrowserOwnedTab::Downloads,
+            ) => zephium_ipc::TabContentView::Downloads,
+            zephium_core::item::TabContent::BrowserOwned(
+                zephium_core::item::BrowserOwnedTab::Work,
+            ) => zephium_ipc::TabContentView::Work,
             zephium_core::item::TabContent::ExtensionOwned => {
                 zephium_ipc::TabContentView::ExtensionOwned
             }
