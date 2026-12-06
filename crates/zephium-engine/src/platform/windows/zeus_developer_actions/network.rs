@@ -4,7 +4,7 @@ use super::super::zeus_developer_telemetry::{
     classification_field, classify_diagnostic_query, diagnostic_method, diagnostic_request_key,
     epoch_ms, include_dropped_epoch, next_event_id, next_nav_id,
 };
-use super::{CleanupDiagnostics, Receiver};
+use super::{CleanupDiagnostics, Receiver, INIT_PROTECT_COUNT};
 
 fn origin_path(raw: &str) -> Option<String> {
     let url = url::Url::parse(raw).ok()?;
@@ -28,6 +28,9 @@ use windows::core::HSTRING;
 
 pub(crate) const MAX_RESPONSES: usize = 512;
 pub(crate) const MAX_FAILURES: usize = 256;
+const MAX_REQUESTS: usize = 512;
+const MAX_INITIATOR_FRAMES: usize = 5;
+const MAX_INITIATOR_FUNCTION_CHARS: usize = 64;
 const MAX_RETRY_ATTEMPTS: usize = 512;
 const MAX_RETRY_ENDPOINTS: usize = 16;
 
@@ -76,6 +79,7 @@ pub(super) struct Trace {
     clock_origin_epoch_ms: Option<u64>,
     cdp_anchor: Option<(f64, u64)>,
     dropped_requests: usize,
+    truncated_initiator_stacks: usize,
     dropped_responses: usize,
     dropped_responses_range: Value,
     dropped_failures: usize,
@@ -303,14 +307,21 @@ pub(super) fn request_id(item: &Value) -> Option<&str> {
     })
 }
 
-fn initiator_stack(item: &Value) -> Vec<Value> {
-    item.pointer("/initiator/stack/callFrames")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .take(5)
-        .filter(|frame| frame.is_object())
-        .map(|frame| {
+fn initiator_stack(item: &Value) -> (Vec<Value>, bool) {
+    let stack = &item["initiator"]["stack"];
+    let mut truncated = !stack["parent"].is_null() || !stack["parentId"].is_null();
+    let frames = stack["callFrames"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    truncated |= frames.len() > MAX_INITIATOR_FRAMES;
+    let rows = frames
+        .iter()
+        .take(MAX_INITIATOR_FRAMES)
+        .filter_map(|frame| {
+            if !frame.is_object() {
+                truncated = true;
+                return None;
+            }
             let mut row = json!({
                 "url": frame["url"].as_str().and_then(origin_path),
                 "line": frame["lineNumber"].as_u64(),
@@ -323,12 +334,17 @@ fn initiator_stack(item: &Value) -> Vec<Value> {
                 row["fn"] = if super::body_store::text_has_credentials(name) {
                     json!("[redacted]")
                 } else {
-                    json!(name.chars().take(64).collect::<String>())
+                    let mut chars = name.chars();
+                    let prefix: String =
+                        chars.by_ref().take(MAX_INITIATOR_FUNCTION_CHARS).collect();
+                    truncated |= chars.next().is_some();
+                    json!(prefix)
                 };
             }
-            row
+            Some(row)
         })
-        .collect()
+        .collect();
+    (rows, truncated)
 }
 
 fn attach_stack(row: &mut Value, request: Option<&Request>) {
@@ -442,8 +458,8 @@ impl Trace {
         match method {
             REQUEST => {
                 if !self.requests.contains_key(id) {
-                    if self.order.len() >= 512 {
-                        if let Some(old) = self.order.pop_front() {
+                    if self.order.len() >= MAX_REQUESTS {
+                        if let Some(old) = self.order.remove(INIT_PROTECT_COUNT) {
                             self.requests.remove(&old);
                             self.dropped_requests += 1;
                         }
@@ -532,6 +548,8 @@ impl Trace {
                     } else {
                         None
                     };
+                let (initiator_stack, stack_truncated) = initiator_stack(item);
+                self.truncated_initiator_stacks += usize::from(stack_truncated);
                 self.requests.insert(
                     id.to_owned(),
                     Request {
@@ -553,7 +571,7 @@ impl Trace {
                             _ => "other",
                         },
                         initiator_url: source.and_then(Value::as_str).and_then(origin_path),
-                        initiator_stack: initiator_stack(item),
+                        initiator_stack,
                         async_parent,
                         request_timestamp_ms: timestamp_ms,
                         request_started_epoch_ms: wall_time_precise(item),
@@ -774,7 +792,12 @@ impl Trace {
     }
 
     pub(super) fn completeness(&self) -> Value {
+        let dropped_events = self.dropped_requests + self.dropped_responses + self.dropped_failures;
         json!({
+            "dropped_events_count": dropped_events,
+            "truncated_fields_count": self.truncated_initiator_stacks,
+            "omitted_fields": if self.truncated_initiator_stacks > 0 { &["initiator_stack"][..] } else { &[] },
+            "init_events_preserved": self.order.len().min(INIT_PROTECT_COUNT),
             "recorded_counts": {
                 "responses": self.responses.len(),
                 "failures": self.failures.len(),
@@ -787,8 +810,7 @@ impl Trace {
             "failures_without_request": self.failures_without_request,
             "timestamp_clamped_count": self.timestamp_clamped_count,
             "dropped_retry_attempts": self.dropped_retry_attempts,
-            "truncated": self.dropped_requests + self.dropped_responses + self.dropped_failures
-                + self.dropped_retry_attempts > 0,
+            "truncated": dropped_events + self.dropped_retry_attempts + self.truncated_initiator_stacks > 0,
         })
     }
 
@@ -856,6 +878,10 @@ pub(super) fn observer_diagnostics(
             Vec::new()
         },
         "observer_overhead_ms": overhead.as_millis() as u64,
+        "dropped_events_count": network["dropped_events_count"],
+        "truncated_fields_count": network["truncated_fields_count"],
+        "omitted_fields": network["omitted_fields"],
+        "init_events_preserved": network["init_events_preserved"],
         "dropped_requests": network["dropped_requests"].as_u64().unwrap_or(0),
         "dropped_responses": network["dropped_responses"].as_u64().unwrap_or(0),
         "dropped_responses_range": network["dropped_responses_range"],
@@ -1224,12 +1250,22 @@ mod tests {
             true,
         );
         trace.record(FAILED, &json!({"requestId":"first"}), true);
-        for id in 0..512 {
+        for id in 0..MAX_REQUESTS {
             trace.record(REQUEST, &json!({"requestId":id.to_string()}), true);
         }
-        trace.record(FAILED, &json!({"requestId":"first"}), true);
+        for id in 0..INIT_PROTECT_COUNT - 1 {
+            assert!(trace.requests.contains_key(&id.to_string()));
+        }
+        assert!(trace.requests.contains_key("first"));
+        let evicted = (INIT_PROTECT_COUNT - 1).to_string();
+        assert!(!trace.requests.contains_key(&evicted));
+        trace.record(FAILED, &json!({"requestId":evicted}), true);
         let completeness = trace.completeness();
         assert_eq!(completeness["dropped_requests"], 1);
+        assert_eq!(completeness["init_events_preserved"], 16);
+        assert_eq!(completeness["dropped_events_count"], 1);
+        assert_eq!(completeness["truncated_fields_count"], 1);
+        assert_eq!(completeness["omitted_fields"], json!(["initiator_stack"]));
         assert_eq!(completeness["failures_without_request"], 1);
         assert_eq!(completeness["truncated"], true);
         let (responses, failures) = trace.take();

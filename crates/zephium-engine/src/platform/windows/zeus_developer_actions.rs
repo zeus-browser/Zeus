@@ -1248,7 +1248,27 @@ fn add_navigation(payload: &mut Value, raw: &Value, transitions: Vec<Value>, fre
     payload["spa_transitions"] = json!(transitions);
 }
 
+const INIT_PROTECT_COUNT: usize = 16;
+
 fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value> {
+    if value.get("collector_loss_audit").is_some() {
+        if !value["collector_loss_audit"].is_object() {
+            value["collector_loss_audit"] = json!({});
+        }
+        for &key in arrays {
+            let rows = if key == "media_pipeline" {
+                &value[key]["events"]
+            } else {
+                &value[key]
+            };
+            if let Some(rows) = rows.as_array() {
+                let preserved = rows.len().min(INIT_PROTECT_COUNT);
+                if value["collector_loss_audit"].get(key).is_none() {
+                    value["collector_loss_audit"][key] = output_loss(0, preserved);
+                }
+            }
+        }
+    }
     let mut bytes = value.to_string().len();
     if bytes <= max_bytes {
         return Some(value);
@@ -1274,28 +1294,19 @@ fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value>
             let Some(items) = items.as_array().filter(|items| !items.is_empty()) else {
                 break;
             };
-            let index = if key == "scriptlet_trace" {
-                items
-                    .iter()
-                    .enumerate()
-                    .min_by_key(
-                        |(_, row)| match (row["phase"].as_str(), row["status"].as_str()) {
-                            (_, Some("partial" | "unknown")) => {
-                                u8::from(row["repeat_count"].is_u64())
-                            }
-                            (_, Some("failed"))
-                            | (Some("registered" | "hook_installed" | "mutation" | "error"), _)
-                            | (Some("invoked" | "handler_executed"), Some("applied")) => 2,
-                            (Some("invoked" | "handler_executed"), _)
-                                if row["changed_count"].as_u64().unwrap_or(0) > 0 =>
-                            {
-                                2
-                            }
-                            _ if row["repeat_count"].is_u64() => 1,
-                            _ => 0,
-                        },
-                    )
-                    .map_or(0, |(index, _)| index)
+            let protected = if key == "media_pipeline" {
+                let pipeline = &value[key];
+                if media_pipeline_drop_field(pipeline) == "events" {
+                    INIT_PROTECT_COUNT
+                        .max(pipeline["init_events_preserved"].as_u64().unwrap_or(0) as usize)
+                } else {
+                    INIT_PROTECT_COUNT
+                }
+            } else {
+                INIT_PROTECT_COUNT
+            };
+            let index = if items.len() > protected {
+                protected
             } else {
                 items.len() - 1
             };
@@ -1311,10 +1322,26 @@ fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value>
                 )
             });
             if key == "media_pipeline" {
+                let field = media_pipeline_drop_field(&value[key]);
+                if let Some(rows) = value[key][field].as_array_mut() {
+                    rows[index..].rotate_left(1);
+                }
                 drop_media_pipeline_event(&mut value[key]);
             } else if let Some(items) = value[key].as_array_mut() {
                 items.remove(index);
             }
+            let rows = if key == "media_pipeline" {
+                &value[key]["events"]
+            } else {
+                &value[key]
+            };
+            let preserved = rows
+                .as_array()
+                .map_or(0, |rows| rows.len().min(INIT_PROTECT_COUNT));
+            let previous = value["collector_loss_audit"][key]["dropped_events_count"]
+                .as_u64()
+                .unwrap_or(0);
+            value["collector_loss_audit"][key] = output_loss(previous.saturating_add(1), preserved);
             if let Some((count, first, last)) = scriptlet_drop {
                 let dropped = value["scriptlet_trace_dropped"].as_u64().unwrap_or(0);
                 value["scriptlet_trace_dropped"] = json!(dropped.saturating_add(count));
@@ -1357,6 +1384,15 @@ fn bounded(mut value: Value, arrays: &[&str], max_bytes: usize) -> Option<Value>
     }
     unavailable(&mut value["observer_diagnostics"], "output_budget_exceeded");
     Some(value)
+}
+
+fn output_loss(dropped: u64, preserved: usize) -> Value {
+    json!({
+        "dropped_events_count": dropped,
+        "init_events_preserved": preserved,
+        "truncated_fields_count": 0,
+        "omitted_fields": [],
+    })
 }
 
 fn keep_response_rows(payload: &mut Value, key: &str, max_bytes: usize) {
@@ -2438,16 +2474,26 @@ async duration => {
 const TIMELINE: &str = r#"((captureId) => {
     const yt = window.__zeusQaYtTimeline?.events;
     const st = window.__zeusQaScriptletTrace;
-    const scriptlet = st?.events;
+    const scriptletSummary = st?.summary;
+    const scriptlet = scriptletSummary?.events ?? st?.events;
+    const loss = summary => ({
+        dropped_events_count:summary?.dropped_events_count,
+        truncated_fields_count:summary?.truncated_fields_count,
+        omitted_fields:summary?.omitted_fields,
+        init_events_preserved:summary?.init_events_preserved
+    });
     const pipeline = window.__zeusQaMediaPipeline;
     const nav = window.__zeusQaNavTransitions;
     const runtime = window.__zeusQaRuntimeDiag;
     const configured = captureId !== null && runtime?.capture_id === captureId;
-    return { yt, scriptlet, scriptlet_dropped: st?.dropped, scriptlet_dropped_range: st?.droppedRange,
+    const timers = runtime?.long_timers_summary;
+    const media = pipeline?.summary;
+    return { yt, scriptlet, scriptlet_loss:loss(scriptletSummary), scriptlet_dropped: st?.dropped, scriptlet_dropped_range: st?.droppedRange,
         scriptlet_observer_overhead: st?.overhead,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events},
-        runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
+        runtime_diagnostics: {long_timers:timers?.events ?? runtime?.long_timers,
+                              long_timers_summary:loss(timers), total_long_timers:runtime?.total_long_timers,
                               capture_id:configured ? captureId : null,
                               min_timer_ms:configured ? runtime.min_timer_ms : null,
                               async_lifecycle:null,
@@ -2455,7 +2501,7 @@ const TIMELINE: &str = r#"((captureId) => {
                               dropped_long_timers:runtime?.dropped_long_timers,
                               dropped_long_timers_range:runtime?.dropped_long_timers_range,
                               data_consumptions:runtime?.data_consumptions},
-        media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped,
+        media_pipeline: {...loss(media), events:media?.events ?? pipeline?.events, dropped:pipeline?.dropped,
                          dropped_range:pipeline?.dropped_range, buffer_appends_dropped:pipeline?.buffer_appends_dropped,
                          buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary} };
 })"#;
@@ -3148,6 +3194,25 @@ impl Observation {
         payload["runtime_diagnostics"] = runtime;
         correlate_scriptlet_trace_with_network(&mut scriptlet_events, &events);
         payload["scriptlet_trace"] = json!(scriptlet_events);
+        if let Some(loss) = val.and_then(|v| v.get("scriptlet_loss")) {
+            if loss["dropped_events_count"].is_u64() {
+                let omitted: Vec<_> = ["caller_stack", "primary_caller"]
+                    .into_iter()
+                    .filter(|field| {
+                        loss["omitted_fields"]
+                            .as_array()
+                            .is_some_and(|fields| fields.iter().any(|value| value == *field))
+                    })
+                    .collect();
+                payload["scriptlet_trace_loss"] = json!({
+                    "dropped_events_count": loss["dropped_events_count"].as_u64(),
+                    "truncated_fields_count": loss["truncated_fields_count"].as_u64(),
+                    "omitted_fields": omitted,
+                    "init_events_preserved": loss["init_events_preserved"].as_u64()
+                        .map(|count| count.min(st_len as u64)),
+                });
+            }
+        }
         let net_ev_len = events.len();
         let net_fail_len = failures.len();
         let adblock = self.adblock_scope.recent();
@@ -5276,6 +5341,24 @@ mod tests {
             compact["observer_diagnostics"]["response_details_truncated"],
             true
         );
+    }
+
+    #[test]
+    fn bounded_preserves_first_sixteen_and_reports_output_loss() {
+        let rows: Vec<_> = (0..20)
+            .map(|id| json!({"id":id,"detail":"x".repeat(256)}))
+            .collect();
+        let budget = json!({"rows":&rows[..18]}).to_string().len() + 180;
+        let result = bounded(json!({"rows":rows}), &["rows"], budget).unwrap();
+        assert!(result.to_string().len() <= budget);
+        let ids: Vec<_> = result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, (0..16).chain(18..20).collect::<Vec<_>>());
+        assert_eq!(result["collector_loss_audit"]["rows"], output_loss(2, 16));
     }
 
     #[test]
