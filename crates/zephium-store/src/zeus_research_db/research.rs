@@ -171,6 +171,23 @@ impl ZeusResearchDb {
         Ok(record)
     }
 
+    pub fn refute_hypothesis(&self, scope_key: &str, hypothesis_id: &str) -> Result<Value, String> {
+        self.connection()?
+            .query_row(
+                &format!(
+                    "UPDATE hypotheses SET status='refuted',
+                    updated_epoch_ms=CASE WHEN status='refuted' THEN updated_epoch_ms
+                        ELSE max(updated_epoch_ms,?3) END
+                    WHERE scope_key=?1 AND hypothesis_id=?2 RETURNING {HYPOTHESIS_COLUMNS}"
+                ),
+                params![scope_key, hypothesis_id, now_ms()],
+                hypothesis_row,
+            )
+            .optional()
+            .map_err(db_error)?
+            .ok_or_else(|| "Hypothesis is unavailable in this scope.".into())
+    }
+
     pub fn list_hypotheses(
         &self,
         scope_key: &str,

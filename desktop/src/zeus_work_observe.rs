@@ -310,6 +310,21 @@ impl BrowseTarget {
         )
     }
 
+    pub(crate) async fn query_tab_scope(
+        self,
+        shell: &zephium_app::Handle,
+    ) -> Option<ZeusSelectedBrowseScope> {
+        let reply = match self {
+            Self::Selected { require_foreground } => {
+                shell.zeus_selected_browse_scope_with_readiness(require_foreground, true)
+            }
+            Self::Tab { profile, tab } => {
+                shell.zeus_browse_scope_for_tab_with_readiness(profile, tab, true)
+            }
+        };
+        receive_shell(reply).await
+    }
+
     pub(crate) async fn query(
         self,
         shell: &zephium_app::Handle,

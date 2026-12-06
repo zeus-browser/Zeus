@@ -1028,9 +1028,19 @@ impl Handle {
         &self,
         require_foreground: bool,
     ) -> Receiver<Option<crate::ZeusSelectedBrowseScope>> {
+        self.zeus_selected_browse_scope_with_readiness(require_foreground, false)
+    }
+
+    #[cfg(feature = "zeus")]
+    pub fn zeus_selected_browse_scope_with_readiness(
+        &self,
+        require_foreground: bool,
+        allow_uncommitted: bool,
+    ) -> Receiver<Option<crate::ZeusSelectedBrowseScope>> {
         let (reply, receiver) = sync_channel(1);
         let command = Command::ZeusSelectedBrowseScope {
             require_foreground,
+            allow_uncommitted: allow_uncommitted && cfg!(feature = "zeus-qa-trace"),
             reply,
         };
         if let Err(
@@ -1059,10 +1069,21 @@ impl Handle {
         profile: ProfileId,
         tab: ItemId,
     ) -> Receiver<Option<crate::ZeusSelectedBrowseScope>> {
+        self.zeus_browse_scope_for_tab_with_readiness(profile, tab, false)
+    }
+
+    #[cfg(feature = "zeus")]
+    pub fn zeus_browse_scope_for_tab_with_readiness(
+        &self,
+        profile: ProfileId,
+        tab: ItemId,
+        allow_uncommitted: bool,
+    ) -> Receiver<Option<crate::ZeusSelectedBrowseScope>> {
         let (reply, receiver) = sync_channel(1);
         let _ = self.queue.try_push(Command::ZeusBrowseScopeForTab {
             profile,
             tab,
+            allow_uncommitted: allow_uncommitted && cfg!(feature = "zeus-qa-trace"),
             reply,
         });
         receiver
@@ -1100,12 +1121,13 @@ impl Handle {
     }
 
     #[cfg(feature = "zeus")]
-    pub async fn zeus_open_browse_tab(
+    pub async fn zeus_navigate_browse_tab(
         &self,
         source: crate::ZeusSelectedBrowseScope,
         selected_source: bool,
         url: String,
-        background: bool,
+        // Some opens a new tab, with the value indicating background placement.
+        open: Option<bool>,
         revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
     ) -> Option<ItemId> {
@@ -1114,7 +1136,8 @@ impl Handle {
             source,
             selected_source,
             url,
-            background,
+            background: open.unwrap_or(false),
+            navigate_existing: open.is_none(),
             revoked,
             deadline,
             done: crate::TabCompletion::new(move |tab| replier.send(tab)),

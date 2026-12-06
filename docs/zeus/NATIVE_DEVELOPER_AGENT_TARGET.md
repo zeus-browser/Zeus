@@ -35,23 +35,30 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   issue up to 36 sequential live actions, including reload benchmarks,
   per attempt without a per-action popup. Under the 2026-12-02 owner decision,
   live page actions, CDP observations and benchmarks can run while Zeus
-  is behind another app. With both permissions, Work can list up to 50
-  ordinary Browse tabs in the same regular profile, including lazy tabs, open an HTTP(S)
-  comparison tab (in the background by default), and target a specific tab.
-  Listed addresses omit credentials, query strings and fragments. Page
-  operations recheck the target's Shell scope and native document witness.
-  Selector waits check immediately, then observe DOM changes and fall back to
-  polling for visibility changes. A page-action batch reserves up to 12 steps against the 36-action limit and
-  shares an isolated world for fixed DOM operations. Diagnostic JS keeps
-  access to page globals under the existing script guard and output redaction.
-  The compact `ax_snapshot` lists up to 150 visible elements. Use its refs
-  with click or type in the same tab and document, including within a batch.
-  A fresh snapshot replaces the refs. Click and type return an immediate
-  `after` address and, while the original document remains available, its
-  title and ready state. The batch reports the immediate address in `after`.
-  At navigate or reload it stops and reduces prior results to action receipts.
-  Unexpected document changes invalidate the batch. The batch deadline is
-  capped at 30 seconds and its response at 96 KiB.
+  is behind another app. With both permissions, Work can list ordinary
+  Browse tabs in the same regular profile, including lazy tabs, and open an
+  HTTP(S) tab from New Tab or a lazy tab. New tabs open in the background by
+  default. Standalone `navigate` can initialize the target view and reports
+  `readiness_timeout` if an admitted navigation does not reach a committed
+  document in time. Navigation replies identify the tab and include the
+  final URL and document ID when a commit is witnessed.
+  Browsing addresses allow short public query parameters such as `q` and
+  `page`, with `query_redacted` indicating omissions. Credentials and
+  fragments are excluded. Network and console diagnostic URL policies apply
+  independently.
+  Page reads recheck the Shell scope and native document witness. Selector
+  waits check immediately, observe DOM changes and poll for visibility.
+  A batch reserves up to 12 steps against the 36-action limit and shares an
+  isolated world for fixed DOM operations. The compact `ax_snapshot` lists
+  up to 150 visible elements. Use its refs with click or type in the same
+  tab and document. A fresh snapshot replaces the refs.
+  When an input action navigates in the same tab, the reply identifies the
+  pre- and post-navigation documents, sets `stale_refs`, and returns the
+  new address. Batches end at navigation boundaries and reduce completed
+  steps to receipts. The batch execution deadline is 30 seconds and the
+  response cap is 96 KiB. Diagnostic JS uses the existing script guard and
+  output redaction, and `eval_js` labels returned values, null, undefined,
+  serialization failures, exceptions and timeouts with `value_kind`.
   Stop and permission changes revoke pending work. Purchases and payments
   are always forbidden. Work AI must never read or enter passwords,
   cookies or authentication tokens, or submit external commitments on
@@ -65,7 +72,8 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   Screenshots and experiment scripts require both developer full permission
   and browser control. Screenshots are scoped to the witnessed page and
   limited to 384 KiB of base64 for a single action. The default format is
-  JPEG at quality 65. Eligible screenshot regions exclude known credential
+  JPEG at quality 65, with integer quality accepted from 1 through 100.
+  Eligible screenshot regions exclude known credential
   controls and visible embedded documents. Reload benchmarks
   register Network CDP listeners before dispatching the reload. Reload and
   same-document benchmarks, including A/B trials, support up to 60 seconds of
@@ -662,7 +670,8 @@ process restarts. The migration creates the two tables alongside existing
 archive data. `zeus_capabilities.research_db` reports `hypotheses_count`
 and `evidence_count`.
 
-- `save_hypothesis` requires `title`, `statement`, and `status`. Status
+- `upsert_hypothesis` and its compatibility name `save_hypothesis` require
+  `title`, `statement`, and `status`. Status
   accepts `open`, `testing`, `supported`, `refuted`, `inconclusive`, and
   `superseded`. Omit `hypothesis_id` to allocate one. Supply the ID to
   replace the editable fields while preserving creation time. The optional
@@ -671,6 +680,9 @@ and `evidence_count`.
   Changing a `refuted` hypothesis to another status requires
   `force_reopen: true`. A refusal includes `hypothesis_already_refuted`,
   the ID and `refuting_evidence_count`.
+- `refute_hypothesis` changes the status of an existing hypothesis in the
+  active research scope. It takes `hypothesis_id` and preserves stored
+  hypothesis details and evidence.
 - `list_hypotheses` supports a status filter and item pagination. Each row
   includes counts by evidence stance. `get_hypothesis` returns the hypothesis
   with linked evidence grouped under `evidence.supporting`, `refuting`,

@@ -936,6 +936,22 @@ impl Shell {
         self.open_page_tab(profile, space, after, url, false)
     }
 
+    #[cfg(feature = "zeus")]
+    pub(super) fn zeus_navigate_page_tab(&mut self, tab: ItemId, input: &str) -> bool {
+        let Some(url) = url::Url::parse(input).ok().filter(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && navigation::is_allowed(url)
+        }) else {
+            return false;
+        };
+        matches!(
+            self.navigate_ordinary_item(tab, url.into()).outcome,
+            OperationOutcome::Applied | OperationOutcome::Deferred
+        )
+    }
+
     pub(super) fn open_page_tab(
         &mut self,
         profile: ProfileId,

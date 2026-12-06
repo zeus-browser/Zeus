@@ -220,6 +220,11 @@ pub struct ZeusBrowseTab {
     pub tab_id: ItemId,
     pub title: String,
     pub url_origin_path: Option<String>,
+    #[cfg(feature = "zeus-qa-trace")]
+    pub query_redacted: bool,
+    /// Internal comparison of committed URLs, never model-visible.
+    #[cfg(feature = "zeus-qa-trace")]
+    pub url_revision: Option<u64>,
     pub selected: bool,
     pub webview_ready: bool,
     pub committed: bool,
@@ -813,6 +818,7 @@ pub enum Command {
     #[cfg(feature = "zeus")]
     ZeusSelectedBrowseScope {
         require_foreground: bool,
+        allow_uncommitted: bool,
         reply: SyncSender<Option<ZeusSelectedBrowseScope>>,
     },
     #[cfg(feature = "zeus")]
@@ -823,6 +829,7 @@ pub enum Command {
     ZeusBrowseScopeForTab {
         profile: ProfileId,
         tab: ItemId,
+        allow_uncommitted: bool,
         reply: SyncSender<Option<ZeusSelectedBrowseScope>>,
     },
     #[cfg(feature = "zeus")]
@@ -844,6 +851,7 @@ pub enum Command {
         selected_source: bool,
         url: String,
         background: bool,
+        navigate_existing: bool,
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         done: TabCompletion,

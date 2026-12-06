@@ -39,3 +39,11 @@ Set-Location "D:\広告ブロッカー\Zeusproject"
 powershell -ExecutionPolicy Bypass -File .\scripts\zeus\build-native-adblock-qa.ps1 -Optimized
 Start-Process "C:\Users\user\AppData\Local\Temp\zeus-cargo-ascii-target\debug\zephium-desktop.exe"
 ```
+
+## Task 078 / Batch 5A offline follow-up
+
+- Implemented against local HEAD `0b803b2`, which already contains Batch 4. Task 078 covers the five scoped browsing fixes. The broader final audit remains a separate checkpoint.
+- In Windows Native QA, Shell can resolve the ordinary tab for mutation before a document exists. Navigation, input settlement and page reads use separate tab-scope and document checks. Stop and permission downgrades retain their own revocation reasons. Only a witnessed committed address leaves the browser as a final URL.
+- The browsing URL projection uses a bounded public-query allowlist. Existing network and console redaction policies still apply. The hypothesis upsert compatibility alias and the scoped refute operation share the flat MCP schema and parser.
+- Windows unit verification passed with the temporary ASCII Cargo target and QA Tauri configuration. Engine `zeus_developer` passed 87 tests, desktop `zeus_model` passed 121, owner MCP bridge passed 7, and Shell tab regressions passed 8. Rust formatting and Git diff checks passed.
+- Live WebView2 and macOS behavior remain unverified. No GUI launch, Git commit or push was performed. The managed workspace blocked creating a topic branch and writing to the Obsidian vault, so this checkpoint records the handoff.

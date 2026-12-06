@@ -204,6 +204,7 @@ fn zeus_open_tab_rechecks_scope_and_stop_at_shell_dispatch() {
         shell.handle(Command::ZeusOpenBrowseTab {
             source,
             selected_source: true,
+            navigate_existing: false,
             url: "https://example.test/comparison".into(),
             background,
             revoked: std::sync::Arc::new(AtomicBool::new(revoked)),
@@ -224,6 +225,77 @@ fn zeus_open_tab_rechecks_scope_and_stop_at_shell_dispatch() {
     let foreground = open(&mut shell, source, false, false).unwrap();
     assert_eq!(active_id(&screen), foreground);
     assert_eq!(open(&mut shell, source, false, false), None);
+}
+
+#[cfg(all(feature = "zeus", feature = "zeus-qa-trace"))]
+#[test]
+fn zeus_browsing_dispatches_from_new_and_lazy_tabs_without_a_document() {
+    use std::sync::atomic::AtomicBool;
+    let (mut shell, _engine, screen) = setup();
+    shell.handle(Command::Bootstrap);
+    let active = active_id(&screen);
+    let (profile, space) = focused_scope(&shell);
+    let source = shell
+        .zeus_selected_browse_scope_with_readiness(false, true)
+        .unwrap();
+    assert_eq!(source.tab, active);
+    assert_eq!(shell.zeus_selected_browse_scope(false), None);
+
+    let dispatch = |shell: &mut Shell, source, selected_source, navigate_existing, revoked| {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        shell.handle(Command::ZeusOpenBrowseTab {
+            source,
+            selected_source,
+            navigate_existing,
+            url: "https://example.test/search?q=red+fox&page=2&%74oken=private-value#fragment"
+                .into(),
+            background: !navigate_existing,
+            revoked: std::sync::Arc::new(AtomicBool::new(revoked)),
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(1),
+            done: crate::TabCompletion::new(move |tab| send.send(tab).unwrap()),
+        });
+        receive.try_recv().unwrap()
+    };
+    let opened = dispatch(&mut shell, source, true, false, false).unwrap();
+    assert_ne!(opened, active);
+    assert_eq!(active_id(&screen), active);
+    assert_eq!(dispatch(&mut shell, source, true, true, true), None);
+    assert_eq!(
+        dispatch(&mut shell, source, true, true, false),
+        Some(active)
+    );
+    assert!(shell.items.tab(active).unwrap().has_view());
+    assert!(shell.items.pending_navigation_request(active).is_some());
+
+    let lazy = ItemId::generate();
+    assert!(shell.items.insert_tab(
+        lazy,
+        Placement::Space {
+            space,
+            section: SpaceSection::Today
+        }
+    ));
+    assert!(shell
+        .items
+        .set_committed_url_str(lazy, "https://example.test/saved"));
+    let scope = shell
+        .zeus_browse_scope_for_tab_with_readiness(profile, lazy, true)
+        .unwrap();
+    assert_eq!(shell.zeus_browse_scope_for_tab(profile, lazy), None);
+    assert_eq!(dispatch(&mut shell, scope, false, true, false), Some(lazy));
+    assert_eq!(active_id(&screen), active);
+    assert!(shell.items.tab(lazy).unwrap().has_view());
+
+    let url = "https://example.test/search?q=red+fox&page=2&%74oken=private-value&state=state-value&other=id#fragment";
+    commit_url(&mut shell, lazy, url);
+    present_committed(&mut shell, lazy, url);
+    let tabs = shell.zeus_browse_tabs(profile).unwrap();
+    let row = tabs.iter().find(|tab| tab.tab_id == lazy).unwrap();
+    assert_eq!(
+        row.url_origin_path.as_deref(),
+        Some("https://example.test/search?q=red+fox&page=2")
+    );
+    assert!(row.query_redacted);
 }
 
 #[cfg(feature = "zeus")]

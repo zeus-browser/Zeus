@@ -1,6 +1,6 @@
 # Zeus AI Native Browser Infrastructure — Capability Audit Matrix (§25)
 
-**Updated:** 2026-12-04
+**Updated:** 2026-12-06
 
 **Scope:** Windows Native QA (`zeus-native-qa` + `work-product` + `zeus-qa-trace`) shared by internal Work AI (`gpt-6.2-sol`) and the owner-only localhost MCP bridge (`GET /tools` API v2 -> `D:\MCPサーバー\server.mjs` v2.0.0).  
 **Release Isolation:** The owner MCP bridge and QA-only overrides remain compiled strictly behind `zeus-native-qa` and are excluded from public Release builds.
@@ -9,7 +9,7 @@
 
 | Tool | Required Permissions | Core Capabilities |
 |---|---|---|
-| `zeus_page_action` | `full` (mutations/tabs/eval/screenshot/batch require `confirm`) | `ax_snapshot` (up to 150 visible interactive refs `e1`..`e150`), `query_dom` (up to 100, with expanded structural CSS attribute selectors like `data-*`/`aria-*` while blocking `value` and secret-named attrs), `click`/`type` (selector, coordinates, or `ref`), `navigate`, `reload`, `wait`, `wait_for_selector` (0ms MutationObserver), `batch` (up to 12 steps sharing one isolated world + `after` state), `eval_js` (redacted), `screenshot` (JPEG 65 default / PNG, viewport or selector clip), `adblock_log`, `runtime_config`, `open_tab`, `list_tabs` (includes lazy tabs and reports `webview_ready` / `committed`), `focus_tab` (selects a same-profile tab and requests a WebView for a lazy tab with a saved URL). |
+| `zeus_page_action` | `full` (mutations/tabs/eval/screenshot/batch require `confirm`) | `ax_snapshot` (up to 150 visible interactive refs `e1`..`e150`), `query_dom` (up to 100, with expanded structural CSS attribute selectors like `data-*`/`aria-*` while blocking `value` and secret-named attrs), `click`/`type` (selector, coordinates, or `ref`), `press_key`, `navigate`, `reload`, `back`, `forward`, `wait`, `wait_for_selector` (0ms MutationObserver), `batch` (up to 12 steps sharing one isolated world + `after` state), `eval_js` (redacted, with explicit `value_kind`), `screenshot` (JPEG quality 1?100, default 65, or PNG, viewport or selector clip), `adblock_log`, `runtime_config`, `open_tab` from New Tab or lazy tabs, `list_tabs` (includes lazy tabs and reports `webview_ready`, `committed` and `query_redacted`), `focus_tab` (selects a same-profile tab and requests a WebView for a lazy tab with a saved URL). |
 | `zeus_page_cdp_observe` | `full` (`tab_id` requires `confirm`) | 500–60,000 ms live sampling of network phases, initiators and bounded `initiator_stack`, `failure_source`, `response_origin`, long tasks, classified console, `youtube_timeline`, `scriptlet_trace` and blocker rule provenance. Structural media diagnostics include `media_role` (including `ump_stream`), `query_class.media_role_reason` and `query_class.ad_signals`. Includes scoped body capture with configurable limits, collection `completeness`, `tab_id` and `epoch_ms`. |
 | `zeus_page_experiment` | `full` (`reload_benchmark` & `script` require `confirm`) | `measure_now` and `reload_benchmark` (1.5–60s). A benchmark accepts `transition_mode` with `reload` (default) or `spa_navigate`. SPA requires a nonempty guarded `transition_script` of up to 8192 bytes. Both modes support scoped `capture_body_url_patterns`, 1–16 sequential `steps`, and `probe_name` presets. Full reload registers document-start preload when temporary URL blocking, cache clearing or temporary cache disabling activates override setup. SPA applies preload to the current document and reports `spa_transition_to_playing_ms` when observed. Both support temporary blocking, diagnostic scripts (with redacted `script_errors` and structured `custom_metrics` up to 64 keys / depth 3 / 16 KiB) and cache controls. |
 | `zeus_observe_job` | `full` (`tab_id` requires `confirm`) | Async observation for 5 to 120 seconds, with eight live job slots. Scoped SQLite jobs retain available partial segments and completeness across navigation, Stop, disconnect and process restart. `status` filters by `kind` and `query`, `events` uses an event cursor, and `list` pages archive headers. A job interrupted by process exit is reported with an open-ended gap. |
@@ -31,12 +31,13 @@ unmatched events, the first gap and the first replacement. Condition
 warnings flag known build or navigation mismatches, degraded captures, and
 sequences truncated at the comparison limit.
 
-The scoped SQLite registry provides `save_hypothesis`, `list_hypotheses`,
+The scoped SQLite registry provides `upsert_hypothesis` (also
+`save_hypothesis`), `refute_hypothesis`, `list_hypotheses`,
 `get_hypothesis`, `record_evidence`, and `list_evidence`. Evidence kinds
 distinguish runtime observations, source facts, synthetic and live tests,
 external sources, and inference. A refuted hypothesis requires
-`force_reopen: true` to change status. `data_ops` advertises the five
-operations, and `research_db` reports `hypotheses_count` and
+`force_reopen: true` to change status. `data_ops` matches the flat
+`zeus_data` schema, and `research_db` reports `hypotheses_count` and
 `evidence_count`. JSON bundles transfer the registry, and scoped SQL can
 join `v_hypotheses` and `v_evidence` with runs and events.
 

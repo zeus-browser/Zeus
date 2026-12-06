@@ -1438,9 +1438,13 @@ impl Shell {
             #[cfg(feature = "zeus")]
             Command::ZeusSelectedBrowseScope {
                 require_foreground,
+                allow_uncommitted,
                 reply,
             } => {
-                let _ = reply.send(self.zeus_selected_browse_scope(require_foreground));
+                let _ = reply.send(self.zeus_selected_browse_scope_with_readiness(
+                    require_foreground,
+                    allow_uncommitted,
+                ));
             }
             #[cfg(feature = "zeus")]
             Command::ZeusBrowseProfile { reply } => {
@@ -1450,9 +1454,14 @@ impl Shell {
             Command::ZeusBrowseScopeForTab {
                 profile,
                 tab,
+                allow_uncommitted,
                 reply,
             } => {
-                let _ = reply.send(self.zeus_browse_scope_for_tab(profile, tab));
+                let _ = reply.send(self.zeus_browse_scope_for_tab_with_readiness(
+                    profile,
+                    tab,
+                    allow_uncommitted,
+                ));
             }
             #[cfg(feature = "zeus")]
             Command::ZeusBrowseTabs { profile, reply } => {
@@ -1477,36 +1486,44 @@ impl Shell {
                 selected_source,
                 url,
                 background,
+                navigate_existing,
                 revoked,
                 deadline,
                 done,
             } => {
+                let allow_uncommitted = cfg!(feature = "zeus-qa-trace");
                 let scope = if selected_source {
-                    self.zeus_selected_browse_scope(false)
+                    self.zeus_selected_browse_scope_with_readiness(false, allow_uncommitted)
                 } else {
-                    self.zeus_browse_scope_for_tab(source.profile, source.tab)
+                    self.zeus_browse_scope_for_tab_with_readiness(
+                        source.profile,
+                        source.tab,
+                        allow_uncommitted,
+                    )
                 };
+                let admitted = scope == Some(source)
+                    && self
+                        .zeus_browse_profile()
+                        .is_some_and(|(profile, _)| profile == source.profile)
+                    && !revoked.load(std::sync::atomic::Ordering::Acquire)
+                    && std::time::Instant::now() < deadline;
+                if navigate_existing {
+                    let tab = (admitted
+                        && allow_uncommitted
+                        && self.zeus_navigate_page_tab(source.tab, &url))
+                    .then_some(source.tab);
+                    done.finish(tab);
+                    return;
+                }
                 // Foreground opens use the focused window's native selection path.
                 let space = if background {
                     Some(source.space)
                 } else {
                     self.windows.focused().map(|window| window.space)
                 };
-                let tab = space
-                    .filter(|_| {
-                        scope == Some(source)
-                            && !revoked.load(std::sync::atomic::Ordering::Acquire)
-                            && std::time::Instant::now() < deadline
-                    })
-                    .and_then(|space| {
-                        self.open_page_tab(
-                            source.profile,
-                            space,
-                            Some(source.tab),
-                            &url,
-                            !background,
-                        )
-                    });
+                let tab = space.filter(|_| admitted).and_then(|space| {
+                    self.open_page_tab(source.profile, space, Some(source.tab), &url, !background)
+                });
                 done.finish(tab);
             }
             Command::TabMetadata {

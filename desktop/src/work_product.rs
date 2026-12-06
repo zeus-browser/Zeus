@@ -69,7 +69,7 @@ impl WorkProductState {
             self.developer_observe_stop();
         }
         if previous == 2 && next != 2 {
-            self.developer_control.stop_live_action();
+            self.developer_control.revoke_live_permission();
         }
     }
     /// Synchronous Work-owner grant revocation followed by a queued native

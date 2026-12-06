@@ -113,6 +113,10 @@ pub(crate) fn redact_sensitive_json(value: &mut Value) {
 }
 
 pub(crate) fn eval_js_expression(source: &str) -> String {
+    js_expression(source, false)
+}
+
+fn js_expression(source: &str, typed: bool) -> String {
     let encoded = serde_json::to_string(source).unwrap_or_else(|_| "\"\"".into());
     format!(
         r#"(async () => {{
@@ -125,7 +129,21 @@ pub(crate) fn eval_js_expression(source: &str) -> String {
       __fn = new Function('return (async () => {{ ' + __src + ' }})()');
     }}
     const __res = await __fn();
-    return {{ ok: true, value: __res === undefined ? null : __res }};
+    if (!{typed}) return {{ ok: true, value: __res === undefined ? null : __res }};
+    if (__res === undefined) return {{ ok: true, value_kind: 'undefined' }};
+    if (__res === null) return {{ ok: true, value_kind: 'null', value: null }};
+    try {{
+      const encoded = JSON.stringify(__res, (_, value) => {{
+        if (typeof value === 'bigint' || typeof value === 'symbol' ||
+            typeof value === 'function' || (typeof value === 'number' && !Number.isFinite(value))) {{
+          throw new TypeError('Non-serializable JavaScript value');
+        }}
+        return value;
+      }});
+      return {{ ok: true, value_kind: 'value', value: JSON.parse(encoded) }};
+    }} catch {{
+      return {{ ok: false, value_kind: 'non_serializable' }};
+    }}
   }} catch (err) {{
     return {{ ok: false, error: {{
         name: typeof err?.name === 'string' ? err.name : 'Error',
@@ -188,6 +206,96 @@ fn script_evaluation(value: Result<Value, Value>) -> Result<Value, Value> {
     }
 }
 
+fn redact_eval_urls(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                if matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "token"
+                        | "jwt"
+                        | "bearer"
+                        | "api_key"
+                        | "apikey"
+                        | "csrf"
+                        | "session"
+                        | "sid"
+                        | "auth"
+                        | "pwd"
+                        | "pass"
+                ) {
+                    *value = json!("[redacted]");
+                } else {
+                    redact_eval_urls(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_eval_urls),
+        Value::String(text)
+            if (text.contains("://") && text.contains(['?', '#']))
+                || (text.starts_with('?') && text.contains('=')) =>
+        {
+            *text = "[redacted]".into();
+        }
+        _ => {}
+    }
+}
+
+fn eval_timeout_reply() -> Value {
+    json!({"ok":false,"action":"eval_js","value_kind":"timeout","error":"JavaScript evaluation timed out."})
+}
+
+fn typed_eval_reply(reply: Option<Value>) -> Value {
+    if reply
+        .as_ref()
+        .and_then(|reply| reply.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .is_some_and(|message| {
+            matches!(
+                message,
+                "Execution was terminated"
+                    | "Script execution was terminated"
+                    | "Script execution timed out"
+            )
+        })
+    {
+        return eval_timeout_reply();
+    }
+    let evaluation = reply.and_then(runtime_evaluation);
+    match evaluation {
+        Some(Ok(mut wrapped)) if wrapped["ok"] == true => match wrapped["value_kind"].as_str() {
+            Some("undefined") => json!({"ok":true,"action":"eval_js","value_kind":"undefined"}),
+            Some("null") => json!({"ok":true,"action":"eval_js","value_kind":"null","result":null}),
+            Some("value") if wrapped.get("value").is_some() => {
+                let mut value = wrapped["value"].take();
+                redact_sensitive_json(&mut value);
+                redact_eval_urls(&mut value);
+                let serialized = value.to_string();
+                if serialized.len() > MAX_OUTPUT_BYTES - 256 {
+                    let preview = body_store::prefix(&serialized, (MAX_OUTPUT_BYTES - 256) / 6);
+                    json!({"ok":true,"action":"eval_js","value_kind":"value",
+                            "result_truncated":preview,"truncated":true})
+                } else {
+                    json!({"ok":true,"action":"eval_js","value_kind":"value","result":value})
+                }
+            }
+            _ => json!({"ok":false,"action":"eval_js","value_kind":"non_serializable"}),
+        },
+        Some(Ok(wrapped)) if wrapped["value_kind"] == "non_serializable" => {
+            json!({"ok":false,"action":"eval_js","value_kind":"non_serializable"})
+        }
+        Some(evaluation) => {
+            let error = script_evaluation(evaluation).unwrap_err();
+            let mut message = error["error"]["message"].clone();
+            redact_eval_urls(&mut message);
+            json!({"ok":false,"action":"eval_js","value_kind":"exception",
+                "exception_message":message,"error":message})
+        }
+        None => json!({"ok":false,"action":"eval_js","value_kind":"exception",
+            "exception_message":"JavaScript evaluation could not be confirmed."}),
+    }
+}
+
 #[derive(Debug)]
 enum Action<'a> {
     ClickSelector(&'a str),
@@ -195,11 +303,15 @@ enum Action<'a> {
     ClickRef(&'a str),
     Type(&'a str, &'a str),
     TypeRef(&'a str, &'a str),
+    PressKey(&'a str),
     AxSnapshot {
         limit: usize,
     },
     Navigate(url::Url),
     Reload(bool),
+    History {
+        forward: bool,
+    },
     Query(&'a str, usize),
     Wait(u64),
     WaitForSelector {
@@ -256,6 +368,11 @@ impl<'a> Action<'a> {
                     (Self::Type(selector(512)?, text), &["selector", "text"])
                 }
             }
+            "press_key" => {
+                let key = args.get("key")?.as_str()?;
+                key_code(key)?;
+                (Self::PressKey(key), &["key"])
+            }
             "ax_snapshot" => (
                 Self::AxSnapshot {
                     limit: match args.get("limit") {
@@ -268,6 +385,12 @@ impl<'a> Action<'a> {
             "navigate" => (
                 Self::Navigate(http_url(args.get("url")?.as_str()?)?),
                 &["url"],
+            ),
+            "back" | "forward" => (
+                Self::History {
+                    forward: name == "forward",
+                },
+                &[],
             ),
             "reload" => (
                 Self::Reload(match args.get("ignore_cache") {
@@ -348,7 +471,7 @@ impl<'a> Action<'a> {
                 };
                 let quality = match args.get("quality") {
                     None => 65,
-                    Some(n) => n.as_u64().filter(|n| (30..=90).contains(n))? as u8,
+                    Some(n) => n.as_u64().filter(|n| (1..=100).contains(n))? as u8,
                 };
                 let selector = if fields.contains_key("selector") {
                     let value = selector(MAX_SELECTOR_BYTES)?;
@@ -382,6 +505,23 @@ impl<'a> Action<'a> {
             .all(|key| key == "action" || allowed.contains(&key.as_str()))
             .then_some(action)
     }
+}
+
+fn key_code(key: &str) -> Option<u8> {
+    Some(match key {
+        "Enter" => 13,
+        "Escape" => 27,
+        "Tab" => 9,
+        "ArrowUp" => 38,
+        "ArrowDown" => 40,
+        "ArrowLeft" => 37,
+        "ArrowRight" => 39,
+        "Home" => 36,
+        "End" => 35,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        _ => return None,
+    })
 }
 
 fn query_selector_allowed(selector: &str) -> bool {
@@ -724,6 +864,7 @@ const matches = selector => document.querySelectorAll(selector);
 const refEligible = el => el?.isConnected && el.ownerDocument === document &&
     onscreen(el) && !credential(el) && (el.checkVisibility?.({checkOpacity:true}) ?? true);
 const resolveRef = ref => {
+    if (window.__zeusQaRefUrl !== location.href) return null;
     const el = window.__zeusQaRefs?.get(ref);
     return refEligible(el) ? el : null;
 };
@@ -771,8 +912,20 @@ return document.activeElement === el && !credential(el) &&
     !el.form?.querySelector(sensitive) && !(el instanceof HTMLInputElement && el.type === 'password');
 "#;
 
+const KEY_TARGET: &str = r#"
+const el = document.activeElement;
+if (!el || credential(el) || el.shadowRoot || el.closest('form,[contenteditable],input,textarea,select')) return false;
+if (/(?:^|\.)(?:accounts|login|auth|checkout|payments?)\./i.test(location.hostname) ||
+    /(?:^|[/_-])(?:login|log-in|signin|sign-in|checkout|payment|oauth|password|2fa)(?:$|[/_-])/i.test(location.pathname)) return false;
+if (a.key !== 'Enter') return true;
+return el instanceof HTMLAnchorElement && /^https?:$/.test(el.protocol) &&
+    !el.username && !el.password && !el.hasAttribute('download') &&
+    !/(?:^|[/_.-])(?:checkout|payments?|purchase|buy)(?:$|[/_.-])/i.test(el.hostname + el.pathname);
+"#;
+
 const AX_SNAPSHOT: &str = r#"
 const refs = window.__zeusQaRefs = new Map();
+window.__zeusQaRefUrl = location.href;
 const elements = [];
 const selector = 'a[href],button,[role="button"],[role="link"],[role="tab"],' +
     '[role="menuitem"],[role="textbox"],[role="searchbox"],input:not([type="hidden"]),' +
@@ -1270,10 +1423,17 @@ pub(crate) fn page_action(
     current: impl Fn() -> bool + 'static,
     done: Done,
 ) {
-    if view.url().ok().and_then(|url| http_url(&url)).is_none() {
+    let core = view.webview();
+    let Some(initial_url) = super::current_url_core(&core).filter(|url| http_url(url).is_some())
+    else {
         done(None);
         return;
-    }
+    };
+    // A History API or hash navigation can preserve the native epoch while
+    // invalidating the practical meaning of refs from an earlier snapshot.
+    let current = move || {
+        current() && super::current_url_core(&core).as_deref() == Some(initial_url.as_str())
+    };
     let Some(action) = Action::parse(&args) else {
         done(None);
         return;
@@ -1403,48 +1563,125 @@ fn execute_action(target: Target, context: Option<i64>, action: Action<'_>, done
                 );
             });
         }
+        Action::History { forward } => {
+            let history = target.clone();
+            let action = if forward { "forward" } else { "back" };
+            target.command("Page.getNavigationHistory", json!({}), move |reply| {
+                let entry = reply.as_ref().and_then(|reply| {
+                    let index = reply["currentIndex"].as_u64()?.try_into().ok()?;
+                    let index: usize = index;
+                    let adjacent = if forward {
+                        index.checked_add(1)?
+                    } else {
+                        index.checked_sub(1)?
+                    };
+                    reply["entries"].as_array()?.get(adjacent)
+                });
+                let Some(entry_id) = entry.and_then(|entry| {
+                    http_url(entry["url"].as_str()?)?;
+                    entry["id"].as_i64()
+                }) else {
+                    done(Some(
+                        json!({"ok":false,"action":action,"error_kind":"history_entry_unavailable",
+                        "error":"There is no adjacent ordinary web history entry."}),
+                    ));
+                    return;
+                };
+                history.command(
+                    "Page.navigateToHistoryEntry",
+                    json!({"entryId":entry_id}),
+                    move |reply| {
+                        done(reply.map(|_| json!({"ok":true,"action":action})));
+                    },
+                );
+            });
+        }
+        Action::PressKey(key) => {
+            let key = key.to_owned();
+            let page = target.clone();
+            target.with_world(context, move |context| {
+                let Some(context) = context else {
+                    done(None);
+                    return;
+                };
+                let input = page.clone();
+                page.evaluate(
+                    context,
+                    script(KEY_TARGET, json!({"key":key})),
+                    false,
+                    move |allowed| {
+                        if allowed != Some(Value::Bool(true)) {
+                            done(None);
+                            return;
+                        }
+                        let code = key_code(&key).expect("validated key");
+                        let release = input.clone();
+                        input.command(
+                            "Input.dispatchKeyEvent",
+                            json!({
+                                "type":"rawKeyDown","key":key,"windowsVirtualKeyCode":code
+                            }),
+                            move |reply| {
+                                if reply.is_none() {
+                                    done(None);
+                                    return;
+                                }
+                                // Enter may navigate on key-down. Never send key-up into its successor.
+                                if release.active() {
+                                    release.command(
+                                        "Input.dispatchKeyEvent",
+                                        json!({
+                                            "type":"keyUp","key":key,"windowsVirtualKeyCode":code
+                                        }),
+                                        |_| {},
+                                    );
+                                }
+                                done(Some(json!({"ok":true,"action":"press_key"})));
+                            },
+                        );
+                    },
+                );
+            });
+        }
         Action::EvalJs(source) => {
-            // Diagnostic scripts intentionally see page-world globals. Keep
-            // them outside the isolated world used by the guarded recipes.
+            // Diagnostic scripts intentionally see page-world globals.
+            if !target.active() {
+                done(None);
+                return;
+            }
             let current = target.clone();
-            let expression = eval_js_expression(source);
+            let expression = js_expression(source, true);
             let timeout = target
                 .deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
-            target.command(
+            // A local deadline also covers promises that never settle.
+            let pending = Rc::new(RefCell::new(Some(done)));
+            let expired = pending.clone();
+            let timer_target = current.clone();
+            let timer = super::schedule_browser_timeout(
+                Duration::from_millis(timeout.saturating_sub(50).max(1)),
+                move || settle(&expired, timer_target.active().then(eval_timeout_reply)),
+            );
+            let complete = pending.clone();
+            Target::command_raw(
+                &target.core,
                 "Runtime.evaluate",
                 json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true,
-                    "silent": true,
-                    "timeout": timeout
+                    "expression":expression,"returnByValue":true,"awaitPromise":true,"silent":true,
+                    "timeout":timeout.saturating_sub(75).max(1)
                 }),
                 move |reply| {
-                    let Some(evaluation) = reply.filter(|_| current.active()).and_then(runtime_evaluation) else {
-                        done(None);
+                    drop(timer);
+                    if !current.active() {
+                        settle(&complete, None);
                         return;
-                    };
-                    let mut out = match script_evaluation(evaluation) {
-                        Ok(mut value) => {
-                            redact_sensitive_json(&mut value);
-                            json!({"ok":true,"action":"eval_js","result":value})
-                        }
-                        Err(error) => json!({
-                            "ok":false,"action":"eval_js","error":error["error"]["message"]
-                        }),
-                    };
-                    let serialized = out.to_string();
-                    if serialized.len() > MAX_OUTPUT_BYTES {
-                        let preview: String = out["result"]
-                            .to_string()
-                            .chars()
-                            .take(MAX_OUTPUT_BYTES.saturating_sub(256))
-                            .collect();
-                        out = json!({"ok": true, "action": "eval_js", "result_truncated": preview, "truncated": true});
                     }
-                    done(Some(out));
+                    let value = reply
+                        .ok()
+                        .and_then(|(_, data)| (data.len() <= MAX_REPLY_BYTES).then_some(data))
+                        .and_then(|data| serde_json::from_str(&data).ok());
+                    settle(&complete, Some(typed_eval_reply(value)));
                 },
             );
         }
@@ -1539,13 +1776,19 @@ fn page_action_batch(
     };
     let needs_world = steps
         .iter()
-        .take_while(|step| !matches!(step["action"].as_str(), Some("navigate" | "reload")))
+        .take_while(|step| {
+            !matches!(
+                step["action"].as_str(),
+                Some("navigate" | "reload" | "back" | "forward")
+            )
+        })
         .any(|step| {
             matches!(
                 step["action"].as_str(),
                 Some(
                     "click"
                         | "type"
+                        | "press_key"
                         | "ax_snapshot"
                         | "query_dom"
                         | "wait_for_selector"
@@ -1571,7 +1814,21 @@ fn page_action_batch(
 impl Batch {
     fn run(self: Rc<Self>, mut results: Vec<Value>, done: Done) {
         if !self.target.active() {
-            done(None);
+            let has_mutation = results.iter().any(|result| {
+                result["ok"] == true
+                    && matches!(
+                        result["action"].as_str(),
+                        Some("click" | "type" | "press_key")
+                    )
+            });
+            if has_mutation {
+                for entry in &mut results {
+                    *entry = batch_step_receipt(entry);
+                }
+                done(Some(batch_reply(results, self.steps.len(), true, None)));
+            } else {
+                done(None);
+            }
             return;
         }
         let Some(step) = self.steps.get(results.len()) else {
@@ -1588,10 +1845,23 @@ impl Batch {
             .as_str()
             .expect("validated action")
             .to_owned();
-        let navigation = matches!(action, Action::Navigate(_) | Action::Reload(_));
+        let navigation = matches!(
+            action,
+            Action::Navigate(_) | Action::Reload(_) | Action::History { .. }
+        );
         let batch = self.clone();
         let complete = move |result: Option<Value>| {
             if !navigation && !batch.target.active() {
+                if matches!(name.as_str(), "click" | "type" | "press_key") {
+                    if let Some(result) = result.filter(|result| result["ok"] == true) {
+                        for entry in &mut results {
+                            *entry = batch_step_receipt(entry);
+                        }
+                        results.push(batch_step_receipt(&result));
+                        done(Some(batch_reply(results, batch.steps.len(), true, None)));
+                        return;
+                    }
+                }
                 done(None);
                 return;
             }
@@ -4515,6 +4785,48 @@ mod tests {
     }
 
     #[test]
+    fn eval_js_results_distinguish_undefined_null_value_exception_and_timeout() {
+        let wrap = |payload| typed_eval_reply(Some(json!({"result":{"value":payload}})));
+        let undefined = wrap(json!({"ok":true,"value_kind":"undefined"}));
+        assert_eq!(undefined["value_kind"], "undefined");
+        assert!(undefined.get("result").is_none());
+        let null = wrap(json!({"ok":true,"value_kind":"null","value":null}));
+        assert_eq!(null["value_kind"], "null");
+        assert_eq!(null.get("result"), Some(&Value::Null));
+        let value = wrap(json!({"ok":true,"value_kind":"value","value":{
+            "count":0,"token":"private","url":"https://example.test/path?code=private"
+        }}));
+        assert_eq!(value["value_kind"], "value");
+        assert_eq!(value["result"]["count"], 0);
+        assert!(!value.to_string().contains("private"));
+        let non_serializable = wrap(json!({"ok":false,"value_kind":"non_serializable"}));
+        assert_eq!(non_serializable["value_kind"], "non_serializable");
+        let exception =
+            wrap(json!({"ok":false,"error":{"message":"https://example.test/?token=private"}}));
+        assert_eq!(exception["value_kind"], "exception");
+        assert_eq!(exception["exception_message"], "[redacted]");
+        let timeout = typed_eval_reply(Some(
+            json!({"error":{"message":"Execution was terminated"}}),
+        ));
+        assert_eq!(timeout["value_kind"], "timeout");
+    }
+
+    #[test]
+    fn navigation_and_key_actions_validate_at_the_engine_boundary() {
+        for action in ["back", "forward"] {
+            assert!(valid_action(&json!({"action":action})));
+            assert!(!valid_action(
+                &json!({"action":action,"url":"https://example.test"})
+            ));
+        }
+        assert!(valid_action(&json!({"action":"press_key","key":"Enter"})));
+        assert!(!valid_action(&json!({"action":"press_key","key":"p"})));
+        assert!(!valid_action(
+            &json!({"action":"press_key","key":"Enter","text":"secret"})
+        ));
+    }
+
+    #[test]
     fn screenshot_defaults_and_rejects_invalid_options() {
         assert!(matches!(
             Action::parse(&json!({"action":"screenshot"})),
@@ -4534,11 +4846,17 @@ mod tests {
                 selector: Some("main > video")
             })
         ));
+        for quality in [1, 95, 100] {
+            assert!(valid_action(
+                &json!({"action":"screenshot","quality":quality})
+            ));
+        }
         for args in [
             json!({"format":"gif"}),
             json!({"format":null}),
-            json!({"quality":29}),
-            json!({"quality":91}),
+            json!({"quality":0}),
+            json!({"quality":101}),
+            json!({"quality":95.5}),
             json!({"selector":"input[value]"}),
             json!({"selector":null}),
         ] {

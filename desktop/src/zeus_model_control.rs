@@ -1,7 +1,7 @@
 //! Revocable Work Control for the selected Windows QA Browse tab.
 
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -73,6 +73,16 @@ struct Pending {
     undo: Option<ZeusScrollTarget>,
     live_page_action: bool,
     benchmark_reload: bool,
+    page_navigation: bool,
+    revocation_kind: Arc<AtomicU8>,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum RevocationKind {
+    Stopped = 1,
+    Permission,
+    Scope,
 }
 
 struct ControlState {
@@ -141,6 +151,8 @@ impl ControlState {
             undo: None,
             live_page_action,
             benchmark_reload: false,
+            page_navigation: false,
+            revocation_kind: Arc::new(AtomicU8::new(0)),
         });
         Some(revoked)
     }
@@ -154,12 +166,14 @@ impl ControlState {
     fn revoke_if(
         &mut self,
         predicate: impl FnOnce(&Pending) -> bool,
+        kind: RevocationKind,
     ) -> Option<(ZeusScrollTarget, Arc<AtomicBool>)> {
         if !self.pending.as_ref().is_some_and(predicate) {
             return None;
         }
         let action = self.pending.take()?;
         // This fence is synchronous, even when the native host queue is busy.
+        action.revocation_kind.store(kind as u8, Ordering::Relaxed);
         action.revoked.store(true, Ordering::Release);
         let target = action.undo?;
         // A vanished renderer may never acknowledge rollback. Give the old
@@ -198,18 +212,22 @@ impl WorkControlOwner {
     }
 
     fn begin(&self, run: WorkScope) -> Option<ControlCall<'_>> {
-        let revoked = self.state.lock().ok()?.begin(run)?;
+        let mut state = self.state.lock().ok()?;
+        let revoked = state.begin(run)?;
         Some(ControlCall {
             owner: self,
+            revocation_kind: state.action(&revoked)?.revocation_kind.clone(),
             revoked,
             retain_undo: false,
         })
     }
 
     fn begin_live_action(&self, run: WorkScope, steps: usize) -> Option<ControlCall<'_>> {
-        let revoked = self.state.lock().ok()?.begin_live_action(run, steps)?;
+        let mut state = self.state.lock().ok()?;
+        let revoked = state.begin_live_action(run, steps)?;
         Some(ControlCall {
             owner: self,
+            revocation_kind: state.action(&revoked)?.revocation_kind.clone(),
             revoked,
             retain_undo: false,
         })
@@ -239,16 +257,22 @@ impl WorkControlOwner {
     }
 
     pub(super) fn begin_owner_tab_action(&self) -> Option<ControlCall<'_>> {
-        let revoked = self.state.lock().ok()?.begin_pending(None, true)?;
+        let mut state = self.state.lock().ok()?;
+        let revoked = state.begin_pending(None, true)?;
         Some(ControlCall {
             owner: self,
+            revocation_kind: state.action(&revoked)?.revocation_kind.clone(),
             revoked,
             retain_undo: false,
         })
     }
 
-    pub(crate) fn stop_live_action(&self) {
-        self.revoke(|pending| pending.live_page_action, false);
+    pub(crate) fn revoke_live_permission(&self) {
+        self.revoke_with(
+            |pending| pending.live_page_action,
+            RevocationKind::Permission,
+            false,
+        );
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -264,11 +288,11 @@ impl WorkControlOwner {
     }
 
     fn disable(&self) {
-        self.revoke(|_| true, true);
+        self.revoke(|_| true, RevocationKind::Permission);
     }
 
     pub(crate) fn stop(&self) {
-        self.revoke(|_| true, false);
+        self.revoke(|_| true, RevocationKind::Stopped);
     }
 
     pub(crate) fn stop_run(&self, profile: ProfileId, work: WorkId, execution: WorkExecutionId) {
@@ -278,13 +302,13 @@ impl WorkControlOwner {
                     run.profile == profile && run.work == work && run.execution == execution
                 })
             },
-            false,
+            RevocationKind::Stopped,
         );
     }
 
     fn finish_run(&self, scope: WorkScope, retain_undo: bool) {
         if !retain_undo {
-            self.revoke(|action| action.run == Some(scope), false);
+            self.revoke(|action| action.run == Some(scope), RevocationKind::Stopped);
         }
         if let Ok(mut state) = self.state.lock() {
             state.prompted.retain(|prompted| *prompted != scope);
@@ -298,30 +322,40 @@ impl WorkControlOwner {
             |action| {
                 // The approved reload ends its own document. The host joins
                 // any fresh witness to the native reload identity before reading.
-                !(action.benchmark_reload
-                    && matches!(
-                        event,
-                        EngineEvent::LoadingChanged { .. }
-                            | EngineEvent::PresentationPending { .. }
-                            | EngineEvent::PresentationReady { .. }
-                    ))
+                let document_event = matches!(
+                    event,
+                    EngineEvent::LoadingChanged { .. }
+                        | EngineEvent::PresentationPending { .. }
+                        | EngineEvent::PresentationReady { .. }
+                );
+                !(action.benchmark_reload && document_event
+                    || action.page_navigation
+                        && (document_event
+                            || matches!(
+                                event,
+                                EngineEvent::UrlChanged { .. }
+                                    | EngineEvent::NavigationFailed { .. }
+                                    | EngineEvent::NavigationFailureReported { .. }
+                                    | EngineEvent::NavigationBlocked { .. }
+                            )))
                     && super::zeus_work_observe::engine_scope_affected(event, action.selected)
             },
-            false,
+            RevocationKind::Scope,
         );
     }
 
     pub(crate) fn shell_projection(&self, projection: &zephium_ipc::Projection) {
         self.revoke(
             |action| {
-                !(action.benchmark_reload && matches!(projection, zephium_ipc::Projection::Tab(_)))
+                !((action.benchmark_reload || action.page_navigation)
+                    && matches!(projection, zephium_ipc::Projection::Tab(_)))
                     && super::zeus_work_observe::shell_scope_affected(
                         projection,
                         action.selected,
                         action.explicit_tab,
                     )
             },
-            false,
+            RevocationKind::Scope,
         );
     }
 
@@ -330,16 +364,25 @@ impl WorkControlOwner {
         // while consent transitions between the main window and its modal.
         self.revoke(
             |action| !action.modal_pending && !action.live_page_action,
-            false,
+            RevocationKind::Scope,
         );
     }
 
-    fn revoke(&self, predicate: impl FnOnce(&Pending) -> bool, disable: bool) {
+    fn revoke(&self, predicate: impl FnOnce(&Pending) -> bool, kind: RevocationKind) {
+        self.revoke_with(predicate, kind, matches!(kind, RevocationKind::Permission));
+    }
+
+    fn revoke_with(
+        &self,
+        predicate: impl FnOnce(&Pending) -> bool,
+        kind: RevocationKind,
+        disable: bool,
+    ) {
         let target = self.state.lock().ok().and_then(|mut state| {
             if disable {
                 state.enabled = false;
             }
-            state.revoke_if(predicate)
+            state.revoke_if(predicate, kind)
         });
         if let Some((target, revoked)) = target {
             let state = self.state.clone();
@@ -361,6 +404,7 @@ pub(super) struct ControlCall<'a> {
     owner: &'a WorkControlOwner,
     revoked: Arc<AtomicBool>,
     retain_undo: bool,
+    revocation_kind: Arc<AtomicU8>,
 }
 
 /// The OS can keep an already-revoked dialog open until it receives a reply.
@@ -420,6 +464,19 @@ impl ControlCall<'_> {
         Some(())
     }
 
+    fn permit_page_navigation(
+        &self,
+        scope: ZeusSelectedBrowseScope,
+        explicit_tab: bool,
+    ) -> Option<()> {
+        let mut state = self.owner.state.lock().ok()?;
+        let action = state.action(&self.revoked)?;
+        action.selected = Some(scope);
+        action.explicit_tab = explicit_tab;
+        action.page_navigation = true;
+        Some(())
+    }
+
     pub(super) fn arm_benchmark_reload(&self) -> Option<()> {
         self.owner
             .state
@@ -444,8 +501,10 @@ impl ControlCall<'_> {
 impl Drop for ControlCall<'_> {
     fn drop(&mut self) {
         if !self.retain_undo {
-            self.owner
-                .revoke(|action| Arc::ptr_eq(&action.revoked, &self.revoked), false);
+            self.owner.revoke(
+                |action| Arc::ptr_eq(&action.revoked, &self.revoked),
+                RevocationKind::Stopped,
+            );
         }
     }
 }
@@ -658,35 +717,29 @@ pub(crate) async fn live_page_action(
             |value| LeadToolOutcome::ok(value.to_string()),
         );
     }
-    let Some(scope) = target
-        .query(shell)
-        .await
-        .filter(|scope| scope.profile == run.profile)
-    else {
-        return denied("scope_changed");
-    };
-    let opens_tab = matches!(operation, LivePageOperation::OpenTab { .. });
-    if call
-        .select_target(scope, target.explicit_tab() || opens_tab)
-        .is_none()
-    {
-        return denied("scope_changed");
-    }
-    let Some(identity) = witness(engine, scope).await else {
-        return denied("scope_changed");
-    };
-    if !matches_scope(shell, engine, scope, identity, target).await
-        || context.cancelled().await
-        || !live_control_allowed(work)
-        || !call.current()
-    {
-        return denied("scope_changed");
-    }
-    *observed_tab = Some(identity.tab);
-    let arguments = match operation {
-        LivePageOperation::FocusTab(_) => unreachable!(),
-        LivePageOperation::Action(arguments) => arguments,
+    let operation = match operation {
         LivePageOperation::Benchmark(experiment) => {
+            let Some(scope) = target
+                .query(shell)
+                .await
+                .filter(|scope| scope.profile == run.profile)
+            else {
+                return denied("scope_changed");
+            };
+            if call.select_target(scope, target.explicit_tab()).is_none() {
+                return denied("scope_changed");
+            }
+            let Some(identity) = witness(engine, scope).await else {
+                return denied("scope_changed");
+            };
+            if !matches_scope(shell, engine, scope, identity, target).await
+                || context.cancelled().await
+                || !live_control_allowed(work)
+                || !call.current()
+            {
+                return denied("scope_changed");
+            }
+            *observed_tab = Some(identity.tab);
             return reload_benchmark(&call, shell, context, (target, scope, identity), experiment, work)
                 .await.map_or_else(
                     || LeadToolOutcome::error("Reload benchmark was interrupted or could not be verified. Check the page before trying again."),
@@ -698,73 +751,409 @@ pub(crate) async fn live_page_action(
                     },
                 );
         }
+        operation => operation,
+    };
+    let result = tokio::select! {
+        biased;
+        _ = context.probe().wait_cancelled() => page_scope_error("stopped"),
+        result = dispatch_page_operation(work, shell, run.profile, target, &call, operation, observed_tab) => result,
+    };
+    if context.cancelled().await {
+        return super::zeus_model_developer_tools::diagnostic_outcome(page_scope_error("stopped"));
+    }
+    super::zeus_model_developer_tools::diagnostic_outcome(result)
+}
+
+type PageValue = serde_json::Value;
+
+fn page_scope_error(kind: &str) -> PageValue {
+    json!({"ok":false,"error":"Page action scope or permission changed.","error_kind":kind})
+}
+
+fn page_failure(kind: &str, error: &str) -> PageValue {
+    json!({"ok":false, "error_kind":kind,"error":error})
+}
+
+fn document_id(witness: ZeusNativeDocumentWitness) -> String {
+    format!(
+        "{}:{}:{}",
+        witness.tab, witness.committed_epoch, witness.committed_generation
+    )
+}
+
+async fn tab_row(
+    shell: &Handle,
+    profile: ProfileId,
+    tab: ItemId,
+) -> Option<zephium_app::ZeusBrowseTab> {
+    super::zeus_work_observe::receive_shell(shell.zeus_browse_tabs(profile))
+        .await?
+        .into_iter()
+        .find(|row| row.tab_id == tab)
+}
+
+async fn page_scope_error_if_changed(
+    work: &super::work_product::WorkProductState,
+    shell: &Handle,
+    call: &ControlCall<'_>,
+    target: BrowseTarget,
+    scope: ZeusSelectedBrowseScope,
+) -> Option<PageValue> {
+    let current_scope = target.query_tab_scope(shell).await;
+    let profile = super::zeus_work_observe::receive_shell(shell.zeus_browse_profile()).await;
+    let missing =
+        if current_scope != Some(scope) && profile.is_some_and(|(id, _)| id == scope.profile) {
+            super::zeus_work_observe::receive_shell(shell.zeus_browse_tabs(scope.profile))
+                .await
+                .is_some_and(|rows| rows.iter().all(|row| row.tab_id != scope.tab))
+        } else {
+            false
+        };
+    let revoked = !call.current();
+    let reason = call.revocation_kind.load(Ordering::Relaxed);
+    if !live_control_allowed(work) || reason == RevocationKind::Permission as u8 {
+        Some(page_scope_error("permission_revoked"))
+    } else if reason == RevocationKind::Stopped as u8 {
+        Some(page_scope_error("stopped"))
+    } else if missing {
+        Some(page_scope_error("tab_closed"))
+    } else if current_scope != Some(scope)
+        || profile.is_none_or(|(id, _)| id != scope.profile)
+        || revoked
+    {
+        Some(page_scope_error("scope_lost"))
+    } else {
+        None
+    }
+}
+
+async fn committed_page(
+    shell: &Handle,
+    engine: &WebviewEngine,
+    target: BrowseTarget,
+    scope: ZeusSelectedBrowseScope,
+) -> Option<(ZeusNativeDocumentWitness, zephium_app::ZeusBrowseTab)> {
+    if target.query(shell).await != Some(scope) {
+        return None;
+    }
+    let identity = witness(engine, scope).await?;
+    let row = tab_row(shell, scope.profile, scope.tab)
+        .await
+        .filter(|row| row.committed)?;
+    (witness(engine, scope).await == Some(identity)).then_some((identity, row))
+}
+
+fn navigation_receipt(
+    out: &mut PageValue,
+    tab: ItemId,
+    post: Option<(ZeusNativeDocumentWitness, &zephium_app::ZeusBrowseTab)>,
+) {
+    out["tab_id"] = json!(tab);
+    out["committed"] = json!(post.is_some());
+    if let Some((identity, row)) = post {
+        out["document_id"] = json!(document_id(identity));
+        out["final_url"] = json!(row.url_origin_path);
+        out["query_redacted"] = json!(row.query_redacted);
+    }
+}
+
+fn navigated_receipt(
+    name: &str,
+    out: PageValue,
+    before: ZeusNativeDocumentWitness,
+    post: (ZeusNativeDocumentWitness, &zephium_app::ZeusBrowseTab),
+) -> PageValue {
+    // Results tied to the old document must never cross the delivery fence.
+    let steps = out["results"].as_array().map(|results| {
+        results
+            .iter()
+            .map(|entry| json!({"ok":entry["ok"],"action":entry["action"],"payload_omitted":true}))
+            .collect::<Vec<_>>()
+    });
+    let mut reply = json!({"ok":true,"action":name,"navigated":true,"effect_status":"navigated",
+        "action_acknowledged":!out.is_null(),
+        "pre_document_id":document_id(before),"post_document_id":document_id(post.0),
+        "post_url":post.1.url_origin_path,"stale_refs":true});
+    if name == "batch" {
+        reply["navigation_boundary"] = json!(true);
+        if let Some(steps) = steps {
+            reply["completed"] = json!(steps.len());
+            reply["results"] = json!(steps);
+            reply["total"] = out["total"].clone();
+        }
+    }
+    navigation_receipt(&mut reply, before.tab, Some(post));
+    reply
+}
+
+pub(super) async fn dispatch_page_operation(
+    work: &super::work_product::WorkProductState,
+    shell: &Handle,
+    profile: ProfileId,
+    target: BrowseTarget,
+    call: &ControlCall<'_>,
+    operation: LivePageOperation,
+    observed_tab: &mut Option<ItemId>,
+) -> PageValue {
+    let Some(scope) = target
+        .query_tab_scope(shell)
+        .await
+        .filter(|scope| scope.profile == profile)
+    else {
+        let kind = if !live_control_allowed(work) {
+            "permission_revoked"
+        } else if !call.current()
+            && call.revocation_kind.load(Ordering::Relaxed) == RevocationKind::Stopped as u8
+        {
+            "stopped"
+        } else {
+            "scope_lost"
+        };
+        return page_scope_error(kind);
+    };
+    let (name, arguments, open) = match operation {
         LivePageOperation::OpenTab { url, background } => {
-            let deadline = Instant::now() + APPLY_TIMEOUT;
-            let open = shell.zeus_open_browse_tab(
+            ("open_tab".to_owned(), json!({"url":url}), Some(background))
+        }
+        LivePageOperation::Action(args) => (
+            args["action"].as_str().unwrap_or_default().to_owned(),
+            args,
+            None,
+        ),
+        _ => unreachable!("only page actions arrive here"),
+    };
+    let lifecycle = matches!(
+        name.as_str(),
+        "open_tab" | "navigate" | "reload" | "back" | "forward"
+    );
+    let incidental = matches!(name.as_str(), "click" | "type" | "press_key" | "batch");
+    let can_navigate = lifecycle || incidental;
+    if can_navigate {
+        let _ = call.permit_page_navigation(scope, target.explicit_tab() || open.is_some());
+    } else {
+        let _ = call.select_target(scope, target.explicit_tab());
+    }
+    if let Some(error) = page_scope_error_if_changed(work, shell, call, target, scope).await {
+        return error;
+    }
+    *observed_tab = Some(scope.tab);
+    let engine = work.developer_engine();
+    let before = if open.is_none() && target.query(shell).await == Some(scope) {
+        witness(engine, scope).await
+    } else {
+        None
+    };
+    let baseline_url = if can_navigate && before.is_some() {
+        tab_row(shell, profile, scope.tab)
+            .await
+            .and_then(|row| row.url_revision)
+    } else {
+        None
+    };
+    if let Some(error) = page_scope_error_if_changed(work, shell, call, target, scope).await {
+        return error;
+    }
+    let shell_navigation = open.is_some() || (name == "navigate" && before.is_none());
+    let deadline = Instant::now()
+        + if shell_navigation {
+            APPLY_TIMEOUT
+        } else {
+            super::zeus_model_developer_tools::page_action_budget(&arguments)
+        };
+    let mut result = None;
+    let mut tab = scope.tab;
+    let mut delivery_target = target;
+    let mut delivery_scope = scope;
+    let timed_out;
+    if shell_navigation {
+        let url = arguments["url"]
+            .as_str()
+            .expect("validated navigation URL")
+            .to_owned();
+        let admitted = tokio::time::timeout_at(
+            deadline.into(),
+            shell.zeus_navigate_browse_tab(
                 scope,
                 !target.explicit_tab(),
                 url,
-                background,
-                call.revoked.clone(),
+                open,
+                call.revocation(),
                 deadline,
-            );
-            let tab = tokio::select! {
-                biased;
-                _ = context.probe().wait_cancelled() => return denied("cancelled"),
-                result = tokio::time::timeout_at(deadline.into(), open) => result.ok().flatten(),
-            };
-            if context.cancelled().await || !live_control_allowed(work) || !call.current() {
-                return denied("scope_changed");
+            ),
+        )
+        .await;
+        timed_out = admitted.is_err();
+        if let Ok(Some(id)) = admitted {
+            tab = id;
+            *observed_tab = Some(id);
+            result = Some(json!({"ok":true,"action":name}));
+            if let Some(background) = open {
+                result.as_mut().unwrap()["background"] = json!(background);
+                delivery_target = BrowseTarget::Tab { profile, tab };
+                delivery_scope = ZeusSelectedBrowseScope { tab, ..scope };
+                if !background {
+                    // Foreground opens use the focused window's placement.
+                    if let Some(opened) = delivery_target.query_tab_scope(shell).await {
+                        delivery_scope = opened;
+                    }
+                }
+                let _ = call.permit_page_navigation(delivery_scope, true);
             }
-            return match tab {
-                Some(tab) => LeadToolOutcome::ok(
-                    json!({
-                        "ok": true, "action": "open_tab", "tab_id": tab,
-                    })
-                    .to_string(),
-                ),
-                None => denied("unavailable"),
-            };
+        }
+    } else if let Some(identity) = before {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        engine.zeus_developer_page_action(
+            identity,
+            arguments,
+            call.revocation(),
+            deadline,
+            move |value| {
+                let _ = send.send(value);
+            },
+        );
+        let reply = tokio::time::timeout_at(deadline.into(), receive).await;
+        timed_out = reply.is_err();
+        result = reply.ok().and_then(Result::ok).flatten();
+    } else {
+        return page_failure(
+            "document_unavailable",
+            "Target tab has no committed document witness.",
+        );
+    }
+    if let Some(error) =
+        page_scope_error_if_changed(work, shell, call, delivery_target, delivery_scope).await
+    {
+        return error;
+    }
+    let failure = || {
+        if name == "eval_js" {
+            if timed_out {
+                json!({"ok":false,"action":"eval_js","value_kind":"timeout","error":"JavaScript evaluation timed out."})
+            } else {
+                json!({"ok":false,"action":"eval_js","value_kind":"exception",
+                    "exception_message":"JavaScript evaluation could not be confirmed."})
+            }
+        } else {
+            page_failure(
+                "action_failed",
+                "Page action failed or could not be confirmed.",
+            )
         }
     };
-    let batch = arguments["action"] == "batch";
-    let screenshot = arguments["action"] == "screenshot";
-    let deadline =
-        Instant::now() + super::zeus_model_developer_tools::page_action_budget(&arguments);
-    let (send, receive) = tokio::sync::oneshot::channel();
-    engine.zeus_developer_page_action(
-        identity,
-        arguments,
-        call.revoked.clone(),
-        deadline,
-        move |result| {
-            let _ = send.send(result);
-        },
-    );
-    let value = tokio::select! {
-        biased;
-        _ = context.probe().wait_cancelled() => return denied("cancelled"),
-        reply = tokio::time::timeout_at(deadline.into(), receive) => reply.ok().and_then(Result::ok).flatten()
-    };
-    // Navigation and reload can replace their own document. Only a command
-    // acknowledgement crosses this boundary, with no post-navigation data.
-    let witnessed_delivery = screenshot
-        || (batch
-            && value
-                .as_ref()
-                .is_some_and(|reply| reply["navigation_boundary"] != true));
-    if target.query(shell).await != Some(scope)
-        || (witnessed_delivery
-            && (witness(engine, scope).await != Some(identity) || !call.current()))
-        || context.cancelled().await
-        || !live_control_allowed(work)
-    {
-        return denied("scope_changed");
+    if !can_navigate {
+        if witness(engine, scope).await != before {
+            return page_failure(
+                "document_changed",
+                "The document changed during the page action.",
+            );
+        }
+        let mut out = result.unwrap_or_else(failure);
+        if name == "ax_snapshot" && out["ok"] == true {
+            super::zeus_model_developer_tools::project_snapshot_url(shell, profile, tab, &mut out)
+                .await;
+            if witness(engine, scope).await != before {
+                return page_failure(
+                    "document_changed",
+                    "The document changed during the page action.",
+                );
+            }
+        }
+        return page_scope_error_if_changed(work, shell, call, target, scope)
+            .await
+            .unwrap_or(out);
     }
-    value.map_or_else(
-        || LeadToolOutcome::error("Page action was refused or could not be confirmed. Check the current page state before issuing another action."),
-        |value| LeadToolOutcome::ok(value.to_string()),
-    )
+    if lifecycle && result.as_ref().is_none_or(|out| out["ok"] != true) {
+        let mut out = result.unwrap_or_else(failure);
+        if name != "open_tab" {
+            let post = committed_page(shell, engine, delivery_target, delivery_scope).await;
+            if let Some(error) =
+                page_scope_error_if_changed(work, shell, call, delivery_target, delivery_scope)
+                    .await
+            {
+                return error;
+            }
+            navigation_receipt(&mut out, tab, post.as_ref().map(|(id, row)| (*id, row)));
+        }
+        return out;
+    }
+
+    let commit_deadline = Instant::now() + APPLY_TIMEOUT;
+    let detect_deadline = Instant::now() + Duration::from_millis(400);
+    let mut document_transition = false;
+    loop {
+        if let Some(error) =
+            page_scope_error_if_changed(work, shell, call, delivery_target, delivery_scope).await
+        {
+            return error;
+        }
+        let post = committed_page(shell, engine, delivery_target, delivery_scope).await;
+        if let Some((identity, row)) = post.as_ref() {
+            if Some(*identity) != before
+                || (baseline_url.is_some() && row.url_revision != baseline_url)
+            {
+                if let Some(error) =
+                    page_scope_error_if_changed(work, shell, call, delivery_target, delivery_scope)
+                        .await
+                {
+                    return error;
+                }
+                if let Some(before) = before.filter(|_| incidental) {
+                    return navigated_receipt(
+                        &name,
+                        result.unwrap_or_default(),
+                        before,
+                        (*identity, row),
+                    );
+                }
+                let mut out = result.unwrap_or_else(failure);
+                navigation_receipt(&mut out, tab, Some((*identity, row)));
+                return out;
+            }
+        } else {
+            document_transition = true;
+        }
+        // An observed transition can take longer to commit than it takes to
+        // detect whether an otherwise successful click stayed in place.
+        let waiting_for_commit = lifecycle || document_transition;
+        if Instant::now()
+            >= if waiting_for_commit {
+                commit_deadline
+            } else {
+                detect_deadline
+            }
+        {
+            if incidental && !document_transition {
+                let mut out = result.unwrap_or_else(failure);
+                // The old result is still fenced by the original document.
+                if witness(engine, scope).await != before {
+                    return page_failure(
+                        "document_changed",
+                        "The document changed during the page action.",
+                    );
+                }
+                if let Some(after) = out.get_mut("after") {
+                    if let Some((_, row)) = post {
+                        after["url"] = json!(row.url_origin_path);
+                        after["query_redacted"] = json!(row.query_redacted);
+                    }
+                }
+                return page_scope_error_if_changed(work, shell, call, target, scope)
+                    .await
+                    .unwrap_or(out);
+            }
+            let mut out = if name == "open_tab" {
+                result.unwrap_or_else(failure)
+            } else {
+                page_failure(
+                    "readiness_timeout",
+                    "Target tab did not reach a committed document before the readiness deadline.",
+                )
+            };
+            navigation_receipt(&mut out, tab, None);
+            return out;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
 }
 
 pub(super) async fn dispatch_focus_tab(
@@ -1067,6 +1456,88 @@ mod tests {
     }
 
     #[test]
+    fn zeus_model_page_navigation_survives_document_events_but_stop_still_revokes() {
+        use zephium_core::ports::engine::EngineEvent;
+        let owner = control_owner(true);
+        let scope = ZeusSelectedBrowseScope {
+            profile: ProfileId::from(1),
+            space: zephium_core::ids::SpaceId::from(1),
+            window: 1,
+            tab: ItemId::generate(),
+        };
+        let call = owner.begin_owner_tab_action().unwrap();
+        call.permit_page_navigation(scope, false).unwrap();
+        owner.engine_event(&EngineEvent::LoadingChanged {
+            id: scope.tab,
+            loading: true,
+        });
+        assert!(call.current());
+        owner.stop();
+        assert!(!call.current());
+        assert_eq!(
+            call.revocation_kind.load(Ordering::Relaxed),
+            RevocationKind::Stopped as u8
+        );
+
+        let call = owner.begin_owner_tab_action().unwrap();
+        call.permit_page_navigation(scope, false).unwrap();
+        owner.engine_event(&EngineEvent::Crashed { id: scope.tab });
+        assert!(!call.current());
+        assert_eq!(
+            call.revocation_kind.load(Ordering::Relaxed),
+            RevocationKind::Scope as u8
+        );
+
+        let call = owner.begin_owner_tab_action().unwrap();
+        call.permit_page_navigation(scope, false).unwrap();
+        owner.set_enabled(false);
+        owner.set_enabled(true);
+        assert!(!call.current());
+        assert_eq!(
+            call.revocation_kind.load(Ordering::Relaxed),
+            RevocationKind::Permission as u8
+        );
+    }
+
+    #[test]
+    fn zeus_model_navigation_receipt_discards_stale_document_data() {
+        let tab = ItemId::generate();
+        let before = ZeusNativeDocumentWitness {
+            profile: ProfileId::from(1),
+            tab,
+            committed_epoch: 5,
+            committed_generation: 5,
+        };
+        let after = ZeusNativeDocumentWitness {
+            committed_epoch: 6,
+            committed_generation: 6,
+            ..before
+        };
+        let row = zephium_app::ZeusBrowseTab {
+            tab_id: tab,
+            title: "Search".into(),
+            url_origin_path: Some("https://example.test/?q=fox".into()),
+            query_redacted: true,
+            url_revision: Some(123),
+            selected: true,
+            webview_ready: true,
+            committed: true,
+        };
+        let stale = json!({"total":3,"results":[{"ok":true,"action":"ax_snapshot","elements":["private document data"]},{"ok":true,"action":"click"}]});
+        let out = navigated_receipt("batch", stale, before, (after, &row));
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["effect_status"], "navigated");
+        assert_eq!(out["stale_refs"], true);
+        assert_ne!(out["pre_document_id"], out["post_document_id"]);
+        assert_eq!(out["final_url"], "https://example.test/?q=fox");
+        assert_eq!(out["query_redacted"], true);
+        assert_eq!(out["completed"], 2);
+        assert_eq!(out["total"], 3);
+        assert!(!out.to_string().contains("private document data"));
+        assert!(!out.to_string().contains("url_revision"));
+    }
+
+    #[test]
     fn focus_loss_preserves_live_actions_and_benchmarks_but_revokes_scroll() {
         let owner = control_owner(true);
         let run = scope();
@@ -1080,7 +1551,7 @@ mod tests {
         live.arm_benchmark_reload().unwrap();
         owner.focus_lost();
         assert!(live.current());
-        owner.stop_live_action();
+        owner.stop();
         assert!(!live.current());
     }
 
@@ -1106,7 +1577,7 @@ mod tests {
         let next = owner.begin_live_action(run, 1).unwrap();
         drop(pending);
         assert!(next.current());
-        owner.stop_live_action();
+        owner.stop();
         assert!(!next.current());
     }
 
@@ -1165,12 +1636,15 @@ mod tests {
         let old = state.begin(a).unwrap();
         state.prompted.push(a);
         assert!(state.begin(scope()).is_none());
-        state.revoke_if(|_| true);
+        state.revoke_if(|_| true, RevocationKind::Stopped);
         assert!(old.load(Ordering::Acquire));
         assert!(state.action(&old).is_none());
         assert!(state.begin(a).is_none());
         let live = state.begin(scope()).unwrap();
-        state.revoke_if(|action| Arc::ptr_eq(&action.revoked, &old));
+        state.revoke_if(
+            |action| Arc::ptr_eq(&action.revoked, &old),
+            RevocationKind::Stopped,
+        );
         assert!(!live.load(Ordering::Acquire));
         live.store(true, Ordering::Release);
         assert!(
@@ -1187,7 +1661,7 @@ mod tests {
         let mut state = ControlState::new(true);
         state.recovery = Some((expired.clone(), now - Duration::from_millis(1)));
         assert!(state.begin(scope()).is_some());
-        state.revoke_if(|_| true);
+        state.revoke_if(|_| true, RevocationKind::Stopped);
         state.recovery = Some((active.clone(), now + Duration::from_secs(60)));
         state.finish_recovery(&expired);
         assert!(state.begin(scope()).is_none());

@@ -666,6 +666,14 @@ impl Shell {
         else {
             return operation_result(OperationOutcome::Rejected, OperationReason::InvalidInput);
         };
+        self.navigate_ordinary_item(id, input)
+    }
+
+    pub(super) fn navigate_ordinary_item(
+        &mut self,
+        id: ItemId,
+        input: String,
+    ) -> OperationDisposition {
         if let Some(context) = self
             .search
             .context

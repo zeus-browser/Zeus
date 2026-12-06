@@ -7,10 +7,19 @@ impl Shell {
     /// bytes, URL, navigation identity, consent or model-visible output.
     /// An engine native witness must independently prove the exact committed
     /// document, and a privileged UI action must independently prove consent.
-    #[cfg(feature = "zeus")]
+    #[cfg(all(feature = "zeus", test))]
     pub(super) fn zeus_selected_browse_scope(
         &self,
         require_foreground: bool,
+    ) -> Option<crate::ZeusSelectedBrowseScope> {
+        self.zeus_selected_browse_scope_with_readiness(require_foreground, false)
+    }
+
+    #[cfg(feature = "zeus")]
+    pub(super) fn zeus_selected_browse_scope_with_readiness(
+        &self,
+        require_foreground: bool,
+        allow_uncommitted: bool,
     ) -> Option<crate::ZeusSelectedBrowseScope> {
         if require_foreground && !self.window_focused {
             return None;
@@ -25,7 +34,7 @@ impl Shell {
         {
             return None;
         }
-        self.zeus_committed_browse_scope(window, window.space, tab)
+        self.zeus_browse_tab_scope(window, window.space, tab, allow_uncommitted)
     }
 
     #[cfg(feature = "zeus")]
@@ -68,11 +77,21 @@ impl Shell {
         self.windows.iter().find(valid)
     }
 
-    #[cfg(feature = "zeus")]
+    #[cfg(all(feature = "zeus", test))]
     pub(super) fn zeus_browse_scope_for_tab(
         &self,
         profile: ProfileId,
         tab: ItemId,
+    ) -> Option<crate::ZeusSelectedBrowseScope> {
+        self.zeus_browse_scope_for_tab_with_readiness(profile, tab, false)
+    }
+
+    #[cfg(feature = "zeus")]
+    pub(super) fn zeus_browse_scope_for_tab_with_readiness(
+        &self,
+        profile: ProfileId,
+        tab: ItemId,
+        allow_uncommitted: bool,
     ) -> Option<crate::ZeusSelectedBrowseScope> {
         let focused = self.zeus_browse_window(profile)?;
         if self
@@ -103,7 +122,7 @@ impl Shell {
             }
             focused
         };
-        self.zeus_committed_browse_scope(window, space, tab)
+        self.zeus_browse_tab_scope(window, space, tab, allow_uncommitted)
     }
 
     #[cfg(feature = "zeus")]
@@ -127,21 +146,27 @@ impl Shell {
                 let Some(state) = self.items.tab(tab) else {
                     continue;
                 };
+                #[cfg(feature = "zeus-qa-trace")]
+                let mut query_redacted = false;
                 let url = match state.url.as_ref() {
-                    Some(url) if matches!(url.scheme(), "http" | "https") => Some(format!(
-                        "{}{}",
-                        url.origin().ascii_serialization(),
-                        url.path()
-                    )),
+                    Some(url) if matches!(url.scheme(), "http" | "https") => {
+                        let path = format!("{}{}", url.origin().ascii_serialization(), url.path());
+                        #[cfg(feature = "zeus-qa-trace")]
+                        let path = project_browse_query(url, path, &mut query_redacted);
+                        Some(path)
+                    }
                     Some(url) if url.as_str() == "about:blank" => Some("about:blank".into()),
                     None if self.is_untouched_new_tab(tab) => Some("zeus://newtab".into()),
                     _ => None,
                 };
-                let title = if state
+                let title_is_url = state
                     .url
                     .as_ref()
                     .is_some_and(|url| state.title == url.as_str())
-                {
+                    || (cfg!(feature = "zeus-qa-trace")
+                        && state.title.contains("://")
+                        && state.title.contains(['?', '#']));
+                let title = if title_is_url {
                     url.as_deref().unwrap_or_default()
                 } else {
                     &state.title
@@ -151,6 +176,15 @@ impl Shell {
                     title: zephium_core::work::agent::clip_text(title, 160),
                     url_origin_path: url
                         .map(|url| zephium_core::work::agent::clip_text(&url, 2048)),
+                    #[cfg(feature = "zeus-qa-trace")]
+                    query_redacted,
+                    #[cfg(feature = "zeus-qa-trace")]
+                    url_revision: state.url.as_ref().map(|url| {
+                        use std::hash::{DefaultHasher, Hash, Hasher};
+                        let mut hasher = DefaultHasher::new();
+                        url.as_str().hash(&mut hasher);
+                        hasher.finish()
+                    }),
                     selected: focused.active == Some(tab),
                     webview_ready: state.has_view(),
                     committed: self.zeus_has_committed_http_document(tab, state),
@@ -203,11 +237,12 @@ impl Shell {
     }
 
     #[cfg(feature = "zeus")]
-    fn zeus_committed_browse_scope(
+    fn zeus_browse_tab_scope(
         &self,
         window: &zephium_core::windows::Window,
         space: SpaceId,
         tab: ItemId,
+        allow_uncommitted: bool,
     ) -> Option<crate::ZeusSelectedBrowseScope> {
         if !matches!(window.kind, zephium_core::windows::WindowKind::Main)
             || window.splits.is_some()
@@ -216,7 +251,10 @@ impl Shell {
             return None;
         }
         let state = self.items.tab(tab)?;
-        if !self.zeus_has_committed_http_document(tab, state) {
+        if state.content != zephium_core::item::TabContent::Web
+            || (!(allow_uncommitted && cfg!(feature = "zeus-qa-trace"))
+                && !self.zeus_has_committed_http_document(tab, state))
+        {
             return None;
         }
         Some(crate::ZeusSelectedBrowseScope {
@@ -398,4 +436,74 @@ impl Shell {
             .filter(|id| self.items.tab(*id).is_some())
             .collect()
     }
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+fn project_browse_query(url: &url::Url, mut path: String, redacted: &mut bool) -> String {
+    const PUBLIC_KEYS: &[&str] = &[
+        "q", "s", "search", "query", "page", "p", "v", "t", "tab", "sort", "filter", "lang", "hl",
+        "id", "episode", "chapter", "index", "list", "start", "limit", "offset", "category", "tag",
+    ];
+    for (key, value) in url.query_pairs() {
+        // Reject nested URLs, encoded values and credential-like assignments.
+        let lower = value.to_ascii_lowercase();
+        let credential_assignment = lower.split_once('=').is_some_and(|(key, _)| {
+            matches!(
+                key.trim(),
+                "token"
+                    | "auth"
+                    | "key"
+                    | "secret"
+                    | "pass"
+                    | "password"
+                    | "pwd"
+                    | "session"
+                    | "sid"
+                    | "sig"
+                    | "signature"
+                    | "cookie"
+                    | "code"
+                    | "oauth"
+                    | "jwt"
+                    | "bearer"
+                    | "cred"
+                    | "credential"
+                    | "api_key"
+                    | "apikey"
+                    | "access_token"
+                    | "refresh_token"
+                    | "id_token"
+                    | "csrf"
+                    | "nonce"
+                    | "state"
+                    | "email"
+                    | "phone"
+            )
+        });
+        let sensitive = value.chars().any(char::is_control)
+            || credential_assignment
+            || (value.contains('=') && value.contains(['&', '?', '#', ';']))
+            || value.contains('@')
+            || value.as_bytes().windows(3).any(|bytes| {
+                bytes[0] == b'%' && bytes[1].is_ascii_hexdigit() && bytes[2].is_ascii_hexdigit()
+            })
+            || lower.contains("://")
+            || (value.starts_with("eyJ") && value.matches('.').count() >= 2)
+            || lower.contains("bearer ")
+            || lower.contains("sapisidhash ");
+        if !PUBLIC_KEYS.contains(&key.as_ref()) || value.len() > 256 || sensitive {
+            *redacted = true;
+            continue;
+        }
+        let pair = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(&key, &value)
+            .finish();
+        if path.len() + 1 + pair.len() > 2048 {
+            *redacted = true;
+            continue;
+        }
+        path.push(if path.contains('?') { '&' } else { '?' });
+        path.push_str(&pair);
+    }
+    path
 }
