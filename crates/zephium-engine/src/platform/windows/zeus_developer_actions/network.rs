@@ -346,12 +346,13 @@ impl Trace {
     pub(super) fn async_setup(
         &mut self,
         enabled: bool,
-        status: &'static str,
+        (status, diagnostics): (&'static str, Vec<Value>),
         (frame, loader): (String, String),
         reload: bool,
     ) {
         self.async_evidence.depth_enabled = enabled;
         self.async_evidence.setup_status = Some(status);
+        self.async_evidence.initialization_diagnostics = diagnostics;
         self.async_frame = enabled.then_some((frame, loader, reload));
     }
 

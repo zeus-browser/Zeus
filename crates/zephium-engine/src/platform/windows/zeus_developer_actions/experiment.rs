@@ -817,10 +817,10 @@ impl ReloadNetwork {
             return;
         }
         let network = self.clone();
-        async_trace::enable(target, cleanup, move |lease, status| {
+        async_trace::enable(target, cleanup, move |lease, status, diagnostics| {
             if !network.finished.load(Ordering::Acquire) {
                 if let Ok(mut trace) = network.trace.lock() {
-                    trace.async_setup(lease.is_some(), status, frame, reload);
+                    trace.async_setup(lease.is_some(), (status, diagnostics), frame, reload);
                 }
                 *network.async_lease.borrow_mut() = lease;
             }
@@ -1090,7 +1090,7 @@ pub(super) const STARTUP_TIMELINE: &str = r#"((captureId) => {
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
                               capture_id:configured ? captureId : null,
                               min_timer_ms:configured ? runtime.min_timer_ms : null,
-                              async_lifecycle:configured ? runtime.async_lifecycle : null,
+                              async_lifecycle:null,
                               captured_timers:configured ? runtime.captured_timers : null,
                               dropped_long_timers:runtime?.dropped_long_timers,
                               dropped_long_timers_range:runtime?.dropped_long_timers_range,
@@ -1688,12 +1688,30 @@ pub(crate) fn sample(
         }
     });
     let pending = target.clone();
+    let capture_id = experiment
+        .page_capture_id
+        .clone()
+        .filter(|_| experiment.async_capture.enabled);
     start_page_capture(
         &target,
         setup_id.as_deref(),
         experiment.async_capture,
         deadline.saturating_duration_since(Instant::now()),
         move || {
+            let done: super::Done = if let Some(id) = capture_id {
+                let drain = async_trace::PageDrain::start(pending.clone(), id);
+                Box::new(move |mut result| {
+                    let capture = drain.clone();
+                    drain.finish(move || {
+                        if let Some(payload) = &mut result {
+                            capture.attach(payload);
+                        }
+                        done(result);
+                    });
+                })
+            } else {
+                done
+            };
             if experiment.is_spa() {
                 let target = pending.clone();
                 target.main_frame(&url, move |frame| {

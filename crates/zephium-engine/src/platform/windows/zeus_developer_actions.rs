@@ -2440,7 +2440,7 @@ const TIMELINE: &str = r#"((captureId) => {
         runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
                               capture_id:configured ? captureId : null,
                               min_timer_ms:configured ? runtime.min_timer_ms : null,
-                              async_lifecycle:configured ? runtime.async_lifecycle : null,
+                              async_lifecycle:null,
                               captured_timers:configured ? runtime.captured_timers : null,
                               dropped_long_timers:runtime?.dropped_long_timers,
                               dropped_long_timers_range:runtime?.dropped_long_timers_range,
@@ -2724,6 +2724,7 @@ struct Observation {
     async_capture: crate::ZeusAsyncCapture,
     page_capture_id: Option<String>,
     async_lease: RefCell<Option<async_trace::Lease>>,
+    page_drain: RefCell<Option<Rc<async_trace::PageDrain>>>,
     adblock_scope: super::content_filter::AdblockViewScope,
     loading_failed: Cell<u16>,
     capture_patterns: Vec<String>,
@@ -2798,6 +2799,11 @@ impl Observation {
         drop(self.receivers.take());
         drop(self.async_lease.take());
         stop_page_capture(&self.target, self.page_capture_id.as_deref());
+        if let (Some(payload), Some(drain)) = (&mut result, self.page_drain.take()) {
+            if (self.target.current)() {
+                drain.attach(payload);
+            }
+        }
         if let Some(payload) = &mut result {
             self.cleanup.report(&mut payload["observer_diagnostics"]);
         }
@@ -2869,6 +2875,14 @@ impl Observation {
 
     fn start(self: &Rc<Self>, context: i64, duration_ms: u64, is_youtube: bool) {
         self.overhead.set(self.setup_started.elapsed());
+        if self.async_capture.enabled {
+            if let Some(id) = &self.page_capture_id {
+                *self.page_drain.borrow_mut() = Some(async_trace::PageDrain::start(
+                    self.target.clone(),
+                    id.clone(),
+                ));
+            }
+        }
         self.observed_start.set(Some(epoch_ms()));
         self.window_start.set(
             SystemTime::now()
@@ -2910,7 +2924,12 @@ impl Observation {
                     move || pending.bodies.borrow().pending(),
                     move |drain| {
                         sample.window_start.take();
-                        sample.finish(payload, is_youtube, drain);
+                        let page = sample.page_drain.borrow().clone();
+                        if let Some(page) = page {
+                            page.finish(move || sample.finish(payload, is_youtube, drain));
+                        } else {
+                            sample.finish(payload, is_youtube, drain);
+                        }
                     },
                 );
             },
@@ -3907,6 +3926,7 @@ pub(crate) fn observe(
         async_capture,
         page_capture_id: (async_capture != crate::ZeusAsyncCapture::default()).then(next_event_id),
         async_lease: RefCell::default(),
+        page_drain: RefCell::default(),
         bodies: RefCell::new(BodyCaptures {
             limits,
             ..BodyCaptures::default()
@@ -3923,36 +3943,39 @@ pub(crate) fn observe(
             let target = sample.target.clone();
             target.main_frame(&url, move |frame| {
                 let Some(frame) = frame else {
-                    sample
-                        .network_trace
-                        .borrow_mut()
-                        .async_evidence
-                        .setup_status = Some("main_frame_unavailable");
+                    let mut trace = sample.network_trace.borrow_mut();
+                    trace.async_evidence.setup_status = Some("main_frame_unavailable");
+                    trace.async_evidence.initialization_diagnostics =
+                        async_trace::session_diagnostic("main_frame_unavailable");
+                    drop(trace);
                     start_observation(sample, duration_ms, is_youtube);
                     return;
                 };
                 let target = sample.target.clone();
-                async_trace::enable(&target, sample.cleanup.clone(), move |lease, status| {
-                    if sample.done.borrow().is_none() {
-                        return;
-                    }
-                    sample.network_trace.borrow_mut().async_setup(
-                        lease.is_some(),
-                        status,
-                        frame,
-                        false,
-                    );
-                    *sample.async_lease.borrow_mut() = lease;
-                    start_observation(sample, duration_ms, is_youtube);
-                });
+                async_trace::enable(
+                    &target,
+                    sample.cleanup.clone(),
+                    move |lease, status, diagnostics| {
+                        if sample.done.borrow().is_none() {
+                            return;
+                        }
+                        sample.network_trace.borrow_mut().async_setup(
+                            lease.is_some(),
+                            (status, diagnostics),
+                            frame,
+                            false,
+                        );
+                        *sample.async_lease.borrow_mut() = lease;
+                        start_observation(sample, duration_ms, is_youtube);
+                    },
+                );
             });
             return;
         }
-        sample
-            .network_trace
-            .borrow_mut()
-            .async_evidence
-            .setup_status = Some("main_frame_unavailable");
+        let mut trace = sample.network_trace.borrow_mut();
+        trace.async_evidence.setup_status = Some("main_frame_unavailable");
+        trace.async_evidence.initialization_diagnostics =
+            async_trace::session_diagnostic("main_frame_unavailable");
     }
     start_observation(sample, duration_ms, is_youtube);
 }

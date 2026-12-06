@@ -145,6 +145,57 @@ where
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
 }
 
+fn insert_capture_events(
+    tx: &rusqlite::Transaction<'_>,
+    scope_key: &str,
+    run_id: &str,
+    nav_id: Option<&str>,
+    tab_id: Option<&str>,
+    epoch_ms: i64,
+    expanded_events: &[Value],
+) -> rusqlite::Result<()> {
+    let mut insert = tx.prepare(
+        "INSERT INTO events
+        (scope_key, run_id, event_id, parent_event_id, layer, sub_kind, epoch_ms, nav_id,
+         request_id, tab_id, context_id, media_session_id, evidence_kind, payload_json,
+         event_epoch_ms, collected_epoch_ms)
+        VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+    )?;
+    for event in expanded_events {
+        let string = |key: &str| event.get(key).and_then(Value::as_str);
+        let id = |key: &str| {
+            event.get(key).and_then(|value| match value {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+        };
+        let occurrence = event_epoch_ms(event);
+        let collected = json_u64_ms(&event["collected_epoch_ms"])
+            .and_then(|value| i64::try_from(value).ok())
+            .unwrap_or(epoch_ms);
+        insert.execute(params![
+            scope_key,
+            run_id,
+            id("event_id"),
+            id("parent_event_id"),
+            string("layer").unwrap_or("unknown"),
+            string("sub_kind").or_else(|| string("kind")),
+            occurrence.unwrap_or(epoch_ms),
+            string("nav_id").or(nav_id),
+            string("request_id"),
+            string("tab_id").or(tab_id),
+            string("context_id"),
+            string("media_session_id"),
+            string("evidence_kind"),
+            event.to_string(),
+            occurrence,
+            collected
+        ])?;
+    }
+    Ok(())
+}
+
 impl ZeusResearchDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
         let path = path.as_ref();
@@ -317,49 +368,7 @@ impl ZeusResearchDb {
                 "DELETE FROM events WHERE scope_key=?1 AND run_id=?2 AND layer!='jobs'",
                 params![scope_key, run_id],
             )?;
-            {
-                let mut insert = tx
-                    .prepare(
-                        "INSERT INTO events
-                    (scope_key, run_id, event_id, parent_event_id, layer, sub_kind, epoch_ms, nav_id,
-                     request_id, tab_id, context_id, media_session_id, evidence_kind, payload_json,
-                     event_epoch_ms, collected_epoch_ms)
-                    VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
-                    )?;
-                for event in expanded_events {
-                    let string = |key: &str| event.get(key).and_then(Value::as_str);
-                    let id = |key: &str| {
-                        event.get(key).and_then(|value| match value {
-                            Value::String(s) => Some(s.clone()),
-                            Value::Number(n) => Some(n.to_string()),
-                            _ => None,
-                        })
-                    };
-                    let occurrence = event_epoch_ms(event);
-                    let collected = json_u64_ms(&event["collected_epoch_ms"])
-                        .and_then(|value| i64::try_from(value).ok())
-                        .unwrap_or(epoch_ms);
-                    insert
-                        .execute(params![
-                            scope_key,
-                            run_id,
-                            id("event_id"),
-                            id("parent_event_id"),
-                            string("layer").unwrap_or("unknown"),
-                            string("sub_kind").or_else(|| string("kind")),
-                            occurrence.unwrap_or(epoch_ms),
-                            string("nav_id").or(nav_id),
-                            string("request_id"),
-                            string("tab_id").or(tab_id),
-                            string("context_id"),
-                            string("media_session_id"),
-                            string("evidence_kind"),
-                            event.to_string(),
-                            occurrence,
-                            collected
-                        ])?;
-                }
-            }
+            insert_capture_events(&tx, scope_key, run_id, nav_id, tab_id, epoch_ms, expanded_events)?;
             Ok(tx.commit()?)
         })
     }
@@ -875,6 +884,107 @@ fn encode_base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn indexed_async_graph_walks_direct_edges_outside_the_chronological_neighborhood() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let event = |id: &str, parent: Option<&str>, epoch| {
+            json!({
+                "event_id":id,"parent_event_id":parent,"epoch_ms":epoch,
+                "layer":"async_causality","sub_kind":id,"causal_certainty":"direct"
+            })
+        };
+        let mut rows = vec![event("timer", None, 10_000)];
+        // Greater than both 1,500 and the graph's 4,096-row neighborhood.
+        rows.extend((1..=4_500).map(|epoch| {
+            json!({
+                "event_id":format!("filler_{epoch}"),"epoch_ms":epoch,"layer":"runs"
+            })
+        }));
+        rows.extend([
+            event("microtask", Some("timer"), 10_001),
+            event("event_listener", Some("microtask"), 10_002),
+            event("media_op", Some("event_listener"), 10_003),
+        ]);
+        db.upsert_run(
+            "owner", "r_async", "observe", 10_004, None, None, None, "{}", &rows,
+        )
+        .unwrap();
+        db.upsert_run(
+            "owner",
+            "r_other",
+            "observe",
+            1,
+            None,
+            None,
+            None,
+            "{}",
+            &[event("timer", None, 1)],
+        )
+        .unwrap();
+        db.upsert_run(
+            "other",
+            "r_async",
+            "observe",
+            1,
+            None,
+            None,
+            None,
+            "{}",
+            &[event("timer", None, 1)],
+        )
+        .unwrap();
+
+        for (direction, seed, expected) in [
+            (
+                "reverse",
+                "media_op",
+                ["media_op", "event_listener", "microtask", "timer"],
+            ),
+            (
+                "forward",
+                "timer",
+                ["timer", "microtask", "event_listener", "media_op"],
+            ),
+        ] {
+            let result = db
+                .traverse_event_graph(
+                    "owner",
+                    Some("r_async"),
+                    Some(seed),
+                    None,
+                    None,
+                    direction,
+                    4,
+                    20,
+                    false,
+                )
+                .unwrap();
+            let ids: Vec<_> = result["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|node| node["node_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, expected);
+            assert_eq!(result["completeness"]["returned_edges"], 3);
+        }
+
+        let conn = db.connection().unwrap();
+        for (column, index) in [
+            ("event_id", "events_run_event"),
+            ("parent_event_id", "events_run_parent"),
+        ] {
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT payload_json FROM events
+                WHERE scope_key=?1 AND run_id IS ?2 AND {column}=?3"
+            );
+            let plan: String = conn
+                .query_row(&sql, params!["owner", "r_async", "timer"], |row| row.get(3))
+                .unwrap();
+            assert!(plan.contains(index), "{plan}");
+        }
+    }
+
     use super::*;
 
     fn storage_test_job() -> ObserveJob {
@@ -1348,16 +1458,18 @@ mod tests {
             updated_epoch_ms: 40,
             tab_id: Some("tab1".into()),
             nav_id: Some("nav1".into()),
-            completeness: json!({"generated_events":null,"received_events":2,"gaps":[{"start_epoch_ms":14,"end_epoch_ms":20}]}),
+            completeness: json!({"generated_events":null,"received_events":2,"gaps":[{"start_epoch_ms":14,"end_epoch_ms":20}],
+                "async_lifecycle":{"total_events":1,"acquired_count":1,"dropped_count":0}}),
             meta: json!({"duration_ms":30}),
         };
-        db.upsert_job(
+        db.upsert_job_with_async(
             "owner",
             job.clone(),
             vec![
                 json!({"kind":"resources","data":{"epoch_ms":12}}),
                 json!({"kind":"console","data":{"epoch_ms":25}}),
             ],
+            vec![json!({"layer":"async_causality","sub_kind":"async_lifecycle","event_id":"timer","epoch_ms":12})],
         )
         .unwrap();
         let first = db
@@ -1368,11 +1480,15 @@ mod tests {
         let other = ZeusResearchDb::open(&path).unwrap();
         let mut continued = job;
         continued.updated_epoch_ms = 50;
+        continued.completeness["async_lifecycle"]["total_events"] = json!(2);
+        continued.completeness["async_lifecycle"]["acquired_count"] = json!(2);
         other
-            .upsert_job(
+            .upsert_job_with_async(
                 "owner",
                 continued,
                 vec![json!({"kind":"console","data":{"epoch_ms":11}})],
+                vec![json!({"layer":"async_causality","sub_kind":"async_lifecycle","event_id":"microtask",
+                    "parent_event_id":"timer","causal_certainty":"direct","epoch_ms":26})],
             )
             .unwrap();
         assert_eq!(
@@ -1385,6 +1501,28 @@ mod tests {
         let db = ZeusResearchDb::open(&path).unwrap();
         let archive = db.get_job("owner", "job1").unwrap().unwrap();
         assert_eq!(archive["completeness"]["stored_events"], 3);
+        assert_eq!(
+            archive["completeness"]["async_lifecycle"]["persisted_count"],
+            2
+        );
+        let async_page = db
+            .query_events_cursor("owner", Some("async_causality"), Some("job1"), None, 10)
+            .unwrap();
+        assert_eq!(async_page["items"][1]["data"]["parent_event_id"], "timer");
+        let graph = db
+            .traverse_event_graph(
+                "owner",
+                Some("job1"),
+                Some("microtask"),
+                None,
+                None,
+                "reverse",
+                2,
+                10,
+                false,
+            )
+            .unwrap();
+        assert_eq!(graph["nodes"][1]["event_id"], "timer");
         assert_eq!(archive["completeness"]["gaps"][0]["end_epoch_ms"], 20);
         assert_eq!(archive["status"], "stopped");
         assert_eq!(

@@ -6,6 +6,11 @@ use serde_json::{json, Value};
 use super::{db_error, ZeusResearchDb};
 
 pub(super) const INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS events_run_event ON events(scope_key, run_id, event_id);
+CREATE INDEX IF NOT EXISTS events_run_parent ON events(scope_key, run_id, parent_event_id);
+CREATE INDEX IF NOT EXISTS events_run_async_id ON events(scope_key, run_id,
+    CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.async_id') END)
+    WHERE layer='async_causality';
 CREATE INDEX IF NOT EXISTS storage_blobs_epoch ON blobs(epoch_ms) WHERE pinned=0;
 CREATE INDEX IF NOT EXISTS storage_runs_epoch ON runs(epoch_ms) WHERE pinned=0;
 CREATE INDEX IF NOT EXISTS storage_jobs_epoch ON observe_jobs(started_epoch_ms);";
@@ -145,7 +150,7 @@ impl ZeusResearchDb {
                 if kind != "blob" {
                     tx.execute(
                         "DELETE FROM events WHERE scope_key=?1 AND run_id=?2
-                         AND (layer='jobs')=?3",
+                         AND (layer='jobs' OR (?3 AND layer='async_causality'))=?3",
                         params![scope, item, kind == "job"],
                     )
                     .map_err(db_error)?;

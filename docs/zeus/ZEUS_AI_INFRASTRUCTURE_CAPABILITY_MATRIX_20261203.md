@@ -306,11 +306,14 @@ for the counter, duration and scope semantics.
 
 | Capability | Source coverage |
 | --- | --- |
-| Flat async capture options | `capture_async_causality` and `min_timer_ms` on `zeus_page_cdp_observe` and `zeus_page_experiment` in Windows Native QA. |
-| Native async stack ancestry | Best-effort depth 16. Retained inline network initiator parents are archived in `async_causality` and are traversable with `event_graph` in reverse. |
+| Flat async capture options | `capture_async_causality` and `min_timer_ms` on `zeus_page_cdp_observe`, `zeus_page_experiment` and `zeus_observe_job` in Windows Native QA. |
+| Native async stack ancestry | Depth 16 with one Debugger enable/depth recovery attempt for eligible failures. Structured setup errors and teardown ownership accompany the retained stack evidence. |
 | Timer collection | `min_timer_ms` accepts 0 through 60000 and defaults to 250. Configured timeouts and intervals include cancellation and explicit overflow counts. |
-| Page callback lifecycle | Opt-in timer, rAF, microtask, local MessageChannel and document-start listener evidence. Lifecycle rows enter the same SQLite layer and graph as native CDP stacks. |
+| Page callback lifecycle | Opt-in timer, rAF, microtask, local MessageChannel and document-start listener evidence. The 8,192-row page buffer drains in batches. Each settled run or job segment commits its retained rows. SQLite cursors page the async layer by run or job ID. |
+| Direct operation and listener evidence | Callback context links to synchronous media/MSE, fetch/XHR, selected DOM mutations and scriptlet calls. Listener rows retain separate registration and explicit dispatch origins. |
+| Direct graph traversal | Scope and run indexes resolve parents and children beyond the chronological neighborhood. Explicit seed traversal with correlations disabled uses indexed lookups throughout. |
 | Evidence certainty | Explicit native links are confirmed and observed page callback links are direct. Time-window timer matches are inferred. Missing parents and unresolved CDP stack continuations remain unknown. |
 
-The runtime delivery and teardown behavior of CDP async stacks still needs
-verification on live WebView2.
+Task 084 adds a neutral callback-to-media fixture, a 7,964-row SQLite cursor
+fixture and a graph fixture with 4,500 intervening events. Live WebView2
+capture rate, setup recovery and cleanup still require qualification.

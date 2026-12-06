@@ -418,6 +418,16 @@ impl ZeusResearchDb {
         job: ObserveJob,
         events: Vec<Value>,
     ) -> Result<(), String> {
+        self.upsert_job_with_async(scope, job, events, Vec::new())
+    }
+
+    pub fn upsert_job_with_async(
+        &self,
+        scope: &str,
+        job: ObserveJob,
+        events: Vec<Value>,
+        async_events: Vec<Value>,
+    ) -> Result<(), String> {
         self.write(scope.to_owned(), move |conn, scope| {
             let tx = conn.transaction()?;
             tx.execute(
@@ -444,6 +454,25 @@ impl ZeusResearchDb {
                  WHERE scope_key=?1 AND job_id=?2",
                  params![scope,job.job_id],
             )?;
+            if job.completeness["async_lifecycle"].is_object() {
+                super::insert_capture_events(&tx, scope, &job.job_id, job.nav_id.as_deref(),
+                    job.tab_id.as_deref(), job.updated_epoch_ms, &async_events)?;
+                tx.execute(
+                    "UPDATE observe_jobs SET completeness_json=json_set(completeness_json,
+                        '$.async_lifecycle.persisted_count', a.page_rows,
+                        '$.async_lifecycle.persisted_event_count', a.page_rows,
+                        '$.async_lifecycle.unpersisted_event_count',
+                            max(0,coalesce(json_extract(completeness_json,'$.async_lifecycle.acquired_count'),0)-a.page_rows),
+                        '$.async_lifecycle.truncated',json(CASE WHEN
+                            json_extract(completeness_json,'$.async_lifecycle.truncated')=1 OR
+                            json_extract(completeness_json,'$.async_lifecycle.acquired_count')>a.page_rows
+                            THEN 'true' ELSE 'false' END))
+                    FROM (SELECT count(*) AS page_rows FROM events WHERE scope_key=?1 AND run_id=?2
+                        AND layer='async_causality' AND sub_kind!='native_async_stack_segment') a
+                    WHERE scope_key=?1 AND job_id=?2",
+                    params![scope,job.job_id],
+                )?;
+            }
             Ok(tx.commit()?)
         })
     }

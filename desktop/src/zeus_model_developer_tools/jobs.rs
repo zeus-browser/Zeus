@@ -9,6 +9,7 @@ use tauri::{AppHandle, Manager};
 use tokio::sync::Notify;
 use zephium_app::{work_runtime::WorkAttemptProbe, Handle, ZeusSelectedBrowseScope};
 use zephium_core::{ids::ProfileId, work::WorkId};
+use zephium_engine::ZeusAsyncCapture;
 
 pub(super) const NAME: &str = "zeus_observe_job";
 const KINDS: [&str; 8] = [
@@ -32,6 +33,7 @@ pub(super) enum Request {
     Start {
         duration_ms: u64,
         patterns: Vec<String>,
+        async_capture: ZeusAsyncCapture,
     },
     Status {
         id: String,
@@ -69,10 +71,20 @@ pub(super) fn parse(args: &Value) -> Option<Request> {
         None => Some(default),
     };
     match args["op"].as_str()? {
-        "start" if keys(&["duration_ms", "capture_body_patterns"]) => Some(Request::Start {
-            duration_ms: number("duration_ms", 30_000, 5_000, 120_000)?,
-            patterns: parse_capture_patterns(args.get("capture_body_patterns"))?,
-        }),
+        "start"
+            if keys(&[
+                "duration_ms",
+                "capture_body_patterns",
+                "capture_async_causality",
+                "min_timer_ms",
+            ]) =>
+        {
+            Some(Request::Start {
+                duration_ms: number("duration_ms", 30_000, 5_000, 120_000)?,
+                patterns: parse_capture_patterns(args.get("capture_body_patterns"))?,
+                async_capture: ZeusAsyncCapture::parse(args)?,
+            })
+        }
         "status" if keys(&["job_id", "kind", "query", "offset", "limit"]) => {
             let kind = match args.get("kind") {
                 None => "all",
@@ -124,6 +136,8 @@ pub(super) fn schema() -> Value {
             "duration_ms":{"type":"integer","minimum":5000,"maximum":120000,"default":30000},
             "tab_id":{"type":"string","maxLength":26,"description":super::TAB_ID_DESCRIPTION},
             "capture_body_patterns":{"type":"array","maxItems":12,"items":{"type":"string","minLength":1,"maxLength":256}},
+            "capture_async_causality":{"type":"boolean","default":false},
+            "min_timer_ms":{"type":"integer","minimum":0,"maximum":60000,"default":250},
             "job_id":{"type":"string","minLength":32,"maxLength":32},
             "kind":{"enum":std::iter::once("all").chain(KINDS).collect::<Vec<_>>()},
             "query":{"type":"string","maxLength":256},
@@ -151,6 +165,7 @@ struct Job {
     started: Instant,
     started_epoch_ms: u64,
     duration_ms: u64,
+    async_capture: ZeusAsyncCapture,
     revoked: Arc<AtomicBool>,
     wake: Notify,
     state: Mutex<State>,
@@ -180,7 +195,56 @@ struct State {
     elapsed: Option<Duration>,
     store: Store,
     continuity: Continuity,
+    async_totals: AsyncTotals,
     storage_error: Option<String>,
+}
+
+#[derive(Default)]
+struct AsyncTotals {
+    total: Option<u64>,
+    acquired: usize,
+    dropped: Option<u64>,
+    dropped_range: Option<(u64, u64)>,
+    unknown_range: bool,
+    incomplete: bool,
+}
+
+impl AsyncTotals {
+    fn record(&mut self, report: &Value, count: usize) {
+        self.acquired += count;
+        self.incomplete |= report["capture_complete"] != true;
+        if let Some(count) = report["total_events"].as_u64() {
+            *self.total.get_or_insert(0) += count;
+        }
+        if let Some(count) = report["dropped_count"].as_u64() {
+            *self.dropped.get_or_insert(0) += count;
+            if count > 0 {
+                let range = &report["dropped_range"];
+                if let Some((from, to)) = range["from_epoch_ms"]
+                    .as_u64()
+                    .zip(range["to_epoch_ms"].as_u64())
+                {
+                    let bounds = self.dropped_range.get_or_insert((from, to));
+                    *bounds = (bounds.0.min(from), bounds.1.max(to));
+                } else {
+                    self.unknown_range = true;
+                }
+            }
+        }
+    }
+
+    fn report(&self, id: &str, finished: bool) -> Value {
+        json!({
+            "total_events":self.total,"acquired_count":self.acquired,
+            "persisted_count":null,"persisted_event_count":null,"unpersisted_event_count":null,
+            "dropped_count":self.dropped,
+            "dropped_range":self.dropped_range.filter(|_| !self.unknown_range)
+                .map(|(from,to)| json!({"from_epoch_ms":from,"to_epoch_ms":to})),
+            "capture_complete":finished && !self.incomplete && self.total.is_some(),
+            "truncated":self.incomplete || self.dropped.is_some_and(|count| count > 0),
+            "cursor_hint":{"op":"cursor_events","run_id":id,"layer":"async_causality"}
+        })
+    }
 }
 
 #[derive(Default)]
@@ -419,7 +483,7 @@ impl Job {
         super::runs_store::research_scope_key((self.owner.profile, self.owner.work))
     }
 
-    fn archive(&self, state: &mut State, events: Vec<Value>) {
+    fn archive(&self, state: &mut State, events: Vec<Value>, async_events: Vec<Value>) {
         let job = zephium_store::zeus_research_db::ObserveJob {
             job_id: self.id.clone(),
             state: state.status.name().into(),
@@ -427,19 +491,28 @@ impl Job {
             updated_epoch_ms: epoch_ms() as i64,
             tab_id: Some(self.scope.tab.to_string()),
             nav_id: state.continuity.nav_id.clone(),
-            completeness: state.continuity.report(
-                &state.store,
-                self.started_epoch_ms,
-                self.duration_ms,
-                state.status != Status::Running,
-            ),
+            completeness: self.completeness(state),
             meta: json!({"duration_ms":self.duration_ms,"explicit_tab":self.target.explicit_tab(),
                 "elapsed_ms":state.elapsed.unwrap_or_else(|| self.started.elapsed()).as_millis(),
                 "counts":state.store.counts()}),
         };
         state.storage_error = super::research_db()
-            .and_then(|db| db.upsert_job(&self.key(), job, events))
+            .and_then(|db| db.upsert_job_with_async(&self.key(), job, events, async_events))
             .err();
+    }
+
+    fn completeness(&self, state: &State) -> Value {
+        let finished = state.status != Status::Running;
+        let mut completeness = state.continuity.report(
+            &state.store,
+            self.started_epoch_ms,
+            self.duration_ms,
+            finished,
+        );
+        if self.async_capture.enabled {
+            completeness["async_lifecycle"] = state.async_totals.report(&self.id, finished);
+        }
+        completeness
     }
 
     fn finish(&self, status: Status) {
@@ -451,7 +524,7 @@ impl Job {
             state.status = status;
             state.elapsed = Some(self.started.elapsed());
             self.wake.notify_one();
-            self.archive(&mut state, Vec::new());
+            self.archive(&mut state, Vec::new(), Vec::new());
         }
     }
 }
@@ -529,6 +602,7 @@ pub(super) async fn execute(
         Request::Start {
             duration_ms,
             patterns,
+            async_capture,
         } => {
             let scope = target
                 .query(shell)
@@ -555,6 +629,7 @@ pub(super) async fn execute(
                 started: Instant::now(),
                 started_epoch_ms: epoch_ms(),
                 duration_ms,
+                async_capture,
                 revoked: Arc::new(AtomicBool::new(false)),
                 wake: Notify::new(),
                 state: Mutex::new(State {
@@ -562,21 +637,28 @@ pub(super) async fn execute(
                     elapsed: None,
                     store: Store::default(),
                     continuity: Continuity::default(),
+                    async_totals: AsyncTotals::default(),
                     storage_error: None,
                 }),
             });
             work.developer_jobs.insert(job.clone(), || {
                 live_tools_allowed(work, target.explicit_tab())
             })?;
-            let storage_error = {
+            let (storage_error, async_report) = {
                 let mut state = job.state.lock().ok()?;
-                job.archive(&mut state, Vec::new());
-                state.storage_error.clone()
+                job.archive(&mut state, Vec::new(), Vec::new());
+                let report = job
+                    .async_capture
+                    .enabled
+                    .then(|| state.async_totals.report(&id, false));
+                (state.storage_error.clone(), report)
             };
             tauri::async_runtime::spawn(run(app.clone(), job, duration_ms, patterns, probe));
-            Some(
-                json!({"ok":true,"job_id":id,"status":"running","duration_ms":duration_ms,"storage_error":storage_error}),
-            )
+            let mut reply = json!({"ok":true,"job_id":id,"status":"running","duration_ms":duration_ms,"storage_error":storage_error});
+            if let Some(report) = async_report {
+                reply["async_lifecycle"] = report;
+            }
+            Some(reply)
         }
         Request::Status { id, filter } => {
             let active = work.developer_jobs.get(&id, owner);
@@ -615,7 +697,7 @@ pub(super) async fn execute(
                 "elapsed_ms":state.elapsed.unwrap_or_else(|| job.started.elapsed()).as_millis(),
                 "counts":state.store.counts(),"total_matched":total,"offset":filter.offset,"items":items,
                 "storage_error":state.storage_error,
-                "completeness":state.continuity.report(&state.store,job.started_epoch_ms,job.duration_ms,state.status != Status::Running)
+                "completeness":job.completeness(&state)
             }))
         }
         Request::Events { id, cursor, limit } => {
@@ -792,7 +874,7 @@ async fn collect(
                     .gap(began, epoch_ms().max(attempted + 1), "document_unavailable");
                 state.continuity.last_failed = true;
                 if consecutive_misses == 0 {
-                    job.archive(&mut state, Vec::new());
+                    job.archive(&mut state, Vec::new(), Vec::new());
                 }
             }
             consecutive_misses = consecutive_misses.saturating_add(1);
@@ -821,7 +903,7 @@ async fn collect(
                 job.owner.work,
                 Default::default(),
                 true,
-                Default::default(),
+                job.async_capture,
             ),
             job.revoked.clone(),
             deadline,
@@ -835,7 +917,7 @@ async fn collect(
                 .ok()
                 .and_then(Result::ok)
                 .flatten();
-        let sample = sample.unwrap_or_else(
+        let mut sample = sample.unwrap_or_else(
             || json!({"ok":false,"failure_reason":"observer_callback_unavailable"}),
         );
         {
@@ -846,11 +928,31 @@ async fn collect(
                 .continuity
                 .segment(&sample, job.started_epoch_ms, attempted, epoch_ms());
             let mut events = state.store.append(&sample);
-            events.push(
-                json!({"kind":"segment","data":{"epoch_ms":epoch_ms(),"nav_id":sample["nav_id"],
-                "completeness":sample["completeness"],"failure_reason":sample["failure_reason"]}}),
-            );
-            job.archive(&mut state, events);
+            let mut segment = json!({"epoch_ms":epoch_ms(),"nav_id":sample["nav_id"],
+                "completeness":sample["completeness"],"failure_reason":sample["failure_reason"]});
+            let mut async_events = Vec::new();
+            if job.async_capture.enabled {
+                if let Value::Array(rows) = sample["_async_lifecycle_events"].take() {
+                    async_events = rows;
+                }
+                let lifecycle = sample["runtime_diagnostics"]["async_lifecycle"].take();
+                state.async_totals.record(&lifecycle, async_events.len());
+                for row in &mut async_events {
+                    row["layer"] = json!("async_causality");
+                    row["sub_kind"] = json!(super::runs_store::async_sub_kind(row));
+                }
+                let evidence = &mut sample["async_causality"];
+                if let Some(native) = evidence["events"].as_array_mut() {
+                    for mut row in native.drain(..) {
+                        row["layer"] = json!("async_causality");
+                        async_events.push(row);
+                    }
+                }
+                segment["async_lifecycle"] = lifecycle;
+                segment["native_async_setup"] = evidence["initialization_diagnostics"].take();
+            }
+            events.push(json!({"kind":"segment","data":segment}));
+            job.archive(&mut state, events, async_events);
         }
         if sample["ok"] != true && !job.revoked.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -908,6 +1010,18 @@ mod tests {
         ));
         assert!(parse(&json!({"op":"start","duration_ms":120001})).is_none());
         assert!(parse(&json!({"op":"start","capture_body_patterns":[""]})).is_none());
+        assert!(matches!(
+            parse(&json!({"op":"start","capture_async_causality":true,"min_timer_ms":0})),
+            Some(Request::Start {
+                async_capture: ZeusAsyncCapture {
+                    enabled: true,
+                    min_timer_ms: 0,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(parse(&json!({"op":"start","capture_async_causality":"true"})).is_none());
         let id = "abcdef0123456789abcdef0123456789";
         assert!(parse(&json!({"op":"stop","job_id":id,"limit":5})).is_none());
         assert!(parse(&json!({"op":"status","job_id":id,"kind":"invalid"})).is_none());

@@ -15,39 +15,123 @@ thread_local! {
     static OWNERS: RefCell<Vec<ICoreWebView2>> = const { RefCell::new(Vec::new()) };
 }
 
-pub(super) struct Lease(ICoreWebView2, &'static str, CleanupDiagnostics);
+const ENABLE: &str = "Debugger.enable";
+const DISABLE: &str = "Debugger.disable";
+
+pub(super) struct Lease {
+    core: ICoreWebView2,
+    method: &'static str,
+    enabled_debugger: bool,
+    cleanup: CleanupDiagnostics,
+}
+
+fn release(core: &ICoreWebView2) {
+    OWNERS.with_borrow_mut(|owners| owners.retain(|owner| owner != core));
+}
+
+fn command_result(method: &'static str, reply: super::RawReply) -> Result<(), Value> {
+    let transport = match &reply {
+        Ok((error, _)) => error.as_ref(),
+        Err(error) => Some(error),
+    }
+    .map(|error| error.code().0);
+    let result = super::cdp_command_reply(method, None, reply);
+    if result["ok"] == true {
+        return Ok(());
+    }
+    let code = result["cdp_error_code"]
+        .as_i64()
+        .filter(|code| Some(*code) != transport.map(i64::from));
+    Err(json!({
+        "init_phase":if method == ENABLE {"debugger_enable"} else {"set_async_depth"},
+        "cdp_error_code":code,"cdp_error_message":result["cdp_error_message"],
+        "hresult_or_transport_error":transport.map(|code| json!(code)).or_else(||
+            code.is_none().then(|| result["status"].clone())),
+        "retry_attempted":false,"recovered":false
+    }))
+}
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let core = self.0.clone();
-        let method = self.1;
-        let cleanup = self.2.clone();
-        Target::command_raw(&self.0, method, json!({"maxDepth":0}), move |reply| {
-            OWNERS.with_borrow_mut(|owners| owners.retain(|owner| *owner != core));
-            match reply {
-                Ok((None, raw))
-                    if serde_json::from_str::<Value>(&raw)
-                        .is_ok_and(|value| value.is_object() && value.get("error").is_none()) => {}
-                Ok((status, _)) => cleanup.record(
+        let core = self.core.clone();
+        let method = self.method;
+        let cleanup = self.cleanup.clone();
+        let enabled_debugger = self.enabled_debugger;
+        Target::command_raw(&self.core, method, json!({"maxDepth":0}), move |reply| {
+            if let Err(error) = command_result(method, reply) {
+                cleanup.record(
                     method,
-                    status.map(|error| error.code().0),
+                    error["hresult_or_transport_error"]
+                        .as_i64()
+                        .map(|code| code as i32),
                     "Async depth reset failed",
-                ),
-                Err(status) => {
-                    cleanup.record(method, Some(status.code().0), "Async depth reset failed")
-                }
+                );
             }
+            if !enabled_debugger {
+                release(&core);
+                return;
+            }
+            let owner = core.clone();
+            Target::command_raw(&core, DISABLE, json!({}), move |reply| {
+                release(&owner);
+                if let Err(error) = command_result(DISABLE, reply) {
+                    cleanup.record(
+                        DISABLE,
+                        error["hresult_or_transport_error"]
+                            .as_i64()
+                            .map(|code| code as i32),
+                        "Debugger disable failed",
+                    );
+                }
+            });
         });
     }
+}
+
+pub(super) fn session_diagnostic(reason: &'static str) -> Vec<Value> {
+    vec![json!({
+        "init_phase":"session_attach","cdp_error_code":null,"cdp_error_message":null,
+        "hresult_or_transport_error":reason,"retry_attempted":false,"recovered":false
+    })]
+}
+
+fn can_retry_depth(error: &Value) -> bool {
+    let message = error["cdp_error_message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let code = error["cdp_error_code"].as_i64();
+    let transport = error["hresult_or_transport_error"].as_i64();
+    if code == Some(-32601)
+        || [
+            windows::Win32::Foundation::E_NOINTERFACE,
+            windows::Win32::Foundation::E_NOTIMPL,
+        ]
+        .iter()
+        .any(|unsupported| transport == Some(i64::from(unsupported.0)))
+    {
+        return false;
+    }
+    // WebView2 can report protocol rejection as a COM error without the CDP
+    // payload. In that case one enable/depth attempt can disambiguate it.
+    transport.is_some() && code.is_none()
+        || code == Some(-32000)
+        || ["not enabled", "paused", "reattach", "session"]
+            .iter()
+            .any(|hint| message.contains(hint))
 }
 
 pub(super) fn enable(
     target: &Target,
     cleanup: CleanupDiagnostics,
-    done: impl FnOnce(Option<Lease>, &'static str) + 'static,
+    done: impl FnOnce(Option<Lease>, &'static str, Vec<Value>) + 'static,
 ) {
     if !target.active() {
-        done(None, "document_unavailable");
+        done(
+            None,
+            "document_unavailable",
+            session_diagnostic("document_unavailable"),
+        );
         return;
     }
     let acquired = OWNERS.with_borrow_mut(|owners| {
@@ -58,31 +142,347 @@ pub(super) fn enable(
         true
     });
     if !acquired {
-        done(None, "async_capture_in_use");
+        done(
+            None,
+            "async_capture_in_use",
+            session_diagnostic("async_capture_in_use"),
+        );
         return;
     }
     let next = target.clone();
-    target.command(DEBUGGER, json!({"maxDepth":DEPTH}), move |reply| {
-        if reply.is_some() {
-            done(Some(Lease(next.core, DEBUGGER, cleanup)), "available");
+    let lease = Lease {
+        core: target.core.clone(),
+        method: DEBUGGER,
+        enabled_debugger: false,
+        cleanup,
+    };
+    Target::command_raw(
+        &target.core,
+        DEBUGGER,
+        json!({"maxDepth":DEPTH}),
+        move |reply| {
+            let mut failure = match command_result(DEBUGGER, reply) {
+                Ok(()) if next.active() => {
+                    done(Some(lease), "available", vec![]);
+                    return;
+                }
+                Ok(()) => {
+                    drop(lease);
+                    done(
+                        None,
+                        "document_unavailable",
+                        session_diagnostic("document_unavailable"),
+                    );
+                    return;
+                }
+                Err(failure) => failure,
+            };
+            if !next.active() {
+                drop(lease);
+                done(None, "document_unavailable", vec![failure]);
+                return;
+            }
+            failure["retry_attempted"] = json!(true);
+            if !can_retry_depth(&failure) {
+                let mut lease = lease;
+                lease.method = RUNTIME;
+                let target = next.clone();
+                Target::command_raw(
+                    &next.core,
+                    RUNTIME,
+                    json!({"maxDepth":DEPTH}),
+                    move |reply| {
+                        let mut diagnostics = vec![failure];
+                        match command_result(RUNTIME, reply) {
+                            Ok(()) if target.active() => {
+                                diagnostics[0]["recovered"] = json!(true);
+                                done(Some(lease), "available", diagnostics);
+                            }
+                            result => {
+                                diagnostics.extend(result.err());
+                                drop(lease);
+                                done(None, "cdp_async_depth_unavailable", diagnostics);
+                            }
+                        }
+                    },
+                );
+                return;
+            }
+            let retry = next.clone();
+            Target::command_raw(&next.core, ENABLE, json!({}), move |reply| {
+                let mut lease = lease;
+                let mut diagnostics = vec![failure];
+                if let Err(error) = command_result(ENABLE, reply) {
+                    diagnostics.push(error);
+                    drop(lease);
+                    done(None, "cdp_async_depth_unavailable", diagnostics);
+                    return;
+                }
+                lease.enabled_debugger = true;
+                if !retry.active() {
+                    diagnostics.extend(session_diagnostic("document_unavailable"));
+                    drop(lease);
+                    done(None, "document_unavailable", diagnostics);
+                    return;
+                }
+                let target = retry.clone();
+                Target::command_raw(
+                    &retry.core,
+                    DEBUGGER,
+                    json!({"maxDepth":DEPTH}),
+                    move |reply| match command_result(DEBUGGER, reply) {
+                        Ok(()) if target.active() => {
+                            diagnostics[0]["recovered"] = json!(true);
+                            done(Some(lease), "available", diagnostics);
+                        }
+                        result => {
+                            diagnostics.extend(result.err());
+                            drop(lease);
+                            done(None, "cdp_async_depth_unavailable", diagnostics);
+                        }
+                    },
+                );
+            });
+        },
+    );
+}
+
+const DRAIN_ROWS: usize = 256;
+const MAX_STREAM_BYTES: usize = 64 * 1024 * 1024;
+const DRAIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+#[derive(Default)]
+struct PageStream {
+    rows: Vec<Value>,
+    bytes: usize,
+    cursor: u64,
+    total: Option<u64>,
+    drop_range: Value,
+    unknown_drop_range: bool,
+    reasons: Value,
+}
+
+impl PageStream {
+    fn ingest(&mut self, batch: &Value) -> Option<bool> {
+        use zephium_core::time::json_u64_ms;
+        let read = |key: &str| json_u64_ms(&batch[key]);
+        let (first, next, total, remaining) = (
+            read("first_index")?,
+            read("next_index")?,
+            read("total_events")?,
+            read("remaining")?,
+        );
+        let rows = batch["events"].as_array()?;
+        if first < self.cursor
+            || first.checked_add(rows.len() as u64)? != next
+            || next.checked_add(remaining)? != total
+            || rows.len() > DRAIN_ROWS
+            || self.total.is_some_and(|prior| total < prior)
+        {
+            return None;
+        }
+        let mut sanitized = super::super::zeus_developer_telemetry::async_lifecycle(batch, None);
+        let mut valid = std::mem::take(sanitized["events"].as_array_mut()?)
+            .into_iter()
+            .peekable();
+        if first > self.cursor {
+            let range = &sanitized["dropped_range"];
+            match (
+                json_u64_ms(&range["from_epoch_ms"]),
+                json_u64_ms(&range["to_epoch_ms"]),
+            ) {
+                (Some(first), Some(last)) => {
+                    super::include_dropped_epoch(&mut self.drop_range, first);
+                    super::include_dropped_epoch(&mut self.drop_range, last);
+                }
+                _ => self.unknown_drop_range = true,
+            }
+        }
+        for raw in rows {
+            if valid
+                .peek()
+                .is_some_and(|row| row["event_id"] == raw["event_id"])
+            {
+                let row = valid.next().expect("validated row");
+                let bytes = row.to_string().len();
+                if self.bytes + bytes <= MAX_STREAM_BYTES {
+                    self.bytes += bytes;
+                    self.rows.push(row);
+                    continue;
+                }
+            }
+            if let Some(epoch) = json_u64_ms(&raw["epoch_ms"]) {
+                super::include_dropped_epoch(&mut self.drop_range, epoch);
+            } else {
+                self.unknown_drop_range = true;
+            }
+        }
+        self.reasons = sanitized["unobserved_reasons"].take();
+        self.total = Some(total);
+        self.cursor = next;
+        Some(remaining != 0)
+    }
+
+    fn attach(self, complete: bool, payload: &mut Value) {
+        let dropped = self
+            .total
+            .map(|total| total.saturating_sub(self.rows.len() as u64));
+        let known_range = !self.unknown_drop_range && self.total == Some(self.cursor);
+        payload["runtime_diagnostics"]["async_lifecycle"] = json!({
+            "total_events":self.total,"dropped_count":dropped,
+            "dropped_range":if known_range {self.drop_range} else {Value::Null},
+            "truncated":!complete || dropped.is_some_and(|count| count > 0),
+            "capture_complete":complete,
+            "unobserved_reasons":if self.total.is_some() { self.reasons } else { json!(["page_observer_unavailable"]) }
+        });
+        payload["_async_lifecycle_events"] = json!(self.rows);
+    }
+}
+
+type Drained = Box<dyn FnOnce()>;
+
+pub(super) struct PageDrain {
+    target: Target,
+    id: String,
+    stream: RefCell<PageStream>,
+    poll: RefCell<Option<super::super::ContentPolicyTimeout>>,
+    final_timeout: RefCell<Option<super::super::ContentPolicyTimeout>>,
+    pending: std::cell::Cell<bool>,
+    closed: std::cell::Cell<bool>,
+    final_retry: std::cell::Cell<bool>,
+    complete: std::cell::Cell<bool>,
+    finish: RefCell<Option<Drained>>,
+}
+
+impl PageDrain {
+    pub(super) fn start(target: Target, id: String) -> std::rc::Rc<Self> {
+        let drain = std::rc::Rc::new(Self {
+            target,
+            id,
+            stream: RefCell::default(),
+            poll: RefCell::default(),
+            final_timeout: RefCell::default(),
+            pending: Default::default(),
+            closed: Default::default(),
+            final_retry: Default::default(),
+            complete: Default::default(),
+            finish: RefCell::default(),
+        });
+        drain.clone().read();
+        drain
+    }
+
+    pub(super) fn finish(self: &std::rc::Rc<Self>, done: impl FnOnce() + 'static) {
+        self.poll.take();
+        if self.closed.get() || !self.target.active() {
+            done();
             return;
         }
-        let core = next.core.clone();
-        next.command(RUNTIME, json!({"maxDepth":DEPTH}), move |reply| {
-            if reply.is_some() {
-                done(Some(Lease(core, RUNTIME, cleanup)), "available");
-            } else {
-                OWNERS.with_borrow_mut(|owners| owners.retain(|owner| *owner != core));
-                done(None, "cdp_async_depth_unavailable");
-            }
-        });
-    });
+        *self.finish.borrow_mut() = Some(Box::new(done));
+        let weak = std::rc::Rc::downgrade(self);
+        let remaining = self
+            .target
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        let timer = super::super::schedule_browser_timeout(
+            remaining.min(std::time::Duration::from_secs(2)),
+            move || {
+                if let Some(drain) = weak.upgrade() {
+                    drain.settle(false);
+                }
+            },
+        );
+        if timer.is_none() {
+            self.settle(false);
+            return;
+        }
+        *self.final_timeout.borrow_mut() = timer;
+        if !self.pending.get() {
+            self.clone().read();
+        }
+    }
+
+    pub(super) fn attach(&self, payload: &mut Value) {
+        self.closed.set(true);
+        self.poll.take();
+        self.final_timeout.take();
+        self.stream.take().attach(self.complete.get(), payload);
+    }
+
+    fn settle(&self, complete: bool) {
+        self.closed.set(true);
+        self.final_timeout.take();
+        self.complete.set(complete);
+        if let Some(done) = self.finish.take() {
+            done();
+        }
+    }
+
+    fn schedule(self: &std::rc::Rc<Self>) {
+        let weak = std::rc::Rc::downgrade(self);
+        *self.poll.borrow_mut() =
+            super::super::schedule_browser_timeout(DRAIN_INTERVAL, move || {
+                if let Some(drain) = weak.upgrade() {
+                    drain.poll.take();
+                    drain.read();
+                }
+            });
+    }
+
+    fn read(self: std::rc::Rc<Self>) {
+        if self.closed.get() {
+            return;
+        }
+        if !self.target.active() {
+            self.settle(false);
+            return;
+        }
+        let end = self.finish.borrow().is_some();
+        let ack = self.stream.borrow().cursor;
+        let expression = format!(
+            "window.__zeusQaRuntimeDiag?.drainAsyncLifecycle({}, {DRAIN_ROWS}, {end}, {ack})",
+            json!(self.id)
+        );
+        self.pending.set(true);
+        let next = self.clone();
+        self.target.command(
+            "Runtime.evaluate",
+            json!({
+                "expression":expression,"returnByValue":true,"silent":true,"timeout":250
+            }),
+            move |reply| {
+                next.pending.set(false);
+                if next.closed.get() {
+                    return;
+                }
+                if !next.target.active() {
+                    next.settle(false);
+                    return;
+                }
+                let valid = reply
+                    .as_ref()
+                    .filter(|reply| reply.get("exceptionDetails").is_none())
+                    .and_then(|reply| reply.pointer("/result/value"))
+                    .and_then(|batch| next.stream.borrow_mut().ingest(batch));
+                let received = next.stream.borrow().cursor != ack;
+                match (end, valid) {
+                    (true, Some(false)) if !received => next.settle(true),
+                    (true, None) if !next.final_retry.replace(true) => next.read(),
+                    (true, None) => next.settle(false),
+                    (true, Some(_)) | (false, Some(true)) => next.read(),
+                    (false, _) if next.finish.borrow().is_some() => next.read(),
+                    (false, _) => next.schedule(),
+                }
+            },
+        );
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Evidence {
     pub(super) depth_enabled: bool,
     pub(super) setup_status: Option<&'static str>,
+    pub(super) initialization_diagnostics: Vec<Value>,
     events: Vec<Value>,
     dropped: usize,
     dropped_range: Value,
@@ -171,6 +571,7 @@ impl Evidence {
         json!({
             "async_stack_source":if self.depth_enabled {"cdp_native"} else {"unavailable"},
             "cdp_async_depth":self.depth_enabled.then_some(DEPTH),
+            "initialization_diagnostics":self.initialization_diagnostics,
             "min_timer_ms":options.min_timer_ms,
             "total_registered":null,"total_executed":null,"unobserved_count":null,
             "dropped_count":self.dropped,"dropped_range":self.dropped_range,
@@ -187,6 +588,78 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeus_developer_async_setup_separates_protocol_and_transport_failures() {
+        let disabled = command_result(
+            DEBUGGER,
+            Ok((
+                None,
+                r#"{"error":{"code":-32000,"message":"Debugger is not enabled"}}"#.into(),
+            )),
+        )
+        .unwrap_err();
+        assert_eq!(disabled["init_phase"], "set_async_depth");
+        assert_eq!(disabled["cdp_error_code"], -32000);
+        assert_eq!(disabled["cdp_error_message"], "Debugger is not enabled");
+        assert!(disabled["hresult_or_transport_error"].is_null());
+        assert!(can_retry_depth(&disabled));
+        assert_eq!(disabled["retry_attempted"], false);
+        assert_eq!(disabled["recovered"], false);
+
+        let unsupported = windows::Win32::Foundation::E_NOTIMPL;
+        let transport =
+            command_result(ENABLE, Err(windows::core::Error::from_hresult(unsupported)))
+                .unwrap_err();
+        assert_eq!(transport["init_phase"], "debugger_enable");
+        assert!(transport["cdp_error_code"].is_null());
+        assert_eq!(transport["hresult_or_transport_error"], unsupported.0);
+        assert!(!can_retry_depth(&transport));
+        assert_eq!(
+            session_diagnostic("main_frame_unavailable")[0]["init_phase"],
+            "session_attach"
+        );
+    }
+
+    #[test]
+    fn zeus_developer_page_stream_keeps_incremental_rows_and_counts_validation_and_ring_loss() {
+        let mut stream = PageStream::default();
+        let row = |id, epoch| {
+            json!({
+                "event_id":format!("pg_1_test:{id}"),"parent_event_id":"pg_1_test:100",
+                "async_context_id":"pg_1_test:101","async_kind":"media_operation","phase":"invoked",
+                "op":"load","epoch_ms":epoch,"t_ms":epoch,"causal_certainty":"direct"
+            })
+        };
+        assert_eq!(
+            stream.ingest(&json!({
+                "first_index":0,"next_index":1,"total_events":2,"remaining":1,"events":[row(1, 10)]
+            })),
+            Some(true)
+        );
+        assert_eq!(
+            stream.ingest(&json!({
+                "first_index":3,"next_index":5,"total_events":5,"remaining":0,
+                "dropped_range":{"from_epoch_ms":11,"to_epoch_ms":12},
+                "events":[row(4, 13),{"event_id":"invalid","epoch_ms":14}]
+            })),
+            Some(false)
+        );
+        let mut payload = json!({});
+        stream.attach(true, &mut payload);
+        let report = &payload["runtime_diagnostics"]["async_lifecycle"];
+        assert_eq!(report["total_events"], 5);
+        assert_eq!(report["dropped_count"], 3);
+        assert_eq!(
+            report["dropped_range"],
+            json!({"from_epoch_ms":11,"to_epoch_ms":14})
+        );
+        assert_eq!(report["truncated"], true);
+        assert_eq!(
+            payload["_async_lifecycle_events"].as_array().unwrap().len(),
+            2
+        );
+    }
 
     #[test]
     fn zeus_developer_native_async_stack_records_only_inline_protocol_ancestry() {

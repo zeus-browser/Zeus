@@ -646,46 +646,64 @@ capture, so the graph can recover a partial chain.
 ### Async causality in Windows Native QA
 
 The flat `capture_async_causality` option is off by default. Use it with
-`zeus_page_cdp_observe` or `zeus_page_experiment`. On a live observation or
-reload/SPA benchmark, the collector requests CDP depth 16 through
-`Debugger.setAsyncCallStackDepth`, with the Runtime equivalent as a fallback.
-Capture setup may fail independently of the sample. The collector requests
-depth 0 on teardown. A `measure_now` snapshot has no network capture window.
+`zeus_page_cdp_observe`, `zeus_page_experiment` or a `zeus_observe_job` start.
+A live observation or
+reload/SPA benchmark requests native async depth 16. If depth setup indicates
+a disabled debugger, a paused or reattached session, or an opaque WebView2
+transport error, the collector calls `Debugger.enable` and retries depth once.
+It can try the Runtime equivalent when the Debugger method is unsupported.
+Teardown requests depth 0 and disables a debugger that this capture enabled.
+A `measure_now` snapshot has no native network collection window.
 
-`async_causality` reports `async_stack_source`, `cdp_async_depth`, drop and
-truncation counters, and missing-coverage reasons. `cdp_native` means CDP
-accepted the depth request. Inspect `events` for actual evidence. The collector
-retains up to 96 inline native stack segments from scoped network initiators,
-with up to three source coordinates per segment. A protocol parent reference
-without inline frames remains unresolved. Registration and execution totals
-remain null because network initiator stacks expose neither a lifecycle
-stream nor operation counts.
+`async_causality.initialization_diagnostics` records setup failures with
+`init_phase` (`debugger_enable`, `set_async_depth` or `session_attach`),
+`cdp_error_code`, `cdp_error_message`, `hresult_or_transport_error`,
+`retry_attempted` and `recovered`. The native report retains up to 96 inline
+async stack segments from scoped network initiators, with up to three source
+coordinates per segment. Unresolved protocol parent references and absent
+callback lifecycle coverage remain visible in that report.
 
-Rows in SQLite use `layer = 'async_causality'`. Native stack segments retain
-their explicit parent links, while their lifecycle fields and occurrence
-timestamps remain null. For a retained network event, use
-`zeus_data(op: "event_graph", direction: "reverse", seed_event_id: ...,
-max_depth: 6, include_correlated: false)` to follow confirmed links.
-If the depth limit truncates a chain, continue from the deepest returned node.
-`parent_status` reports unresolved or unknown ancestry. A unique scoped registration can also link
-to a certified execution or cancellation that shares its `async_id`.
+The page observer keeps up to 8,192 pending events. Windows drains batches of
+up to 256 rows about every 200 ms, drains a backlog without waiting for the
+next interval, and stops and drains again at capture completion. A subsequent
+poll acknowledges the previous batch. A failed response can replay that batch.
+The scoped run commits all retained rows to SQLite at settlement. The native
+collector limits the serialized page stream to 64 MiB and counts rows it
+cannot retain. The page report in `runtime_diagnostics.async_lifecycle` stays
+small. It includes `total_events`, `persisted_count` (also
+`persisted_event_count`), `dropped_count`, `dropped_range`,
+`truncated`, `capture_complete`, and a `cursor_hint`. The counters describe
+the last observed page total when a final sample is unavailable.
+`unpersisted_event_count` reports rows that reached Zeus but had no confirmed
+SQLite commit at settlement. An unavailable count or loss interval is null.
+Use `zeus_data` with `op: "cursor_events"`, the returned `run_id` and
+`layer: "async_causality"`. Rows from page and CDP sources share the layer
+and carry their own `async_stack_source`.
+
+Observed callback execution carries its own event and async context IDs.
+Synchronous media and MSE calls, fetch and XHR send, selected DOM mutation
+methods and scriptlet calls record `parent_event_id`, `async_context_id`
+and `causal_certainty: "direct"`. A listener execution retains its registration
+ID, parent and caller separately from the dispatch ID, parent and caller. An
+explicit dispatch event links the triggering callback to the listener.
+A reload benchmark can observe listeners from document start. Live and SPA
+requests report the coverage gap when that instrumentation was unavailable.
+MessageChannel links require a tracked local pair, an existing handler and
+one outstanding send. The observer leaves Promise methods, reactions and
+rejection handling to the runtime.
+
+Use `zeus_data(op: "event_graph", direction: "reverse", seed_event_id: ...,
+max_depth: 6, include_correlated: false)` to follow an explicit parent chain.
+Forward traversal uses the scoped parent ID index. Exact-event traversal with
+correlations disabled resolves direct edges without enumerating the
+chronological neighborhood, so `completeness.total_nodes_in_scope` is null.
+The depth and output limits still apply. Continue from the deepest returned
+node when necessary. `parent_status` describes the available parent evidence.
 
 `min_timer_ms` controls page timer collection and accepts 0 through 60000.
 It defaults to 250. Setting it to 0 includes zero-delay timeouts and
-intervals. Read the rows in `runtime_diagnostics.long_timers` and their
-configured capture totals, overflow count and truncation flag in
-`runtime_diagnostics.timers`.
-
-With `capture_async_causality: true`, the bounded page report in
-`runtime_diagnostics.async_lifecycle` records lifecycle phases and exact
-parent IDs within its observed callbacks. A reload benchmark can instrument
-listeners before page code registers them. Live and SPA requests can
-instrument new schedules with the document-start references and report
-the listener coverage gap if listener tracking was never installed.
-MessageChannel delivery links require a tracked local pair, an existing
-handler and a single outstanding send. The observer leaves native Promise
-chains to CDP. Page lifecycle and CDP evidence enter the same SQLite layer
-and graph. Each source follows its own explicit parent IDs.
+intervals. Configured timer totals and overflow remain available in
+`runtime_diagnostics.timers` and timer rows in `runtime_diagnostics.long_timers`.
 
 `first_divergence` compares two scoped runs supplied as `left_run_id` and
 `right_run_id`. It compares events in timestamp order, using SQLite row
@@ -795,7 +813,11 @@ reattests the document for each segment. When navigation, Stop or a failure
 interrupts a segment, it retains network and console events already received
 by the engine, available page snapshots and completed redacted body reads.
 Each committed segment updates `v_observe_jobs` and appends rows to
-`v_events` with `layer = 'jobs'` and `run_id = job_id`. MCP disconnects
+`v_events` with `layer = 'jobs'` and `run_id = job_id`. When
+`capture_async_causality` is enabled, each settled segment commits its async
+rows in `async_causality` under that same job ID. Read job-level totals and
+the cursor hint from `completeness.async_lifecycle`. The job's regular
+`events` operation continues to page the `jobs` layer. MCP disconnects
 leave the job and its committed evidence in the same scope. After a process
 restart, `status`, `events`, and `list` can read the archive. An archived
 running job without a live handle is reported as `interrupted` with an
@@ -816,7 +838,8 @@ authorization for the same profile and Work or MCP owner scope.
   the order of previously returned rows and may appear on later pages.
 - `pin` toggles durable retention metadata for a run or blob. The existing
   in-process cache limits still apply, and committed records remain
-  available from SQLite. The archive has no automatic age or size pruning.
+  available from SQLite. At the storage limit, rotation removes the oldest
+  unpinned runs, blobs or jobs together with their retained events.
 - `verify_integrity` runs SQLite `quick_check` and verifies FNV-1a-64
   checksums of scoped run summaries and blob contents. Migration backfills
   legacy payload checksums when it adds the columns. `v_runs` and

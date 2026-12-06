@@ -158,6 +158,18 @@ impl RunsStore {
         run_id
     }
 
+    pub(super) fn record_capture(&self, scope: Scope, kind: Kind, reply: &mut Value) -> String {
+        let run_id = self.reserve_id();
+        let persisted = self.insert(scope, run_id.clone(), kind, TrialMetadata::default(), reply);
+        let streamed = reply
+            .as_object_mut()
+            .and_then(|fields| fields.remove("_async_lifecycle_events"));
+        if let Some(rows) = streamed.as_ref().and_then(Value::as_array) {
+            write_async_receipt(reply, &run_id, rows.len(), persisted);
+        }
+        run_id
+    }
+
     pub(super) fn reserve_id(&self) -> String {
         #[cfg(test)]
         if self.test_database.is_none() {
@@ -192,7 +204,7 @@ impl RunsStore {
         kind: Kind,
         mut trial: TrialMetadata,
         result: &Value,
-    ) {
+    ) -> bool {
         let time = json_u64_ms(&result["epoch_ms"]).unwrap_or_else(epoch_ms);
         if trial.nav_id.is_none() {
             trial.nav_id = result["nav_id"]
@@ -205,7 +217,13 @@ impl RunsStore {
         }
         let url = result["url"].as_str().and_then(origin_path);
         let captured_body_ids = body_ids(result);
-        let summary = bounded_summary(result, url.as_deref());
+        let mut summary = bounded_summary(result, url.as_deref());
+        let streamed = result["_async_lifecycle_events"].as_array().map(Vec::len);
+        if let Some(count) = streamed {
+            summary["runtime_diagnostics"]["async_lifecycle"] =
+                result["runtime_diagnostics"]["async_lifecycle"].clone();
+            write_async_receipt(&mut summary, &run_id, count, true);
+        }
         let summary_bytes = summary.to_string().len();
         let mut run = Run {
             metadata: RunMetadata {
@@ -265,6 +283,11 @@ impl RunsStore {
             Ok(true)
         });
         run.persisted = matches!(persisted, Ok(true));
+        if let Some(count) = streamed.filter(|_| !run.persisted) {
+            write_async_receipt(&mut run.summary, &run.metadata.run_id, count, false);
+        }
+        run.summary_bytes = run.summary.to_string().len();
+        let summary_bytes = run.summary_bytes;
         if persisted.is_err() {
             crate::write_diagnostic(format_args!(
                 "Zeus QA run persistence unavailable; retained in the run cache"
@@ -297,6 +320,7 @@ impl RunsStore {
             store.scopes.pop_front();
         }
         store.scopes.push_back((scope, history));
+        matches!(persisted, Ok(true))
     }
 
     fn read<T>(&self, scope: Scope, read: impl FnOnce(&ScopeHistory) -> T) -> Option<T> {
@@ -496,6 +520,17 @@ fn run_order(row: &Value) -> (u64, usize, &str) {
     )
 }
 
+pub(super) fn async_sub_kind(event: &Value) -> &'static str {
+    match event["async_kind"].as_str() {
+        Some("media_operation") => "media_operation",
+        Some("network_operation") => "network_operation",
+        Some("dom_mutation") => "dom_mutation",
+        Some("scriptlet") => "scriptlet_invocation",
+        Some("event_dispatch") => "event_dispatch",
+        _ => "async_lifecycle",
+    }
+}
+
 impl Run {
     fn append_timeline_events(&self, summary: &Value, rows: &mut Vec<Value>) {
         for (events, sub_kind) in [
@@ -522,6 +557,7 @@ impl Run {
                 &summary["runtime_diagnostics"]["async_lifecycle"]["events"],
                 "async_lifecycle",
             ),
+            (&summary["_async_lifecycle_events"], "async_lifecycle"),
             (&summary["async_causality"]["events"], "async_causality"),
         ] {
             for event in events.as_array().into_iter().flatten() {
@@ -531,7 +567,7 @@ impl Run {
                 fields.insert("run_id".into(), json!(self.metadata.run_id));
                 if matches!(sub_kind, "async_causality" | "async_lifecycle") {
                     let kind = match (sub_kind, event["sub_kind"].as_str()) {
-                        ("async_lifecycle", _) => "async_lifecycle",
+                        ("async_lifecycle", _) => async_sub_kind(event),
                         (_, Some("native_async_stack_segment")) => "native_async_stack_segment",
                         _ => "async_causality",
                     };
@@ -617,13 +653,32 @@ fn body_ids(result: &Value) -> Vec<String> {
     ids
 }
 
+fn write_async_receipt(reply: &mut Value, run_id: &str, count: usize, persisted: bool) {
+    let report = &mut reply["runtime_diagnostics"]["async_lifecycle"];
+    let committed = if persisted { count } else { 0 };
+    report["persisted_count"] = json!(committed);
+    report["persisted_event_count"] = json!(committed);
+    report["unpersisted_event_count"] = json!(count - committed);
+    if !persisted && count > 0 {
+        report["truncated"] = json!(true);
+    }
+    report["cursor_hint"] = if persisted {
+        json!({"op":"cursor_events","run_id":run_id,"layer":"async_causality"})
+    } else {
+        Value::Null
+    };
+}
+
 fn normalized_summary(result: &Value, url: Option<&str>) -> Value {
-    let mut summary = result.clone();
-    let Some(fields) = summary.as_object_mut() else {
+    let Some(source) = result.as_object() else {
         return json!({"history_truncated":true});
     };
-    // The witnessed tab is stored in run metadata and projected onto timeline rows.
-    fields.remove("tab_id");
+    // The witnessed tab and drained rows are stored separately from the run summary.
+    let mut fields: serde_json::Map<_, _> = source
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "tab_id" | "_async_lifecycle_events"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
     if let Some(field) = fields.get_mut("url") {
         *field = json!(url);
     }
@@ -636,7 +691,7 @@ fn normalized_summary(result: &Value, url: Option<&str>) -> Value {
             body.remove("body");
         }
     }
-    summary
+    Value::Object(fields)
 }
 
 fn bounded_summary(result: &Value, url: Option<&str>) -> Value {
@@ -915,6 +970,53 @@ mod tests {
         }
         assert_eq!(first["edges"].as_array().unwrap().len(), 6);
         assert_eq!(second["edges"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn zeus_model_drained_async_stream_is_cursor_pageable_without_inline_rows() {
+        let database = Arc::new(ZeusResearchDb::open_in_memory().unwrap());
+        let runs = RunsStore::with_test_database(database.clone());
+        let scope = (ProfileId::from(1), None);
+        let key = research_scope_key(scope);
+        let events: Vec<_> = (1..=7_964)
+            .map(|id| {
+                json!({
+                    "event_id":format!("pg_1_test:{id}"), "async_kind":"timer", "epoch_ms":id
+                })
+            })
+            .collect();
+        let mut reply = json!({
+            "ok":true,"nav_id":"nav1","_async_lifecycle_events":events,
+            "runtime_diagnostics":{"async_lifecycle":{
+                "total_events":7_964,"dropped_count":0,"dropped_range":null,"truncated":false
+            }}
+        });
+        let run_id = runs.record_capture(scope, Kind::Observe, &mut reply);
+        let report = &reply["runtime_diagnostics"]["async_lifecycle"];
+        assert_eq!(report["persisted_count"], 7_964);
+        assert_eq!(report["persisted_event_count"], 7_964);
+        assert_eq!(
+            report["cursor_hint"],
+            json!({"op":"cursor_events","run_id":run_id,"layer":"async_causality"})
+        );
+        assert!(reply.get("_async_lifecycle_events").is_none());
+        assert!(reply.to_string().len() < 1024);
+        let mut count = 0;
+        let mut cursor = None;
+        loop {
+            let page = database
+                .query_events_cursor(&key, Some("async_causality"), Some(&run_id), cursor, 200)
+                .unwrap();
+            for item in page["items"].as_array().unwrap() {
+                count += 1;
+                assert_eq!(item["data"]["event_id"], format!("pg_1_test:{count}"));
+            }
+            if page["has_more"] == false {
+                break;
+            }
+            cursor = page["next_cursor"].as_i64();
+        }
+        assert_eq!(count, 7_964);
     }
 
     #[test]

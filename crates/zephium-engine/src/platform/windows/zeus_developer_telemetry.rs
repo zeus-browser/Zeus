@@ -491,6 +491,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         }
         return rows;
     };
+    let traceAsyncOperation = () => null;
     if (!window.__zeusQaScriptletTrace) {
         // Collect document-start owners once, before a scriptlet or page can
         // replace the global constructors with accessors or proxies.
@@ -635,6 +636,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 else if (entry.phase === "mutation" || ((entry.phase === "handler_executed" || entry.phase === "invoked") &&
                     (status === "applied" || changed_count > 0))) protectedTier = change;
             }
+            const asyncLink = traceAsyncOperation("scriptlet", entry.phase);
             const routineKey = !protectedTier && __traceSetHas(routineStatuses, status)
                 ? __stringify([scriptlet, entry.phase, target, op, status, observation_scope, observability_reason, request_url_hint])
                 : null;
@@ -678,6 +680,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 ? { caller: entry.caller_source === "page_or_scriptlet" ? caller : null, caller_source: entry.caller_source }
                 : caller ? { caller, caller_source: "unknown" } : __traceCaller();
             const row = {
+                ...asyncLink,
                 epoch_ms,
                 t_ms: epoch === null ? __round(elapsed) : integer(__round(epoch - __origin)),
                 scriptlet,
@@ -834,8 +837,12 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const incoming = new __WeakMap();
         const deliveries = new __WeakMap();
         const rafs = new __Map();
-        const ASYNC_CAP = 256;
-        let capture, currentEvent, sequence = 0;
+        const ASYNC_CAP = 8192;
+        const RAF_CAP = 256;
+        const dispatch = targetPrototype.dispatchEvent;
+        const eventType = __getter(window.Event?.prototype, "type");
+        const dispatches = new __WeakMap();
+        let capture, currentEvent, currentAsyncId, sequence = 0;
         let asyncInstalled = false, intervalInstalled = false, listenersInstalled = false;
         const activeCapture = () => capture && __elapsed() <= capture.until ? capture : null;
         const eventId = () => pageSessionId + ":" + ++sequence;
@@ -853,38 +860,69 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             crossRealm:{ name:"message_port_cross_realm_or_unwrapped_sends_unobserved" }
         };
         const reasons = __arrayMap(__keys(gaps), key => gaps[key]);
-        const emit = (entry, phase, parent) => {
-            const session = activeCapture();
-            if (!entry || entry.captureId !== session?.id) return null;
+        const retainAsync = (session, fields) => {
             const event_id = eventId();
             const t_ms = __round(__elapsed());
             const epoch_ms = __round(__origin + t_ms);
             const index = session.total++ % ASYNC_CAP;
             if (session.rows[index]) {
-                session.droppedRange = includeDroppedEpoch(session.droppedRange, session.rows[index].epoch_ms);
+                session.drained++;
+                session.dropped++;
+                const lostEpoch = session.rows[index].epoch_ms;
+                session.droppedRange = includeDroppedEpoch(session.droppedRange, lostEpoch);
+                if (session.total - 1 - ASYNC_CAP >= (session.nativeReply?.next_index ?? session.nativeAck)) {
+                    session.nativeDropRange = includeDroppedEpoch(session.nativeDropRange, lostEpoch);
+                }
             }
-            session.rows[index] = {
-                event_id, parent_event_id:parent ?? null, async_id:entry.id, async_kind:entry.kind,
-                phase, delay_ms:entry.delay, epoch_ms, t_ms, causal_certainty:"direct",
-                caller_stack:phase === "registered" ? entry.stack : null
-            };
+            session.rows[index] = { ...fields, event_id, epoch_ms, t_ms, causal_certainty:"direct" };
             return event_id;
+        };
+        traceAsyncOperation = (kind, op, metadata) => {
+            const session = activeCapture();
+            if (!session?.enabled || !currentEvent) return null;
+            const link = { parent_event_id:currentEvent, async_context_id:currentAsyncId, causal_certainty:"direct" };
+            retainAsync(session, { ...link, async_kind:kind, phase:"invoked", op, ...metadata });
+            return link;
+        };
+        const emit = (entry, phase, parent, origin) => {
+            const session = activeCapture();
+            if (!entry || entry.captureId !== session?.id) return null;
+            const execution = phase === "executed";
+            const listener = entry.kind === "event_listener" && execution;
+            return retainAsync(session, {
+                parent_event_id:parent ?? null, async_id:entry.id, async_kind:entry.kind,
+                phase, delay_ms:entry.delay,
+                caller_stack:phase === "registered" ? entry.stack : null,
+                ...(execution ? { registration_event_id:entry.registered } : null),
+                ...(listener ? {
+                    registration_parent_event_id:entry.parent ?? null,
+                    registration_caller:entry.caller,
+                    dispatch_event_id:origin?.id ?? null,
+                    dispatch_parent_event_id:origin?.parent ?? null,
+                    dispatch_caller:origin?.caller ?? null
+                } : null)
+            });
         };
         const register = (kind, delay = null, caller = null) => {
             const session = activeCapture();
             if (!session?.enabled) return null;
+            const attribution = caller ?? __traceCaller();
             const entry = { __proto__:null, captureId:session.id, id:eventId(), kind, delay,
-                stack:(caller ?? __traceCaller()).caller_stack };
+                parent:currentEvent, stack:attribution.caller_stack && __arraySlice(attribution.caller_stack, 0, 1), caller:attribution.primary_caller };
             entry.registered = emit(entry, "registered", currentEvent);
             return entry;
         };
         const cancel = entry => emit(entry, "cancelled", entry?.registered);
-        const invoke = (entry, callback, receiver, args) => {
+        const invoke = (entry, callback, receiver, args, origin) => {
             let execution;
-            try { execution = emit(entry, "executed", entry?.registered); } catch {}
+            try {
+                const scheduledBy = entry?.kind !== "event_listener" ? entry?.parent : null;
+                execution = emit(entry, "executed", origin?.id ?? scheduledBy ?? entry?.registered, origin);
+            } catch {}
             if (!execution) return apply(callback, receiver, args);
-            const previous = currentEvent;
+            const previous = currentEvent, previousAsync = currentAsyncId;
             currentEvent = execution;
+            currentAsyncId = entry.id;
             let phase = "completed";
             try {
                 return apply(callback, receiver, args);
@@ -893,6 +931,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 throw error;
             } finally {
                 currentEvent = previous;
+                currentAsyncId = previousAsync;
                 try { emit(entry, phase, execution); } catch {}
             }
         };
@@ -959,7 +998,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                                 return apply(listener.handleEvent, listener, args);
                             };
                             return deliver ? invoke(deliver, call, this, arguments)
-                                : invoke(slot.entry, call, this, arguments);
+                                : invoke(slot.entry, call, this, arguments, __traceWeakGet(dispatches, event));
                         }};
                         // A getter for once/passive/signal may reenter add/remove.
                         // Native deduplication must see the same callback during that call.
@@ -998,11 +1037,50 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             });
             proto.addEventListener = listenerProxy(listen, true);
             proto.removeEventListener = listenerProxy(unlisten, false);
+            if (eventType && proto.dispatchEvent === dispatch) {
+                proto.dispatchEvent = new __Proxy(dispatch, {
+                    apply: function __traceDispatch(fn, owner, args) {
+                        const session = activeCapture(), event = args[0];
+                        let origin, previous;
+                        try {
+                            if (session?.enabled) {
+                                apply(eventType, event, []);
+                                previous = __traceWeakGet(dispatches, event);
+                                const attribution = __traceCaller();
+                                origin = { parent:currentEvent, caller:attribution.primary_caller,
+                                    id:retainAsync(session, { parent_event_id:currentEvent ?? null,
+                                        async_context_id:currentAsyncId ?? null, async_kind:"event_dispatch",
+                                        phase:"invoked", caller_stack:attribution.caller_stack && __arraySlice(attribution.caller_stack, 0, 1) }) };
+                                __traceWeakSet(dispatches, event, origin);
+                            }
+                        } catch {}
+                        try {
+                            return apply(fn, owner, args);
+                        } finally {
+                            if (origin) {
+                                if (previous) __traceWeakSet(dispatches, event, previous);
+                                else __traceWeakDelete(dispatches, event);
+                            }
+                        }
+                    }
+                });
+            }
             return true;
         };
         const installAsync = () => {
             if (asyncInstalled) return;
             asyncInstalled = true;
+            for (const [proto, methods] of [
+                [window.Node?.prototype, ["appendChild", "insertBefore", "removeChild", "replaceChild"]],
+                [window.Element?.prototype, ["setAttribute", "removeAttribute", "toggleAttribute",
+                    "append", "prepend", "replaceChildren", "remove", "insertAdjacentHTML"]]
+            ]) {
+                for (const op of methods) wrap(proto, op, () => traceAsyncOperation("dom_mutation", op));
+            }
+            for (const op of ["play", "pause"]) {
+                wrap(window.HTMLMediaElement?.prototype, op, () => traceAsyncOperation("media_operation", op),
+                    () => traceAsyncOperation("media_operation", op));
+            }
             const install = (key, native, kind) => {
                 if (typeof native !== "function" || window[key] !== native) {
                     note(gaps.api);
@@ -1020,7 +1098,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         id = apply(fn, receiver, args);
                         try {
                             entry = register(kind);
-                            if (kind === "raf" && entry && __mapSize(rafs) < ASYNC_CAP) __traceMapSet(rafs, id, entry);
+                            if (kind === "raf" && entry && __mapSize(rafs) < RAF_CAP) __traceMapSet(rafs, id, entry);
                         } catch {}
                         return id;
                     }
@@ -1106,6 +1184,27 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 });
             }
         };
+        const lifecycle = (limit, drain) => {
+            if (!capture?.enabled) return null;
+            const count = __min(capture.total - capture.drained, limit);
+            const first_index = capture.drained;
+            const events = __snap({length:count}, (_, i) => {
+                const index = (capture.drained + i) % ASYNC_CAP;
+                const row = { ...capture.rows[index] };
+                if (drain) capture.rows[index] = undefined;
+                return row;
+            });
+            if (drain) capture.drained += count;
+            return {
+                events:__traceBudgetCallers(events, 8 * 1024),
+                total_events:capture.total, dropped_count:capture.dropped, truncated:capture.dropped > 0,
+                first_index, next_index:first_index + count,
+                remaining:capture.total - first_index - count,
+                dropped_range:capture.droppedRange && { ...capture.droppedRange },
+                unobserved_reasons:__arrayMap(__arrayFilter(reasons, reason =>
+                    __traceWeakSetHas(capture.reasons, reason)), reason => reason.name)
+            };
+        };
         const PINNED_TIMERS = 128;
         const TAIL_TIMERS = 872;
         const initialTimers = [];
@@ -1140,7 +1239,8 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         !__finite(lifetime) || lifetime <= 0 || lifetime > 120000) return false;
                     if (activeCapture()) return false;
                     capture = { __proto__:null, id, minimum, enabled:enabled === true, until:__elapsed() + lifetime,
-                        total:0, timerTotal:0, timerDropped:0, rows:__setPrototype(new __Array(ASYNC_CAP), null),
+                        total:0, drained:0, dropped:0, nativeAck:0, nativeDropRange:null,
+                        timerTotal:0, timerDropped:0, rows:__setPrototype(new __Array(ASYNC_CAP), null),
                         reasons:new __WeakSet(), droppedRange:null };
                     if (!intervalInstalled) {
                         intervalInstalled = window.setInterval === nativeInterval && installTimer("setInterval");
@@ -1166,18 +1266,29 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     return { total_events:capture.timerTotal, dropped_count:capture.timerDropped,
                         truncated:capture.timerDropped > 0 };
                 },
-                get async_lifecycle() {
-                    if (!capture?.enabled) return null;
-                    const count = __min(capture.total, ASYNC_CAP);
-                    const start = capture.total - count;
-                    const events = __snap({length:count}, (_, i) => ({ ...capture.rows[(start + i) % ASYNC_CAP] }));
-                    return {
-                        events:__traceBudgetCallers(events, 8 * 1024),
-                        total_events:capture.total, dropped_count:start, truncated:start > 0,
-                        dropped_range:capture.droppedRange && { ...capture.droppedRange },
-                        unobserved_reasons:__arrayMap(__arrayFilter(reasons, reason =>
-                            __traceWeakSetHas(capture.reasons, reason)), reason => reason.name)
-                    };
+                get async_lifecycle() { return lifecycle(ASYNC_CAP, false); },
+                drainAsyncLifecycle(id, limit = 256, stop = false, ack = null) {
+                    if (id !== capture?.id || !__safeInteger(limit) || limit < 1 || limit > ASYNC_CAP) return null;
+                    if (stop) capture.until = -1;
+                    if (ack === null) return lifecycle(limit, true);
+                    if (!__safeInteger(ack) || ack < 0 || ack > capture.total) return null;
+                    // Keep one compact reply until native collection acknowledges it.
+                    // Overwrites of rows already in that reply are excluded from the
+                    // next loss range, even if the page fills before the ack arrives.
+                    if (capture.nativeReply) {
+                        if (ack === capture.nativeAck) return capture.nativeReply;
+                        if (ack !== capture.nativeReply.next_index) return null;
+                        capture.nativeReply = null;
+                    }
+                    capture.nativeAck = ack;
+                    while (capture.drained < ack) capture.rows[capture.drained++ % ASYNC_CAP] = undefined;
+                    const batch = lifecycle(limit, false);
+                    if (batch && batch.next_index > ack) {
+                        batch.dropped_range = capture.nativeDropRange && { ...capture.nativeDropRange };
+                        capture.nativeDropRange = null;
+                        capture.nativeReply = batch;
+                    }
+                    return batch;
                 },
                 get long_timers() {
                     const rows = __arraySlice(initialTimers);
@@ -1334,17 +1445,18 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const timer = activeTimerId === null ? null : __traceMapGet(timersById, activeTimerId);
             if (timer && (timer.triggered_requests?.length ?? 0) < 8) return timer;
         };
-        const recordTriggeredRequest = (timer, request, t) => {
-            if (request && (timer.triggered_requests?.length ?? 0) < 8) {
+        const recordTriggeredRequest = (timer, request, t, op) => {
+            const link = traceAsyncOperation("network_operation", op, request);
+            if (timer && request && (timer.triggered_requests?.length ?? 0) < 8) {
                 __arrayPush((timer.triggered_requests ??= []), {
-                    ...request, t_ms:__round(t), epoch_ms:__round(__origin + t)
+                    ...request, ...link, t_ms:__round(t), epoch_ms:__round(__origin + t)
                 });
             }
         };
         wrap(window, "fetch", (_, args) => {
             const input = args[0], init = args[1];
             const timer = activeTimer();
-            if (!timer) return;
+            if (!timer && !currentEvent) return;
             let method = "GET";
             let url = input;
             if (requestUrl && typeof input === "object" && input !== null) {
@@ -1354,16 +1466,21 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 } catch {} // A URL object is handled by requestMetadata.
             }
             if (init != null) {
+                if (!timer || currentEvent) {
+                    return recordTriggeredRequest(timer, null, __elapsed(), "fetch");
+                }
                 // Avoid invoking accessors or repeating the browser's argument coercion.
                 const descriptor = __traceDescriptor(init, "method");
                 if (descriptor) {
-                    if (!("value" in descriptor)) return;
+                    if (!("value" in descriptor)) return recordTriggeredRequest(timer, null, __elapsed(), "fetch");
                     if (descriptor.value !== undefined) method = descriptor.value;
                 } else if ("method" in __Object(init)) {
-                    return;
+                    return recordTriggeredRequest(timer, null, __elapsed(), "fetch");
                 }
             }
-            recordTriggeredRequest(timer, requestMetadata(method, url), __elapsed());
+            let metadata;
+            try { metadata = requestMetadata(method, url); } catch {}
+            recordTriggeredRequest(timer, metadata, __elapsed(), "fetch");
         });
 
         const responsePrototype = window.Response?.prototype;
@@ -1476,12 +1593,10 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         t = __elapsed();
                         const entry = __traceWeakGet(xhrRequests, xhr);
                         if (entry) entry.sent_epoch_ms = __round(__origin + t);
-                        if (timer) {
-                            request = entry?.request;
-                        }
+                        request = entry?.request;
                     } catch {}
                     const result = apply(native, xhr, args);
-                    try { if (timer) recordTriggeredRequest(timer, request, t); } catch {}
+                    try { recordTriggeredRequest(timer, request, t, "send"); } catch {}
                     return result;
                 }
             });
@@ -1534,6 +1649,16 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const recordMedia = event => {
             event.t_ms ??= __round(__elapsed());
             event.epoch_ms ??= __round(__origin + event.t_ms);
+            if (event.async_link || __arrayIncludes(["addSourceBuffer", "appendBuffer", "endOfStream"], event.op)) {
+                const link = event.async_link ?? traceAsyncOperation("media_operation", event.op);
+                delete event.async_link;
+                if (link) {
+                    event.parent_event_id = link.parent_event_id;
+                    event.async_context_id = link.async_context_id;
+                    if (event.causal_certainty) event.binding_causal_certainty = event.causal_certainty;
+                    event.causal_certainty = link.causal_certainty;
+                }
+            }
             if (event.op === "appendBuffer") {
                 const succeeded = event.outcome_status !== "threw";
                 if (succeeded) countAppend(pageAppends, event);
@@ -1737,7 +1862,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             if (!isError?.(error)) return "UnknownError";
             return getPrototype(error) === typeErrorPrototype ? "TypeError" : "Error";
         };
-        const __traceLifecycleResult = (context, key, args, t, status, error) => {
+        const __traceLifecycleResult = (context, key, args, t, status, async_link, error) => {
             const { media, before, source, buffer } = context;
             let after = null;
             if (media) {
@@ -1777,7 +1902,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     if (beforeState[field] !== afterState[field]) diff[field] = afterState[field];
                 }
             }
-            recordMedia({ kind:"media_lifecycle", op, t_ms:round(t), epoch_ms:round(__origin + t),
+            recordMedia({ kind:"media_lifecycle", op, async_link, t_ms:round(t), epoch_ms:round(__origin + t),
                 media_instance_id:before?.instance.id ?? null,
                 media_source_id:source ? sourceState(source).id : afterState?.media_source_id ?? null,
                 previous_media_source_id:beforeState?.media_source_id ?? null,
@@ -1798,22 +1923,23 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     ...descriptor,
                     [slot]:new __Proxy(descriptor[slot], {
                         apply: function __traceLifecycleApply(native, receiver, args) {
-                            let context, t;
+                            let context, t, link;
                             try {
+                                link = traceAsyncOperation("media_operation", key);
                                 context = prepare(receiver, args);
                                 if (context) t = __elapsed();
                             } catch {}
                             let result;
                             try { result = apply(native, receiver, args); }
                             catch (error) {
-                                try { if (t !== undefined) __traceLifecycleResult(context, key, args, t, "failed", error); } catch {}
+                                try { if (t !== undefined) __traceLifecycleResult(context, key, args, t, "failed", link, error); } catch {}
                                 throw error;
                             }
                             try {
                                 if (key === "revokeObjectURL" && typeof args[0] === "string") {
                                     forgetUrl(objectUrlKey(args[0]));
                                 }
-                                if (t !== undefined) __traceLifecycleResult(context, key, args, t, "ok");
+                                if (t !== undefined) __traceLifecycleResult(context, key, args, t, "ok", link);
                             } catch {}
                             if (key === "removeSourceBuffer" && context?.buffer && context.buffer.source === receiver) {
                                 context.buffer.attached = false;
@@ -1845,6 +1971,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 return typeof name === "string" && name.length === 3 && __lower(name) === "src" ? forMedia(media) : null;
             });
         }
+        observeLifecycle(__traceUrlConstructor, "revokeObjectURL", (_, args) => {
+            const url = args[0];
+            const source = prototype && typeof url === "string" && sourceForUrl(objectUrlKey(url));
+            return source ? forSource(source) : null;
+        });
         if (prototype) {
             wrap(__traceUrlConstructor, "createObjectURL", (_, args, url) => {
                 const object = args[0];
@@ -1853,11 +1984,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 if (__mapSize(objectUrlToSource) === 64) __traceMapDelete(objectUrlToSource, __mapNext(__mapKeys(objectUrlToSource)).value);
                 __traceMapSet(objectUrlToSource, url, object);
             });
-            observeLifecycle(__traceUrlConstructor, "revokeObjectURL", (_, args) => {
-                const url = args[0];
-                const source = typeof url === "string" && sourceForUrl(objectUrlKey(url));
-                return source ? forSource(source) : null;
-            });
+
             observeLifecycle(prototype, "removeSourceBuffer", (source, args) => {
                 if (!isSource(source)) return null;
                 return forSource(source, __traceWeakGet(bufferMeta, args[0]));
@@ -2920,7 +3047,7 @@ pub fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         ) => Some(scope),
         _ => None,
     };
-    Some(json!({
+    let mut event = json!({
         "epoch_ms": epoch_ms,
         "t_ms": t_ms,
         "scriptlet": scriptlet,
@@ -2959,7 +3086,12 @@ pub fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         "request_id": request_id,
         "correlation_status": correlation_status,
         "candidate_request_ids": Value::Null,
-    }))
+    });
+    #[cfg(feature = "zeus-qa-trace")]
+    if !aggregated {
+        add_async_context(item, &mut event);
+    }
+    Some(event)
 }
 
 pub fn correlate_scriptlet_trace_with_network(events: &mut [Value], network_responses: &[Value]) {
@@ -3238,7 +3370,12 @@ fn media_lifecycle_event(item: &Value, t_ms: u64, epoch_ms: u64) -> Option<Value
         .as_str()
         .filter(|status| matches!(*status, "ok" | "failed"))?;
     let (certainty, basis) = match (
-        item["causal_certainty"].as_str(),
+        (if item["causal_certainty"] == "direct" {
+            &item["binding_causal_certainty"]
+        } else {
+            &item["causal_certainty"]
+        })
+        .as_str(),
         item["causal_basis"].as_str(),
     ) {
         (
@@ -3310,6 +3447,10 @@ fn media_lifecycle_event(item: &Value, t_ms: u64, epoch_ms: u64) -> Option<Value
                     | "UnknownError"
             ))
             .unwrap_or("UnknownError"));
+    }
+    add_async_context(item, &mut event);
+    if event["causal_certainty"] == "direct" {
+        event["binding_causal_certainty"] = json!(certainty);
     }
     Some(event)
 }
@@ -3405,6 +3546,8 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
                 "ready_state":item["ready_state"].as_str().filter(|state| matches!(*state, "closed" | "open" | "ended"))
             });
             event.as_object_mut()?.extend(media_ownership(item));
+            #[cfg(feature = "zeus-qa-trace")]
+            add_async_context(item, &mut event);
             if op == "appendBuffer" {
                 event["byte_length"] =
                     json!(opt_u64(item, "byte_length").filter(|n| *n < (1 << 53)));
@@ -3678,7 +3821,31 @@ pub(super) fn page_capture_script(
 }
 
 #[cfg(feature = "zeus-qa-trace")]
-fn async_lifecycle(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
+fn page_async_id(value: &Value) -> Option<(&str, &str)> {
+    let id = value.as_str()?;
+    let (session, serial) = id.split_once(':')?;
+    page_session_id(&json!(session))?;
+    (serial.len() <= 20
+        && serial.bytes().all(|byte| byte.is_ascii_digit())
+        && serial.parse::<u64>().ok()? > 0)
+        .then_some((session, id))
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+fn add_async_context(item: &Value, row: &mut Value) {
+    let parent = page_async_id(&item["parent_event_id"]);
+    let context = page_async_id(&item["async_context_id"]);
+    if let (Some((session, parent)), Some((other, context))) = (parent, context) {
+        if session == other && parent != context && item["causal_certainty"] == "direct" {
+            row["parent_event_id"] = json!(parent);
+            row["async_context_id"] = json!(context);
+            row["causal_certainty"] = json!("direct");
+        }
+    }
+}
+
+#[cfg(feature = "zeus-qa-trace")]
+pub(super) fn async_lifecycle(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
     const CAP: usize = 256;
     const REASONS: &[&str] = &[
         "native_promise_then_unpatched_use_cdp_async_stack",
@@ -3699,15 +3866,10 @@ fn async_lifecycle(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
     let events: Vec<_> = recent_rows(&raw["events"], CAP, window_ms)
         .filter_map(|item| {
             let validate = || {
-                let (session, serial) = item["event_id"].as_str()?.split_once(':')?;
-                page_session_id(&json!(session))?;
-                serial.parse::<u64>().ok().filter(|n| *n > 0)?;
-                let id = item["event_id"].as_str()?;
+                let (session, id) = page_async_id(&item["event_id"])?;
                 let related_id = |key: &str| {
-                    let (other, serial) = item[key].as_str()?.split_once(':')?;
-                    (session == other && serial.parse::<u64>().ok()? > 0
-                        && serial != id.split_once(':')?.1)
-                        .then_some(item[key].as_str()?)
+                    let (other, related) = page_async_id(&item[key])?;
+                    (session == other && id != related).then_some(related)
                 };
                 let parent = if item["parent_event_id"].is_null() {
                     None
@@ -3716,24 +3878,67 @@ fn async_lifecycle(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
                 };
                 let kind = item["async_kind"].as_str()?;
                 let phase = item["phase"].as_str()?;
-                if !matches!(kind, "timer" | "raf" | "microtask" | "message_channel" | "event_listener")
-                    || !matches!(phase, "registered" | "executed" | "completed" | "threw" | "cancelled")
-                    || item["causal_certainty"] != "direct"
+                let (async_id, delay) = if matches!(kind, "timer" | "raf" | "microtask" | "message_channel" | "event_listener")
+                    && matches!(phase, "registered" | "executed" | "completed" | "threw" | "cancelled")
                 {
+                    let delay = if kind == "timer" {
+                        Some(opt_u64(item, "delay_ms").filter(|n| *n <= i32::MAX as u64)?)
+                    } else {
+                        None
+                    };
+                    (Some(related_id("async_id")?), delay)
+                } else if phase == "invoked" && matches!(kind, "event_dispatch" | "media_operation" | "network_operation" | "dom_mutation" | "scriptlet") {
+                    (None, None)
+                } else {
+                    return None;
+                };
+                if item["causal_certainty"] != "direct" {
                     return None;
                 }
-                let delay = if kind == "timer" {
-                    Some(opt_u64(item, "delay_ms").filter(|n| *n <= i32::MAX as u64)?)
-                } else {
-                    None
-                };
                 let (stack, _) = sanitized_caller_attribution(item);
-                Some(json!({
-                    "event_id":id,"parent_event_id":parent,"async_id":related_id("async_id")?,
+                let mut row = json!({
+                    "event_id":id,"parent_event_id":parent,"async_id":async_id,
                     "async_kind":kind,"phase":phase,"delay_ms":delay,
                     "epoch_ms":opt_u64(item, "epoch_ms")?,"t_ms":opt_u64(item, "t_ms")?,
                     "causal_certainty":"direct","async_stack_source":"page_observer","caller_stack":stack
-                }))
+                });
+                if phase == "invoked" {
+                    let op = item["op"].as_str();
+                    let valid_op = match kind {
+                        "event_dispatch" => item["op"].is_null(),
+                        "media_operation" => matches!(op, Some("src" | "srcObject" | "load" | "play" | "pause" |
+                            "setAttribute" | "removeAttribute" | "appendBuffer" | "addSourceBuffer" |
+                            "removeSourceBuffer" | "endOfStream" | "revokeObjectURL")),
+                        "network_operation" => matches!(op, Some("fetch" | "send")),
+                        "dom_mutation" => matches!(op, Some("appendChild" | "insertBefore" | "removeChild" |
+                            "replaceChild" | "setAttribute" | "removeAttribute" | "toggleAttribute" |
+                            "append" | "prepend" | "replaceChildren" | "remove" | "insertAdjacentHTML")),
+                        "scriptlet" => matches!(op, Some("registered" | "hook_installed" | "invoked" | "handler_executed" |
+                            "applied" | "mutation" | "state_change" | "error" | "skipped" | "injected" | "started")),
+                        _ => false,
+                    };
+                    if !valid_op || kind != "event_dispatch" && (parent.is_none() || related_id("async_context_id").is_none()) {
+                        return None;
+                    }
+                    row["op"] = json!(op);
+                    row["async_context_id"] = json!(related_id("async_context_id"));
+                    if kind == "network_operation" {
+                        row["method"] = json!(item["method"].as_str().and_then(diagnostic_method));
+                        row["url"] = json!(item["url"].as_str().and_then(diagnostic_origin_path));
+                    }
+                }
+                if phase == "executed" {
+                    row["registration_event_id"] = json!(related_id("registration_event_id"));
+                }
+                if kind == "event_listener" && phase == "executed" {
+                    for key in ["registration_parent_event_id","dispatch_event_id","dispatch_parent_event_id"] {
+                        row[key] = json!(related_id(key));
+                    }
+                    for key in ["registration_caller","dispatch_caller"] {
+                        row[key] = json!(sanitized_caller_frame(&item[key]));
+                    }
+                }
+                Some(row)
             };
             let row = validate().filter(|_| seen.insert(item["event_id"].as_str().unwrap_or_default()));
             rejected += u64::from(row.is_none());
@@ -3840,12 +4045,14 @@ pub(super) fn capture_runtime_diagnostics(
                 .flatten()
                 .take(8)
                 .filter_map(|request| {
-                    Some(json!({
+                    let mut event = json!({
                         "method":diagnostic_method(request["method"].as_str()?)?,
                         "url":diagnostic_origin_path(request["url"].as_str()?)?,
                         "epoch_ms":opt_u64(request, "epoch_ms").filter(|epoch| fired.is_some_and(|fired| *epoch >= fired))?,
                         "t_ms":opt_u64(request, "t_ms")?
-                    }))
+                    });
+                    add_async_context(request, &mut event);
+                    Some(event)
                 })
                 .collect();
             if !triggered_requests.is_empty() {

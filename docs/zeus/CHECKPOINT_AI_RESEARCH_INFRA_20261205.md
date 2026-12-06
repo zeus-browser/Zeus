@@ -134,3 +134,31 @@ Start-Process "C:\Users\user\AppData\Local\Temp\zeus-cargo-ascii-target\debug\ze
 - Live WebView2 and macOS qualification remain open. The managed workspace
   denied topic branch creation and allows writes only inside the workspace.
   This entry is the handoff for the external Obsidian vault.
+
+## Task 084 / Async causality live-QA hardening
+
+- Baseline `bc66320`. The reported live observation produced 7,964 page
+  async events in about nine seconds. The 256-row buffer lost 7,708.
+  The observer now keeps 8,192 pending rows and drains acknowledged batches
+  periodically and at capture completion. SQLite stores the retained stream
+  with the settled run or job segment. The MCP reply carries counts and a
+  cursor hint. Job start accepts the same flat async options.
+- Native setup reports the CDP phase, protocol code and message, transport
+  result and recovery outcome. The recovery path enables Debugger and retries
+  depth once. The teardown lease resets depth and disables a debugger it enabled.
+- Direct page operation rows link to the running callback. Listener rows
+  carry registration and dispatch origins separately. The Promise chain
+  and its rejection semantics stay with the runtime. Direct graph traversal
+  looks up scoped parents and children by index, including across a capped
+  chronological neighborhood.
+- Synthetic coverage includes timer, microtask, dispatch, listener and
+  media calls, a 1,000-callback burst with incremental drains, memoized
+  retry across overflow, a 7,964-row cursor export and 4,500 unrelated graph
+  events. An authorized WebView2 rerun and macOS verification remain open.
+  The managed workspace denied topic branch creation. This checkpoint is the
+  repository handoff for the external Obsidian vault.
+- Windows verification passed with Node 24.18.0 and Rust 1.95.0. The Node
+  telemetry suite passed 36 tests. With the ASCII Cargo target and QA Tauri
+  configuration, `zeus_research_db` passed 23, `zeus_developer` passed 94,
+  `zeus_model` passed 130 including the flat MCP schema gate, and
+  `zeus_owner_mcp_bridge` passed 7. Formatting and scoped diff checks passed.

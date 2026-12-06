@@ -2105,7 +2105,7 @@ fn capabilities_report(
         ]
     });
     report["async_causality"] = json!({
-        "tools":[OBSERVE,EXPERIMENT],
+        "tools":[OBSERVE,EXPERIMENT,jobs::NAME],
         "options":["capture_async_causality","min_timer_ms"],
         "sources":["cdp_native","page_observer","unavailable"],
         "native_depth":16,"default_min_timer_ms":250,
@@ -3462,7 +3462,7 @@ fn store_capture_reply(
     mut reply: Value,
 ) -> Value {
     reply["tab_id"] = json!(tab.to_string());
-    let run_id = runs.record(scope, kind, &reply);
+    let run_id = runs.record_capture(scope, kind, &mut reply);
     reply["run_id"] = json!(run_id);
     if reply.to_string().len() <= MAX_CAPTURE_REPLY_BYTES {
         return reply;
@@ -3500,7 +3500,8 @@ fn store_capture_reply(
         "ok":reply["ok"],"run_id":run_id,"tab_id":reply["tab_id"],
         "script_errors":reply["script_errors"],
         "failure_stage":reply["failure_stage"],"failure_reason":reply["failure_reason"],
-        "nav_id":reply["nav_id"],"reply_truncated":true,"full_detail_in_runs_store":true
+        "nav_id":reply["nav_id"],"reply_truncated":true,"full_detail_in_runs_store":true,
+        "runtime_diagnostics":{"async_lifecycle":reply["runtime_diagnostics"]["async_lifecycle"]}
     })
 }
 
@@ -3787,13 +3788,13 @@ mod tests {
         let catalog = owner_bridge_tool_catalog_for_permissions(Some("full"), true, true);
         let capabilities = capabilities_report("full", true, true, None);
         let capture = &capabilities["async_causality"];
-        assert_eq!(capture["tools"], json!([OBSERVE, EXPERIMENT]));
+        assert_eq!(capture["tools"], json!([OBSERVE, EXPERIMENT, jobs::NAME]));
         assert_eq!(
             capture["options"],
             json!(["capture_async_causality", "min_timer_ms"])
         );
         assert_eq!(capture["event_graph_seed"], "seed_event_id");
-        for name in [OBSERVE, EXPERIMENT] {
+        for name in [OBSERVE, EXPERIMENT, jobs::NAME] {
             let tool = catalog.iter().find(|tool| tool["name"] == name).unwrap();
             let props = &tool["inputSchema"]["properties"];
             assert_eq!(props["capture_async_causality"]["default"], false);

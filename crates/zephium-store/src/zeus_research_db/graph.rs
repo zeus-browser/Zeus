@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Map, Value};
 use url::Url;
 use zephium_core::time::json_u64_ms;
@@ -182,6 +182,23 @@ impl Event {
             ("tab_id", json!(self.tab_id)),
             ("context_id", json!(self.context_id)),
             ("async_id", self.payload["async_id"].clone()),
+            ("async_context_id", self.payload["async_context_id"].clone()),
+            (
+                "registration_event_id",
+                self.payload["registration_event_id"].clone(),
+            ),
+            (
+                "registration_parent_event_id",
+                self.payload["registration_parent_event_id"].clone(),
+            ),
+            (
+                "dispatch_event_id",
+                self.payload["dispatch_event_id"].clone(),
+            ),
+            (
+                "dispatch_parent_event_id",
+                self.payload["dispatch_parent_event_id"].clone(),
+            ),
             ("delay_ms", self.payload["delay_ms"].clone()),
         ] {
             summary[field] = value;
@@ -334,13 +351,9 @@ fn observed_edges(
     include_correlated: bool,
 ) -> Vec<Vec<(usize, Basis)>> {
     let mut edges = vec![Vec::new(); events.len()];
-    let mut by_event = HashMap::<&str, Vec<usize>>::new();
     let mut by_route = HashMap::<_, Vec<(u64, usize)>>::new();
     let mut registrations = HashMap::<&str, Vec<usize>>::new();
     for (index, event) in events.iter().enumerate() {
-        if let Some(event_id) = event.event_id.as_deref() {
-            by_event.entry(event_id).or_default().push(index);
-        }
         if event.async_event() && event.payload["phase"] == "registered" && event.confirms_parent()
         {
             if let Some(id) = event.payload["async_id"]
@@ -367,21 +380,7 @@ fn observed_edges(
         rows.sort_unstable();
     }
     for (index, event) in events.iter().enumerate() {
-        if let Some(parents) = event
-            .parent_event_id
-            .as_deref()
-            .and_then(|id| by_event.get(id))
-        {
-            let mut local = parents.iter().copied().filter(|&parent| {
-                parent != index
-                    && events[parent].same_capture(event)
-                    && (!(event.async_event() || events[parent].async_event())
-                        || event.confirms_parent())
-            });
-            if let Some(parent) = local.next().filter(|_| local.next().is_none()) {
-                edges[parent].push((index, Basis::Parent));
-            }
-        } else if complete
+        if complete
             && event.parent_event_id.is_none()
             && event.async_event()
             && event.confirms_parent()
@@ -483,6 +482,176 @@ fn add_sequence_edges(events: &[Event], edges: &mut [Vec<(usize, Basis)>]) {
     }
 }
 
+fn is_direct_parent(parent: &Event, child: &Event) -> bool {
+    parent.row_id != child.row_id
+        && parent.same_capture(child)
+        && (!(parent.async_event() || child.async_event()) || child.confirms_parent())
+}
+
+fn direct_parent(conn: &Connection, scope: &str, child: &Event) -> Result<Option<Event>, String> {
+    let Some(id) = child.parent_event_id.as_deref() else {
+        return Ok(None);
+    };
+    let sql = format!(
+        "SELECT {EVENT_COLUMNS} FROM events e
+        WHERE e.scope_key=?1 AND e.run_id IS ?2 AND e.event_id=?3"
+    );
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_error)?;
+    let mut rows = stmt
+        .query(params![scope, child.run_id, id])
+        .map_err(db_error)?;
+    let mut parent = None;
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let candidate = event_row(row).map_err(db_error)?;
+        if is_direct_parent(&candidate, child) {
+            if parent.is_some() {
+                return Ok(None);
+            }
+            parent = Some(candidate);
+        }
+    }
+    Ok(parent)
+}
+
+fn direct_children(
+    conn: &Connection,
+    scope: &str,
+    parent: &Event,
+    limit: usize,
+) -> Result<Vec<Event>, String> {
+    let Some(id) = parent.event_id.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let sql = format!(
+        "SELECT {EVENT_COLUMNS} FROM events e
+        WHERE e.scope_key=?1 AND e.run_id IS ?2 AND e.parent_event_id=?3 ORDER BY e.id"
+    );
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_error)?;
+    let mut rows = stmt
+        .query(params![scope, parent.run_id, id])
+        .map_err(db_error)?;
+    let mut children = Vec::new();
+    while children.len() < limit {
+        let Some(row) = rows.next().map_err(db_error)? else {
+            break;
+        };
+        let child = event_row(row).map_err(db_error)?;
+        if is_direct_parent(parent, &child)
+            && direct_parent(conn, scope, &child)?
+                .is_some_and(|event| event.row_id == parent.row_id)
+        {
+            children.push(child);
+        }
+    }
+    Ok(children)
+}
+
+fn directly_related(
+    conn: &Connection,
+    scope: &str,
+    event: &Event,
+    forward: bool,
+    limit: usize,
+) -> Result<Vec<(Event, Basis)>, String> {
+    let mut links = Vec::new();
+    if let Some(id) = event.request_id.as_deref() {
+        let sql = format!(
+            "SELECT {EVENT_COLUMNS} FROM events e
+            WHERE e.scope_key=?1 AND e.run_id IS ?2 AND e.request_id=?3 ORDER BY e.epoch_ms,e.id"
+        );
+        let mut stmt = conn.prepare_cached(&sql).map_err(db_error)?;
+        let mut rows = stmt
+            .query(params![scope, event.run_id, id])
+            .map_err(db_error)?;
+        while links.len() < limit {
+            let Some(row) = rows.next().map_err(db_error)? else {
+                break;
+            };
+            let candidate = event_row(row).map_err(db_error)?;
+            let (from, to) = if forward {
+                (event, &candidate)
+            } else {
+                (&candidate, event)
+            };
+            if candidate.row_id != event.row_id && request_basis(from, to, false).is_some() {
+                links.push((candidate, Basis::Request));
+            }
+        }
+    }
+    let phase = event.payload["phase"].as_str();
+    let legacy = event.parent_event_id.is_none() && matches!(phase, Some("executed" | "cancelled"));
+    if !event.async_event()
+        || !event.confirms_parent()
+        || !(if forward {
+            phase == Some("registered")
+        } else {
+            legacy
+        })
+    {
+        return Ok(links);
+    }
+    let Some(id) = event.payload["async_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(links);
+    };
+    let sql = format!(
+        "SELECT {EVENT_COLUMNS} FROM events e WHERE e.scope_key=?1 AND e.run_id IS ?2
+        AND e.layer='async_causality' AND
+        CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json,'$.async_id') END=?3
+        ORDER BY e.epoch_ms,e.id"
+    );
+    let mut stmt = conn.prepare_cached(&sql).map_err(db_error)?;
+    let mut rows = stmt
+        .query(params![scope, event.run_id, id])
+        .map_err(db_error)?;
+    let mut registrations = Vec::new();
+    let mut executions = Vec::new();
+    while let Some(row) = rows.next().map_err(db_error)? {
+        let candidate = event_row(row).map_err(db_error)?;
+        if !candidate.same_capture(event)
+            || !candidate.confirms_parent()
+            || !event.payload["async_kind"].is_string()
+            || candidate.payload["async_kind"] != event.payload["async_kind"]
+        {
+            continue;
+        }
+        match candidate.payload["phase"].as_str() {
+            Some("registered") => {
+                if !registrations.is_empty() {
+                    return Ok(links);
+                }
+                registrations.push(candidate);
+            }
+            Some("executed" | "cancelled")
+                if forward && candidate.parent_event_id.is_none() && executions.len() < limit =>
+            {
+                executions.push(candidate)
+            }
+            _ => {}
+        }
+    }
+    if registrations.len() == 1 {
+        if forward {
+            if registrations[0].row_id == event.row_id {
+                links.extend(
+                    executions
+                        .into_iter()
+                        .map(|event| (event, Basis::AsyncRegistration)),
+                );
+            }
+        } else {
+            links.extend(
+                registrations
+                    .into_iter()
+                    .map(|event| (event, Basis::AsyncRegistration)),
+            );
+        }
+    }
+    Ok(links)
+}
+
 impl ZeusResearchDb {
     #[allow(clippy::too_many_arguments)]
     pub fn traverse_event_graph(
@@ -517,8 +686,12 @@ impl ZeusResearchDb {
             .and_then(|id| id.strip_prefix("ev_"))
             .and_then(|id| id.parse::<i64>().ok())
             .filter(|id| *id > 0 && seed_event_id == Some(format!("ev_{id}").as_str()));
-        let (events, seed_rows, total) = {
-            let conn = self.connection()?;
+        let conn = self.connection()?;
+        let tx = conn.unchecked_transaction().map_err(db_error)?;
+        // An exact seed and confirmed edges can be resolved entirely by indexes.
+        // Correlated edges still use the existing bounded chronological neighborhood.
+        let exact = seed_event_id.is_some() && !include_correlated;
+        let (mut events, seed_rows, total) = {
             // Seed filters intersect. The indexed union expands the matched seeds
             // into their run, navigation and request neighborhoods within scope.
             let seed_source = match (seed_event_id, seed_request_id, seed_nav_id) {
@@ -528,12 +701,18 @@ impl ZeusResearchDb {
                 (_, _, Some(_)) => "SELECT * FROM events WHERE scope_key=?1 AND nav_id=?5",
                 _ => "SELECT * FROM events WHERE scope_key=?1 AND run_id=?2",
             };
-            let sql = format!(
+            let seeds = format!(
                 "WITH seeds AS MATERIALIZED (
                     SELECT id,run_id,nav_id,request_id FROM ({seed_source})
                     WHERE (?2 IS NULL OR run_id=?2) AND (?4 IS NULL OR request_id=?4)
                       AND (?5 IS NULL OR nav_id=?5)
-                ), neighborhood AS (
+                )"
+            );
+            let sql = if exact {
+                format!("{seeds} SELECT {EVENT_COLUMNS},1 AS is_seed,count(*) OVER () AS neighborhood_size
+                    FROM seeds s JOIN events e ON e.id=s.id ORDER BY e.epoch_ms,e.id LIMIT ?7")
+            } else {
+                format!("{seeds}, neighborhood AS (
                     SELECT id FROM seeds
                     UNION SELECT e.id FROM (SELECT DISTINCT run_id FROM seeds) s
                         JOIN events e ON e.scope_key=?1 AND e.run_id=s.run_id
@@ -544,9 +723,9 @@ impl ZeusResearchDb {
                 )
                 SELECT {EVENT_COLUMNS},s.id IS NOT NULL AS is_seed,count(*) OVER () AS neighborhood_size
                 FROM neighborhood n JOIN events e ON e.id=n.id LEFT JOIN seeds s ON s.id=e.id
-                ORDER BY is_seed DESC,e.epoch_ms,e.id LIMIT ?7"
-            );
-            let mut stmt = conn.prepare(&sql).map_err(db_error)?;
+                ORDER BY is_seed DESC,e.epoch_ms,e.id LIMIT ?7")
+            };
+            let mut stmt = tx.prepare(&sql).map_err(db_error)?;
             let mut rows = stmt
                 .query(params![
                     scope_key,
@@ -589,19 +768,21 @@ impl ZeusResearchDb {
             }
         }
         let mut queue = VecDeque::new();
-        let mut visited = vec![false; events.len()];
+        let neighborhood_len = events.len();
+        let mut by_row: HashMap<_, _> = events
+            .iter()
+            .enumerate()
+            .map(|(index, event)| (event.row_id, index))
+            .collect();
+        let mut visited = HashSet::new();
         let mut nodes = Vec::new();
         let mut seed_node_ids = Vec::new();
         let mut truncated = total > events.len();
         let mut bytes = 0;
-        let mut add_node = |index: usize, seed: bool| {
-            let event = &events[index];
+        let mut add_node = |event: &Event, seed: bool, has_parent: bool| {
             let mut summary = event.summary();
             if event.parent_event_id.is_some() || event.async_event() {
-                summary["parent_status"] = json!(if reverse[index]
-                    .iter()
-                    .any(|(_, basis)| matches!(basis, Basis::Parent | Basis::AsyncRegistration))
-                {
+                summary["parent_status"] = json!(if has_parent {
                     "confirmed"
                 } else if event.parent_event_id.is_some() {
                     "unresolved"
@@ -609,7 +790,7 @@ impl ZeusResearchDb {
                     "unknown"
                 });
             }
-            let seed_id = seed.then(|| events[index].node_id());
+            let seed_id = seed.then(|| event.node_id());
             let size = summary.to_string().len()
                 + seed_id.as_ref().map_or(0, |id| json!(id).to_string().len())
                 + 2;
@@ -621,53 +802,121 @@ impl ZeusResearchDb {
             seed_node_ids.extend(seed_id);
             true
         };
+        let has_legacy_parent = |index: usize| {
+            reverse.get(index).is_some_and(|links| {
+                links
+                    .iter()
+                    .any(|(_, basis)| *basis == Basis::AsyncRegistration)
+            })
+        };
+        let parent_status = |index, event: &Event| -> Result<bool, String> {
+            if has_legacy_parent(index) || direct_parent(&tx, scope_key, event)?.is_some() {
+                return Ok(true);
+            }
+            Ok(exact
+                && event.async_event()
+                && event.parent_event_id.is_none()
+                && directly_related(&tx, scope_key, event, false, 1)?
+                    .iter()
+                    .any(|(_, basis)| *basis == Basis::AsyncRegistration))
+        };
         for index in seed_rows {
-            if !add_node(index, true) {
+            let event = &events[index];
+            if !add_node(event, true, parent_status(index, event)?) {
                 truncated = true;
                 break;
             }
-            visited[index] = true;
+            visited.insert(index);
             queue.push_back((index, 0));
         }
         let mut depth_boundary = HashSet::new();
-        let mut omitted = vec![false; events.len()];
+        let mut omitted = HashSet::new();
         let mut edge_set = HashSet::new();
         let mut traversed_edges = Vec::new();
         while let Some((index, depth)) = queue.pop_front() {
-            let mut directions = [(true, &sparse[index]), (false, &reverse[index])];
-            for (forward, links) in &mut directions {
-                if (*forward && direction == "reverse") || (!*forward && direction == "forward") {
+            for forward in [true, false] {
+                if (forward && direction == "reverse") || (!forward && direction == "forward") {
                     continue;
                 }
-                let links = links
-                    .iter()
-                    .copied()
-                    .chain(events.iter().enumerate().filter_map(|(other, event)| {
-                        if index == other {
-                            return None;
-                        }
-                        let (from, to) = if *forward {
-                            (&events[index], event)
-                        } else {
-                            (event, &events[index])
-                        };
-                        request_basis(from, to, include_correlated).map(|basis| (other, basis))
-                    }));
+                let event = &events[index];
+                let direct = if forward {
+                    let children = direct_children(&tx, scope_key, event, max_nodes + 1)?;
+                    if children.len() > max_nodes {
+                        truncated = true;
+                    }
+                    children
+                } else {
+                    direct_parent(&tx, scope_key, event)?.into_iter().collect()
+                };
+                let mut indexed: Vec<_> = direct
+                    .into_iter()
+                    .map(|event| (event, Basis::Parent))
+                    .collect();
+                if exact {
+                    let related = directly_related(&tx, scope_key, event, forward, max_nodes + 1)?;
+                    truncated |= related.len() > max_nodes;
+                    indexed.extend(related);
+                }
+                let mut links = Vec::new();
+                for (event, basis) in indexed {
+                    let other = *by_row.entry(event.row_id).or_insert_with(|| {
+                        events.push(event);
+                        events.len() - 1
+                    });
+                    links.push((other, basis));
+                }
+                links.extend(
+                    if forward {
+                        sparse.get(index)
+                    } else {
+                        reverse.get(index)
+                    }
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+                );
+                let event = &events[index];
+                if !exact
+                    && (event.request_id.is_some()
+                        || include_correlated
+                            && matches!(event.kind(), "data_consumption" | "scriptlet_trace"))
+                {
+                    links.extend(events[..neighborhood_len].iter().enumerate().filter_map(
+                        |(other, candidate)| {
+                            if index == other {
+                                return None;
+                            }
+                            let (from, to) = if forward {
+                                (event, candidate)
+                            } else {
+                                (candidate, event)
+                            };
+                            request_basis(from, to, include_correlated).map(|basis| (other, basis))
+                        },
+                    ));
+                }
                 for (other, basis) in links {
-                    if !visited[other] {
+                    if !visited.contains(&other) {
                         if depth == max_depth {
                             depth_boundary.insert(other);
                             continue;
                         }
-                        if omitted[other] || !add_node(other, false) {
-                            omitted[other] = true;
+                        if omitted.contains(&other) {
+                            continue;
+                        }
+                        let event = &events[other];
+                        let parent = (forward
+                            && matches!(basis, Basis::Parent | Basis::AsyncRegistration))
+                            || parent_status(other, event)?;
+                        if !add_node(event, false, parent) {
+                            omitted.insert(other);
                             truncated = true;
                             continue;
                         }
-                        visited[other] = true;
+                        visited.insert(other);
                         queue.push_back((other, depth + 1));
                     }
-                    let (from, to) = if *forward {
+                    let (from, to) = if forward {
                         (index, other)
                     } else {
                         (other, index)
@@ -678,7 +927,9 @@ impl ZeusResearchDb {
                 }
             }
         }
-        truncated |= depth_boundary.into_iter().any(|index| !visited[index]);
+        truncated |= depth_boundary
+            .into_iter()
+            .any(|index| !visited.contains(&index));
         let mut edges = Vec::new();
         for (from, to, basis) in traversed_edges {
             let (edge_kind, confidence, basis) = basis.evidence();
@@ -702,7 +953,7 @@ impl ZeusResearchDb {
         Ok(json!({
             "ok":true,"direction":direction,"max_depth":max_depth,"include_correlated":include_correlated,
             "seed_node_ids":seed_node_ids,"nodes":nodes,"edges":edges,"truncated":truncated,
-            "completeness":{"total_nodes_in_scope":total,"returned_nodes":nodes.len(),"returned_edges":edges.len()}
+            "completeness":{"total_nodes_in_scope":(!exact).then_some(total),"returned_nodes":nodes.len(),"returned_edges":edges.len()}
         }))
     }
 

@@ -779,7 +779,7 @@ test("SPA playing requires a session loaded after the transition", () => {
     assert.notEqual(nav.events[1].first_playing_session_id, nav.events[0].first_playing_session_id);
 });
 
-function installMediaProbe(observed = true, location = new URL("https://example.test/start")) {
+function installMediaProbe(observed = true, location = new URL("https://example.test/start"), overrides = {}) {
     const addError = new DOMException("cannot add buffer", "NotSupportedError");
     const appendError = new DOMException("cannot append buffer", "QuotaExceededError");
     const loadError = new DOMException("load failed: ?token=secret", "InvalidStateError");
@@ -853,7 +853,7 @@ function installMediaProbe(observed = true, location = new URL("https://example.
     }
     return {
         ...installProbe({ MediaSource, SourceBuffer, HTMLMediaElement, Element, DOMException,
-            URL: PageUrl, location }, "top_frame", observed),
+            URL: PageUrl, location, ...overrides }, "top_frame", observed),
         addError, appendError, loadError, removeError,
     };
 }
@@ -1961,21 +1961,149 @@ test("async lifecycle reports dropped events and stops admitting work for an exp
     const diag = page.__zeusQaRuntimeDiag;
     assert.equal(diag.configure("run1", 0, true, 20, false), true);
     assert.equal(diag.configure("run2", 0, true, 20, false), false);
-    for (let i = 0; i < 100; i++) page.queueMicrotask(() => {});
+    for (let i = 0; i < 2800; i++) page.queueMicrotask(() => {});
     for (const callback of pending) callback();
     const report = diag.async_lifecycle;
-    assert.equal(report.total_events, 300);
-    assert.equal(report.events.length, 256);
-    assert.equal(report.dropped_count, 44);
+    assert.equal(report.total_events, 8400);
+    assert.equal(report.events.length, 8192);
+    assert.equal(report.dropped_count, 208);
+    assert.deepEqual({ ...report.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1000 });
     assert.equal(report.truncated, true);
     assert.ok(report.unobserved_reasons.includes("event_listeners_require_document_start"));
     at(21);
     page.queueMicrotask(() => {});
     pending.at(-1)();
-    assert.equal(diag.async_lifecycle.total_events, 300);
+    assert.equal(diag.async_lifecycle.total_events, 8400);
     assert.equal(diag.configure("run2", 0, true, 20, false), true);
     diag.stop("run1");
     page.queueMicrotask(() => {});
     pending.at(-1)();
     assert.equal(diag.async_lifecycle.total_events, 3);
+});
+
+test("incremental batches retain the timer, microtask, dispatch and media causal chain", () => {
+    const run = enabled => {
+        const pending = [];
+        class Target extends EventTarget {}
+        const { page, at, fire, loadError, appendError } = installMediaProbe(
+            true, new URL("https://example.test/neutral"), {
+                EventTarget: Target, Event, queueMicrotask: callback => { pending.push(callback); },
+                fetch: () => "fetch-result",
+            },
+        );
+        const promiseThen = runInNewContext("Promise.prototype.then", page);
+        const diag = page.__zeusQaRuntimeDiag;
+        assert.equal(diag.configure("neutral", 0, enabled, 100, true), true);
+        const order = [], returns = [], events = [];
+        const target = new Target();
+        const video = new page.HTMLMediaElement();
+        const source = new page.MediaSource();
+        const buffer = source.addSourceBuffer("video/mp4");
+        const listener = event => {
+            order.push("listener");
+            event.preventDefault();
+            returns.push(video.load());
+            returns.push(buffer.appendBuffer(new Uint8Array(4)));
+            video.failLoad = true;
+            assert.throws(() => video.load(), error => error === loadError);
+            assert.throws(() => buffer.appendBuffer(null), error => error === appendError);
+            returns.push(page.fetch("https://example.test/asset?secret=discard"));
+            video.setAttribute("class", "changed");
+            page.__zeusQaScriptletTrace.record({ phase:"invoked", scriptlet:"fixture" });
+        };
+        let total = 0, batches = 0;
+        const drain = () => {
+            let result;
+            while ((result = diag.drainAsyncLifecycle("neutral", 128))?.events.length) {
+                batches++;
+                events.push(...result.events);
+                assert.equal(result.dropped_count, 0);
+                assert.equal(result.dropped_range, null);
+                assert.equal(result.truncated, false);
+                total = result.total_events;
+            }
+        };
+        const registerTimer = page.setTimeout(function registerListener() {
+            order.push("register");
+            returns.push(target.addEventListener("go", listener));
+        }, 1);
+        at(1);
+        fire(registerTimer);
+        drain();
+        const mainTimer = page.setTimeout(function startChain() {
+            order.push("timer");
+            returns.push(page.queueMicrotask(function dispatchInMicrotask() {
+                order.push("microtask");
+                returns.push(target.dispatchEvent(new Event("go", { cancelable:true })));
+            }));
+        }, 5);
+        at(6);
+        fire(mainTimer);
+        pending.shift()();
+        target.removeEventListener("go", listener);
+        returns.push(target.dispatchEvent(new Event("go")));
+        drain();
+        for (let group = 0; group < 10; group++) {
+            for (let i = 0; i < 100; i++) page.queueMicrotask(() => {});
+            for (const callback of pending.splice(0)) callback();
+            drain();
+        }
+        assert.equal(runInNewContext("Promise.prototype.then", page), promiseThen);
+        assert.equal(diag.async_lifecycle?.events.length ?? 0, 0);
+        return { order, returns, events, total, batches };
+    };
+    const off = run(false), on = run(true);
+    assert.deepEqual(on.order, off.order);
+    assert.deepEqual(on.order, ["register", "timer", "microtask", "listener"]);
+    assert.deepEqual(on.returns, off.returns);
+    assert.ok(on.batches >= 20);
+    assert.equal(on.events.length, on.total);
+    assert.equal(new Set(on.events.map(row => row.event_id)).size, on.total);
+    const byId = new Map(on.events.map(row => [row.event_id, row]));
+    const parent = row => byId.get(row.parent_event_id);
+    const media = on.events.find(row => row.async_kind === "media_operation" && row.op === "load");
+    const listener = parent(media), dispatch = parent(listener);
+    const microtask = parent(dispatch), timer = parent(microtask);
+    assert.deepEqual([media, listener, dispatch, microtask, timer].map(row => row.async_kind),
+        ["media_operation", "event_listener", "event_dispatch", "microtask", "timer"]);
+    assert.equal(timer.delay_ms, 5);
+    assert.equal(media.async_context_id, listener.async_id);
+    assert.equal(listener.dispatch_event_id, dispatch.event_id);
+    assert.equal(listener.dispatch_parent_event_id, microtask.event_id);
+    const registered = byId.get(listener.registration_event_id);
+    assert.equal(registered.phase, "registered");
+    assert.equal(registered.parent_event_id, listener.registration_parent_event_id);
+    assert.notEqual(listener.registration_parent_event_id, listener.dispatch_parent_event_id);
+    assert.ok([media, listener, dispatch, microtask, timer].every(row => row.causal_certainty === "direct"));
+    for (const [kind, op] of [
+        ["media_operation", "appendBuffer"], ["network_operation", "fetch"],
+        ["dom_mutation", "setAttribute"], ["scriptlet", "invoked"],
+    ]) {
+        const row = on.events.find(row => row.async_kind === kind && row.op === op);
+        assert.equal(row.parent_event_id, listener.event_id);
+        assert.equal(row.async_context_id, listener.async_id);
+    }
+});
+
+test("a native drain retry preserves its unacknowledged batch across overflow", () => {
+    const pending = [];
+    const { page, at } = installProbe({ queueMicrotask: callback => pending.push(callback) });
+    const diag = page.__zeusQaRuntimeDiag;
+    assert.equal(diag.configure("capture", 0, true, 100, false), true);
+    const burst = size => {
+        for (let i = 0; i < size; i++) page.queueMicrotask(() => {});
+        for (const callback of pending.splice(0)) callback();
+    };
+    burst(4);
+    const first = diag.drainAsyncLifecycle("capture", 3, false, 0);
+    assert.equal(first.next_index, 3);
+    at(5);
+    burst(2730);
+    const retry = diag.drainAsyncLifecycle("capture", 3, true, 0);
+    assert.deepEqual(retry.events, first.events);
+    const next = diag.drainAsyncLifecycle("capture", 3, true, 3);
+    assert.equal(next.first_index, 10);
+    assert.equal(next.first_index - first.next_index, 7);
+    assert.equal(next.total_events, 8202);
+    assert.deepEqual({ ...next.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1000 });
 });
