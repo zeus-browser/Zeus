@@ -168,6 +168,10 @@ pub struct ZeusNativeDocumentWitness {
     pub committed_generation: u64,
 }
 
+/// Synchronous archive for a screenshot captured against the current QA document.
+#[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
+pub type ZeusScreenshotArchive = Box<dyn Fn(&mut serde_json::Value, &[u8], bool) + Send + 'static>;
+
 /// Coarse numeric facts obtained inside the Windows native WebView2 host.
 /// A `None` field means **not observed**, not zero. No page data or identity.
 #[cfg(all(target_os = "windows", feature = "zeus"))]
@@ -2093,6 +2097,7 @@ impl WebviewEngine {
         &self,
         document: ZeusNativeDocumentWitness,
         action_json: serde_json::Value,
+        screenshot_archive: Option<ZeusScreenshotArchive>,
         revoked: Arc<std::sync::atomic::AtomicBool>,
         deadline: std::time::Instant,
         done: impl FnOnce(Option<serde_json::Value>) + Send + 'static,
@@ -2109,6 +2114,7 @@ impl WebviewEngine {
                 platform::windows::zeus_developer_actions::page_action(
                     view,
                     action_json,
+                    screenshot_archive,
                     deadline,
                     current,
                     Box::new(done),

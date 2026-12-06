@@ -152,6 +152,10 @@ impl ZeusResearchDb {
         Self::initialize(Connection::open_in_memory().map_err(db_error)?, None)
     }
 
+    pub fn is_durable(&self) -> bool {
+        self.path.is_some()
+    }
+
     fn initialize(mut conn: Connection, path: Option<PathBuf>) -> Result<Self, String> {
         conn.busy_timeout(Duration::from_millis(5000))
             .map_err(db_error)?;

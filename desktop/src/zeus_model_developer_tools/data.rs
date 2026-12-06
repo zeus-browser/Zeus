@@ -630,7 +630,7 @@ pub(super) fn definition() -> WorkModelTool {
             "sql":{"type":"string","minLength":1,"maxLength":8192,"description":"One read-only SQLite statement for sql or save_query. Pass either sql or query_name to the sql operation."},
             "query_name":query_name,
             "description":{"type":"string","description":"Optional saved-query description."},
-            "blob_id":{"type":"string","minLength":1,"description":"Blob identifier returned by list_blobs or a CDP response."},
+            "blob_id":{"type":"string","minLength":1,"description":"Blob identifier returned by list_blobs, a screenshot or a CDP response."},
             "label":{"type":"string","description":"Optional snapshot label."},
             "state_json":{"description":"JSON value to store for save_snapshot. Supply either state_json or run_id."},
             "snapshot_id":snapshot_id,"left_snapshot_id":snapshot_id,"right_snapshot_id":snapshot_id,

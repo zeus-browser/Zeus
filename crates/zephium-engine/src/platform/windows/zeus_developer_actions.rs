@@ -37,6 +37,9 @@ const MAX_REPLY_BYTES: usize = 512 * 1024;
 const MAX_RUNTIME_REPLY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 96 * 1024;
 const MAX_CAPTURE_BYTES: usize = 1024 * 1024;
+const MAX_SCREENSHOT_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SCREENSHOT_REPLY_BYTES: usize = MAX_SCREENSHOT_BYTES.div_ceil(3) * 4 + 1024;
+const INLINE_SCREENSHOT_BYTES: usize = 384 * 1024;
 const CLEANUP_REPORT_RESERVE: usize = 4 * 1024;
 const MAX_BATCH_STEPS: usize = 12;
 const MAX_SELECTOR_BYTES: usize = 1024;
@@ -70,6 +73,28 @@ pub(crate) fn developer_script_allowed(script: &str) -> bool {
         "type='password'",
     ];
     !BLOCKED.iter().any(|needle| lower.contains(needle))
+}
+
+fn condition_script_allowed(script: &str) -> bool {
+    let lower = script.to_ascii_lowercase();
+    developer_script_allowed(script)
+        && !body_store::text_has_credentials(script)
+        && ![
+            "cookie",
+            "password",
+            "passwd",
+            "authorization",
+            "auth_token",
+            "authtoken",
+            "access_token",
+            "accesstoken",
+            "refresh_token",
+            "refreshtoken",
+            "id_token",
+            "idtoken",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 pub(crate) fn redact_sensitive_json(value: &mut Value) {
@@ -113,10 +138,10 @@ pub(crate) fn redact_sensitive_json(value: &mut Value) {
 }
 
 pub(crate) fn eval_js_expression(source: &str) -> String {
-    js_expression(source, false)
+    js_expression(source, false, false)
 }
 
-fn js_expression(source: &str, typed: bool) -> String {
+fn js_expression(source: &str, typed: bool, predicate: bool) -> String {
     let encoded = serde_json::to_string(source).unwrap_or_else(|_| "\"\"".into());
     format!(
         r#"(async () => {{
@@ -128,10 +153,12 @@ fn js_expression(source: &str, typed: bool) -> String {
     }} catch {{
       __fn = new Function('return (async () => {{ ' + __src + ' }})()');
     }}
-    const __res = await __fn();
+    let __res = await __fn();
+    if ({predicate} && typeof __res === 'function') __res = await __res();
     if (!{typed}) return {{ ok: true, value: __res === undefined ? null : __res }};
-    if (__res === undefined) return {{ ok: true, value_kind: 'undefined' }};
-    if (__res === null) return {{ ok: true, value_kind: 'null', value: null }};
+    const matched = !!__res;
+    if (__res === undefined) return {{ ok: true, matched, value_kind: 'undefined' }};
+    if (__res === null) return {{ ok: true, matched, value_kind: 'null', value: null }};
     try {{
       const encoded = JSON.stringify(__res, (_, value) => {{
         if (typeof value === 'bigint' || typeof value === 'symbol' ||
@@ -140,9 +167,9 @@ fn js_expression(source: &str, typed: bool) -> String {
         }}
         return value;
       }});
-      return {{ ok: true, value_kind: 'value', value: JSON.parse(encoded) }};
+      return {{ ok: true, matched, value_kind: 'value', value: JSON.parse(encoded) }};
     }} catch {{
-      return {{ ok: false, value_kind: 'non_serializable' }};
+      return {{ ok: {predicate}, matched, value_kind: 'non_serializable' }};
     }}
   }} catch (err) {{
     return {{ ok: false, error: {{
@@ -324,12 +351,31 @@ enum Action<'a> {
         stop_on_error: bool,
     },
     EvalJs(&'a str),
+    WaitForCondition {
+        source: &'a str,
+        interval_ms: u64,
+        timeout_ms: u64,
+    },
     Screenshot {
         format: &'static str,
         quality: u8,
-        selector: Option<&'a str>,
+        area: ScreenshotArea<'a>,
+        capture_beyond_viewport: bool,
     },
     AdblockLog,
+}
+
+#[derive(Debug)]
+enum ScreenshotArea<'a> {
+    Viewport,
+    Selector(&'a str),
+    Ref(&'a str),
+    Rect {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    },
 }
 
 impl<'a> Action<'a> {
@@ -473,22 +519,64 @@ impl<'a> Action<'a> {
                     None => 65,
                     Some(n) => n.as_u64().filter(|n| (1..=100).contains(n))? as u8,
                 };
-                let selector = if fields.contains_key("selector") {
+                let area = if fields.contains_key("selector") {
                     let value = selector(MAX_SELECTOR_BYTES)?;
                     if !query_selector_allowed(value) {
                         return None;
                     }
-                    Some(value)
+                    ScreenshotArea::Selector(value)
+                } else if fields.contains_key("ref") {
+                    ScreenshotArea::Ref(element_ref(args)?)
+                } else if ["x", "y", "width", "height"]
+                    .iter()
+                    .any(|key| fields.contains_key(*key))
+                {
+                    let (x, y) = point(args)?;
+                    let width = args["width"]
+                        .as_f64()
+                        .filter(|n| (0.0..=MAX_COORDINATE).contains(n))?;
+                    let height = args["height"]
+                        .as_f64()
+                        .filter(|n| (0.0..=MAX_COORDINATE).contains(n))?;
+                    ScreenshotArea::Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    }
                 } else {
-                    None
+                    ScreenshotArea::Viewport
+                };
+                let capture_beyond_viewport = match args.get("capture_beyond_viewport") {
+                    Some(flag) => flag.as_bool()?,
+                    None => false,
+                };
+                let allowed: &[_] = match area {
+                    ScreenshotArea::Viewport => &["format", "quality", "capture_beyond_viewport"],
+                    ScreenshotArea::Selector(_) => {
+                        &["format", "quality", "capture_beyond_viewport", "selector"]
+                    }
+                    ScreenshotArea::Ref(_) => {
+                        &["format", "quality", "capture_beyond_viewport", "ref"]
+                    }
+                    ScreenshotArea::Rect { .. } => &[
+                        "format",
+                        "quality",
+                        "capture_beyond_viewport",
+                        "x",
+                        "y",
+                        "width",
+                        "height",
+                    ],
                 };
                 (
                     Self::Screenshot {
                         format,
                         quality,
-                        selector,
+                        area,
+                        capture_beyond_viewport,
                     },
-                    &["format", "quality", "selector"],
+                    allowed,
                 )
             }
             "eval_js" => {
@@ -497,6 +585,28 @@ impl<'a> Action<'a> {
                     return None;
                 }
                 (Self::EvalJs(source), &["script"])
+            }
+            "wait_for_condition" => {
+                let source = args.get("script")?.as_str()?;
+                if !condition_script_allowed(source) {
+                    return None;
+                }
+                let interval_ms = match args.get("interval_ms") {
+                    Some(value) => value.as_u64().filter(|n| (50..=5000).contains(n))?,
+                    None => 200,
+                };
+                let timeout_ms = match args.get("timeout_ms") {
+                    Some(value) => value.as_u64().filter(|n| (100..=30_000).contains(n))?,
+                    None => 5000,
+                };
+                (
+                    Self::WaitForCondition {
+                        source,
+                        interval_ms,
+                        timeout_ms,
+                    },
+                    &["script", "interval_ms", "timeout_ms"],
+                )
             }
             _ => return None,
         };
@@ -703,6 +813,7 @@ impl Target {
         done: impl FnOnce(Option<Value>) + 'static,
     ) {
         let limit = match method {
+            "Page.captureScreenshot" => MAX_SCREENSHOT_REPLY_BYTES,
             "Runtime.evaluate"
                 if matches!(
                     params["expression"].as_str(),
@@ -1347,70 +1458,195 @@ fn click(target: Target, coordinates: Option<Value>, done: Done) {
 }
 
 const SCREENSHOT_AREA: &str = r#"
-const el = a.selector === null ? null : document.querySelector(a.selector);
-if (a.selector !== null && (!el || !onscreen(el))) return null;
-const r = el ? el.getBoundingClientRect() :
-    {left:0, top:0, right:innerWidth, bottom:innerHeight};
-const left = Math.max(r.left,0), top = Math.max(r.top,0);
-const right = Math.min(r.right,innerWidth), bottom = Math.min(r.bottom,innerHeight);
-if (right <= left || bottom <= top) return null;
-// Pixels cannot be scrubbed with JSON redaction. Refuse sensitive surfaces
-// and embedded documents that cannot be checked by the main-frame recipe.
-if (/(?:^|\.)(?:accounts|login|auth|checkout|payments?)\./i.test(location.hostname) ||
-    /(?:^|[/_-])(?:login|log-in|signin|sign-in|checkout|payment|oauth|password|2fa)(?:$|[/_-])/i.test(location.pathname)) return null;
-const privatePixels = sensitive + ',[autocomplete^="cc-" i],[autocomplete="webauthn" i],' +
-    'input[type=email i],input[type=tel i],textarea,[contenteditable],iframe,frame,embed,object';
-const controls = document.querySelectorAll(privatePixels);
-if (controls.length > 500) return null;
-for (const node of controls) {
-    const box = node.getBoundingClientRect();
-    if (box.right > left && box.left < right && box.bottom > top && box.top < bottom &&
-        getComputedStyle(node).visibility !== 'hidden') return null;
+let el = null;
+if (a.selector !== undefined) el = document.querySelector(a.selector);
+if (a.ref !== undefined && window.__zeusQaRefUrl === location.href) {
+    el = window.__zeusQaRefs?.get(a.ref);
 }
-return {x:left + scrollX, y:top + scrollY, width:right-left, height:bottom-top, scale:1};
+if ((a.selector !== undefined || a.ref !== undefined) &&
+    (!el?.isConnected || el.ownerDocument !== document)) return 'element_not_found';
+
+// Pixels cannot be scrubbed by JSON redaction. Check overlap against the
+// actual clip, including the portions outside the viewport.
+if (/(?:^|\.)(?:accounts|login|auth|checkout|payments?)\./i.test(location.hostname) ||
+    /(?:^|[/_-])(?:login|log-in|signin|sign-in|checkout|payment|oauth|password|2fa)(?:$|[/_-])/i.test(location.pathname)) return 'sensitive_control_blocked';
+const privatePixels = sensitive + ',[autocomplete^="cc-" i],[autocomplete~="webauthn" i],' +
+    'input[type=email i],input[type=tel i],textarea,[contenteditable],iframe,frame,embed,object,' +
+    'input[name*="token" i],input[name*="password" i],input[name*="otp" i]';
+if (el && (credential(el) || el.closest(privatePixels))) return 'sensitive_control_blocked';
+if (el && getComputedStyle(el).visibility !== 'visible') return 'zero_size';
+const r = el ? el.getBoundingClientRect() : a.rect ?
+    {left:a.rect.x-scrollX, top:a.rect.y-scrollY,
+     right:a.rect.x+a.rect.width-scrollX, bottom:a.rect.y+a.rect.height-scrollY} :
+    {left:0, top:0, right:innerWidth, bottom:innerHeight};
+const beyond = a.capture_beyond_viewport;
+const left = Math.max(r.left, beyond ? -scrollX : 0);
+const top = Math.max(r.top, beyond ? -scrollY : 0);
+const right = beyond ? r.right : Math.min(r.right,innerWidth);
+const bottom = beyond ? r.bottom : Math.min(r.bottom,innerHeight);
+if (right <= left || bottom <= top) return 'zero_size';
+const width = right-left, height = bottom-top;
+if (width > 32768 || height > 32768 || width*height*devicePixelRatio**2 > 32*1024*1024) {
+    return 'size_limit_exceeded';
+}
+const overlaps = node => {
+    const box = node.getBoundingClientRect();
+    return box.right > left && box.left < right && box.bottom > top && box.top < bottom &&
+        getComputedStyle(node).visibility !== 'hidden';
+};
+let checked = 0;
+const roots = [document];
+for (let i = 0; i < roots.length; i++) {
+    for (const node of roots[i].querySelectorAll(privatePixels + ',label')) {
+        if (++checked > 500) return 'sensitive_control_blocked';
+        if ((node.localName !== 'label' || node.control?.matches(privatePixels)) &&
+            overlaps(node)) return 'sensitive_control_blocked';
+    }
+    for (const node of roots[i].querySelectorAll('*')) {
+        if (node.shadowRoot) roots.push(node.shadowRoot);
+    }
+}
+return {x:left + scrollX, y:top + scrollY, width, height, scale:1};
 "#;
+
+type ScreenshotArchive = Rc<crate::ZeusScreenshotArchive>;
+
+fn screenshot_failure(kind: &str, beyond: bool) -> Value {
+    let error = match kind {
+        "sensitive_control_blocked" => {
+            "Screenshot region overlaps sensitive controls or an unchecked embedded document."
+        }
+        "element_not_found" => "Screenshot target was not found in the current document.",
+        "zero_size" => "Screenshot region has no capturable area.",
+        "size_limit_exceeded" => "Screenshot exceeds the allowed pixel or image byte limit.",
+        _ => "Screenshot capture could not be confirmed.",
+    };
+    json!({"ok":false,"action":"screenshot","screenshot_error_kind":kind,
+        "capture_beyond_viewport":beyond,"error":error})
+}
+
+fn screenshot_params(format: &str, quality: u8, clip: Option<&Value>, beyond: bool) -> Value {
+    let mut params = json!({"format":format,"fromSurface":true,"captureBeyondViewport":beyond});
+    if format == "jpeg" {
+        params["quality"] = json!(quality);
+    }
+    if let Some(clip) = clip {
+        params["clip"] = clip.clone();
+    }
+    params
+}
+
+fn screenshot_should_spill(encoded_len: usize, in_batch: bool) -> bool {
+    in_batch || encoded_len > INLINE_SCREENSHOT_BYTES
+}
 
 fn screenshot(
     target: Target,
     context: Option<i64>,
-    format: &'static str,
-    quality: u8,
-    selector: Option<&str>,
+    action: Action<'_>,
+    archive: Option<ScreenshotArchive>,
+    in_batch: bool,
     done: Done,
 ) {
-    let expression = script(SCREENSHOT_AREA, json!({"selector":selector}));
-    let clip = selector.is_some();
+    let Action::Screenshot {
+        format,
+        quality,
+        area,
+        capture_beyond_viewport: beyond,
+    } = action
+    else {
+        unreachable!()
+    };
+    let mut args = json!({"capture_beyond_viewport":beyond});
+    let clip = !matches!(area, ScreenshotArea::Viewport);
+    match area {
+        ScreenshotArea::Viewport => {}
+        ScreenshotArea::Selector(selector) => args["selector"] = json!(selector),
+        ScreenshotArea::Ref(reference) => args["ref"] = json!(reference),
+        ScreenshotArea::Rect {
+            x,
+            y,
+            width,
+            height,
+        } => args["rect"] = json!({"x":x,"y":y,"width":width,"height":height}),
+    }
+    let expression = script(SCREENSHOT_AREA, args);
     let capture = target.clone();
+    let fail = move |kind: &str| Some(screenshot_failure(kind, beyond));
     target.with_world(context, move |context| {
         let Some(context) = context else {
-            done(None);
+            done(fail("capture_failed"));
             return;
         };
         let next = capture.clone();
-        capture.evaluate(context, expression, false, move |area| {
-            let Some(area) = area.filter(Value::is_object) else {
-                done(Some(json!({"ok":false,"error":"Screenshot area is unavailable or contains sensitive controls"})));
-                return;
+        capture.evaluate(context, expression.clone(), false, move |area| {
+            let area = match area {
+                Some(area) if area.is_object() => area,
+                Some(kind) if kind.is_string() => {
+                    done(fail(kind.as_str().expect("string classification")));
+                    return;
+                }
+                _ => {
+                    done(fail("capture_failed"));
+                    return;
+                }
             };
-            let mut params = json!({"format":format,"quality":quality,"fromSurface":true});
-            if clip {
-                params["clip"] = area;
-            }
+            let params =
+                screenshot_params(format, quality, (clip || beyond).then_some(&area), beyond);
             let current = next.clone();
             next.command("Page.captureScreenshot", params, move |reply| {
-                done(reply.filter(|_| current.active()).and_then(|mut reply| {
-                    let oversized = reply["oversized"] == true ||
-                        reply["data"].as_str().is_some_and(|data| data.len() > 384 * 1024);
-                    if oversized {
-                        return Some(json!({"ok":false,"error":"screenshot exceeds 384 KiB; retry with format=jpeg or lower quality"}));
+                let Some(mut reply) = reply.filter(|_| current.active()) else {
+                    done(fail("capture_failed"));
+                    return;
+                };
+                if reply["oversized"] == true {
+                    done(fail("size_limit_exceeded"));
+                    return;
+                }
+                let encoded = reply["data"].take();
+                let Some(data) = encoded.as_str().filter(|data| !data.is_empty()) else {
+                    done(fail("capture_failed"));
+                    return;
+                };
+                let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
+                    done(fail("capture_failed"));
+                    return;
+                };
+                if bytes.len() > MAX_SCREENSHOT_BYTES {
+                    done(fail("size_limit_exceeded"));
+                    return;
+                }
+                let mime = if format == "png" {
+                    "image/png"
+                } else {
+                    "image/jpeg"
+                };
+                let spill = screenshot_should_spill(data.len(), in_batch);
+                // Check the same region again before making captured pixels durable.
+                let finish = current.clone();
+                current.evaluate(context, expression, false, move |checked| {
+                    if checked.as_ref() != Some(&area) || !finish.active() {
+                        let kind = checked
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .unwrap_or("capture_failed");
+                        done(fail(kind));
+                        return;
                     }
-                    let data = reply.get_mut("data")?;
-                    let encoded = data.as_str()?;
-                    let bytes = (encoded.len() / 4 * 3)
-                        .checked_sub(encoded.bytes().rev().take_while(|b| *b == b'=').count())?;
-                    let mime_type = if format == "png" { "image/png" } else { "image/jpeg" };
-                    Some(json!({"ok":true,"action":"screenshot","mime_type":mime_type,"bytes":bytes,"base64":data.take()}))
-                }));
+                    let mut result = json!({"ok":true,"action":"screenshot","mime":mime,
+                        "mime_type":mime,"byte_len":bytes.len(),"bytes":bytes.len(),
+                        "capture_beyond_viewport":beyond});
+                    if let Some(archive) = archive {
+                        archive(&mut result, &bytes, spill);
+                    } else if spill {
+                        done(fail("capture_failed"));
+                        return;
+                    }
+                    if !spill {
+                        result["base64"] = encoded;
+                    }
+                    done(Some(result));
+                });
             });
         });
     });
@@ -1419,6 +1655,7 @@ fn screenshot(
 pub(crate) fn page_action(
     view: &wry::WebView,
     args: Value,
+    archive: Option<crate::ZeusScreenshotArchive>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
     done: Done,
@@ -1443,7 +1680,15 @@ pub(crate) fn page_action(
             steps,
             stop_on_error,
         } => {
-            page_action_batch(view, steps, stop_on_error, deadline, current, done);
+            page_action_batch(
+                view,
+                steps,
+                stop_on_error,
+                archive.map(Rc::new),
+                deadline,
+                current,
+                done,
+            );
         }
         action => {
             let target = Target {
@@ -1458,7 +1703,7 @@ pub(crate) fn page_action(
                     }),
                 );
             } else {
-                execute_action(target, None, action, done);
+                execute_action(target, None, action, archive.map(Rc::new), false, done);
             }
         }
     }
@@ -1468,13 +1713,163 @@ fn adblock_log(decisions: Vec<Value>) -> Value {
     json!({"ok":true,"action":"adblock_log","adblock_decisions":decisions})
 }
 
-fn execute_action(target: Target, context: Option<i64>, action: Action<'_>, done: Done) {
+struct ConditionWait {
+    target: Target,
+    expression: String,
+    started: Instant,
+    deadline: Instant,
+    interval: Duration,
+    polls: Cell<u32>,
+    last: RefCell<Value>,
+    done: Completion,
+}
+
+impl ConditionWait {
+    fn start(target: Target, source: &str, interval_ms: u64, timeout_ms: u64, done: Done) {
+        let started = Instant::now();
+        let deadline = (started + Duration::from_millis(timeout_ms))
+            .min(target.deadline - Duration::from_millis(50));
+        Rc::new(Self {
+            target,
+            expression: js_expression(source, true, true),
+            started,
+            deadline,
+            interval: Duration::from_millis(interval_ms),
+            polls: Cell::new(0),
+            last: RefCell::new(json!({"value_kind":"unobserved"})),
+            done: Rc::new(RefCell::new(Some(done))),
+        })
+        .poll();
+    }
+
+    fn finish(&self, mut reply: Value, matched: bool, timed_out: bool) {
+        if !(self.target.current)() {
+            reply = json!({"ok":false,"value_kind":"navigation_interrupted","error_kind":"document_changed"});
+        } else {
+            reply["matched"] = json!(matched);
+            reply["timed_out"] = json!(timed_out);
+            if let Some(result) = reply
+                .as_object_mut()
+                .and_then(|fields| fields.remove("result"))
+            {
+                reply["last_value"] = result;
+            }
+        }
+        reply["action"] = json!("wait_for_condition");
+        reply["waited_ms"] = json!(self.started.elapsed().as_millis() as u64);
+        reply["poll_count"] = json!(self.polls.get());
+        settle(&self.done, Some(reply));
+    }
+
+    fn expire(&self) {
+        let mut reply = self.last.take();
+        reply["ok"] = json!(true);
+        self.finish(reply, false, true);
+    }
+
+    fn poll(self: Rc<Self>) {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || !self.target.active() {
+            self.expire();
+            return;
+        }
+        let expired = self.clone();
+        let Some(timer) = super::schedule_browser_timeout(remaining, move || expired.expire())
+        else {
+            self.finish(
+                json!({"ok":false,"value_kind":"evaluation_unavailable"}),
+                false,
+                false,
+            );
+            return;
+        };
+        self.polls.set(self.polls.get() + 1);
+        let next = self.clone();
+        Target::command_raw(
+            &self.target.core,
+            "Runtime.evaluate",
+            json!({"expression":self.expression,"returnByValue":true,"awaitPromise":true,
+                "silent":true,"timeout":remaining.as_millis().max(1) as u64}),
+            move |reply| {
+                drop(timer);
+                if next.done.borrow().is_none() {
+                    return;
+                }
+                if !next.target.active() || Instant::now() >= next.deadline {
+                    next.expire();
+                    return;
+                }
+                let value = reply
+                    .ok()
+                    .and_then(|(_, data)| (data.len() <= MAX_REPLY_BYTES).then_some(data))
+                    .and_then(|data| serde_json::from_str(&data).ok());
+                let (reply, matched) = condition_poll_reply(value);
+                if reply["value_kind"] == "timeout" {
+                    next.expire();
+                } else if reply["ok"] != true || matched {
+                    next.finish(reply, matched, false);
+                } else {
+                    next.last.replace(reply);
+                    let delay = next
+                        .interval
+                        .min(next.deadline.saturating_duration_since(Instant::now()));
+                    if delay.is_zero() {
+                        next.expire();
+                        return;
+                    }
+                    let timer = Rc::new(RefCell::new(None));
+                    let armed = timer.clone();
+                    let poll = next.clone();
+                    *timer.borrow_mut() = super::schedule_browser_timeout(delay, move || {
+                        armed.borrow_mut().take();
+                        poll.poll();
+                    });
+                    if timer.borrow().is_none() {
+                        next.finish(
+                            json!({"ok":false,"value_kind":"evaluation_unavailable"}),
+                            false,
+                            false,
+                        );
+                    }
+                }
+            },
+        );
+    }
+}
+
+fn condition_poll_reply(value: Option<Value>) -> (Value, bool) {
+    let Some(value) = value else {
+        return (
+            json!({"ok":false,"value_kind":"evaluation_unavailable"}),
+            false,
+        );
+    };
+    let wrapped = &value["result"]["value"];
+    let matched = wrapped["matched"].as_bool().unwrap_or(false);
+    let mut reply = typed_eval_reply(Some(value));
+    if reply["value_kind"] == "non_serializable" {
+        reply["ok"] = json!(true);
+    }
+    (reply, matched)
+}
+
+fn execute_action(
+    target: Target,
+    context: Option<i64>,
+    action: Action<'_>,
+    archive: Option<ScreenshotArchive>,
+    in_batch: bool,
+    done: Done,
+) {
     match action {
-        Action::Screenshot {
-            format,
-            quality,
-            selector,
-        } => screenshot(target, context, format, quality, selector, done),
+        Action::Screenshot { .. } => screenshot(target, context, action, archive, in_batch, done),
+        Action::WaitForCondition {
+            source,
+            interval_ms,
+            timeout_ms,
+        } => {
+            ConditionWait::start(target, source, interval_ms, timeout_ms, done);
+        }
         Action::Wait(duration_ms) => {
             if !target.active()
                 || target.deadline.saturating_duration_since(Instant::now())
@@ -1650,7 +2045,7 @@ fn execute_action(target: Target, context: Option<i64>, action: Action<'_>, done
                 return;
             }
             let current = target.clone();
-            let expression = js_expression(source, true);
+            let expression = js_expression(source, true, false);
             let timeout = target
                 .deadline
                 .saturating_duration_since(Instant::now())
@@ -1751,6 +2146,7 @@ struct Batch {
     context: Option<i64>,
     steps: Vec<Value>,
     stop_on_error: bool,
+    archive: Option<ScreenshotArchive>,
     adblock_scope: super::content_filter::AdblockViewScope,
 }
 
@@ -1758,6 +2154,7 @@ fn page_action_batch(
     view: &wry::WebView,
     steps: &[Value],
     stop_on_error: bool,
+    archive: Option<ScreenshotArchive>,
     deadline: Instant,
     current: impl Fn() -> bool + 'static,
     done: Done,
@@ -1772,6 +2169,7 @@ fn page_action_batch(
         context: None,
         steps: steps.to_vec(),
         stop_on_error,
+        archive,
         adblock_scope: super::content_filter::AdblockViewScope::new(view),
     };
     let needs_world = steps
@@ -1850,14 +2248,27 @@ impl Batch {
             Action::Navigate(_) | Action::Reload(_) | Action::History { .. }
         );
         let batch = self.clone();
+        let started = Instant::now();
         let complete = move |result: Option<Value>| {
+            let elapsed = started.elapsed().as_millis() as u64;
             if !navigation && !batch.target.active() {
+                if name == "wait_for_condition" && !(batch.target.current)() {
+                    for entry in &mut results {
+                        *entry = batch_step_receipt(entry);
+                    }
+                    results.push(json!({"ok":false,"action":name,"value_kind":"navigation_interrupted",
+                        "error_kind":"document_changed","duration_ms":elapsed,"epoch_ms":epoch_ms()}));
+                    done(Some(batch_reply(results, batch.steps.len(), true, None)));
+                    return;
+                }
                 if matches!(name.as_str(), "click" | "type" | "press_key") {
                     if let Some(result) = result.filter(|result| result["ok"] == true) {
                         for entry in &mut results {
                             *entry = batch_step_receipt(entry);
                         }
-                        results.push(batch_step_receipt(&result));
+                        let mut receipt = batch_step_receipt(&result);
+                        receipt["duration_ms"] = json!(elapsed);
+                        results.push(receipt);
                         done(Some(batch_reply(results, batch.steps.len(), true, None)));
                         return;
                     }
@@ -1877,6 +2288,7 @@ impl Batch {
             }
             if let Some(fields) = result.as_object_mut() {
                 fields.insert("epoch_ms".into(), json!(epoch_ms()));
+                fields.insert("duration_ms".into(), json!(elapsed));
             }
             results.push(result);
             if navigation || (failed && batch.stop_on_error) {
@@ -1897,6 +2309,8 @@ impl Batch {
                 self.target.clone(),
                 self.context,
                 action,
+                self.archive.clone(),
+                true,
                 Box::new(complete),
             );
         }
@@ -1906,7 +2320,7 @@ impl Batch {
 fn batch_step_receipt(result: &Value) -> Value {
     json!({
         "ok": result["ok"], "action": result["action"], "payload_omitted":true,
-        "epoch_ms":result["epoch_ms"]
+        "epoch_ms":result["epoch_ms"], "duration_ms":result["duration_ms"]
     })
 }
 
@@ -1918,9 +2332,19 @@ fn batch_reply(
 ) -> Value {
     let completed = results.len();
     let ok = completed == total && results.iter().all(|result| result["ok"] == true);
-    // Reserve room for the envelope and a receipt for each remaining slot.
-    let mut remaining = MAX_OUTPUT_BYTES - 2048;
+    // Keep fixed screenshot receipts available even after a large DOM result.
+    let screenshot_receipt =
+        |result: &Value| result["action"] == "screenshot" && result.get("base64").is_none();
+    let screenshots: usize = results
+        .iter()
+        .filter(|result| screenshot_receipt(result))
+        .map(|result| result.to_string().len())
+        .sum();
+    let mut remaining = (MAX_OUTPUT_BYTES - 2048).saturating_sub(screenshots);
     for result in &mut results {
+        if screenshot_receipt(result) {
+            continue;
+        }
         let bytes = result.to_string().len();
         if bytes > remaining {
             *result = batch_step_receipt(result);
@@ -4785,6 +5209,109 @@ mod tests {
     }
 
     #[test]
+    fn zeus_developer_wait_for_condition_bounds_sensitive_reads_and_result_kinds() {
+        let default = json!({"action":"wait_for_condition","script":"() => window.appReady"});
+        assert!(matches!(
+            Action::parse(&default),
+            Some(Action::WaitForCondition {
+                interval_ms: 200,
+                timeout_ms: 5000,
+                ..
+            })
+        ));
+        for (interval, timeout, valid) in [
+            (50, 100, true),
+            (5000, 30_000, true),
+            (49, 100, false),
+            (5001, 100, false),
+            (50, 99, false),
+            (50, 30_001, false),
+        ] {
+            let step = json!({"action":"wait_for_condition","script":"false","interval_ms":interval,"timeout_ms":timeout});
+            assert_eq!(valid_action(&step), valid);
+            assert_eq!(
+                valid_action(&json!({"action":"batch","steps":[step]})),
+                valid
+            );
+        }
+        for script in [
+            "document.cookie",
+            "window.cookieStore.getAll()",
+            "localStorage.length",
+            "document.querySelector('input[type=password]').value",
+            "window.accessToken",
+        ] {
+            assert!(!valid_action(
+                &json!({"action":"batch","steps":[{"action":"wait_for_condition","script":script}]})
+            ));
+        }
+        let (reply, matched) = condition_poll_reply(Some(json!({"result":{"value":{
+            "ok":true,"matched":false,"value_kind":"value","value":0
+        }}})));
+        assert!(!matched);
+        assert_eq!(reply["result"], 0);
+        let (reply, matched) = condition_poll_reply(Some(json!({"result":{"value":{
+            "ok":true,"matched":true,"value_kind":"non_serializable"
+        }}})));
+        assert!(matched);
+        assert_eq!(reply["ok"], true);
+        let (reply, matched) = condition_poll_reply(Some(json!({"result":{"value":{
+            "ok":false,"error":{"message":"Predicate failed"}
+        }}})));
+        assert!(!matched);
+        assert_eq!(reply["value_kind"], "exception");
+    }
+
+    #[test]
+    fn zeus_developer_screenshot_beyond_viewport_clip_and_spill_receipt() {
+        let step = json!({"action":"screenshot","x":5,"y":1800,"width":300,"height":2500,
+            "capture_beyond_viewport":true});
+        assert!(valid_action(&json!({"action":"batch","steps":[step]})));
+        assert!(valid_action(
+            &json!({"action":"screenshot","ref":"e12","capture_beyond_viewport":true})
+        ));
+        assert!(!valid_action(
+            &json!({"action":"screenshot","ref":"e12","selector":"main"})
+        ));
+        assert!(!valid_action(
+            &json!({"action":"screenshot","capture_beyond_viewport":"true"})
+        ));
+        let clip = json!({"x":5,"y":1800,"width":300,"height":2500,"scale":1});
+        let output = screenshot_params("png", 65, Some(&clip), true);
+        assert_eq!(output["clip"], clip);
+        assert_eq!(output["captureBeyondViewport"], true);
+        assert!(output.get("quality").is_none());
+        assert!(!screenshot_should_spill(INLINE_SCREENSHOT_BYTES, false));
+        assert!(screenshot_should_spill(INLINE_SCREENSHOT_BYTES + 1, false));
+        assert!(screenshot_should_spill(1, true));
+        let screenshot = json!({"action":"screenshot","ok":true,"blob_id":"blob_1","blob_persisted":true,"duration_ms":12});
+        let reply = batch_reply(
+            vec![
+                json!({"action":"query_dom","result":"x".repeat(MAX_OUTPUT_BYTES),"duration_ms":5}),
+                screenshot.clone(),
+            ],
+            2,
+            false,
+            None,
+        );
+        assert_eq!(reply["results"][1], screenshot);
+        assert_eq!(reply["results"][0]["duration_ms"], 5);
+        assert!(reply.to_string().len() < MAX_OUTPUT_BYTES);
+        for kind in [
+            "sensitive_control_blocked",
+            "element_not_found",
+            "zero_size",
+            "size_limit_exceeded",
+            "capture_failed",
+        ] {
+            assert_eq!(
+                screenshot_failure(kind, true)["screenshot_error_kind"],
+                kind
+            );
+        }
+    }
+
+    #[test]
     fn eval_js_results_distinguish_undefined_null_value_exception_and_timeout() {
         let wrap = |payload| typed_eval_reply(Some(json!({"result":{"value":payload}})));
         let undefined = wrap(json!({"ok":true,"value_kind":"undefined"}));
@@ -4833,7 +5360,8 @@ mod tests {
             Some(Action::Screenshot {
                 format: "jpeg",
                 quality: 65,
-                selector: None
+                area: ScreenshotArea::Viewport,
+                capture_beyond_viewport: false
             })
         ));
         assert!(matches!(
@@ -4843,7 +5371,8 @@ mod tests {
             Some(Action::Screenshot {
                 format: "png",
                 quality: 30,
-                selector: Some("main > video")
+                area: ScreenshotArea::Selector("main > video"),
+                capture_beyond_viewport: false
             })
         ));
         for quality in [1, 95, 100] {

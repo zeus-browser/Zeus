@@ -50,15 +50,25 @@ maps all seven Windows Native QA waves to their current tool surfaces.
   waits check immediately, observe DOM changes and poll for visibility.
   A batch reserves up to 12 steps against the 36-action limit and shares an
   isolated world for fixed DOM operations. The compact `ax_snapshot` lists
-  up to 150 visible elements. Use its refs with click or type in the same
-  tab and document. A fresh snapshot replaces the refs.
+  up to 150 visible elements. Use its refs with click, type or screenshot in
+  the same tab and document. A fresh snapshot replaces the refs.
   When an input action navigates in the same tab, the reply identifies the
   pre- and post-navigation documents, sets `stale_refs`, and returns the
   new address. Batches end at navigation boundaries and reduce completed
-  steps to receipts. The batch execution deadline is 30 seconds and the
-  response cap is 96 KiB. Diagnostic JS uses the existing script guard and
+  steps to receipts. The batch execution deadline is up to 30 seconds, or
+  40 seconds for batches containing `wait_for_condition`. The response cap
+  is 96 KiB. Diagnostic JS uses the existing script guard and
   output redaction, and `eval_js` labels returned values, null, undefined,
   serialization failures, exceptions and timeouts with `value_kind`.
+  With developer full permission and browser control, `wait_for_condition`
+  accepts a guarded expression or function in `script`, checks it immediately,
+  and polls every 200 ms by default (50–5,000 ms). The default deadline is
+  5,000 ms (100–30,000 ms), within the enclosing action deadline. The result
+  includes `matched`, `timed_out`, `waited_ms`, `poll_count` and
+  `value_kind`, plus the redacted `last_value` when available. A JS exception
+  and a document change have separate outcomes. Page action replies report
+  Zeus-side `duration_ms` and `completed_epoch_ms`. Batch steps report their
+  own `duration_ms`, including steps reduced to navigation receipts.
   Stop and permission changes revoke pending work. Purchases and payments
   are always forbidden. Work AI must never read or enter passwords,
   cookies or authentication tokens, or submit external commitments on
@@ -70,11 +80,27 @@ maps all seven Windows Native QA waves to their current tool surfaces.
 - **The Windows Native QA diagnostic suite offers screenshots, network
   phases and failures, blocker decisions, and background observation jobs.**
   Screenshots and experiment scripts require both developer full permission
-  and browser control. Screenshots are scoped to the witnessed page and
-  limited to 384 KiB of base64 for a single action. The default format is
+  and browser control. Screenshots are scoped to the witnessed page. Target
+  the viewport, a public selector, a current AX ref, or a rectangle in
+  document CSS pixels. `capture_beyond_viewport` defaults to false. With
+  it enabled, a targeted capture sends the full eligible clip to CDP.
+  The default format is
   JPEG at quality 65, with integer quality accepted from 1 through 100.
-  Eligible screenshot regions exclude known credential
-  controls and visible embedded documents. Reload benchmarks
+  The capture checks the requested region for overlapping credential, payment
+  and auth controls and visible embedded documents. Failures classify
+  `sensitive_control_blocked`, `element_not_found`, `zero_size`,
+  `size_limit_exceeded` or `capture_failed` in `screenshot_error_kind`.
+  A single image using at most 384 KiB of base64 stays inline. Larger images
+  and every batch-step image use the scoped research database and return a
+  `blob_id` after the write commits. Capture metadata includes MIME type and
+  raw byte length, plus pixel dimensions when available. A capture is bounded
+  to 32 Mi pixels and 8 MiB of image file bytes. Read stored images
+  with `zeus_data(op: "get_blob", blob_id: ...)` and follow `next_offset`
+  until it is null. Decode each base64 page before joining the bytes.
+  At a document transition the reply keeps only navigation-safe step receipts.
+  A capture already archived before the transition remains listable through
+  the same research scope with `list_blobs(kind: "screenshot")`.
+  Reload benchmarks
   register Network CDP listeners before dispatching the reload. Reload and
   same-document benchmarks, including A/B trials, support up to 60 seconds of
   observation with a 10-second sampling allowance. Script exceptions carry a

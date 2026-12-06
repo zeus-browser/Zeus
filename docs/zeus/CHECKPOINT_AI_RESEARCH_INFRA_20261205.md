@@ -1,6 +1,6 @@
 # Zeus AI Native Browser Research Infrastructure — Resume Checkpoint (2026-12-05)
 
-## Current Git State
+## Git State at the Batch 2 Checkpoint
 - **Repo:** `D:\広告ブロッカー\Zeusproject`
 - **Branch:** `feat/zeus-ui-first-fullframe` (local commits only; **NO push**)
 - **Last Committed HEAD:** `974e381`
@@ -47,3 +47,11 @@ Start-Process "C:\Users\user\AppData\Local\Temp\zeus-cargo-ascii-target\debug\ze
 - The browsing URL projection uses a bounded public-query allowlist. Existing network and console redaction policies still apply. The hypothesis upsert compatibility alias and the scoped refute operation share the flat MCP schema and parser.
 - Windows unit verification passed with the temporary ASCII Cargo target and QA Tauri configuration. Engine `zeus_developer` passed 87 tests, desktop `zeus_model` passed 121, owner MCP bridge passed 7, and Shell tab regressions passed 8. Rust formatting and Git diff checks passed.
 - Live WebView2 and macOS behavior remain unverified. No GUI launch, Git commit or push was performed. The managed workspace blocked creating a topic branch and writing to the Obsidian vault, so this checkpoint records the handoff.
+
+## Task 079 / Batch 5B
+
+- Working-tree implementation based on `44e6f65`. The Windows QA action now supports beyond-viewport selector/ref/rect clips, typed screenshot errors, guarded predicate waits, and action and batch-step timings.
+- Single screenshots retain the existing 384 KiB inline base64 budget. Batch screenshots and larger single images store their raw bytes in the scoped SQLite blob store with tab and document metadata and the Work execution ID when applicable. Use `get_blob` with the returned ID and follow `next_offset` for large images.
+- Batch navigation preserves document fencing and returns fixed step receipts. Discover any screenshots already committed to storage through scoped `list_blobs` with `kind: "screenshot"`.
+- Windows verification used the temporary ASCII Cargo target and QA Tauri configuration. `zeus_research_db` passed 18 tests, `zeus_developer` passed 89, `zeus_model` passed 123 including the flat top-level MCP schema check, and `zeus_owner_mcp_bridge` passed 7. Rust formatting and Git diff checks passed. An offline Node fixture checked off-screen clip geometry, sensitive control overlap, and JavaScript predicate outcomes.
+- Native WebView2 capture, offscreen geometry, and background predicate polling still require an authorized live QA run. The managed workspace does not grant writes to the Obsidian vault, so the implementation and handoff are recorded here.

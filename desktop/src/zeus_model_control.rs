@@ -756,7 +756,7 @@ pub(crate) async fn live_page_action(
     let result = tokio::select! {
         biased;
         _ = context.probe().wait_cancelled() => page_scope_error("stopped"),
-        result = dispatch_page_operation(work, shell, run.profile, target, &call, operation, observed_tab) => result,
+        result = dispatch_page_operation(work, shell, (run.profile, Some(run.work)), target, &call, operation, observed_tab) => result,
     };
     if context.cancelled().await {
         return super::zeus_model_developer_tools::diagnostic_outcome(page_scope_error("stopped"));
@@ -774,7 +774,7 @@ fn page_failure(kind: &str, error: &str) -> PageValue {
     json!({"ok":false, "error_kind":kind,"error":error})
 }
 
-fn document_id(witness: ZeusNativeDocumentWitness) -> String {
+pub(super) fn document_id(witness: ZeusNativeDocumentWitness) -> String {
     format!(
         "{}:{}:{}",
         witness.tab, witness.committed_epoch, witness.committed_generation
@@ -867,10 +867,25 @@ fn navigated_receipt(
     let steps = out["results"].as_array().map(|results| {
         results
             .iter()
-            .map(|entry| json!({"ok":entry["ok"],"action":entry["action"],"payload_omitted":true}))
+            .map(|entry| {
+                let mut receipt =
+                    json!({"ok":entry["ok"],"action":entry["action"],"payload_omitted":true});
+                if let Some(duration) = entry.get("duration_ms") {
+                    receipt["duration_ms"] = duration.clone();
+                }
+                if entry["value_kind"] == "navigation_interrupted" {
+                    receipt["value_kind"] = json!("navigation_interrupted");
+                }
+                receipt
+            })
             .collect::<Vec<_>>()
     });
-    let mut reply = json!({"ok":true,"action":name,"navigated":true,"effect_status":"navigated",
+    let interrupted = steps.as_ref().is_some_and(|steps| {
+        steps
+            .iter()
+            .any(|step| step["value_kind"] == "navigation_interrupted")
+    });
+    let mut reply = json!({"ok":!interrupted,"action":name,"navigated":true,"effect_status":"navigated",
         "action_acknowledged":!out.is_null(),
         "pre_document_id":document_id(before),"post_document_id":document_id(post.0),
         "post_url":post.1.url_origin_path,"stale_refs":true});
@@ -889,12 +904,13 @@ fn navigated_receipt(
 pub(super) async fn dispatch_page_operation(
     work: &super::work_product::WorkProductState,
     shell: &Handle,
-    profile: ProfileId,
+    research_scope: (ProfileId, Option<WorkId>),
     target: BrowseTarget,
     call: &ControlCall<'_>,
     operation: LivePageOperation,
     observed_tab: &mut Option<ItemId>,
 ) -> PageValue {
+    let (profile, _) = research_scope;
     let Some(scope) = target
         .query_tab_scope(shell)
         .await
@@ -928,6 +944,9 @@ pub(super) async fn dispatch_page_operation(
     );
     let incidental = matches!(name.as_str(), "click" | "type" | "press_key" | "batch");
     let can_navigate = lifecycle || incidental;
+    let capture_beyond_viewport = arguments["capture_beyond_viewport"]
+        .as_bool()
+        .unwrap_or(false);
     if can_navigate {
         let _ = call.permit_page_navigation(scope, target.explicit_tab() || open.is_some());
     } else {
@@ -943,7 +962,7 @@ pub(super) async fn dispatch_page_operation(
     } else {
         None
     };
-    let baseline_url = if can_navigate && before.is_some() {
+    let baseline_url = if (can_navigate || name == "wait_for_condition") && before.is_some() {
         tab_row(shell, profile, scope.tab)
             .await
             .and_then(|row| row.url_revision)
@@ -1002,9 +1021,28 @@ pub(super) async fn dispatch_page_operation(
         }
     } else if let Some(identity) = before {
         let (send, receive) = tokio::sync::oneshot::channel();
+        let archive = (name == "screenshot"
+            || (name == "batch"
+                && arguments["steps"]
+                    .as_array()
+                    .is_some_and(|steps| steps.iter().any(|step| step["action"] == "screenshot"))))
+        .then(|| {
+            let execution_id = call.owner.state.lock().ok().and_then(|mut state| {
+                state
+                    .action(&call.revoked)?
+                    .run
+                    .map(|run| run.execution.to_string())
+            });
+            super::zeus_model_developer_tools::screenshot_archive(
+                research_scope,
+                identity,
+                execution_id,
+            )
+        });
         engine.zeus_developer_page_action(
             identity,
             arguments,
+            archive,
             call.revocation(),
             deadline,
             move |value| {
@@ -1023,6 +1061,19 @@ pub(super) async fn dispatch_page_operation(
     if let Some(error) =
         page_scope_error_if_changed(work, shell, call, delivery_target, delivery_scope).await
     {
+        if name == "wait_for_condition"
+            && error["error_kind"] == "scope_lost"
+            && target.query_tab_scope(shell).await == Some(scope)
+            && (witness(engine, scope).await != before
+                || (baseline_url.is_some()
+                    && tab_row(shell, profile, scope.tab)
+                        .await
+                        .and_then(|row| row.url_revision)
+                        != baseline_url))
+        {
+            return json!({"ok":false,"action":name,"value_kind":"navigation_interrupted",
+                "error_kind":"document_changed"});
+        }
         return error;
     }
     let failure = || {
@@ -1033,6 +1084,13 @@ pub(super) async fn dispatch_page_operation(
                 json!({"ok":false,"action":"eval_js","value_kind":"exception",
                     "exception_message":"JavaScript evaluation could not be confirmed."})
             }
+        } else if name == "screenshot" {
+            json!({"ok":false,"action":name,"screenshot_error_kind":"capture_failed",
+                "capture_beyond_viewport":capture_beyond_viewport,
+                "error":"Screenshot capture could not be confirmed."})
+        } else if name == "wait_for_condition" {
+            json!({"ok":false,"action":name,"value_kind":"evaluation_unavailable",
+                "error_kind":"action_failed","error":"Condition evaluation could not be confirmed."})
         } else {
             page_failure(
                 "action_failed",
@@ -1042,6 +1100,10 @@ pub(super) async fn dispatch_page_operation(
     };
     if !can_navigate {
         if witness(engine, scope).await != before {
+            if name == "wait_for_condition" {
+                return json!({"ok":false,"action":name,"value_kind":"navigation_interrupted",
+                    "error_kind":"document_changed"});
+            }
             return page_failure(
                 "document_changed",
                 "The document changed during the page action.",
@@ -1535,6 +1597,14 @@ mod tests {
         assert_eq!(out["total"], 3);
         assert!(!out.to_string().contains("private document data"));
         assert!(!out.to_string().contains("url_revision"));
+
+        let interrupted = json!({"total":2,"results":[{"ok":false,"action":"wait_for_condition",
+            "value_kind":"navigation_interrupted","duration_ms":30,"last_value":"stale"}]});
+        let out = navigated_receipt("batch", interrupted, before, (after, &row));
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["results"][0]["value_kind"], "navigation_interrupted");
+        assert_eq!(out["results"][0]["duration_ms"], 30);
+        assert!(out["results"][0].get("last_value").is_none());
     }
 
     #[test]
