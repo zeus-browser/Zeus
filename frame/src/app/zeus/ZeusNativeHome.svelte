@@ -1,15 +1,6 @@
 <script lang="ts">
   import { onMount, type Snippet } from "svelte";
-  import {
-    ArrowUpRight,
-    Bookmark,
-    Code,
-    History,
-    Moon,
-    Play,
-    Settings2,
-    Sun,
-  } from "@lucide/svelte";
+  import { ArrowRight, History, Moon, Settings2, Sun } from "@lucide/svelte";
   import { commands } from "$shared/ipc/bindings";
   import { surface as browserPage } from "$domain/surface";
   import { preferences } from "$domain/preferences";
@@ -17,6 +8,8 @@
 
   let { search, oncustomize }: { search: Snippet; oncustomize?: () => void } = $props();
   let now = $state(new Date());
+  let mode = $state<"search" | "work">("search");
+  let workHint = $state("");
   onMount(() => {
     const timer = window.setInterval(() => (now = new Date()), 60_000);
     return () => window.clearInterval(timer);
@@ -24,10 +17,17 @@
   let clock = $derived(
     new Intl.DateTimeFormat("ja-JP", { hour: "2-digit", minute: "2-digit" }).format(now),
   );
+  let dateLabel = $derived(
+    new Intl.DateTimeFormat("ja-JP", {
+      month: "long",
+      day: "numeric",
+      weekday: "short",
+    }).format(now),
+  );
   const links = [
-    { title: "YouTube", url: "https://www.youtube.com/", icon: Play },
-    { title: "GitHub", url: "https://github.com/", icon: Code },
-    { title: "Wikipedia", url: "https://ja.wikipedia.org/", icon: Bookmark },
+    { title: "YouTube", url: "https://www.youtube.com/", mark: "Y" },
+    { title: "GitHub", url: "https://github.com/", mark: "G" },
+    { title: "Wikipedia", url: "https://ja.wikipedia.org/", mark: "W" },
   ] as const;
   let isDark = $derived(
     preferences.value("appearance") === "dark" ||
@@ -36,6 +36,11 @@
   );
   function toggleTheme() {
     void preferences.set("appearance", isDark ? "light" : "dark");
+  }
+  function openWorkFromBar(event: SubmitEvent) {
+    event.preventDefault();
+    workHint = "";
+    void browserPage.open("work");
   }
 </script>
 
@@ -59,31 +64,68 @@
   </div>
   <div class="zeus-native-hero">
     <h1>Zeus</h1>
-    <!-- Reuse the real native search/command surface; never fake navigation. -->
-    <div class="zeus-native-search" role="search">{@render search()}</div>
-    <nav class="zeus-native-shortcuts" aria-label="クイックアクセス">
-      {#each links as link (link.url)}
+    {#if preferences.enabled("work")}
+      <div class="zeus-native-mode-switch" role="tablist" aria-label="入力モード">
         <button
           type="button"
-          onclick={(event) =>
-            void commands.browserOpenUrl(link.url, event.ctrlKey || event.metaKey)}
-          aria-label={link.title}
+          role="tab"
+          aria-selected={mode === "search"}
+          onclick={() => (mode = "search")}>検索</button
         >
-          <span class="zeus-native-shortcut-icon"><link.icon size={20} strokeWidth={1.5} /></span>
-          <span>{link.title}</span>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === "work"}
+          onclick={() => (mode = "work")}>作業に頼む</button
+        >
+      </div>
+    {/if}
+    {#if mode === "work" && preferences.enabled("work")}
+      <form class="zeus-native-search zeus-native-work-bar" onsubmit={openWorkFromBar}>
+        <input
+          type="text"
+          bind:value={workHint}
+          placeholder="作業パネルを開いて依頼する…"
+          aria-label="作業に頼む"
+        />
+        <button type="submit" class="zeus-native-work-go" aria-label="作業を開く">
+          <ArrowRight size={15} strokeWidth={1.6} />
         </button>
-      {/each}
-      <button type="button" aria-label="履歴" onclick={() => void browserPage.open("history")}>
-        <span class="zeus-native-shortcut-icon"><History size={20} strokeWidth={1.5} /></span>
-        <span>履歴</span>
-      </button>
-      <button type="button" aria-label="Work" onclick={() => void browserPage.open("work")}>
-        <span class="zeus-native-shortcut-icon"><ArrowUpRight size={20} strokeWidth={1.5} /></span>
-        <span>Work</span>
-      </button>
+      </form>
+    {:else}
+      <!-- Reuse the real native search/command surface; never fake navigation. -->
+      <div class="zeus-native-search" role="search">{@render search()}</div>
+    {/if}
+    <nav class="zeus-native-shortcuts" aria-label="クイックアクセス">
+      <div class="zeus-native-shortcut-group" aria-label="よく使うサイト">
+        {#each links as link (link.url)}
+          <button
+            type="button"
+            onclick={(event) =>
+              void commands.browserOpenUrl(link.url, event.ctrlKey || event.metaKey)}
+            aria-label={link.title}
+          >
+            <span class="zeus-native-shortcut-mark" aria-hidden="true">{link.mark}</span>
+            <span>{link.title}</span>
+          </button>
+        {/each}
+      </div>
+      <span class="zeus-native-shortcut-divider" aria-hidden="true"></span>
+      <div class="zeus-native-shortcut-group zeus-native-shortcut-tools" aria-label="ブラウザ機能">
+        <button type="button" aria-label="履歴" onclick={() => void browserPage.open("history")}>
+          <History size={14} strokeWidth={1.5} />
+          <span>履歴</span>
+        </button>
+        {#if preferences.enabled("work")}
+          <button type="button" aria-label="作業" onclick={() => void browserPage.open("work")}>
+            <span>作業</span>
+          </button>
+        {/if}
+      </div>
     </nav>
   </div>
   <div class="zeus-native-bottom">
     <time datetime={now.toISOString()}>{clock}</time>
+    <span class="zeus-native-date">{dateLabel}</span>
   </div>
 </section>

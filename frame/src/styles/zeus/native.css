@@ -5,103 +5,96 @@
 /* Portaled menus, selects, and popovers live under <body> outside .shell;
    bind Editorial Oil & Quiet Glass tokens at :root when Zeus is active. */
 :root:has(.shell[data-zeus-native="v1.5"]) {
-  --color-float: rgb(252 250 245 / 92%);
-  --color-menu: rgb(250 247 241 / 88%);
+  --color-float: #faf8f4;
+  --color-menu: #faf8f4;
   --color-menu-separator: rgb(28 33 43 / 10%);
   --color-fill: rgb(28 33 43 / 6%);
   --color-fill-hover: rgb(28 33 43 / 10%);
-  --color-fill-active: rgb(140 116 72 / 14%);
+  --color-fill-active: rgb(140 91 43 / 14%);
   --color-fill-pressed: rgb(28 33 43 / 14%);
   --color-fill-strong: rgb(28 33 43 / 18%);
   --color-border: rgb(28 33 43 / 12%);
   --color-text: #1c212b;
-  --color-muted: #525866;
-  --color-faint: #777e8c;
+  --color-muted: #4b5260;
+  --color-faint: #6f7685;
   --shadow-menu:
-    0 18px 44px rgb(22 26 34 / 16%), 0 2px 10px rgb(22 26 34 / 8%), 0 0 0 1px rgb(28 33 43 / 12%);
-  --shine-top: inset 0 1px 0 rgb(255 255 255 / 80%);
+    0 10px 28px rgb(22 26 34 / 14%), 0 1px 3px rgb(22 26 34 / 8%), 0 0 0 1px rgb(28 33 43 / 12%);
+  --shine-top: none;
 }
 
 :root[data-theme="dark"]:has(.shell[data-zeus-native="v1.5"]) {
-  --color-float: rgb(29 35 46 / 94%);
-  --color-menu: rgb(24 29 39 / 86%);
-  --color-menu-separator: rgb(242 237 226 / 11%);
-  --color-fill: rgb(242 237 226 / 7%);
-  --color-fill-hover: rgb(242 237 226 / 11%);
-  --color-fill-active: rgb(201 185 154 / 18%);
-  --color-fill-pressed: rgb(242 237 226 / 16%);
-  --color-fill-strong: rgb(242 237 226 / 22%);
-  --color-border: rgb(242 237 226 / 13%);
-  --color-text: #ebe7de;
-  --color-muted: #b8b5ad;
-  --color-faint: #8e8d88;
+  --color-float: #1c212c;
+  --color-menu: #1c212c;
+  --color-menu-separator: rgb(226 232 240 / 10%);
+  --color-fill: rgb(226 232 240 / 7%);
+  --color-fill-hover: rgb(226 232 240 / 11%);
+  --color-fill-active: rgb(143 169 189 / 18%);
+  --color-fill-pressed: rgb(226 232 240 / 16%);
+  --color-fill-strong: rgb(226 232 240 / 22%);
+  --color-border: rgb(226 232 240 / 12%);
+  --color-text: #eceef2;
+  --color-muted: #c2c6cf;
+  --color-faint: #989fa9;
   --shadow-menu:
-    0 22px 52px rgb(6 8 14 / 62%), 0 4px 14px rgb(6 8 14 / 36%), 0 0 0 1px rgb(242 237 226 / 14%);
-  --shine-top: inset 0 1px 0 rgb(255 250 238 / 12%);
+    0 12px 32px rgb(4 6 12 / 52%), 0 2px 6px rgb(4 6 12 / 32%), 0 0 0 1px rgb(226 232 240 / 12%);
+  --shine-top: none;
 }
 
 :root:has(.shell[data-zeus-native="v1.5"]) .ui-menu,
 :root:has(.shell[data-zeus-native="v1.5"]) .ui-menu[data-menu-material="opaque"] {
-  border: 1px solid rgb(140 116 72 / 24%);
-  border-radius: 14px;
-  background: linear-gradient(180deg, rgb(252 249 243 / 95%) 0%, rgb(245 241 232 / 97%) 100%);
-  backdrop-filter: blur(24px) saturate(112%);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 88%),
-    0 18px 46px rgb(20 24 32 / 16%),
-    0 2px 10px rgb(20 24 32 / 8%);
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-menu);
+  box-shadow: var(--shadow-menu);
 }
 
 :root[data-theme="dark"]:has(.shell[data-zeus-native="v1.5"]) .ui-menu,
 :root[data-theme="dark"]:has(.shell[data-zeus-native="v1.5"])
   .ui-menu[data-menu-material="opaque"] {
-  border: 1px solid rgb(212 188 142 / 22%);
-  background: linear-gradient(180deg, rgb(22 27 39 / 94%) 0%, rgb(14 18 27 / 97%) 100%);
-  box-shadow:
-    inset 0 1px 0 rgb(255 250 238 / 14%),
-    0 24px 56px rgb(4 6 12 / 68%),
-    0 4px 16px rgb(4 6 12 / 42%);
+  border: 1px solid var(--color-border);
+  background: var(--color-menu);
+  box-shadow: var(--shadow-menu);
 }
 
 :root:has(.shell[data-zeus-native="v1.5"]) .ui-menu-separator {
-  background: rgb(140 116 72 / 18%);
+  background: var(--color-menu-separator);
 }
 
 :root[data-theme="dark"]:has(.shell[data-zeus-native="v1.5"]) .ui-menu-separator {
-  background: rgb(212 188 142 / 14%);
+  background: var(--color-menu-separator);
 }
 
 :root:has(.shell[data-zeus-native="v1.5"]) .ui-menu-item[data-highlighted] {
-  background: color-mix(in srgb, var(--zeus-native-glow, #c9b99a) 18%, transparent);
+  background: color-mix(in srgb, var(--zeus-native-glow, #8fa9bd) 16%, transparent);
 }
 
-/* Light mode default: Warm Alabaster & Slate Ink — crisp, legible, zero pastel-blue leftovers. */
+/* Light mode: Dawn Parchment & Raw Ochre accent (#8C5B2B). */
 .shell[data-zeus-native="v1.5"] {
   --zeus-native-ink: #1c212b;
-  --zeus-native-glow: #8c7448;
+  --zeus-native-glow: #8c5b2b;
   --zeus-ui-scale: 1;
-  --color-chrome: #eeece6;
-  --color-page: #f7f5f0;
-  --color-surface: #f1efe9;
-  --color-raised: #fff;
-  --color-card: #fff;
-  --color-address: #e6e3dc;
+  --color-chrome: #ece9e2;
+  --color-page: #f6f3ec;
+  --color-surface: #efece4;
+  --color-raised: #fdfbf7;
+  --color-card: #faf8f4;
+  --color-address: #e5e1d8;
   --color-border: rgb(28 33 43 / 12%);
   --color-text: #1c212b;
-  --color-muted: #525866;
-  --color-faint: #777e8c;
+  --color-muted: #4b5260;
+  --color-faint: #6f7685;
   --color-fill: rgb(28 33 43 / 7%);
-  --color-track-on: #24965f;
+  --color-track-on: #8c5b2b;
   --row-hover: rgb(28 33 43 / 6%);
   --row-active: rgb(28 33 43 / 11%);
-  --row-rim: inset 0 1px rgb(255 255 255 / 72%);
+  --row-rim: none;
   --control-regular: calc(28px * var(--zeus-ui-scale));
   --row-sidebar: calc(36px * var(--zeus-ui-scale));
-  --radius-row: calc(9px * var(--zeus-ui-scale));
-  --radius-control: calc(12px * var(--zeus-ui-scale));
+  --radius-row: calc(6px * var(--zeus-ui-scale));
+  --radius-control: calc(8px * var(--zeus-ui-scale));
 
-  background: #f7f5f0;
-  font-family: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Noto Sans JP", sans-serif;
+  background: #f6f3ec;
+  font-family: var(--font-sans);
   user-select: none;
 }
 
@@ -267,7 +260,21 @@
   text-align: start;
 }
 
-.zeus-top-tab-target span {
+.zeus-top-tab-monogram {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--zeus-native-glow) 18%, transparent);
+  color: var(--zeus-native-glow);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.zeus-top-tab-target .zeus-top-tab-title {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -380,43 +387,43 @@
   outline-offset: -2px;
 }
 
-/* Dark mode: Deep Slate Charcoal & Warm Ivory (Editorial Oil canonical dark). */
+/* Dark mode: Storm Slate & Slate Cerulean accent (#8FA9BD). */
 :root[data-theme="dark"] .shell[data-zeus-native="v1.5"] {
-  --zeus-native-ink: #ebe7de;
-  --zeus-native-glow: #c9b99a;
-  --color-chrome: #1e232d;
-  --color-page: #181c24;
-  --color-surface: #1d222c;
-  --color-raised: #282e3b;
-  --color-card: #212631;
-  --color-address: rgb(39 45 56 / 84%);
-  --color-border: rgb(242 237 226 / 13%);
-  --color-text: #ebe7de;
-  --color-muted: #b8b5ad;
-  --color-faint: #8e8d88;
-  --color-fill: rgb(242 237 226 / 8%);
-  --color-track-on: #2ea86e;
-  --row-hover: rgb(242 237 226 / 9%);
-  --row-active: rgb(242 237 226 / 15%);
-  --row-rim: inset 0 1px 0 rgb(255 252 244 / 11%);
+  --zeus-native-ink: #eceef2;
+  --zeus-native-glow: #8fa9bd;
+  --color-chrome: #1a1f29;
+  --color-page: #151922;
+  --color-surface: #1a1f29;
+  --color-raised: #242b38;
+  --color-card: #1d222d;
+  --color-address: #232936;
+  --color-border: rgb(226 232 240 / 12%);
+  --color-text: #eceef2;
+  --color-muted: #c2c6cf;
+  --color-faint: #989fa9;
+  --color-fill: rgb(226 232 240 / 8%);
+  --color-track-on: #8fa9bd;
+  --row-hover: rgb(226 232 240 / 8%);
+  --row-active: rgb(143 169 189 / 16%);
+  --row-rim: none;
 
-  background: #181c24;
+  background: #151922;
 }
 
 :root[data-theme="dark"] .zeus-top-chrome {
-  border-bottom-color: rgb(242 237 226 / 10%);
-  background: linear-gradient(180deg, #171b23 0%, #1e232d 100%);
+  border-bottom-color: rgb(226 232 240 / 10%);
+  background: #171b24;
 }
 
 :root[data-theme="dark"] .zeus-top-tab[data-active="true"] {
-  background: #282e3b;
-  border-color: rgb(242 237 226 / 14%);
-  border-bottom-color: transparent;
+  background: #242b38;
+  border-color: rgb(226 232 240 / 12%);
+  border-bottom: 2px solid var(--zeus-native-glow);
 }
 
 :root[data-theme="dark"] .zeus-top-address .address-field:focus-within {
-  border-color: rgb(242 237 226 / 34%);
-  background: #2c3340;
+  border-color: color-mix(in srgb, var(--zeus-native-glow) 60%, transparent);
+  background: #28303e;
 }
 
 @keyframes zeus-load-glide {

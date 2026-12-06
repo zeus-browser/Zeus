@@ -6,13 +6,12 @@
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background-color: #1c222d;
-  color: #f2ede2;
-  font-family: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Noto Sans JP", sans-serif;
+  background-color: #161b24;
+  color: #f0eee9;
+  font-family: var(--font-sans);
 }
 
-/* Pure painterly oil canvas — calm dark slate clouds above, warm pale gold
-   horizon below, giving 85% breathing room like Zephium. */
+/* Storm Night (Dark): cool slate clouds with deep calm horizon. */
 .zeus-native-oil-canvas {
   position: absolute;
   inset: 0;
@@ -21,24 +20,31 @@
   background-image:
     linear-gradient(
       180deg,
-      rgb(14 18 26 / 34%) 0%,
-      rgb(16 20 29 / 14%) 48%,
-      rgb(18 20 26 / 26%) 100%
+      rgb(13 17 25 / 38%) 0%,
+      rgb(16 20 29 / 18%) 48%,
+      rgb(16 19 26 / 34%) 100%
     ),
     url("/zeus-v2-editorial-oil.jpg");
   background-size: cover;
   background-position: center;
 }
 
+/* Dawn Sky (Light): warmer ochre-parchment morning light lifted toward the horizon. */
 :root:not([data-theme="dark"]) .zeus-native-oil-canvas {
   background-image:
     linear-gradient(
       180deg,
-      rgb(24 29 38 / 20%) 0%,
-      rgb(20 25 34 / 10%) 50%,
-      rgb(24 26 32 / 18%) 100%
+      rgb(228 205 180 / 34%) 0%,
+      rgb(238 214 186 / 26%) 46%,
+      rgb(198 158 118 / 22%) 100%
     ),
     url("/zeus-v2-editorial-oil.jpg");
+  background-position: center 82%;
+  filter: brightness(1.16) saturate(1.06);
+}
+
+:root:not([data-theme="dark"]) .zeus-native-home {
+  color: #201d19;
 }
 
 .zeus-native-home-toolbar {
@@ -81,41 +87,120 @@
 
 /* Understated editorial serif wordmark — single word, zero neon glow. */
 .zeus-native-hero h1 {
-  margin: 0 0 26px;
+  margin: 0 0 18px;
   font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
-  font-size: clamp(38px, 4.4vw, 56px);
+  font-size: clamp(38px, 4.4vw, 54px);
   font-weight: 400;
   line-height: 1.08;
-  letter-spacing: 0.04em;
-  color: #f3eee2;
-  text-shadow: 0 2px 18px rgb(10 13 20 / 42%);
+  letter-spacing: 0.06em;
+  color: currentColor;
+  text-shadow: 0 2px 14px rgb(10 13 20 / 32%);
   white-space: nowrap;
 }
 
-/* Quiet frosted-glass search capsule with 0.5px hairline specular top edge. */
+:root:not([data-theme="dark"]) .zeus-native-hero h1 {
+  text-shadow: 0 1px 12px rgb(255 248 238 / 60%);
+}
+
+.zeus-native-mode-switch {
+  display: inline-flex;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 2px;
+  border: 1px solid rgb(236 238 242 / 16%);
+  border-radius: 8px;
+  background: rgb(20 25 34 / 46%);
+  backdrop-filter: blur(12px);
+}
+
+:root:not([data-theme="dark"]) .zeus-native-mode-switch {
+  border-color: rgb(32 29 25 / 14%);
+  background: rgb(252 248 241 / 68%);
+}
+
+.zeus-native-mode-switch button {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  opacity: 0.72;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    opacity 140ms ease,
+    color 140ms ease;
+}
+
+.zeus-native-mode-switch button[aria-selected="true"] {
+  background: color-mix(in srgb, var(--zeus-native-glow, #8fa9bd) 26%, transparent);
+  opacity: 1;
+  font-weight: 500;
+}
+
+/* Quiet frosted-glass search bar. */
 .zeus-native-search {
   position: relative;
   z-index: 8;
-  width: clamp(280px, 54vw, 580px);
-  min-height: 46px;
+  width: clamp(280px, 54vw, 560px);
+  min-height: 44px;
   padding: 4px 12px;
-  border: 1px solid rgb(242 237 226 / 24%);
-  border-radius: 999px;
-  background: rgb(34 40 50 / 48%);
-  backdrop-filter: blur(20px) saturate(112%);
-  box-shadow:
-    inset 0 1px 0 rgb(255 252 244 / 24%),
-    0 12px 32px rgb(9 12 18 / 30%);
-  color: #f3eee2;
+  border: 1px solid rgb(236 238 242 / 22%);
+  border-radius: 10px;
+  background: rgb(24 30 40 / 56%);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 6px 20px rgb(9 12 18 / 24%);
+  color: #f0eee9;
   text-align: start;
   transition:
     border-color 160ms ease,
     background-color 160ms ease;
 }
 
+:root:not([data-theme="dark"]) .zeus-native-search {
+  border-color: rgb(32 29 25 / 16%);
+  background: rgb(252 249 243 / 78%);
+  box-shadow: 0 6px 20px rgb(48 36 24 / 12%);
+  color: #201d19;
+}
+
 .zeus-native-search:focus-within {
-  border-color: rgb(242 237 226 / 44%);
-  background: rgb(28 33 43 / 66%);
+  border-color: var(--zeus-native-glow, #8fa9bd);
+}
+
+.zeus-native-work-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.zeus-native-work-bar input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.zeus-native-work-go {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--zeus-native-glow, #8fa9bd);
+  color: #151922;
+  cursor: pointer;
+}
+
+:root:not([data-theme="dark"]) .zeus-native-work-go {
+  color: #faf7f2;
 }
 
 .zeus-native-search .dock {
@@ -153,39 +238,57 @@
     0 18px 44px rgb(22 26 34 / 18%);
 }
 
-/* Boxless monochrome shortcuts — whisper-quiet against the oil clouds. */
+/* Separated site shortcuts and browser tools. */
 .zeus-native-shortcuts {
   position: relative;
   z-index: 1;
   display: flex;
   justify-content: center;
+  align-items: center;
   flex-wrap: wrap;
-  gap: clamp(18px, 2.8vw, 34px);
-  margin-block-start: 28px;
+  gap: 16px;
+  margin-block-start: 22px;
+}
+
+.zeus-native-shortcut-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.zeus-native-shortcut-divider {
+  width: 1px;
+  height: 18px;
+  background: currentColor;
+  opacity: 0.22;
 }
 
 .zeus-native-shortcuts button {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  display: inline-flex;
+  flex-direction: row;
+  gap: 7px;
   align-items: center;
-  padding: 6px 8px;
+  padding: 5px 9px;
   border: 0;
-  border-radius: 10px;
+  border-radius: 6px;
   background: transparent;
-  color: rgb(242 237 226 / 82%);
-  font-size: 11px;
-  letter-spacing: 0.02em;
+  color: inherit;
+  opacity: 0.86;
+  font-size: 12px;
+  letter-spacing: 0.01em;
   cursor: pointer;
-  text-shadow: 0 1px 8px rgb(8 11 18 / 55%);
   transition:
-    color 140ms ease,
-    transform 140ms ease;
+    opacity 140ms ease,
+    background-color 140ms ease;
 }
 
 .zeus-native-shortcuts button:hover {
-  color: #fffdf8;
-  transform: translateY(-2px);
+  opacity: 1;
+  background: rgb(255 255 255 / 10%);
+}
+
+:root:not([data-theme="dark"]) .zeus-native-shortcuts button:hover {
+  background: rgb(32 29 25 / 8%);
 }
 
 .zeus-native-home-toolbar button:hover {
@@ -194,34 +297,46 @@
   color: #f7f3ea;
 }
 
-.zeus-native-shortcut-icon {
-  display: grid;
+.zeus-native-shortcut-mark {
+  display: inline-grid;
   place-items: center;
-  width: calc(32px * var(--zeus-ui-scale, 1));
-  height: calc(32px * var(--zeus-ui-scale, 1));
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: inherit;
+  width: 20px;
+  height: 20px;
+  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 8%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
 }
 
-/* Quiet editorial clock in the bottom-left corner. */
+/* Quiet editorial clock + date in the bottom-left corner. */
 .zeus-native-bottom {
   position: absolute;
   z-index: 2;
   inset-inline-start: 34px;
   bottom: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   pointer-events: none;
 }
 
 .zeus-native-bottom time {
-  font-size: clamp(32px, 3.6vw, 46px);
-  font-weight: 200;
+  font-size: clamp(30px, 3.4vw, 42px);
+  font-weight: 300;
   line-height: 1;
   letter-spacing: 0.02em;
-  color: rgb(242 237 226 / 84%);
-  text-shadow: 0 2px 14px rgb(10 13 20 / 40%);
+  color: currentColor;
+  opacity: 0.88;
   white-space: nowrap;
+}
+
+.zeus-native-date {
+  font-size: 12px;
+  letter-spacing: 0.03em;
+  color: currentColor;
+  opacity: 0.72;
 }
 
 @media (height <= 650px) {

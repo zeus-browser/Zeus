@@ -5,7 +5,6 @@
     RotateCw,
     Plus,
     X,
-    Globe,
     Zap,
     BriefcaseBusiness,
     History,
@@ -14,10 +13,12 @@
     UserRound,
   } from "@lucide/svelte";
   import { tabs } from "$domain/tabs";
+  import { favicons } from "$domain/favicons";
   import { surface } from "$domain/surface";
   import { preferences } from "$domain/preferences";
   import { DownloadSession } from "$domain/downloads";
   import { commands } from "$shared/ipc/bindings";
+  import FavIcon from "$shared/ui/FavIcon";
   import { AddressField, SiteDetails, SiteHead } from "$features/address";
   import { BlockerShield } from "$features/blocker";
   import { ExtensionsSection } from "$features/extensions";
@@ -35,6 +36,27 @@
   let reduced = $derived(
     !zeusNativeAppearance.effectiveMotion || preferences.value("ui.reduce-motion") === "true",
   );
+
+  function tabLabel(tab: { title: string; url: string | null }): string {
+    if (tab.title && tab.title !== "New Tab") return tab.title;
+    if (tab.url) return tab.url.replace(/^https?:\/\//, "");
+    return "新しいタブ";
+  }
+
+  function tabMonogram(tab: { title: string; url: string | null }): string | null {
+    if (tab.url) {
+      try {
+        const host = new URL(tab.url).hostname.replace(/^www\./, "");
+        const first = host.charAt(0);
+        if (first) return first.toUpperCase();
+      } catch {
+        // Fall through to title monogram.
+      }
+    }
+    const label = tab.title && tab.title !== "New Tab" ? tab.title.trim() : "";
+    const first = label.charAt(0);
+    return first ? first.toUpperCase() : null;
+  }
 
   // Chrome-style top-bar download indicator (replaces intrusive left-sidebar auto-peek).
   let downloadSession = $state.raw<DownloadSession | null>(null);
@@ -138,15 +160,23 @@
           <button
             type="button"
             class="zeus-top-tab-target"
-            aria-label={tab.title || tab.url || "新しいタブ"}
+            aria-label={tabLabel(tab)}
             aria-current={tab.id === tabs.activeId() ? "page" : undefined}
-            title={tab.title || tab.url || "新しいタブ"}
+            title={tabLabel(tab)}
             onclick={() => onSelect(tab.id)}
           >
-            <Globe size={13} strokeWidth={1.4} />
-            <span
-              >{tab.title || (tab.url ? tab.url.replace(/^https?:\/\//, "") : "新しいタブ")}</span
-            >
+            {#if favicons.image(tab.icon) || tab.loading}
+              <FavIcon
+                image={favicons.image(tab.icon)}
+                tone={favicons.tone(tab.icon)}
+                loading={tab.loading}
+                size={14}
+                lit={tab.id === tabs.activeId()}
+              />
+            {:else if tabMonogram(tab)}
+              <span class="zeus-top-tab-monogram" aria-hidden="true">{tabMonogram(tab)}</span>
+            {/if}
+            <span class="zeus-top-tab-title">{tabLabel(tab)}</span>
           </button>
           {#if !tabs.loneNewTab(tab.id)}
             <button
@@ -216,8 +246,8 @@
         <button
           class="zeus-top-action"
           type="button"
-          aria-label={inWork ? "ブラウズに戻る" : "Workを開く"}
-          title={inWork ? "ブラウズに戻る" : "Workを開く"}
+          aria-label={inWork ? "ブラウズに戻る" : "作業を開く"}
+          title={inWork ? "ブラウズに戻る" : "作業を開く"}
           aria-pressed={inWork}
           onclick={() => void surface.open(inWork ? null : "work")}
         >

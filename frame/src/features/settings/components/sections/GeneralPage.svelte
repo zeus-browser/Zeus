@@ -30,6 +30,20 @@
   });
 </script>
 
+<SettingsGroup title={m.general_startup_title()}
+  ><LoginItemRow /><PreferenceSelect
+    id="general.startup"
+    preference="tabs.startup"
+  />{#if preferences.value("tabs.startup") === "pages"}<StartupPages />{/if}<HomePageRow
+  /></SettingsGroup
+>
+<SettingsGroup title={m.network_group()}><ProxyRows /></SettingsGroup>
+<SettingsGroup title={m.section_languages()}><LanguageRow /></SettingsGroup>
+<SettingsGroup title={m.general_data_group()}>
+  <ImportBrowserData />
+  <ExportBrowserData />
+</SettingsGroup>
+<DownloadPreferences />
 <div class="settings-callout" data-setting="general.default">
   <span class="settings-callout-icon" data-brand
     ><Zap size={30} strokeWidth={1.5} aria-hidden="true" />{#if status?.is_default}<span
@@ -57,17 +71,3 @@
       onclick={() => void defaultBrowser.request()}>{m.general_default_action()}</Button
     >{/if}
 </div>
-<SettingsGroup title={m.general_startup_title()}
-  ><LoginItemRow /><PreferenceSelect
-    id="general.startup"
-    preference="tabs.startup"
-  />{#if preferences.value("tabs.startup") === "pages"}<StartupPages />{/if}<HomePageRow
-  /></SettingsGroup
->
-<SettingsGroup title={m.network_group()}><ProxyRows /></SettingsGroup>
-<SettingsGroup title={m.section_languages()}><LanguageRow /></SettingsGroup>
-<SettingsGroup title={m.general_data_group()}>
-  <ImportBrowserData />
-  <ExportBrowserData />
-</SettingsGroup>
-<DownloadPreferences />

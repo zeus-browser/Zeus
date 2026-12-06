@@ -59,7 +59,7 @@
 
 <div data-setting="work.research-data">
   <SettingsRow
-    title="ワークの調査データ"
+    title="作業の調査データ"
     description={confirming
       ? "すべてのプロフィールの調査データを消去します。ピン留めしたデータも消去されます。"
       : stats?.supported
