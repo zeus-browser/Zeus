@@ -16,6 +16,7 @@ const MAX_REPLY_BYTES: usize = 256 * 1024;
 const MAX_PATH_LENGTH: usize = 512;
 const MAX_TIMELINE_EVENTS: usize = 160;
 const MAX_MEDIA_PIPELINE_EVENTS: usize = 120;
+const MAX_MEDIA_INIT_EVENTS: usize = 24;
 pub(super) const MAX_SCRIPTLET_TRACE_EVENTS: usize = 32 + 48 + 32 + 64 + 120;
 // Work chrome embeds pretty JSON in a Work objective (8 KiB), alongside
 // the tab context, numeric summary, and the person's diagnostic request.
@@ -481,13 +482,27 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         return { caller: null, caller_source: filtered ? "observer_filtered_out" : "unknown", caller_stack: null, primary_caller: null };
     };
     // Bound supplemental attribution at export without displacing base evidence rows.
-    const __traceBudgetCallers = (rows, remaining) => {
+    const __traceLoss = (dropped_events_count, init_events_preserved) => ({
+        dropped_events_count, init_events_preserved, truncated_fields_count: 0, omitted_fields: []
+    });
+    const __traceOmit = (loss, field) => {
+        if (!__arrayIncludes(loss.omitted_fields, field)) {
+            __arrayPush(loss.omitted_fields, field);
+            __arraySort(loss.omitted_fields);
+        }
+    };
+    const __traceBudgetCallers = (rows, remaining, loss) => {
         for (let i = rows.length - 1; i >= 0; i--) {
             const row = rows[i];
             if (!row.caller_stack) continue;
             const bytes = __stringify(row.caller_stack).length + (__stringify(row.primary_caller)?.length ?? 0) + 35;
             if (bytes <= remaining) remaining -= bytes;
-            else rows[i] = __traceFreeze({ ...row, caller_stack: null, primary_caller: null });
+            else {
+                if (row.triggered_requests_truncated !== true) loss.truncated_fields_count++;
+                __traceOmit(loss, "caller_stack");
+                if (row.primary_caller != null) __traceOmit(loss, "primary_caller");
+                rows[i] = __traceFreeze({ ...row, caller_stack: null, primary_caller: null });
+            }
         }
         return rows;
     };
@@ -519,13 +534,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const tail = bucket(120, 64 * 1024);
         const encoder = new TextEncoder();
         const encode = encoder.encode.bind(encoder);
-        let dropped = 0, droppedRange = null, order = 0;
+        let dropped = 0, droppedRows = 0, droppedRange = null, order = 0;
         const evict = tier => {
             const key = __mapNext(__mapKeys(tier.rows)).value;
             const item = __traceMapGet(tier.rows, key);
             __traceMapDelete(tier.rows, key);
             tier.bytes -= item.bytes;
             dropped += item.repeat_count ?? 1;
+            droppedRows++;
             droppedRange = includeDroppedEpoch(droppedRange, item.first_epoch_ms ?? item.row.epoch_ms);
             droppedRange = includeDroppedEpoch(droppedRange, item.last_epoch_ms ?? item.row.epoch_ms);
         };
@@ -534,21 +550,22 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             while (routine.bytes + tail.bytes + 2 > 64 * 1024) evict(__mapSize(tail.rows) ? tail : routine);
         };
         const retain = (tier, key, row) => {
-            if (__mapSize(tier.rows) === tier.cap) evict(tier);
             const { caller_stack, primary_caller, ...base } = row;
             const bytes = encode(__stringify(base)).length + 1;
+            if (tier === init && (__mapSize(init.rows) === init.cap || init.bytes + bytes > init.byteLimit)) tier = tail;
+            if (__mapSize(tier.rows) === tier.cap) evict(tier);
             const { repeat_count, first_epoch_ms, last_epoch_ms } = row;
             __traceMapSet(tier.rows, key, { row: __traceFreeze(row), bytes, repeat_count, first_epoch_ms, last_epoch_ms });
             tier.bytes += bytes;
             enforceBudget(tier);
         };
         const byOccurrence = (a, b) => a.epoch_ms - b.epoch_ms || a.execution_order - b.execution_order;
-        const exportTiers = (tiers, callerBytes) => __traceBudgetCallers(
+        const exportTiers = (tiers, callerBytes, loss) => __traceBudgetCallers(
             __arraySort(__arrayMap(__arrayFlatMap(tiers, tier => __mapRows(tier.rows, item => item)), ({ row, repeat_count, first_epoch_ms, last_epoch_ms }) => repeat_count > 1
-                    ? __traceFreeze({ ...row, repeat_count, first_epoch_ms, last_epoch_ms }) : row), byOccurrence), callerBytes);
-        const events = () => __arraySort(__concat(
-            exportTiers([init], 8 * 1024), exportTiers([change], 16 * 1024),
-            exportTiers([error], 8 * 1024), exportTiers([routine, tail], 16 * 1024)
+                    ? __traceFreeze({ ...row, repeat_count, first_epoch_ms, last_epoch_ms }) : row), byOccurrence), callerBytes, loss);
+        const events = loss => __arraySort(__concat(
+            exportTiers([init], 8 * 1024, loss), exportTiers([change], 16 * 1024, loss),
+            exportTiers([error], 8 * 1024, loss), exportTiers([routine, tail], 16 * 1024, loss)
         ), byOccurrence);
         const integer = (value, min = 0) => __safeInteger(value) && value >= min ? value : null;
         const boolean = value => typeof value === "boolean" ? value : null;
@@ -590,8 +607,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 },
                 get dropped() { return dropped; },
                 get droppedRange() { return droppedRange && { ...droppedRange }; },
-                get events() { return events(); },
-                get summary() { return { events: events(), dropped, dropped_range: this.droppedRange }; }
+                get events() { return this.summary.events; },
+                get summary() {
+                    const loss = __traceLoss(droppedRows, __mapSize(init.rows));
+                    return { events: events(loss), dropped, dropped_range: this.droppedRange, ...loss };
+                }
             })
         });
         function __tracePreviews(entry, target) {
@@ -632,7 +652,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             let protectedTier = null;
             if (status !== "partial" && status !== "unknown") {
                 if (entry.phase === "error" || status === "failed") protectedTier = error;
-                else if (entry.phase === "registered" || entry.phase === "hook_installed") protectedTier = init;
+                else if (entry.phase === "registered" || entry.phase === "hook_installed" || entry.phase === "started") protectedTier = init;
                 else if (entry.phase === "mutation" || ((entry.phase === "handler_executed" || entry.phase === "invoked") &&
                     (status === "applied" || changed_count > 0))) protectedTier = change;
             }
@@ -1222,8 +1242,10 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 return row;
             });
             if (drain) capture.drained += count;
+            const loss = __traceLoss(capture.snapshotDropped, 0);
             return {
-                events:__traceBudgetCallers(events, 8 * 1024),
+                events:__traceBudgetCallers(events, 8 * 1024, loss),
+                ...loss,
                 total_events:capture.total, dropped_count:capture.snapshotDropped, truncated:capture.snapshotDropped > 0,
                 first_index, next_index:first_index + count,
                 remaining:capture.total - first_index - count,
@@ -1376,15 +1398,17 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                     }
                     return batch;
                 },
-                get long_timers() {
+                get long_timers() { return this.long_timers_summary.events; },
+                get long_timers_summary() {
                     const rows = __arraySlice(initialTimers);
+                    const loss = __traceLoss(droppedLongTimers, initialTimers.length);
                     const start = (nextTimer + recentTimers.length - recentTimerCount) % recentTimers.length;
                     for (let i = 0; i < recentTimerCount; i++) {
                         __arrayPush(rows, recentTimers[(start + i) % recentTimers.length]);
                     }
                     // Bound supplemental request details independently of timer retention.
                     let requestBytes = 96 * 1024;
-                    return __traceBudgetCallers(__arrayMap(rows, timer => {
+                    const events = __traceBudgetCallers(__arrayMap(rows, timer => {
                         const { triggered_requests, ...row } = timer;
                         row.t_ms = __round(row.t_ms);
                         for (let i = 0; i < (triggered_requests?.length ?? 0); i++) {
@@ -1392,13 +1416,16 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                             const bytes = __stringify(request).length + 1;
                             if (bytes > requestBytes) {
                                 row.triggered_requests_truncated = true;
+                                loss.truncated_fields_count++;
+                                __traceOmit(loss, "triggered_requests");
                                 break;
                             }
                             requestBytes -= bytes;
                             __arrayPush((row.triggered_requests ??= []), { ...request });
                         }
                         return row;
-                    }), 32 * 1024);
+                    }), 32 * 1024, loss);
+                    return { events, dropped_count: droppedLongTimers, ...loss };
                 },
                 get total_long_timers() { return totalLongTimers; },
                 get dropped_long_timers() { return droppedLongTimers; },
@@ -1700,6 +1727,11 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
         const freeze = __traceFreeze;
         const min = __min;
         const mediaRing = new __Array(120);
+        const mediaInit = [];
+        const mediaInitOps = new __Set(["media_element_created", "src_assigned", "load_called",
+            "loadedmetadata", "canplay", "playing", "addSourceBuffer", "createObjectURL",
+            "attach_src", "reinit_src", "attach_src_object", "reinit_src_object", "load_reinit"]);
+        let mediaLifecycleCount = 0, mediaRowsDropped = 0, mediaNavSeq = navSeq;
         let mediaNext = 0;
         let mediaSize = 0;
         let mediaDropped = 0;
@@ -1766,11 +1798,22 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 __arrayPush(bufferAppends, __traceFreeze(event));
                 return;
             }
-            if (mediaSize === mediaRing.length) {
-                mediaDropped++;
-                mediaDroppedRange = includeDroppedEpoch(mediaDroppedRange, mediaRing[mediaNext].epoch_ms);
+            if (mediaNavSeq !== navSeq) {
+                mediaNavSeq = navSeq;
+                mediaLifecycleCount = 0;
             }
-            mediaRing[mediaNext] = freeze(event);
+            const early = mediaLifecycleCount++ < 12;
+            freeze(event);
+            if (mediaInit.length < 24 && (early || __traceSetHas(mediaInitOps, event.op ?? event.ev))) {
+                __arrayPush(mediaInit, event);
+            }
+            if (mediaSize === mediaRing.length) {
+                const oldest = mediaRing[mediaNext];
+                mediaDropped++;
+                if (!__arrayIncludes(mediaInit, oldest)) mediaRowsDropped++;
+                mediaDroppedRange = includeDroppedEpoch(mediaDroppedRange, oldest.epoch_ms);
+            }
+            mediaRing[mediaNext] = event;
             mediaNext = (mediaNext + 1) % mediaRing.length;
             mediaSize = min(mediaSize + 1, mediaRing.length);
         };
@@ -1788,10 +1831,20 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                             session_id, ...snapshotAppends(summary)
                         })) };
                 },
-                get events() {
+                get events() { return this.summary.events; },
+                get dropped_events_count() { return mediaRowsDropped + bufferAppendsDropped; },
+                get init_events_preserved() { return mediaInit.length; },
+                get truncated_fields_count() { return this.summary.truncated_fields_count; },
+                get omitted_fields() { return this.summary.omitted_fields; },
+                get summary() {
+                    const loss = __traceLoss(this.dropped_events_count, this.init_events_preserved);
+                    const rows = __arraySlice(mediaInit);
                     const oldest = (mediaNext + mediaRing.length - mediaSize) % mediaRing.length;
-                    return __traceBudgetCallers(__snap({ length: mediaSize }, (_, i) =>
-                        mediaRing[(oldest + i) % mediaRing.length]), 48 * 1024);
+                    for (let i = 0; i < mediaSize; i++) {
+                        const row = mediaRing[(oldest + i) % mediaRing.length];
+                        if (!__arrayIncludes(mediaInit, row)) __arrayPush(rows, row);
+                    }
+                    return { events: __traceBudgetCallers(rows, 48 * 1024, loss), ...loss };
                 }
             })
         });
@@ -2076,6 +2129,14 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                 return forSource(source, __traceWeakGet(bufferMeta, args[0]));
             });
         }
+        wrap(document, "createElement", (_, __, element) => {
+            const tag = __readGetter(localName, element, "localName");
+            if (tag !== "video" && tag !== "audio") return;
+            recordMedia({
+                kind: "media_element", tag, ev: "media_element_created",
+                media_instance_id: instanceFor(element).id
+            });
+        });
         for (const ev of ["loadstart", "loadedmetadata", "canplay", "playing", "waiting",
                           "stalled", "pause", "ended", "error"]) {
             document.addEventListener(ev, event => {
@@ -2472,7 +2533,7 @@ const EXPRESSION: &str = r#"(() => {
     const failed = entry => entry.status >= 400;
     return {
         page_epoch_ms: Date.now(),
-        media_pipeline: {events: window.__zeusQaMediaPipeline?.events, dropped: window.__zeusQaMediaPipeline?.dropped,
+        media_pipeline: {...window.__zeusQaMediaPipeline?.summary, dropped: window.__zeusQaMediaPipeline?.dropped,
             dropped_range: window.__zeusQaMediaPipeline?.dropped_range,
             buffer_appends_dropped: window.__zeusQaMediaPipeline?.buffer_appends_dropped,
             buffer_appends: window.__zeusQaMediaPipeline?.buffer_appends, append_summary: window.__zeusQaMediaPipeline?.append_summary},
@@ -3554,7 +3615,8 @@ fn media_pipeline_event(item: &Value) -> Option<Value> {
             if !matches!(tag, "video" | "audio")
                 || !matches!(
                     ev,
-                    "loadstart"
+                    "media_element_created"
+                        | "loadstart"
                         | "loadedmetadata"
                         | "canplay"
                         | "playing"
@@ -3786,9 +3848,41 @@ pub(super) fn include_dropped_epoch(range: &mut Value, epoch: u64) {
     *range = json!({"from_epoch_ms":from, "to_epoch_ms":to});
 }
 
+fn event_loss(
+    raw: &Value,
+    dropped_events_count: u64,
+    fields: &[&str],
+) -> serde_json::Map<String, Value> {
+    let omitted_fields: std::collections::BTreeSet<_> = fields
+        .iter()
+        .copied()
+        .filter(|field| {
+            raw["omitted_fields"]
+                .as_array()
+                .is_some_and(|values| values.iter().any(|value| value == *field))
+        })
+        .collect();
+    serde_json::Map::from_iter([
+        ("dropped_events_count".into(), json!(dropped_events_count)),
+        (
+            "truncated_fields_count".into(),
+            json!(opt_u64(raw, "truncated_fields_count").unwrap_or(0)),
+        ),
+        ("omitted_fields".into(), json!(omitted_fields)),
+        (
+            "init_events_preserved".into(),
+            json!(opt_u64(raw, "init_events_preserved").unwrap_or(0)),
+        ),
+    ])
+}
+
 pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Value {
     let lifecycle = &raw["events"];
-    let events: Vec<_> = recent_rows(lifecycle, MAX_MEDIA_PIPELINE_EVENTS, window_ms)
+    let init_cap = opt_u64(raw, "init_events_preserved")
+        .unwrap_or(0)
+        .min(MAX_MEDIA_INIT_EVENTS as u64) as usize;
+    let cap = MAX_MEDIA_PIPELINE_EVENTS + init_cap;
+    let events: Vec<_> = recent_rows(lifecycle, cap, window_ms)
         .filter(|item| item["op"] != "appendBuffer")
         .filter_map(media_pipeline_event)
         .collect();
@@ -3825,7 +3919,8 @@ pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Valu
         Value::Null
     };
     let lifecycle = lifecycle.as_array().map_or(&[][..], Vec::as_slice);
-    for event in lifecycle[..lifecycle.len().saturating_sub(MAX_MEDIA_PIPELINE_EVENTS)]
+    let collector_drops = dropped.saturating_add(appends_dropped);
+    for event in lifecycle[..lifecycle.len().saturating_sub(cap)]
         .iter()
         .filter(|event| event["op"] != "appendBuffer")
     {
@@ -3843,10 +3938,24 @@ pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Valu
             include_dropped_epoch(&mut range, epoch);
         }
     }
-    json!({
+    let mut result = json!({
         "events":events, "buffer_appends":buffer_appends, "append_summary":summary,
         "dropped":dropped, "buffer_appends_dropped":appends_dropped, "dropped_range":range
-    })
+    });
+    let projection_drops = dropped
+        .saturating_add(appends_dropped)
+        .saturating_sub(collector_drops);
+    result
+        .as_object_mut()
+        .expect("media pipeline object")
+        .extend(event_loss(
+            raw,
+            opt_u64(raw, "dropped_events_count")
+                .unwrap_or(collector_drops)
+                .saturating_add(projection_drops),
+            &["caller_stack", "primary_caller"],
+        ));
+    result
 }
 
 pub(super) fn media_pipeline_drop_field(pipeline: &Value) -> &'static str {
@@ -3878,6 +3987,16 @@ pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
         .unwrap_or_default()
         .saturating_add(1);
     pipeline[counter] = json!(dropped);
+    pipeline["dropped_events_count"] = json!(
+        opt_u64(pipeline, "dropped_events_count")
+            .unwrap_or(0)
+            .saturating_add(1)
+    );
+    if field == "events" {
+        let init = opt_u64(pipeline, "init_events_preserved").unwrap_or(0);
+        let remaining = pipeline[field].as_array().map_or(0, Vec::len) as u64;
+        pipeline["init_events_preserved"] = json!(init.min(remaining));
+    }
     true
 }
 
@@ -4038,14 +4157,13 @@ pub(super) fn sanitize_async_lifecycle(
             row
         })
         .collect();
-    let dropped_count = opt_u64(raw, "dropped_count")
-        .unwrap_or_default()
-        .saturating_add(rejected)
-        .saturating_add(
-            raw["events"]
-                .as_array()
-                .map_or(0, |rows| rows.len().saturating_sub(cap)) as u64,
-        );
+    let projection_drops = rejected.saturating_add(
+        raw["events"]
+            .as_array()
+            .map_or(0, |rows| rows.len().saturating_sub(cap)) as u64,
+    );
+    let collector_drops = opt_u64(raw, "dropped_count").unwrap_or_default();
+    let dropped_count = collector_drops.saturating_add(projection_drops);
     let unobserved_reasons: Vec<_> = REASONS
         .iter()
         .copied()
@@ -4058,11 +4176,22 @@ pub(super) fn sanitize_async_lifecycle(
                 .any(|value| value == *reason)
         })
         .collect();
-    json!({
+    let mut result = json!({
         "events":events,"total_events":opt_u64(raw, "total_events"),"dropped_count":dropped_count,
         "truncated":dropped_count > 0 || raw["truncated"] == true,"unobserved_reasons":unobserved_reasons,
         "dropped_range":sanitized_dropped_range(&raw["dropped_range"])
-    })
+    });
+    result
+        .as_object_mut()
+        .expect("async lifecycle object")
+        .extend(event_loss(
+            raw,
+            opt_u64(raw, "dropped_events_count")
+                .unwrap_or(collector_drops)
+                .saturating_add(projection_drops),
+            &["caller_stack", "primary_caller"],
+        ));
+    result
 }
 
 #[cfg(all(feature = "zeus-qa-trace", test))]
@@ -4216,6 +4345,17 @@ pub(super) fn capture_runtime_diagnostics(
         "total_events":total,
         "dropped_count":dropped,"truncated":dropped.map(|n| n > 0)
     });
+    let timer_loss = &raw["long_timers_summary"];
+    result["timers"]
+        .as_object_mut()
+        .expect("timer summary object")
+        .extend(event_loss(
+            timer_loss,
+            opt_u64(timer_loss, "dropped_events_count")
+                .or(dropped)
+                .unwrap_or(0),
+            &["caller_stack", "primary_caller", "triggered_requests"],
+        ));
     if options.enabled {
         result["async_lifecycle"] = async_lifecycle(
             if configured {
@@ -4676,8 +4816,14 @@ mod tests {
                 {"capture_id":"run1","timer_id":1,"scheduled_epoch_ms":10,"t_ms":10,"delay_ms":0,"status":"pending"},
                 {"capture_id":"old","timer_id":2,"scheduled_epoch_ms":11,"t_ms":11,"delay_ms":10,"status":"pending"}
             ],
+            "long_timers_summary":{
+                "dropped_events_count":1,"truncated_fields_count":1,
+                "omitted_fields":["triggered_requests"],"init_events_preserved":1
+            },
             "async_lifecycle":{
                 "total_events":3,"dropped_count":1,
+                "dropped_events_count":1,"truncated_fields_count":1,
+                "omitted_fields":["caller_stack","caller_stack","untrusted"],"init_events_preserved":0,
                 "unobserved_reasons":["native_promise_then_unpatched_use_cdp_async_stack","untrusted"],
                 "events":[
                     {"event_id":"pg_1_test:1","async_id":"pg_1_test:2","async_kind":"timer","phase":"registered",
@@ -4690,10 +4836,19 @@ mod tests {
         let result = capture_runtime_diagnostics(&raw, None, options, Some("run1"));
         assert_eq!(result["timers"]["dropped_count"], 1);
         assert_eq!(result["timers"]["truncated"], true);
+        assert_eq!(result["timers"]["truncated_fields_count"], 1);
+        assert_eq!(
+            result["timers"]["omitted_fields"],
+            json!(["triggered_requests"])
+        );
+        assert_eq!(result["timers"]["init_events_preserved"], 1);
         assert_eq!(result["long_timers"].as_array().unwrap().len(), 1);
         assert_eq!(result["long_timers"][0]["delay_ms"], 0);
         let lifecycle = &result["async_lifecycle"];
         assert_eq!(lifecycle["dropped_count"], 2);
+        assert_eq!(lifecycle["dropped_events_count"], 2);
+        assert_eq!(lifecycle["truncated_fields_count"], 1);
+        assert_eq!(lifecycle["omitted_fields"], json!(["caller_stack"]));
         assert_eq!(lifecycle["events"].as_array().unwrap().len(), 1);
         assert_eq!(
             lifecycle["events"][0]["async_stack_source"],
@@ -5019,6 +5174,37 @@ mod tests {
             result["dropped_range"],
             json!({"from_epoch_ms":10,"to_epoch_ms":11})
         );
+    }
+
+    #[test]
+    fn media_pipeline_projects_protected_rows_and_field_loss() {
+        let mut events = vec![json!({
+            "kind":"media_element","tag":"video","ev":"media_element_created","t_ms":0,"epoch_ms":1000
+        })];
+        events.extend((1..=120).map(|t| {
+            json!({
+                "kind":"media_element","tag":"video","ev":"playing","t_ms":t,"epoch_ms":1000+t
+            })
+        }));
+        let mut result = media_pipeline(
+            &json!({
+                "events":events, "dropped":5, "dropped_events_count":4, "init_events_preserved":1,
+                "truncated_fields_count":2, "omitted_fields":["primary_caller","untrusted","caller_stack"]
+            }),
+            None,
+        );
+        assert_eq!(result["events"].as_array().unwrap().len(), 121);
+        assert_eq!(result["events"][0]["ev"], "media_element_created");
+        assert_eq!(result["dropped_events_count"], 4);
+        assert_eq!(result["init_events_preserved"], 1);
+        assert_eq!(result["truncated_fields_count"], 2);
+        assert_eq!(
+            result["omitted_fields"],
+            json!(["caller_stack", "primary_caller"])
+        );
+        assert!(drop_media_pipeline_event(&mut result));
+        assert_eq!(result["dropped_events_count"], 5);
+        assert_eq!(result["init_events_preserved"], 1);
     }
 
     #[test]

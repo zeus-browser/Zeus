@@ -118,9 +118,12 @@ test("scriptlet trace pins important events, coalesces routine hits and reports 
     assert.equal(routine[0].last_epoch_ms, 1503);
     assert.ok(trace.dropped > 0);
     assert.equal(trace.dropped + events.length + 499, 703);
-    assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 1504, to_epoch_ms: events[4].epoch_ms - 1 });
+    const lost = Array.from({ length: 200 }, (_, i) => 1504 + i)
+        .filter(epoch => !events.some(row => row.epoch_ms === epoch));
+    assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: lost[0], to_epoch_ms: lost.at(-1) });
     assert.equal(JSON.stringify(trace.summary.events), JSON.stringify(trace.events));
-    const routineAndTail = events.slice(3);
+    const routineAndTail = events.filter(row => row.status === "no_change" ||
+        (row.phase === "started" && row.epoch_ms >= 1534));
     const baseRows = routineAndTail.map(({ caller_stack, primary_caller, ...base }) => base);
     assert.ok(Buffer.byteLength(JSON.stringify(baseRows)) <= 64 * 1024);
     assert.ok(Buffer.byteLength(JSON.stringify(routineAndTail)) <= 84 * 1024);
@@ -138,7 +141,32 @@ test("routine bucket eviction counts occurrences and spans out-of-order events",
     }
     assert.equal(trace.events.length, 64);
     assert.equal(trace.dropped, 2);
+    assert.equal(trace.summary.dropped_events_count, 1);
     assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 1200, to_epoch_ms: 1400 });
+});
+
+test("scriptlet init survives overflow independently of caller field truncation", () => {
+    const { page } = installProbe();
+    runInNewContext(`
+        const trace = window.__zeusQaScriptletTrace;
+        trace.record({ scriptlet: "fixture", phase: "registered" });
+        trace.record({ scriptlet: "fixture", phase: "hook_installed" });
+        function recordFromPage(depth, i) {
+            if (depth) return recordFromPage(depth - 1, i);
+            trace.record({ scriptlet: "fixture", phase: "started", target: "init-" + i });
+        }
+        for (let i = 0; i < 240; i++) recordFromPage(5, i);
+    `, page, { filename: "https://example.test/scriptlet-fixture.js" });
+    const summary = page.__zeusQaScriptletTrace.summary;
+    const rows = Array.from(summary.events);
+    assert.deepEqual(rows.slice(0, 2).map(row => row.phase), ["registered", "hook_installed"]);
+    assert.equal(summary.init_events_preserved, 32);
+    assert.equal(summary.dropped_events_count, 242 - rows.length);
+    assert.ok(summary.dropped_events_count > 0);
+    assert.ok(summary.truncated_fields_count > 0);
+    assert.equal(summary.truncated_fields_count,
+        rows.filter(row => row.caller_source === "page_or_scriptlet" && row.caller_stack === null).length);
+    assert.deepEqual(Array.from(summary.omitted_fields), ["caller_stack", "primary_caller"]);
 });
 
 test("uncertain floods leave all protected scriptlet slots intact and report observer overhead", () => {
@@ -1156,7 +1184,8 @@ function mediaLifecycleScenario(observed, patchBuiltins = false) {
 
 test("media lifecycle records operation timestamps, transitions, and causal evidence", () => {
     const { pipeline } = mediaLifecycleScenario(true);
-    const rows = JSON.parse(JSON.stringify(pipeline.events.filter(row => row.kind === "media_lifecycle")));
+    const rows = JSON.parse(JSON.stringify(pipeline.events.filter(row => row.kind === "media_lifecycle")))
+        .sort((a, b) => a.epoch_ms - b.epoch_ms);
     assert.deepEqual(rows.map(row => [row.t_ms, row.epoch_ms, row.op, row.status]), [
         [10, 1010, "attach_src_object", "ok"],
         [20, 1020, "reinit_src_object", "ok"],
@@ -1417,9 +1446,40 @@ test("media drop range spans evicted lifecycle events and append samples", () =>
         at(i);
         media("playing", video);
     }
-    assert.equal(pipeline.events.length, 120);
+    assert.equal(pipeline.events.length, 124);
     assert.equal(pipeline.dropped, 4); // Includes the event from addSourceBuffer.
+    assert.equal(pipeline.dropped_events_count, 3); // Only the append samples are lost.
     assert.deepEqual({ ...pipeline.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1102 });
+});
+
+test("media init survives a later burst independently of caller field truncation", () => {
+    const listeners = new Map();
+    const { page } = installMediaProbe(true, undefined, {
+        document: {
+            createElement() { return new page.HTMLMediaElement(); },
+            addEventListener(name, fn) { listeners.set(name, fn); },
+        },
+    });
+    const video = runInNewContext("document.createElement('video')", page);
+    listeners.get("loadedmetadata")({ isTrusted: true, target: video });
+    page.video = video;
+    runInNewContext(`
+        function loadFromPage(depth) {
+            if (depth) return loadFromPage(depth - 1);
+            video.load();
+        }
+        for (let i = 0; i < 250; i++) loadFromPage(5);
+    `, page, { filename: "https://example.test/media-fixture.js" });
+    const summary = page.__zeusQaMediaPipeline.summary;
+    const rows = Array.from(summary.events);
+    assert.deepEqual(rows.slice(0, 2).map(row => row.op ?? row.ev), ["media_element_created", "loadedmetadata"]);
+    assert.equal(summary.init_events_preserved, 24);
+    assert.equal(rows.length, 144);
+    assert.equal(summary.dropped_events_count, 252 - rows.length);
+    assert.ok(summary.truncated_fields_count > 0);
+    assert.equal(summary.truncated_fields_count,
+        rows.filter(row => row.caller_source === "page_or_scriptlet" && row.caller_stack === null).length);
+    assert.deepEqual(Array.from(summary.omitted_fields), ["caller_stack", "primary_caller"]);
 });
 
 // Install page hooks only after the optional document-start observer. Exercise
@@ -1701,11 +1761,17 @@ test("request output limits keep timer rows even when every timer starts eight r
             for (let j = 0; j < 8; j++) page.fetch(path);
         }, 250));
     }
-    const rows = page.__zeusQaRuntimeDiag.long_timers;
+    const summary = page.__zeusQaRuntimeDiag.long_timers_summary;
+    const rows = summary.events;
     assert.equal(rows.length, 256);
     assert.equal(rows[0].triggered_requests.length, 8);
     assert.equal(rows.at(-1).status, "fired");
     assert.equal(rows.at(-1).triggered_requests_truncated, true);
+    assert.equal(summary.dropped_events_count, 0);
+    assert.equal(summary.init_events_preserved, 128);
+    assert.equal(summary.truncated_fields_count,
+        rows.filter(row => row.triggered_requests_truncated || row.caller_stack === null).length);
+    assert.ok(summary.omitted_fields.includes("triggered_requests"));
     assert.ok(JSON.stringify(rows).length < 192 * 1024);
 });
 
@@ -2029,6 +2095,8 @@ test("async lifecycle reports dropped events and stops admitting work for an exp
     assert.equal(report.total_events, 33000);
     assert.equal(report.events.length, 32768);
     assert.equal(report.dropped_count, 232);
+    assert.equal(report.dropped_events_count, 232);
+    assert.equal(report.init_events_preserved, 0);
     assert.deepEqual({ ...report.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1000 });
     assert.equal(report.truncated, true);
     assert.ok(report.unobserved_reasons.includes("event_listeners_require_document_start"));
