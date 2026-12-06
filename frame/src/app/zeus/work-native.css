@@ -280,12 +280,35 @@
   min-width: 0;
 }
 
+.agent-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px 0 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: var(--zeus-pill);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background-color 110ms ease,
+    border-color 110ms ease;
+}
+
+.agent-back-btn:hover {
+  border-color: var(--zeus-native-glow, #8fa9bd);
+  background: color-mix(in srgb, var(--zeus-native-glow, #8fa9bd) 14%, var(--zeus-pill));
+}
+
 .agent-header h2 {
   margin: 0;
-  font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
-  font-size: 19px;
-  font-weight: 400;
-  letter-spacing: 0.03em;
+  font-family: var(--font-sans);
+  font-size: 16px;
+  font-weight: 600;
 }
 
 .agent-page-pill {

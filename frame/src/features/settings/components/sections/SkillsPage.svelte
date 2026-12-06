@@ -123,7 +123,7 @@
 {#if !profile || profile.kind === "incognito"}
   <p class="skills-note">{m.work_regular_profile()}</p>
 {:else}
-  <SettingsGroup title={m.settings_skills_title()} description={m.settings_skills_help()}>
+  <SettingsGroup title="利用可能なスキル" description={m.settings_skills_help()}>
     {#each session?.skills ?? [] as skill (skill.name)}
       <div class="skill" class:open={open?.previous === skill.name} class:off={!skill.enabled}>
         <button

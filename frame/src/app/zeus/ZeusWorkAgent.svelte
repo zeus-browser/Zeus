@@ -548,7 +548,10 @@
   <main class="zeus-agent-panel" aria-label="AI チャットエージェント">
     <header class="agent-header">
       <div class="agent-title-group">
-        <h2>Zeus</h2>
+        <button type="button" class="agent-back-btn" onclick={closeAgent}>
+          <span aria-hidden="true">←</span>
+          <span>ブラウズに戻る</span>
+        </button>
         {#if liveHost}
           <span class="agent-page-pill" title={liveTab?.url ?? ""}>{liveHost}</span>
         {/if}
@@ -565,9 +568,6 @@
         {#if projection}
           <button type="button" class="agent-ghost-btn" onclick={resetChat}>新規</button>
         {/if}
-        <button type="button" class="agent-close-btn" aria-label="閉じる" onclick={closeAgent}>
-          ×
-        </button>
       </div>
     </header>
 

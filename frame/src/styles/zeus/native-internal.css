@@ -60,8 +60,8 @@
   position: relative;
   z-index: 1;
   max-width: 760px;
-  margin: 0 auto;
-  padding: 28px 36px 48px;
+  margin: 0;
+  padding: 28px 40px 56px 56px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -150,8 +150,8 @@
 
 .shell[data-zeus-native="v1.5"] .settings-shell .settings-page {
   max-width: 760px;
-  margin: 0 auto;
-  padding: 28px 36px 48px;
+  margin: 0;
+  padding: 28px 40px 56px 56px;
   border: 0;
   border-radius: 0;
   background: transparent;

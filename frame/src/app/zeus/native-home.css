@@ -29,22 +29,34 @@
   background-position: center;
 }
 
-/* Dawn Sky (Light): warmer ochre-parchment morning light lifted toward the horizon. */
+/* Dawn Sky (Light): luminous parchment-ochre morning veil so dark ink stays crisp over every cloud. */
 :root:not([data-theme="dark"]) .zeus-native-oil-canvas {
   background-image:
     linear-gradient(
       180deg,
-      rgb(228 205 180 / 34%) 0%,
-      rgb(238 214 186 / 26%) 46%,
-      rgb(198 158 118 / 22%) 100%
+      rgb(244 236 226 / 68%) 0%,
+      rgb(244 235 223 / 54%) 52%,
+      rgb(232 216 196 / 28%) 100%
     ),
     url("/zeus-v2-editorial-oil.jpg");
   background-position: center 82%;
-  filter: brightness(1.16) saturate(1.06);
+  filter: brightness(1.18) saturate(0.95);
 }
 
 :root:not([data-theme="dark"]) .zeus-native-home {
-  color: #201d19;
+  color: #1f1c18;
+}
+
+:root:not([data-theme="dark"]) .zeus-native-home-toolbar button {
+  border-color: rgb(31 28 24 / 14%);
+  background: rgb(252 249 243 / 74%);
+  color: #1f1c18;
+}
+
+:root:not([data-theme="dark"]) .zeus-native-home-toolbar button:hover {
+  border-color: rgb(31 28 24 / 26%);
+  background: rgb(252 249 243 / 92%);
+  color: #1f1c18;
 }
 
 .zeus-native-home-toolbar {
@@ -87,7 +99,7 @@
 
 /* Understated editorial serif wordmark — single word, zero neon glow. */
 .zeus-native-hero h1 {
-  margin: 0 0 18px;
+  margin: 0 0 22px;
   font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
   font-size: clamp(38px, 4.4vw, 54px);
   font-weight: 400;
@@ -99,51 +111,24 @@
 }
 
 :root:not([data-theme="dark"]) .zeus-native-hero h1 {
-  text-shadow: 0 1px 12px rgb(255 248 238 / 60%);
+  text-shadow: 0 1px 10px rgb(255 250 242 / 75%);
 }
 
-.zeus-native-mode-switch {
-  display: inline-flex;
-  gap: 4px;
-  margin-bottom: 12px;
-  padding: 2px;
-  border: 1px solid rgb(236 238 242 / 16%);
-  border-radius: 8px;
-  background: rgb(20 25 34 / 46%);
-  backdrop-filter: blur(12px);
-}
-
-:root:not([data-theme="dark"]) .zeus-native-mode-switch {
-  border-color: rgb(32 29 25 / 14%);
-  background: rgb(252 248 241 / 68%);
-}
-
-.zeus-native-mode-switch button {
-  padding: 4px 12px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  font-size: 12px;
-  opacity: 0.72;
-  cursor: pointer;
-  transition:
-    background-color 140ms ease,
-    opacity 140ms ease,
-    color 140ms ease;
-}
-
-.zeus-native-mode-switch button[aria-selected="true"] {
-  background: color-mix(in srgb, var(--zeus-native-glow, #8fa9bd) 26%, transparent);
-  opacity: 1;
-  font-weight: 500;
+.zeus-native-command-row {
+  position: relative;
+  z-index: 8;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 8px;
+  width: clamp(280px, 56vw, 620px);
 }
 
 /* Quiet frosted-glass search bar. */
 .zeus-native-search {
   position: relative;
-  z-index: 8;
-  width: clamp(280px, 54vw, 560px);
+  flex: 1;
+  min-width: 0;
   min-height: 44px;
   padding: 4px 12px;
   border: 1px solid rgb(236 238 242 / 22%);
@@ -159,48 +144,51 @@
 }
 
 :root:not([data-theme="dark"]) .zeus-native-search {
-  border-color: rgb(32 29 25 / 16%);
-  background: rgb(252 249 243 / 78%);
-  box-shadow: 0 6px 20px rgb(48 36 24 / 12%);
-  color: #201d19;
+  border-color: rgb(31 28 24 / 16%);
+  background: rgb(252 249 243 / 82%);
+  box-shadow: 0 4px 16px rgb(48 36 24 / 10%);
+  color: #1f1c18;
 }
 
 .zeus-native-search:focus-within {
   border-color: var(--zeus-native-glow, #8fa9bd);
 }
 
-.zeus-native-work-bar {
-  display: flex;
+.zeus-native-work-cta {
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-}
-
-.zeus-native-work-bar input {
-  flex: 1;
-  min-width: 0;
-  height: 36px;
-  border: 0;
-  background: transparent;
-  color: inherit;
+  justify-content: center;
+  gap: 6px;
+  flex: none;
+  padding: 0 15px;
+  border: 1px solid color-mix(in srgb, var(--zeus-native-glow, #8fa9bd) 52%, transparent);
+  border-radius: 10px;
+  background: rgb(24 30 40 / 60%);
+  backdrop-filter: blur(18px);
+  color: #f0eee9;
   font: inherit;
   font-size: 13px;
-  outline: none;
-}
-
-.zeus-native-work-go {
-  display: inline-grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border: 0;
-  border-radius: 6px;
-  background: var(--zeus-native-glow, #8fa9bd);
-  color: #151922;
+  font-weight: 500;
   cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease;
 }
 
-:root:not([data-theme="dark"]) .zeus-native-work-go {
-  color: #faf7f2;
+.zeus-native-work-cta:hover {
+  border-color: var(--zeus-native-glow, #8fa9bd);
+  background: color-mix(in srgb, var(--zeus-native-glow, #8fa9bd) 24%, rgb(24 30 40 / 72%));
+}
+
+:root:not([data-theme="dark"]) .zeus-native-work-cta {
+  border-color: color-mix(in srgb, var(--zeus-native-glow, #8c5b2b) 44%, transparent);
+  background: rgb(252 249 243 / 82%);
+  color: #1f1c18;
+}
+
+:root:not([data-theme="dark"]) .zeus-native-work-cta:hover {
+  border-color: var(--zeus-native-glow, #8c5b2b);
+  background: color-mix(in srgb, var(--zeus-native-glow, #8c5b2b) 14%, rgb(252 249 243 / 92%));
 }
 
 .zeus-native-search .dock {
@@ -297,17 +285,12 @@
   color: #f7f3ea;
 }
 
-.zeus-native-shortcut-mark {
-  display: inline-grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
-  border-radius: 5px;
-  background: color-mix(in srgb, currentColor 8%, transparent);
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1;
+.zeus-native-shortcut-img {
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  object-fit: contain;
+  flex: none;
 }
 
 /* Quiet editorial clock + date in the bottom-left corner. */

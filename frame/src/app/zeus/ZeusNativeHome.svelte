@@ -1,15 +1,16 @@
 <script lang="ts">
   import { onMount, type Snippet } from "svelte";
-  import { ArrowRight, History, Moon, Settings2, Sun } from "@lucide/svelte";
+  import { BriefcaseBusiness, History, Moon, Settings2, Sun } from "@lucide/svelte";
   import { commands } from "$shared/ipc/bindings";
   import { surface as browserPage } from "$domain/surface";
   import { preferences } from "$domain/preferences";
+  import youtubeMark from "$shared/ui/EngineMark/marks/youtube.png";
+  import githubMark from "$shared/ui/EngineMark/marks/github.png";
+  import wikipediaMark from "$shared/ui/EngineMark/marks/wikipedia.png";
   import "./native-home.css";
 
   let { search, oncustomize }: { search: Snippet; oncustomize?: () => void } = $props();
   let now = $state(new Date());
-  let mode = $state<"search" | "work">("search");
-  let workHint = $state("");
   onMount(() => {
     const timer = window.setInterval(() => (now = new Date()), 60_000);
     return () => window.clearInterval(timer);
@@ -25,9 +26,9 @@
     }).format(now),
   );
   const links = [
-    { title: "YouTube", url: "https://www.youtube.com/", mark: "Y" },
-    { title: "GitHub", url: "https://github.com/", mark: "G" },
-    { title: "Wikipedia", url: "https://ja.wikipedia.org/", mark: "W" },
+    { title: "YouTube", url: "https://www.youtube.com/", icon: youtubeMark },
+    { title: "GitHub", url: "https://github.com/", icon: githubMark },
+    { title: "Wikipedia", url: "https://ja.wikipedia.org/", icon: wikipediaMark },
   ] as const;
   let isDark = $derived(
     preferences.value("appearance") === "dark" ||
@@ -36,11 +37,6 @@
   );
   function toggleTheme() {
     void preferences.set("appearance", isDark ? "light" : "dark");
-  }
-  function openWorkFromBar(event: SubmitEvent) {
-    event.preventDefault();
-    workHint = "";
-    void browserPage.open("work");
   }
 </script>
 
@@ -64,38 +60,21 @@
   </div>
   <div class="zeus-native-hero">
     <h1>Zeus</h1>
-    {#if preferences.enabled("work")}
-      <div class="zeus-native-mode-switch" role="tablist" aria-label="入力モード">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "search"}
-          onclick={() => (mode = "search")}>検索</button
-        >
-        <button
-          type="button"
-          role="tab"
-          aria-selected={mode === "work"}
-          onclick={() => (mode = "work")}>作業に頼む</button
-        >
-      </div>
-    {/if}
-    {#if mode === "work" && preferences.enabled("work")}
-      <form class="zeus-native-search zeus-native-work-bar" onsubmit={openWorkFromBar}>
-        <input
-          type="text"
-          bind:value={workHint}
-          placeholder="作業パネルを開いて依頼する…"
-          aria-label="作業に頼む"
-        />
-        <button type="submit" class="zeus-native-work-go" aria-label="作業を開く">
-          <ArrowRight size={15} strokeWidth={1.6} />
-        </button>
-      </form>
-    {:else}
+    <div class="zeus-native-command-row">
       <!-- Reuse the real native search/command surface; never fake navigation. -->
       <div class="zeus-native-search" role="search">{@render search()}</div>
-    {/if}
+      {#if preferences.enabled("work")}
+        <button
+          type="button"
+          class="zeus-native-work-cta"
+          aria-label="作業を開く"
+          onclick={() => void browserPage.open("work")}
+        >
+          <BriefcaseBusiness size={15} strokeWidth={1.6} />
+          <span>作業</span>
+        </button>
+      {/if}
+    </div>
     <nav class="zeus-native-shortcuts" aria-label="クイックアクセス">
       <div class="zeus-native-shortcut-group" aria-label="よく使うサイト">
         {#each links as link (link.url)}
@@ -105,7 +84,7 @@
               void commands.browserOpenUrl(link.url, event.ctrlKey || event.metaKey)}
             aria-label={link.title}
           >
-            <span class="zeus-native-shortcut-mark" aria-hidden="true">{link.mark}</span>
+            <img class="zeus-native-shortcut-img" src={link.icon} alt="" width="16" height="16" />
             <span>{link.title}</span>
           </button>
         {/each}
@@ -113,14 +92,9 @@
       <span class="zeus-native-shortcut-divider" aria-hidden="true"></span>
       <div class="zeus-native-shortcut-group zeus-native-shortcut-tools" aria-label="ブラウザ機能">
         <button type="button" aria-label="履歴" onclick={() => void browserPage.open("history")}>
-          <History size={14} strokeWidth={1.5} />
+          <History size={14} strokeWidth={1.6} />
           <span>履歴</span>
         </button>
-        {#if preferences.enabled("work")}
-          <button type="button" aria-label="作業" onclick={() => void browserPage.open("work")}>
-            <span>作業</span>
-          </button>
-        {/if}
       </div>
     </nav>
   </div>
