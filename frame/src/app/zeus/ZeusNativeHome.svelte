@@ -60,7 +60,7 @@
     </button>
   </div>
   <div class="zeus-native-hero">
-    <h1 class="zeus-native-wordmark"><ZeusWordmark height={52} /></h1>
+    <h1 class="zeus-native-wordmark"><ZeusWordmark height={66} /></h1>
     <div class="zeus-native-command-row">
       <!-- Reuse the real native search/command surface; never fake navigation. -->
       <div class="zeus-native-search" role="search">{@render search()}</div>

@@ -592,12 +592,6 @@
         {/if}
       </div>
       <div class="agent-header-actions">
-        <ZeusWorkMotion
-          variant="astrolabe"
-          {running}
-          {pulseSeq}
-          reduced={reducedMotion}
-        />
         <div class="agent-model-wrap">
           <button
             type="button"
@@ -789,13 +783,14 @@
           reduced={reducedMotion}
         />
 
-        <form
-          class="composer-capsule"
-          onsubmit={(event) => {
-            event.preventDefault();
-            void sendMessage();
-          }}
-        >
+        <div class="composer-row">
+          <form
+            class="composer-capsule"
+            onsubmit={(event) => {
+              event.preventDefault();
+              void sendMessage();
+            }}
+          >
           {#if !liveTab && attachedTabs.length > 0}
             <div class="attached-strip">
               {#each attachedTabs as tab (tab.id)}
@@ -856,7 +851,17 @@
               </button>
             </div>
           </div>
-        </form>
+          </form>
+          <div class="composer-astrolabe" title="Zeus 稼働計器">
+            <ZeusWorkMotion
+              variant="astrolabe"
+              size={60}
+              {running}
+              {pulseSeq}
+              reduced={reducedMotion}
+            />
+          </div>
+        </div>
       </div>
     {/if}
   </main>

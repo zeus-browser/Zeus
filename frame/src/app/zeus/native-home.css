@@ -87,7 +87,7 @@
 
 .zeus-native-hero {
   position: absolute;
-  inset: 0 6% 10%;
+  inset: 0 6% 14%;
   z-index: 2;
   display: flex;
   flex-direction: column;
@@ -99,7 +99,7 @@
 
 /* Sculpted custom SVG wordmark — zero generic serif font. */
 .zeus-native-hero h1 {
-  margin: 0 0 24px;
+  margin: 0 0 28px;
   display: inline-flex;
   align-items: center;
   justify-content: center;

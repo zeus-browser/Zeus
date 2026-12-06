@@ -3,12 +3,14 @@
 
   let {
     variant,
+    size = 60,
     running = false,
     parallelCount = 1,
     pulseSeq = 0,
     reduced = false,
   }: {
     variant: "astrolabe" | "meridian";
+    size?: number;
     running?: boolean;
     parallelCount?: number;
     pulseSeq?: number;
@@ -330,10 +332,11 @@
   <svg
     bind:this={svgEl}
     class="zeus-astrolabe"
-    width="36"
-    height="36"
+    width={size}
+    height={size}
     viewBox="0 0 64 64"
     fill="none"
+    shape-rendering="geometricPrecision"
     aria-hidden="true"
   ></svg>
 {:else}
