@@ -7,7 +7,8 @@
   import { preferences } from "$domain/preferences";
   import { workPane, type WorkPaneRect } from "$domain/work-pane";
   import { workSession, type WorkSession } from "$domain/work";
-  import { ModelsSession, keyedProviders, usable } from "$domain/ai";
+  import { ModelsSession, keyedProviders, pickerGroups, usable } from "$domain/ai";
+  import ZeusWorkMotion from "$app/zeus/ZeusWorkMotion.svelte";
   import { zeusObserveQa as invokeObserve } from "$shared/ipc/zeus-observe";
   import type {
     TabView,
@@ -243,6 +244,37 @@
     if (!leadId || !models) return null;
     return models.entries.find((entry) => entry.id === leadId)?.display_name ?? null;
   });
+  const readyModels = $derived(
+    models ? pickerGroups(models, "lead").ready.flatMap((group) => group.entries) : [],
+  );
+  let modelMenuOpen = $state(false);
+  let reducedMotion = $state(false);
+
+  onMount(() => {
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    reducedMotion = mq.matches;
+    const onChange = (event: MediaQueryListEvent) => {
+      reducedMotion = event.matches;
+    };
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  });
+
+  async function selectLeadModel(id: string) {
+    modelMenuOpen = false;
+    if (!modelsSession) return;
+    await modelsSession.choose("lead", id);
+  }
+
+  function cleanWorkTitle(raw: string): string {
+    let text = raw.trim();
+    text = text.replace(/^\[(?:開いているページ|参照タブ)[^\]]*\]\s*/g, "").trim();
+    const lines = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !line.startsWith("[開いているページ:"));
+    return lines[0] ?? raw.trim();
+  }
 
   const effortShort: Record<WorkModelReasoning, string> = {
     low: "低",
@@ -281,6 +313,9 @@
     ) ?? null,
   );
   const running = $derived(!!activeExecution || sending);
+  const pulseSeq = $derived(
+    executions.reduce((sum, exec) => sum + (exec.steps?.length ?? 0), 0),
+  );
   const followups = $derived(session?.followups ?? []);
 
   function extractArtifactText(artifact: WorkArtifactV1_Deserialize): string | null {
@@ -522,10 +557,10 @@
                 <button
                   type="button"
                   class="rail-item"
-                  title={item.objective}
+                  title={cleanWorkTitle(item.objective)}
                   onclick={() => openWork(item.id)}
                 >
-                  <span class="rail-item-text">{item.objective}</span>
+                  <span class="rail-item-text">{cleanWorkTitle(item.objective)}</span>
                 </button>
                 <button
                   type="button"
@@ -557,14 +592,62 @@
         {/if}
       </div>
       <div class="agent-header-actions">
-        <button
-          type="button"
-          class="agent-ghost-btn"
-          title="モデル・Codex サインイン設定"
-          onclick={openModelSettings}
-        >
-          {effectiveLead ?? "モデル設定"}
-        </button>
+        <ZeusWorkMotion
+          variant="astrolabe"
+          {running}
+          {pulseSeq}
+          reduced={reducedMotion}
+        />
+        <div class="agent-model-wrap">
+          <button
+            type="button"
+            class="agent-model-btn"
+            aria-expanded={modelMenuOpen}
+            aria-haspopup="menu"
+            title="使用モデルを切り替え"
+            onclick={() => {
+              if (readyModels.length > 0) {
+                modelMenuOpen = !modelMenuOpen;
+              } else {
+                openModelSettings();
+              }
+            }}
+          >
+            <span>{effectiveLead ?? "モデル設定"}</span>
+            <span class="agent-model-caret" aria-hidden="true">▾</span>
+          </button>
+          {#if modelMenuOpen}
+            <div class="agent-model-menu" role="menu">
+              {#each readyModels as entry (entry.id)}
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={models?.effective.lead === entry.id}
+                  class="agent-model-option"
+                  data-selected={models?.effective.lead === entry.id ? "true" : "false"}
+                  onclick={() => void selectLeadModel(entry.id)}
+                >
+                  <span>{entry.display_name}</span>
+                  {#if models?.effective.lead === entry.id}
+                    <span class="agent-model-check" aria-hidden="true">✓</span>
+                  {/if}
+                </button>
+              {/each}
+              <div class="agent-model-sep"></div>
+              <button
+                type="button"
+                role="menuitem"
+                class="agent-model-option muted"
+                onclick={() => {
+                  modelMenuOpen = false;
+                  openModelSettings();
+                }}
+              >
+                <span>API キー・詳細設定…</span>
+              </button>
+            </div>
+          {/if}
+        </div>
         {#if projection}
           <button type="button" class="agent-ghost-btn" onclick={resetChat}>新規</button>
         {/if}
@@ -589,7 +672,9 @@
 
           {#if executions.length === 0}
             <div class="agent-welcome">
-              <span class="welcome-kicker">{liveTab ? liveHost : "ZEUS / ATELIER"}</span>
+              {#if liveTab}
+                <span class="welcome-kicker">{liveHost}</span>
+              {/if}
               <h3>{liveTab ? "このページについて" : "何を進めましょうか"}</h3>
               <div class="agent-quick-list">
                 {#each quickPrompts as prompt (prompt)}
@@ -612,7 +697,7 @@
               <article class="turn">
                 {#if projection?.work.objective}
                   <div class="msg-user">
-                    <p>{projection.work.objective}</p>
+                    <p>{cleanWorkTitle(projection.work.objective)}</p>
                   </div>
                 {/if}
                 <div class="msg-assistant" data-status={exec.status}>
@@ -696,6 +781,13 @@
             </div>
           </div>
         {/if}
+
+        <ZeusWorkMotion
+          variant="meridian"
+          {running}
+          {pulseSeq}
+          reduced={reducedMotion}
+        />
 
         <form
           class="composer-capsule"

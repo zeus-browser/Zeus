@@ -7,6 +7,7 @@
   import youtubeMark from "$shared/ui/EngineMark/marks/youtube.png";
   import githubMark from "$shared/ui/EngineMark/marks/github.png";
   import wikipediaMark from "$shared/ui/EngineMark/marks/wikipedia.png";
+  import ZeusWordmark from "./ZeusWordmark.svelte";
   import "./native-home.css";
 
   let { search, oncustomize }: { search: Snippet; oncustomize?: () => void } = $props();
@@ -59,7 +60,7 @@
     </button>
   </div>
   <div class="zeus-native-hero">
-    <h1>Zeus</h1>
+    <h1 class="zeus-native-wordmark"><ZeusWordmark height={52} /></h1>
     <div class="zeus-native-command-row">
       <!-- Reuse the real native search/command surface; never fake navigation. -->
       <div class="zeus-native-search" role="search">{@render search()}</div>

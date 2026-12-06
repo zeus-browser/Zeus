@@ -97,21 +97,18 @@
   text-align: center;
 }
 
-/* Understated editorial serif wordmark — single word, zero neon glow. */
+/* Sculpted custom SVG wordmark — zero generic serif font. */
 .zeus-native-hero h1 {
-  margin: 0 0 22px;
-  font-family: Georgia, "Times New Roman", "Yu Mincho", "Noto Serif JP", serif;
-  font-size: clamp(38px, 4.4vw, 54px);
-  font-weight: 400;
-  line-height: 1.08;
-  letter-spacing: 0.06em;
+  margin: 0 0 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: currentColor;
-  text-shadow: 0 2px 14px rgb(10 13 20 / 32%);
-  white-space: nowrap;
+  filter: drop-shadow(0 2px 12px rgb(10 13 20 / 28%));
 }
 
 :root:not([data-theme="dark"]) .zeus-native-hero h1 {
-  text-shadow: 0 1px 10px rgb(255 250 242 / 75%);
+  filter: drop-shadow(0 1px 10px rgb(255 250 242 / 72%));
 }
 
 .zeus-native-command-row {
@@ -175,6 +172,10 @@
     border-color 140ms ease;
 }
 
+.zeus-native-work-cta svg {
+  color: var(--zeus-native-glow, #8fa9bd);
+}
+
 .zeus-native-work-cta:hover {
   border-color: var(--zeus-native-glow, #8fa9bd);
   background: color-mix(in srgb, var(--zeus-native-glow, #8fa9bd) 24%, rgb(24 30 40 / 72%));
@@ -186,7 +187,11 @@
   color: #1f1c18;
 }
 
-:root:not([data-theme="dark"]) .zeus-native-work-cta:hover {
+:root:not([data-theme="dark"]) .zeus-native-work-cta svg {
+  color: var(--zeus-native-glow, #8fa9bd);
+}
+
+.zeus-native-work-cta:hover {
   border-color: var(--zeus-native-glow, #8c5b2b);
   background: color-mix(in srgb, var(--zeus-native-glow, #8c5b2b) 14%, rgb(252 249 243 / 92%));
 }
