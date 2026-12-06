@@ -180,6 +180,9 @@ mod zeus_model_diagnostics;
     feature = "work-product"
 ))]
 mod zeus_owner_mcp_bridge;
+#[cfg(feature = "zeus-native-qa")]
+#[allow(dead_code)] // Scheduler foundation awaiting its Work caller.
+mod zeus_parallel_work;
 #[cfg(all(
     target_os = "windows",
     feature = "zeus-native-qa",
