@@ -3987,11 +3987,9 @@ pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
         .unwrap_or_default()
         .saturating_add(1);
     pipeline[counter] = json!(dropped);
-    pipeline["dropped_events_count"] = json!(
-        opt_u64(pipeline, "dropped_events_count")
-            .unwrap_or(0)
-            .saturating_add(1)
-    );
+    pipeline["dropped_events_count"] = json!(opt_u64(pipeline, "dropped_events_count")
+        .unwrap_or(0)
+        .saturating_add(1));
     if field == "events" {
         let init = opt_u64(pipeline, "init_events_preserved").unwrap_or(0);
         let remaining = pipeline[field].as_array().map_or(0, Vec::len) as u64;
