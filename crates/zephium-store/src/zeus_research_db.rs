@@ -17,11 +17,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use zephium_core::time::json_u64_ms;
 
 pub const DEFAULT_MAX_DB_BYTES: u64 = 15 * 1024 * 1024 * 1024;
 
-const SCHEMA: &str = "
+const BASE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT NOT NULL, scope_key TEXT NOT NULL, kind TEXT NOT NULL,
     epoch_ms INTEGER NOT NULL, nav_id TEXT, parent_run_id TEXT, tab_id TEXT,
@@ -67,6 +68,21 @@ CREATE INDEX IF NOT EXISTS blobs_request ON blobs(scope_key, request_id);
 CREATE INDEX IF NOT EXISTS snapshots_epoch ON snapshots(scope_key, epoch_ms);
 CREATE INDEX IF NOT EXISTS snapshots_nav ON snapshots(scope_key, nav_id);
 CREATE INDEX IF NOT EXISTS queries_epoch ON saved_queries(scope_key, updated_epoch_ms);
+";
+
+const SCHEMA: &[&str] = &[BASE_SCHEMA, CALLER_STACK_SCHEMA];
+
+// Applied to both new databases and existing version-1 databases.
+const CALLER_STACK_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS caller_stacks (
+    stack_hash TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    frames_json TEXT NOT NULL CHECK(json_valid(frames_json)),
+    frame_count INTEGER NOT NULL,
+    created_epoch_ms INTEGER NOT NULL,
+    PRIMARY KEY(scope_key, stack_hash)
+) STRICT;
+CREATE INDEX IF NOT EXISTS caller_stacks_epoch ON caller_stacks(scope_key, created_epoch_ms);
 ";
 
 pub struct ZeusResearchDb {
@@ -145,10 +161,81 @@ where
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)
 }
 
+fn persist_caller_stack_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    scope_key: &str,
+    epoch_ms: i64,
+    event: &mut Value,
+) -> rusqlite::Result<Option<String>> {
+    let Some(frames) = event.get("caller_stack").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    if frames.is_empty() {
+        return Ok(None);
+    }
+    let mut canonical = Value::Array(frames.clone());
+    canonical.sort_all_objects();
+    let frames_json = canonical.to_string();
+    let hash = format!("{:x}", Sha256::digest(frames_json.as_bytes()));
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO caller_stacks
+         (stack_hash, scope_key, frames_json, frame_count, created_epoch_ms)
+         VALUES (?1,?2,?3,?4,?5)",
+    )?
+    .execute(params![
+        hash,
+        scope_key,
+        frames_json,
+        frames.len(),
+        epoch_ms
+    ])?;
+    event["caller_stack_hash"] = json!(hash);
+    Ok(Some(hash))
+}
+
+fn read_caller_stack(
+    conn: &Connection,
+    scope_key: &str,
+    stack_hash: &str,
+) -> rusqlite::Result<Option<Value>> {
+    conn.prepare_cached(
+        "SELECT frame_count, frames_json FROM caller_stacks
+         WHERE scope_key=?1 AND stack_hash=?2",
+    )?
+    .query_row(params![scope_key, stack_hash], |row| {
+        Ok(json!({
+            "stack_hash": stack_hash,
+            "frame_count": row.get::<_, i64>(0)?,
+            "frames": read_text_json(row, 1)?
+        }))
+    })
+    .optional()
+}
+
 fn insert_capture_events(
     tx: &rusqlite::Transaction<'_>,
     scope_key: &str,
     run_id: &str,
+    nav_id: Option<&str>,
+    tab_id: Option<&str>,
+    epoch_ms: i64,
+    expanded_events: &[Value],
+) -> rusqlite::Result<()> {
+    insert_events(
+        tx,
+        scope_key,
+        Some(run_id),
+        nav_id,
+        tab_id,
+        epoch_ms,
+        expanded_events,
+    )
+}
+
+fn insert_events(
+    tx: &rusqlite::Transaction<'_>,
+    scope_key: &str,
+    run_id: Option<&str>,
     nav_id: Option<&str>,
     tab_id: Option<&str>,
     epoch_ms: i64,
@@ -161,7 +248,13 @@ fn insert_capture_events(
          event_epoch_ms, collected_epoch_ms)
         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
     )?;
-    for event in expanded_events {
+    for mut event in expanded_events.iter().cloned() {
+        let occurrence = event_epoch_ms(&event);
+        let collected = json_u64_ms(&event["collected_epoch_ms"])
+            .and_then(|value| i64::try_from(value).ok())
+            .unwrap_or(epoch_ms);
+        let stored_epoch = occurrence.unwrap_or(epoch_ms);
+        persist_caller_stack_in_tx(tx, scope_key, stored_epoch, &mut event)?;
         let string = |key: &str| event.get(key).and_then(Value::as_str);
         let id = |key: &str| {
             event.get(key).and_then(|value| match value {
@@ -170,10 +263,6 @@ fn insert_capture_events(
                 _ => None,
             })
         };
-        let occurrence = event_epoch_ms(event);
-        let collected = json_u64_ms(&event["collected_epoch_ms"])
-            .and_then(|value| i64::try_from(value).ok())
-            .unwrap_or(epoch_ms);
         insert.execute(params![
             scope_key,
             run_id,
@@ -181,7 +270,7 @@ fn insert_capture_events(
             id("parent_event_id"),
             string("layer").unwrap_or("unknown"),
             string("sub_kind").or_else(|| string("kind")),
-            occurrence.unwrap_or(epoch_ms),
+            stored_epoch,
             string("nav_id").or(nav_id),
             string("request_id"),
             string("tab_id").or(tab_id),
@@ -230,11 +319,13 @@ impl ZeusResearchDb {
             .map_err(db_error)?;
         match version {
             0 => {
-                tx.execute_batch(SCHEMA).map_err(db_error)?;
+                for sql in SCHEMA {
+                    tx.execute_batch(sql).map_err(db_error)?;
+                }
                 tx.pragma_update(None, "user_version", 1)
                     .map_err(db_error)?;
             }
-            1 => {}
+            1 => tx.execute_batch(CALLER_STACK_SCHEMA).map_err(db_error)?,
             _ => return Err("Unsupported research SQLite schema version.".into()),
         }
         let columns = {
@@ -371,6 +462,50 @@ impl ZeusResearchDb {
             insert_capture_events(&tx, scope_key, run_id, nav_id, tab_id, epoch_ms, expanded_events)?;
             Ok(tx.commit()?)
         })
+    }
+
+    /// Append events in independently committed chunks.
+    /// If a chunk fails, earlier chunks stay committed.
+    pub fn append_events_chunked(
+        &self,
+        scope_key: &str,
+        run_id: Option<&str>,
+        events: &[Value],
+        chunk_size: usize,
+    ) -> Result<usize, String> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.connection()?;
+        let epoch_ms = now_ms();
+        let mut committed = 0;
+        for chunk in events.chunks(chunk_size.clamp(1, 1024)) {
+            let mut write_chunk = || {
+                let tx = conn.transaction()?;
+                insert_events(&tx, scope_key, run_id, None, None, epoch_ms, chunk)?;
+                tx.commit()
+            };
+            write_chunk().map_err(|error| {
+                format!(
+                    "Research event append stopped after {committed} committed rows. {}",
+                    db_error(error)
+                )
+            })?;
+            committed += chunk.len();
+        }
+        self.enforce_storage_budget(&mut conn).map_err(|error| {
+            format!("Research append committed {committed} rows; storage rotation failed. {error}")
+        })?;
+        Ok(committed)
+    }
+
+    pub fn get_caller_stack(
+        &self,
+        scope_key: &str,
+        stack_hash: &str,
+    ) -> Result<Option<Value>, String> {
+        let conn = self.connection()?;
+        read_caller_stack(&conn, scope_key, stack_hash).map_err(db_error)
     }
 
     /// Append a research event independently of a retained run summary.
@@ -885,6 +1020,142 @@ fn encode_base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn zeus_research_db_chunked_persistence_and_deduplicated_caller_stacks() {
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy.execute_batch(BASE_SCHEMA).unwrap();
+        legacy.pragma_update(None, "user_version", 1).unwrap();
+        let db = ZeusResearchDb::initialize(legacy, None).unwrap();
+        let stacks: Vec<_> = (0..5)
+            .map(|index| json!([{"function": format!("task_{index}"), "line": 7}, {"function": "root"}]))
+            .collect();
+        let events: Vec<_> = (0..1500)
+            .map(|index| {
+                json!({
+                    "event_id": format!("burst_{index}"), "epoch_ms": 100, "layer": "fixture",
+                    "caller_stack": stacks[index % stacks.len()]
+                })
+            })
+            .collect();
+        assert_eq!(
+            db.append_events_chunked("owner", None, &events, 250)
+                .unwrap(),
+            1500
+        );
+        let count = |sql| {
+            db.connection()
+                .unwrap()
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(count("SELECT count(*) FROM events"), 1500);
+        assert_eq!(count("SELECT count(*) FROM caller_stacks"), 5);
+        let rows = {
+            let conn = db.connection().unwrap();
+            select_rows(
+                &conn,
+                "SELECT payload_json FROM events ORDER BY id",
+                [],
+                |row| read_text_json(row, 0),
+            )
+            .unwrap()
+        };
+        for (index, (row, event)) in rows.iter().zip(&events).enumerate() {
+            assert_eq!(row["event_id"], event["event_id"]);
+            assert_eq!(row["caller_stack"], event["caller_stack"]);
+            assert_eq!(
+                row["caller_stack_hash"],
+                rows[index % stacks.len()]["caller_stack_hash"]
+            );
+        }
+        for (row, frames) in rows.iter().zip(&stacks) {
+            let hash = row["caller_stack_hash"].as_str().unwrap();
+            assert_eq!(hash.len(), 64);
+            assert_eq!(
+                db.get_caller_stack("owner", hash).unwrap(),
+                Some(json!({
+                    "stack_hash": hash, "frame_count": 2, "frames": frames
+                }))
+            );
+            assert_eq!(db.get_caller_stack("other", hash).unwrap(), None);
+        }
+        db.clear_all_research_data().unwrap();
+        assert_eq!(count("SELECT count(*) FROM caller_stacks"), 0);
+    }
+
+    #[test]
+    fn zeus_research_db_reconstructs_deep_chain_and_cross_nav_with_hydrated_stacks() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let frames = json!([{"function": "root", "line": 7}, {"function": "dispatch"}]);
+        let seed = json!({"event_id":"ev_0", "epoch_ms":1, "caller_stack":frames});
+        db.upsert_run(
+            "owner",
+            "run",
+            "fixture",
+            1,
+            Some("nav_1"),
+            None,
+            Some("tab"),
+            "{}",
+            &[seed],
+        )
+        .unwrap();
+        let hash: String = db
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT stack_hash FROM caller_stacks WHERE scope_key='owner'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let events: Vec<_> = (1..=20)
+            .map(|index| json!({
+                "event_id": format!("ev_{index}"), "parent_event_id": format!("ev_{}", index - 1),
+                "epoch_ms": index + 1, "layer": "fixture", "tab_id": "tab",
+                "nav_id": if index == 20 { "nav_2" } else { "nav_1" },
+                "causal_certainty": "confirmed", "caller_stack_hash": hash
+            }))
+            .collect();
+        assert_eq!(
+            db.append_events_chunked("owner", Some("run"), &events, 7)
+                .unwrap(),
+            20
+        );
+        let graph = db
+            .traverse_event_graph(
+                "owner",
+                None,
+                Some("ev_0"),
+                None,
+                None,
+                "forward",
+                20,
+                100,
+                false,
+            )
+            .unwrap();
+        assert_eq!(graph["truncated"], false);
+        let nodes = graph["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 21);
+        for (index, node) in nodes.iter().enumerate() {
+            assert_eq!(node["event_id"], format!("ev_{index}"));
+            assert_eq!(node["caller_stack"], frames);
+            assert_eq!(node["caller_stack_hash"], hash);
+        }
+        assert_eq!(nodes[19]["nav_id"], "nav_1");
+        assert_eq!(nodes[20]["nav_id"], "nav_2");
+        let edges = graph["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), 20);
+        for index in 0..20 {
+            assert!(edges.iter().any(|edge| {
+                edge["from"] == format!("ev_{index}")
+                    && edge["to"] == format!("ev_{}", index + 1)
+                    && edge["edge_kind"] == "direct"
+            }));
+        }
+    }
+
+    #[test]
     fn indexed_async_graph_walks_direct_edges_outside_the_chronological_neighborhood() {
         let db = ZeusResearchDb::open_in_memory().unwrap();
         let event = |id: &str, parent: Option<&str>, epoch| {
@@ -1185,7 +1456,7 @@ mod tests {
         let path = dir.path().join("qa-research.db");
         {
             let legacy = Connection::open(&path).unwrap();
-            legacy.execute_batch(SCHEMA).unwrap();
+            legacy.execute_batch(BASE_SCHEMA).unwrap();
             legacy
                 .execute_batch(
                     "PRAGMA user_version=1;
@@ -1376,7 +1647,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qa-research.db");
         let legacy = Connection::open(&path).unwrap();
-        legacy.execute_batch(SCHEMA).unwrap();
+        legacy.execute_batch(BASE_SCHEMA).unwrap();
         legacy
             .execute_batch(
                 "PRAGMA user_version=1;
@@ -1625,7 +1896,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("qa-research.db");
         let legacy = Connection::open(&path).unwrap();
-        legacy.execute_batch(SCHEMA).unwrap();
+        legacy.execute_batch(BASE_SCHEMA).unwrap();
         legacy.execute_batch(
             r#"PRAGMA user_version=1;
              INSERT INTO runs (scope_key,run_id,kind,epoch_ms,summary_json,detail_bytes)
@@ -1661,7 +1932,7 @@ mod tests {
         let path = dir.path().join("research.sqlite");
         let legacy = Connection::open(&path).unwrap();
         legacy
-            .execute_batch(&SCHEMA.replace("    build_id TEXT, git_commit TEXT,\n", ""))
+            .execute_batch(&BASE_SCHEMA.replace("    build_id TEXT, git_commit TEXT,\n", ""))
             .unwrap();
         legacy
             .execute_batch(

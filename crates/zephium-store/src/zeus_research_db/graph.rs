@@ -7,7 +7,7 @@ use serde_json::{json, Map, Value};
 use url::Url;
 use zephium_core::time::json_u64_ms;
 
-use super::{db_error, read_text_json, snapshot_diff, ZeusResearchDb};
+use super::{db_error, read_caller_stack, read_text_json, snapshot_diff, ZeusResearchDb};
 
 const EVENT_COLUMNS: &str = "e.id,e.event_id,e.parent_event_id,e.run_id,e.layer,e.sub_kind,
     e.epoch_ms,e.nav_id,e.request_id,e.media_session_id,e.tab_id,e.context_id,e.payload_json,
@@ -485,8 +485,17 @@ fn add_sequence_edges(events: &[Event], edges: &mut [Vec<(usize, Basis)>]) {
 }
 
 fn is_direct_parent(parent: &Event, child: &Event) -> bool {
+    // Across navigations require an explicit causal witness in the same run and tab.
+    let cross_navigation = child.confirms_parent()
+        && parent.run_id.is_some()
+        && parent.run_id == child.run_id
+        && parent.tab_id.is_some()
+        && parent.tab_id == child.tab_id
+        && parent.nav_id.is_some()
+        && child.nav_id.is_some()
+        && parent.nav_id != child.nav_id;
     parent.row_id != child.row_id
-        && parent.same_capture(child)
+        && (parent.same_capture(child) || cross_navigation)
         && (!(parent.async_event() || child.async_event()) || child.confirms_parent())
 }
 
@@ -715,7 +724,7 @@ impl ZeusResearchDb {
         {
             return Err("event_graph requires at least one non-empty seed ID.".into());
         }
-        let max_depth = max_depth.clamp(1, 6);
+        let max_depth = max_depth.clamp(1, 20);
         let max_nodes = max_nodes.clamp(1, 200);
         let fallback = seed_event_id
             .and_then(|id| id.strip_prefix("ev_"))
@@ -814,8 +823,21 @@ impl ZeusResearchDb {
         let mut seed_node_ids = Vec::new();
         let mut truncated = total > events.len();
         let mut bytes = 0;
-        let mut add_node = |event: &Event, seed: bool, has_parent: bool| {
+        let mut add_node = |event: &Event, seed: bool, has_parent: bool| -> Result<bool, String> {
             let mut summary = event.summary();
+            if let Some(stack) = event.payload.get("caller_stack") {
+                summary["caller_stack"] = stack.clone();
+            }
+            if let Some(hash) = event.payload["caller_stack_hash"].as_str() {
+                summary["caller_stack_hash"] = json!(hash);
+                if summary["caller_stack"].is_null() {
+                    if let Some(stack) =
+                        read_caller_stack(&tx, scope_key, hash).map_err(db_error)?
+                    {
+                        summary["caller_stack"] = stack["frames"].clone();
+                    }
+                }
+            }
             if event.parent_event_id.is_some() || event.async_event() {
                 summary["parent_status"] = json!(if has_parent {
                     "confirmed"
@@ -830,12 +852,12 @@ impl ZeusResearchDb {
                 + seed_id.as_ref().map_or(0, |id| json!(id).to_string().len())
                 + 2;
             if nodes.len() >= max_nodes || bytes + size > MAX_GRAPH_BYTES {
-                return false;
+                return Ok(false);
             }
             bytes += size;
             nodes.push(summary);
             seed_node_ids.extend(seed_id);
-            true
+            Ok(true)
         };
         let has_legacy_parent = |index: usize| {
             reverse.get(index).is_some_and(|links| {
@@ -857,7 +879,7 @@ impl ZeusResearchDb {
         };
         for index in seed_rows {
             let event = &events[index];
-            if !add_node(event, true, parent_status(index, event)?) {
+            if !add_node(event, true, parent_status(index, event)?)? {
                 truncated = true;
                 break;
             }
@@ -949,7 +971,7 @@ impl ZeusResearchDb {
                         let parent = (forward
                             && matches!(basis, Basis::Parent | Basis::AsyncRegistration))
                             || parent_status(other, event)?;
-                        if !add_node(event, false, parent) {
+                        if !add_node(event, false, parent)? {
                             omitted.insert(other);
                             truncated = true;
                             continue;
