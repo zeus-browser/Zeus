@@ -1008,6 +1008,140 @@ pub(super) fn page_action_budget(args: &Value) -> Duration {
     Duration::from_millis(millis)
 }
 
+const MULTI_TAB_ACTIONS: &[&str] = &[
+    "ax_snapshot",
+    "query_dom",
+    "eval_js",
+    "screenshot",
+    "navigate",
+    "observe",
+];
+
+fn parse_multi_tab(
+    mut call: WorkModelToolCall,
+    default_concurrency: usize,
+) -> Result<(Vec<String>, String, usize, WorkModelToolCall), String> {
+    let fields = call
+        .arguments
+        .as_object_mut()
+        .ok_or("Expected an object.")?;
+    if fields.contains_key("tab_id") {
+        return Err("multi_tab requires tab_ids instead of tab_id.".into());
+    }
+    let ids = fields.remove("tab_ids");
+    let ids = ids
+        .as_ref()
+        .and_then(Value::as_array)
+        .filter(|ids| (1..=16).contains(&ids.len()))
+        .ok_or("tab_ids must contain 1 to 16 tab IDs.")?;
+    let mut tabs = Vec::with_capacity(ids.len());
+    for id in ids {
+        let tab = id
+            .as_str()
+            .filter(|id| id.len() == 26)
+            .and_then(ItemId::parse)
+            .ok_or("Invalid tab ID in tab_ids.")?
+            .to_string();
+        if !tabs.contains(&tab) {
+            tabs.push(tab);
+        }
+    }
+    let sub_action = fields
+        .remove("sub_action")
+        .and_then(|value| {
+            value
+                .as_str()
+                .filter(|name| MULTI_TAB_ACTIONS.contains(name))
+                .map(str::to_owned)
+        })
+        .ok_or("Invalid multi_tab sub_action.")?;
+    let concurrency = match fields.remove("concurrency") {
+        Some(value) => value
+            .as_u64()
+            .filter(|n| (1..=8).contains(n))
+            .ok_or("concurrency must be an integer from 1 to 8.")? as usize,
+        None => default_concurrency,
+    };
+    if sub_action == "observe" {
+        fields.remove("action");
+        call.name = OBSERVE.into();
+    } else {
+        fields.insert("action".into(), json!(sub_action));
+    }
+    request(&call, None)?;
+    Ok((tabs, sub_action, concurrency, call))
+}
+
+async fn run_bounded_multi_tab<F, Fut>(
+    tab_ids: Vec<String>,
+    concurrency: usize,
+    cancelled: impl Fn() -> bool,
+    runner: F,
+) -> Value
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, String>>,
+{
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    let concurrency = concurrency.clamp(1, 8);
+    let total = tab_ids.len();
+    let mut pending = tab_ids.into_iter().enumerate();
+    let mut running = Vec::with_capacity(concurrency);
+    let mut results = vec![Value::Null; total];
+    let mut succeeded = 0;
+    let mut cancelled_count = 0;
+    poll_fn(|cx| loop {
+        while running.len() < concurrency && !cancelled() {
+            let Some((index, tab_id)) = pending.next() else {
+                break;
+            };
+            let started = Instant::now();
+            let future = Box::pin(runner(tab_id.clone()));
+            running.push((index, tab_id, started, future));
+        }
+        if cancelled() || running.is_empty() {
+            for (index, tab_id) in pending.by_ref() {
+                results[index] =
+                    json!({"tab_id":tab_id,"ok":false,"duration_ms":0,"error":"cancelled"});
+                cancelled_count += 1;
+            }
+        }
+        if running.is_empty() {
+            return Poll::Ready(());
+        }
+        let completed = running
+            .iter_mut()
+            .enumerate()
+            .find_map(|(slot, (_, _, _, future))| match future.as_mut().poll(cx) {
+                Poll::Ready(result) => Some((slot, result)),
+                Poll::Pending => None,
+            });
+        let Some((slot, result)) = completed else {
+            return Poll::Pending;
+        };
+        let (index, tab_id, started, _) = running.swap_remove(slot);
+        let duration_ms = started.elapsed().as_millis() as u64;
+        results[index] = match result {
+            Ok(result) => {
+                succeeded += 1;
+                json!({"tab_id":tab_id,"ok":true,"duration_ms":duration_ms,"result":result})
+            }
+            Err(error) => {
+                cancelled_count += usize::from(error == "cancelled");
+                json!({"tab_id":tab_id,"ok":false,"duration_ms":duration_ms,"error":error})
+            }
+        };
+    })
+    .await;
+    json!({
+        "ok":succeeded > 0 || total == 0,"action":"multi_tab","concurrency_used":concurrency,
+        "total":total,"succeeded":succeeded,"failed":total-succeeded-cancelled_count,
+        "cancelled":cancelled_count,"results":results
+    })
+}
+
 fn page_action_schema() -> Value {
     let mut properties = json!({
         "action":{"enum":["click","type","press_key","navigate","reload","back","forward","wait","wait_for_selector","wait_for_condition","ax_snapshot","query_dom","eval_js","screenshot","adblock_log","runtime_config"]},
@@ -1039,9 +1173,27 @@ fn page_action_schema() -> Value {
             json!("open_tab"),
             json!("close_tab"),
             json!("batch"),
+            json!("multi_tab"),
         ]);
     }
     properties["tab_id"] = json!({"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION});
+    properties["tab_ids"] = json!({
+        "type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":26},
+        "description":"multi_tab only. Up to 16 tab IDs in the same regular profile."
+    });
+    properties["sub_action"] = json!({
+        "enum":MULTI_TAB_ACTIONS,
+        "description":"multi_tab only. Operation executed concurrently across tab_ids."
+    });
+    properties["concurrency"] = json!({
+        "type":"integer","minimum":1,"maximum":8,
+        "description":"multi_tab only. Max concurrent tabs (1..=8); defaults to persisted work.multi-tab-concurrency (default 4)."
+    });
+    properties["duration_ms"]["maximum"] = json!(ZEUS_MAX_OBSERVE_MS);
+    properties["capture_body_patterns"] = json!({
+        "type":"array","maxItems":12,"items":{"type":"string","minLength":1,"maxLength":256},
+        "description":"multi_tab observe only. URL substrings for redacted response capture."
+    });
     properties["background"] =
         json!({"type":"boolean","default":true,"description":"open_tab only"});
     properties["steps"] = json!({
@@ -1257,7 +1409,17 @@ fn owner_bridge_tool_catalog_for_permissions(
 }
 
 fn bridge_catalog(tools: Vec<WorkModelTool>) -> Vec<Value> {
-    tools.into_iter().filter_map(|tool| {
+    tools.into_iter().filter_map(|mut tool| {
+        if tool.name == ACTION {
+            // The batch runs under a Work attempt, whose Stop signal is
+            // unavailable to the external owner bridge.
+            let properties = tool.schema["properties"].as_object_mut()?;
+            for key in ["tab_ids", "sub_action", "concurrency", "capture_body_patterns"] {
+                properties.remove(key);
+            }
+            properties.get_mut("action")?["enum"].as_array_mut()?.retain(|action| action != "multi_tab");
+            properties.get_mut("duration_ms")?["maximum"] = json!(MAX_WAIT_MS);
+        }
         let (read_only, destructive) = match tool.name.as_str() {
             ACTION => {
                 let control = tool.schema["properties"].get("format").is_some();
@@ -1279,6 +1441,105 @@ fn bridge_catalog(tools: Vec<WorkModelTool>) -> Vec<Value> {
             "annotations":{"readOnlyHint":read_only,"destructiveHint":destructive,"openWorldHint":!matches!(tool.name.as_str(), data::NAME | probes::NAME | CAPABILITIES)}
         }))
     }).collect()
+}
+
+impl NativeDeveloperTools {
+    async fn multi_tab(
+        &self,
+        work: &WorkProductState,
+        context: LeadToolContext<'_>,
+        call: WorkModelToolCall,
+        telemetry: &mut DispatchSpan,
+    ) -> LeadToolOutcome {
+        use std::sync::atomic::AtomicBool;
+
+        if !work.developer_control.enabled() {
+            return LeadToolOutcome::error(TAB_CONTROL_REQUIRED);
+        }
+        let Some(main) = self.0.get_webview_window(super::MAIN_LABEL) else {
+            return LeadToolOutcome::error(MAIN_UNAUTHORIZED);
+        };
+        if !super::authorize(&main, super::CallerPolicy::Main, ACTION) {
+            return LeadToolOutcome::error(MAIN_UNAUTHORIZED);
+        }
+        let Some(shell) = self.0.try_state::<zephium_app::Handle>() else {
+            return LeadToolOutcome::error("The browser tab state is unavailable.");
+        };
+        let Some(generation) = work.native_control_generation() else {
+            return LeadToolOutcome::error(OPERATIONS_UNAVAILABLE);
+        };
+        telemetry.admit(
+            (context.profile(), Some(context.work())),
+            &call.name,
+            &call.arguments,
+        );
+        let (tabs, sub_action, concurrency, child) =
+            match parse_multi_tab(call, work.multi_tab_concurrency_preference()) {
+                Ok(batch) => batch,
+                Err(error) => return LeadToolOutcome::error(error),
+            };
+        let stopped = AtomicBool::new(false);
+        let cancelled = || {
+            stopped.load(Ordering::Acquire)
+                || super::shutdown_started(&self.0)
+                || !live_tools_allowed(work, true)
+                || work.native_control_generation() != Some(generation)
+        };
+        // Both native owners grant one active lease each. Parallel preflight
+        // must not turn lease contention into per-tab failures or bypass consent.
+        let lease_slot = tokio::sync::Mutex::new(());
+        let batch = run_bounded_multi_tab(tabs, concurrency, cancelled, |tab_id| {
+            let mut child = child.clone();
+            let shell = &*shell;
+            let lease_slot = &lease_slot;
+            async move {
+                let tab = ItemId::parse(&tab_id).ok_or("Invalid tab ID")?;
+                let target = BrowseTarget::Tab {
+                    profile: context.profile(),
+                    tab,
+                };
+                target
+                    .query(shell)
+                    .await
+                    .ok_or("Target browser tab could not be resolved.")?;
+                let _slot = lease_slot.lock().await;
+                if cancelled() || context.cancelled().await {
+                    return Err("cancelled".into());
+                }
+                child.arguments["tab_id"] = json!(tab_id);
+                let outcome = self.call(context, child).await;
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                let value = serde_json::from_str::<Value>(&outcome.content);
+                if outcome.is_error || value.as_ref().is_ok_and(|value| value["ok"] == false) {
+                    return Err(outcome.content);
+                }
+                Ok(value.unwrap_or(Value::String(outcome.content)))
+            }
+        });
+        tokio::pin!(batch);
+        let mut result = tokio::select! {
+            biased;
+            _ = context.probe().wait_cancelled() => {
+                stopped.store(true, Ordering::Release);
+                batch.await
+            }
+            result = &mut batch => result,
+        };
+        result["sub_action"] = json!(sub_action);
+        let profile = receive_shell(shell.zeus_browse_profile())
+            .await
+            .map(|(profile, _)| profile);
+        if profile != Some(context.profile())
+            || !live_tools_allowed(work, true)
+            || super::shutdown_started(&self.0)
+            || work.native_control_generation() != Some(generation)
+        {
+            return LeadToolOutcome::error(CANCELLED);
+        }
+        LeadToolOutcome::ok(result.to_string())
+    }
 }
 
 impl LeadToolSet for NativeDeveloperTools {
@@ -1312,6 +1573,9 @@ impl LeadToolSet for NativeDeveloperTools {
             install_body_archive();
             if !work.operations.native_developer_operations_available() {
                 return LeadToolOutcome::error(OPERATIONS_UNAVAILABLE);
+            }
+            if call.name == ACTION && call.arguments["action"] == "multi_tab" {
+                return self.multi_tab(&work, context, call, telemetry).await;
             }
             let Some(tab_id) = take_tab_id(&mut call.arguments) else {
                 return LeadToolOutcome::error("Invalid tab ID");
@@ -1898,6 +2162,8 @@ async fn runtime_config_snapshot(work: &WorkProductState, shell: &zephium_app::H
     json!({
         "ok": true,
         "action": "runtime_config",
+        "multi_tab_concurrency": work.multi_tab_concurrency_preference(),
+        "parallel_workers": work.parallel_workers_preference(),
         "app_version": env!("CARGO_PKG_VERSION"),
         "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
         "api_version": 2,
@@ -3828,6 +4094,109 @@ mod tests {
         assert!(parse_observe(&json!({"min_timer_ms": 60_000})).is_some());
         assert!(parse_observe(&json!({"min_timer_ms": 60_001})).is_none());
         assert!(parse_observe(&json!({"capture_async_causality": "true"})).is_none());
+    }
+
+    #[test]
+    fn zeus_model_multi_tab_schema_is_flat_and_bounded() {
+        zeus_model_owner_mcp_catalog_has_flat_top_level_schemas();
+        let schema = page_action_schema();
+        assert!(schema.get("allOf").is_none());
+        let props = &schema["properties"];
+        assert!(props["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("multi_tab")));
+        assert_eq!(props["tab_ids"]["minItems"], 1);
+        assert_eq!(props["tab_ids"]["maxItems"], 16);
+        assert_eq!(props["concurrency"]["minimum"], 1);
+        assert_eq!(props["concurrency"]["maximum"], 8);
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        let parse = |tabs: Value, concurrency: Value| {
+            parse_multi_tab(
+                WorkModelToolCall {
+                    id: "test".into(),
+                    name: ACTION.into(),
+                    arguments: json!({"action":"multi_tab","tab_ids":tabs,"concurrency":concurrency,"sub_action":"ax_snapshot"}),
+                },
+                4,
+            )
+        };
+        for (count, concurrency) in [(1, 1), (16, 8)] {
+            let (tabs, _, used, _) = parse(json!(vec![id; count]), json!(concurrency)).unwrap();
+            assert_eq!(tabs, [id]);
+            assert_eq!(used, concurrency);
+        }
+        for tabs in [json!([]), json!(vec![id; 17]), json!(["bogus"])] {
+            assert!(parse(tabs, json!(1)).is_err());
+        }
+        for concurrency in [json!(0), json!(9), json!(1.5), json!("3"), Value::Null] {
+            assert!(parse(json!([id]), concurrency).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn zeus_model_multi_tab_executor_bounds_concurrency_and_preserves_partial_success() {
+        use std::cell::Cell;
+        let tabs: Vec<_> = (0..10).map(|index| index.to_string()).collect();
+        let active = Cell::new(0);
+        let peak = Cell::new(0);
+        let result = run_bounded_multi_tab(
+            tabs.clone(),
+            3,
+            || false,
+            |tab| {
+                let (active, peak) = (&active, &peak);
+                async move {
+                    active.set(active.get() + 1);
+                    peak.set(peak.get().max(active.get()));
+                    tokio::task::yield_now().await;
+                    active.set(active.get() - 1);
+                    if tab == "4" {
+                        return Err("synthetic failure".into());
+                    }
+                    Ok(json!({"tab":tab}))
+                }
+            },
+        )
+        .await;
+        assert_eq!(peak.get(), 3);
+        assert_eq!(result["succeeded"], 9);
+        assert_eq!(result["failed"], 1);
+        assert_eq!(result["cancelled"], 0);
+        assert_eq!(result["results"].as_array().unwrap().len(), tabs.len());
+        for (entry, tab) in result["results"].as_array().unwrap().iter().zip(tabs) {
+            assert_eq!(entry["tab_id"], tab);
+        }
+    }
+
+    #[tokio::test]
+    async fn zeus_model_multi_tab_executor_honors_cancellation() {
+        use std::cell::Cell;
+        let stopped = Cell::new(false);
+        let tabs = ["a", "b", "c", "d"].map(str::to_owned).to_vec();
+        let result = run_bounded_multi_tab(
+            tabs,
+            2,
+            || stopped.get(),
+            |tab| {
+                let stopped = &stopped;
+                async move {
+                    tokio::task::yield_now().await;
+                    assert!(tab == "a" || tab == "b");
+                    stopped.set(true);
+                    Ok(json!({"tab":tab}))
+                }
+            },
+        )
+        .await;
+        assert_eq!(result["succeeded"], 2);
+        assert_eq!(result["failed"], 0);
+        assert_eq!(result["cancelled"], 2);
+        assert_eq!(
+            result["results"][2],
+            json!({"tab_id":"c","ok":false,"duration_ms":0,"error":"cancelled"})
+        );
+        assert_eq!(result["results"][3]["error"], "cancelled");
     }
 
     #[test]

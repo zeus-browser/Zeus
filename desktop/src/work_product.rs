@@ -7,6 +7,8 @@ use zephium_ipc::work::{WorkOperationResponseV1, WorkOperationStateV1, WorkOpera
 
 #[cfg(feature = "work-product")]
 pub(crate) struct WorkProductState {
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    store: std::sync::Arc<zephium_store::SqliteStore>,
     pub(crate) operations: super::work_operations::WorkOperations,
     providers: std::sync::Arc<super::work_provider::WorkProviders>,
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
@@ -47,6 +49,24 @@ fn diagnostic_mode(value: &str) -> u8 {
 }
 #[cfg(feature = "work-product")]
 impl WorkProductState {
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub fn multi_tab_concurrency_preference(&self) -> usize {
+        use zephium_core::ports::store::Store;
+        zephium_core::preferences::work_multi_tab_concurrency(
+            self.store
+                .app_setting("work.multi-tab-concurrency")
+                .as_deref(),
+        )
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    pub fn parallel_workers_preference(&self) -> usize {
+        use zephium_core::ports::store::Store;
+        zephium_core::preferences::work_parallel_workers(
+            self.store.app_setting("work.parallel-workers").as_deref(),
+        )
+    }
+
     #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
     pub(crate) fn native_diagnostic_preference(&self) -> &'static str {
         use std::sync::atomic::Ordering;
@@ -311,6 +331,8 @@ pub(crate) fn install(
     let native_control_enabled = zephium_core::preferences::native_control_enabled(
         store.app_setting("work.native-control").as_deref(),
     );
+    #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+    let preference_store = store.clone();
     let providers = std::sync::Arc::new(super::work_provider::WorkProviders::new(
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         app.clone(),
@@ -354,6 +376,8 @@ pub(crate) fn install(
             }));
     }
     app.manage(WorkProductState {
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
+        store: preference_store,
         operations: super::work_operations::WorkOperations::with_enablement(
             ai_enabled,
             work_enabled,
