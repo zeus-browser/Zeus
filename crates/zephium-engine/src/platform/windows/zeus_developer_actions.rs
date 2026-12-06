@@ -2682,18 +2682,42 @@ fn start_page_capture(
     duration: Duration,
     done: impl FnOnce() + 'static,
 ) {
+    configure_page_capture(target, id, options, duration, false, move |_| done());
+}
+
+fn configure_page_capture(
+    target: &Target,
+    id: Option<&str>,
+    options: crate::ZeusAsyncCapture,
+    duration: Duration,
+    track_provenance: bool,
+    done: impl FnOnce(Option<String>) + 'static,
+) {
     let Some(id) = id else {
-        done();
+        done(None);
         return;
     };
     let duration = duration.min(target.deadline.saturating_duration_since(Instant::now()));
+    let expression = page_capture_script(id, options, duration, false);
+    let digest = track_provenance.then(|| {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(expression.as_bytes()))[..16].to_owned()
+    });
     target.command(
         "Runtime.evaluate",
         json!({
-            "expression":page_capture_script(id, options, duration, false),
+            "expression":expression,
             "returnByValue":true,"silent":true,"timeout":duration.as_millis().max(1)
         }),
-        move |_| done(),
+        move |reply| {
+            done(digest.filter(|_| {
+                reply
+                    .as_ref()
+                    .and_then(|value| value.pointer("/result/value"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }));
+        },
     );
 }
 
@@ -2734,6 +2758,7 @@ struct Observation {
     async_capture: crate::ZeusAsyncCapture,
     page_capture_id: Option<String>,
     async_lease: RefCell<Option<async_trace::Lease>>,
+    settling: Cell<bool>,
     page_drain: RefCell<Option<Rc<async_trace::PageDrain>>>,
     adblock_scope: super::content_filter::AdblockViewScope,
     loading_failed: Cell<u16>,
@@ -2744,8 +2769,8 @@ struct Observation {
 }
 
 impl Observation {
-    fn fail(&self, stage: &'static str, reason: &'static str) {
-        if self.done.borrow().is_none() {
+    fn fail(self: &Rc<Self>, stage: &'static str, reason: &'static str) {
+        if self.settling.get() || self.done.borrow().is_none() {
             return;
         }
         let mut failure = sample_failure(&self.target, stage, reason);
@@ -2798,22 +2823,54 @@ impl Observation {
         self.settle(failure);
     }
 
-    fn settle(&self, mut result: Option<Value>) {
+    fn settle(self: &Rc<Self>, result: Option<Value>) {
+        if self.settling.replace(true) {
+            return;
+        }
         self.timer.borrow_mut().take();
         self.window_start.take();
         self.snapshot.take();
         drop(self.receivers.take());
+        let evidence = std::mem::take(&mut self.network_trace.borrow_mut().async_evidence);
+        if self.async_capture != crate::ZeusAsyncCapture::default()
+            && evidence.has_pending_continuations()
+            && (self.target.current)()
+        {
+            let evidence = Rc::new(RefCell::new(evidence));
+            let sample = self.clone();
+            async_trace::drain_continuations(self.target.clone(), evidence.clone(), move || {
+                if (sample.target.current)() {
+                    sample.finish_settle(result, evidence.take());
+                } else {
+                    sample.finish_settle(
+                        failure("scope_changed", "document_or_permission_changed"),
+                        async_trace::Evidence::default(),
+                    );
+                }
+            });
+        } else {
+            self.finish_settle(result, evidence);
+        }
+    }
+
+    fn finish_settle(&self, mut result: Option<Value>, evidence: async_trace::Evidence) {
         drop(self.async_lease.take());
         stop_page_capture(&self.target, self.page_capture_id.as_deref());
         if let (Some(payload), Some(drain)) = (&mut result, self.page_drain.take()) {
             if (self.target.current)() {
                 drain.attach(payload);
+                if let Some(rows) = payload["_async_lifecycle_events"].as_array_mut() {
+                    let trace = self.network_trace.borrow();
+                    for row in rows {
+                        row["nav_id"] = json!(trace.nav_id());
+                    }
+                }
             }
         }
         if let Some(payload) = &mut result {
             if self.async_capture != crate::ZeusAsyncCapture::default() {
                 let evidence = if payload["ok"] == true || self.retain_partial {
-                    std::mem::take(&mut self.network_trace.borrow_mut().async_evidence)
+                    evidence
                 } else {
                     async_trace::Evidence::default()
                 };
@@ -3003,7 +3060,7 @@ impl Observation {
     }
 
     fn deliver(
-        &self,
+        self: &Rc<Self>,
         mut payload: Value,
         timeline: Option<Value>,
         is_youtube: bool,
@@ -3936,6 +3993,7 @@ pub(crate) fn observe(
         async_capture,
         page_capture_id: (async_capture != crate::ZeusAsyncCapture::default()).then(next_event_id),
         async_lease: RefCell::default(),
+        settling: Cell::default(),
         page_drain: RefCell::default(),
         bodies: RefCell::new(BodyCaptures {
             limits,
@@ -4047,16 +4105,35 @@ fn start_observation(pending: Rc<Observation>, duration_ms: u64, is_youtube: boo
             let enable_network = move || {
                 let after_network = after_runtime.clone();
                 let start = move || {
-                    let target = after_network.target.clone();
-                    start_page_capture(
-                        &target,
+                    configure_page_capture(
+                        &after_network.target,
                         after_network.page_capture_id.as_deref(),
                         after_network.async_capture,
                         Duration::from_millis(duration_ms),
+                        true,
                         {
                             let sample = after_network.clone();
-                            move || {
-                                if sample.done.borrow().is_some() && sample.target.active() {
+                            move |digest| {
+                                if !sample.settling.get()
+                                    && sample.done.borrow().is_some()
+                                    && sample.target.active()
+                                {
+                                    if let Some(sha256_prefix) = digest {
+                                        let mut trace = sample.network_trace.borrow_mut();
+                                        let nav_id = trace.nav_id().to_owned();
+                                        trace.async_evidence.record_script_provenance(
+                                            async_trace::ScriptProvenance {
+                                                name: "page_capture_configuration".into(),
+                                                sha256_prefix,
+                                                registration_source: "Runtime.evaluate".into(),
+                                                nav_id,
+                                                script_id: None,
+                                                execution_context_id: None,
+                                                line: None,
+                                                col: None,
+                                            },
+                                        );
+                                    }
                                     sample.start(context, duration_ms, is_youtube);
                                 }
                             }

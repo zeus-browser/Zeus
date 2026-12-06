@@ -500,10 +500,34 @@ impl Trace {
                                     .is_some_and(|id| !id.is_empty() && (id != loader) == *reload)
                         })
                     {
-                        self.async_evidence.record(
-                            &item["initiator"]["stack"],
+                        let initiator = &item["initiator"];
+                        let id = |key: &str| {
+                            [initiator, item].into_iter().find_map(|source| {
+                                let value = &source[key];
+                                value
+                                    .as_str()
+                                    .filter(|value| !value.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        (key == "executionContextId")
+                                            .then(|| value.as_u64().map(|id| id.to_string()))
+                                            .flatten()
+                                    })
+                            })
+                        };
+                        let context = super::async_trace::StackContext {
+                            target_id: id("targetId")
+                                .or_else(|| id("frameId"))
+                                .or_else(|| id("loaderId")),
+                            session_id: id("sessionId")
+                                .filter(|id| super::cdp_session_id_allowed(id)),
+                            execution_context_id: id("executionContextId"),
+                        };
+                        self.async_evidence.record_with_context(
+                            &initiator["stack"],
                             &self.nav_id,
                             received_epoch_ms,
+                            Some(&context),
                         )
                     } else {
                         None

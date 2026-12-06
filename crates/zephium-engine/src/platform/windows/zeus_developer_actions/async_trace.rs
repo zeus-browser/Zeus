@@ -3,8 +3,10 @@
 use super::{CleanupDiagnostics, Target};
 use crate::ZeusAsyncCapture;
 use serde_json::{json, Value};
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 
 const DEPTH: usize = 64;
@@ -530,7 +532,6 @@ pub(super) struct PendingContinuation {
 }
 
 #[derive(Clone)]
-#[allow(dead_code)] // Constructed by the continuation resolver.
 pub(super) enum ContinuationFailure {
     CdpEvictedOrUnavailable(String),
     UnsupportedMethod(String),
@@ -539,12 +540,238 @@ pub(super) enum ContinuationFailure {
     TransportOrRetryExhausted(String),
 }
 
-type ContinuationKey = (Option<String>, String);
+const GET_STACK_TRACE: &str = "Debugger.getStackTrace";
+const CONTINUATION_DRAIN_TIMEOUT: Duration = Duration::from_millis(1500);
+
+fn classify_get_stack_trace_reply(
+    reply: super::RawReply,
+) -> Result<Value, (ContinuationFailure, bool)> {
+    use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL};
+
+    let transport = match &reply {
+        Ok((error, _)) => error.as_ref(),
+        Err(error) => Some(error),
+    };
+    let unsupported =
+        transport.is_some_and(|error| matches!(error.code(), E_NOTIMPL | E_NOINTERFACE));
+    let mut result = super::cdp_command_reply(GET_STACK_TRACE, None, reply);
+    if result["ok"] == true {
+        // WebView2 normally returns the protocol result without its envelope.
+        for path in ["/result/stackTrace", "/result/result/stackTrace"] {
+            if let Some(stack) = result.pointer_mut(path).filter(|stack| stack.is_object()) {
+                return Ok(stack.take());
+            }
+        }
+    }
+    let code = result["cdp_error_code"].as_i64();
+    let reason = result["cdp_error_message"]
+        .as_str()
+        .unwrap_or("missing_stack_trace")
+        .to_owned();
+    let message = reason.to_ascii_lowercase();
+    if unsupported || code == Some(-32601) || result["status"] == "unsupported_by_webview2" {
+        Err((ContinuationFailure::UnsupportedMethod(reason), false))
+    } else if [
+        "cross-target",
+        "cross target",
+        "detached",
+        "debuggerid",
+        "debugger id",
+    ]
+    .iter()
+    .any(|hint| message.contains(hint))
+    {
+        Err((ContinuationFailure::CrossTargetUnavailable(reason), false))
+    } else if code == Some(-32000)
+        && [
+            "not found",
+            "unknown",
+            "evicted",
+            "no stack trace",
+            "invalid stacktraceid",
+        ]
+        .iter()
+        .any(|hint| message.contains(hint))
+    {
+        Err((ContinuationFailure::CdpEvictedOrUnavailable(reason), false))
+    } else {
+        Err((ContinuationFailure::TransportOrRetryExhausted(reason), true))
+    }
+}
+
+struct ContinuationDrain {
+    target: Target,
+    evidence: Rc<RefCell<Evidence>>,
+    deadline: Instant,
+    timer: RefCell<Option<super::super::ContentPolicyTimeout>>,
+    done: RefCell<Option<Drained>>,
+    queue: RefCell<std::collections::VecDeque<PendingContinuation>>,
+    in_flight: RefCell<Option<PendingContinuation>>,
+    driving: Cell<bool>,
+}
+
+pub(super) fn drain_continuations(
+    target: Target,
+    evidence: Rc<RefCell<Evidence>>,
+    on_done: impl FnOnce() + 'static,
+) {
+    if !evidence.borrow().has_pending_continuations() {
+        on_done();
+        return;
+    }
+    let drain = Rc::new(ContinuationDrain {
+        target,
+        evidence,
+        deadline: Instant::now() + CONTINUATION_DRAIN_TIMEOUT,
+        timer: RefCell::default(),
+        done: RefCell::new(Some(Box::new(on_done))),
+        queue: RefCell::default(),
+        in_flight: RefCell::default(),
+        driving: Cell::default(),
+    });
+    let timeout = drain.clone();
+    let timer = super::super::schedule_browser_timeout(CONTINUATION_DRAIN_TIMEOUT, move || {
+        timeout.finish(Some(ContinuationFailure::Timeout(
+            "continuation_drain_deadline".into(),
+        )));
+    });
+    if timer.is_none() {
+        drain.finish(Some(ContinuationFailure::TransportOrRetryExhausted(
+            "continuation_drain_timer_unavailable".into(),
+        )));
+        return;
+    }
+    *drain.timer.borrow_mut() = timer;
+    drain.drive();
+}
+
+impl ContinuationDrain {
+    fn stop_reason(&self) -> Option<ContinuationFailure> {
+        if !(self.target.current)() {
+            Some(ContinuationFailure::TransportOrRetryExhausted(
+                "document_unavailable".into(),
+            ))
+        } else if Instant::now() >= self.deadline {
+            Some(ContinuationFailure::Timeout(
+                "continuation_drain_deadline".into(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn finish(&self, failure: Option<ContinuationFailure>) {
+        let Some(done) = self.done.take() else {
+            return;
+        };
+        self.timer.take();
+        if let Some(failure) = failure {
+            let mut evidence = self.evidence.borrow_mut();
+            let pending = evidence.take_pending_continuations();
+            for item in self
+                .in_flight
+                .take()
+                .into_iter()
+                .chain(self.queue.take())
+                .chain(pending)
+            {
+                evidence.apply_resolved_continuation(item, Err(failure.clone()));
+            }
+        }
+        done();
+    }
+
+    fn drive(self: &Rc<Self>) {
+        // A COM dispatch failure can call back synchronously.
+        if self.driving.replace(true) {
+            return;
+        }
+        while self.done.borrow().is_some() && self.in_flight.borrow().is_none() {
+            if let Some(reason) = self.stop_reason() {
+                self.finish(Some(reason));
+                break;
+            }
+            let mut queue = self.queue.borrow_mut();
+            if queue.is_empty() {
+                queue.extend(self.evidence.borrow_mut().take_pending_continuations());
+            }
+            let next = queue.pop_front();
+            drop(queue);
+            let Some(mut next) = next else {
+                self.finish(None);
+                break;
+            };
+            if next.stack_trace_id.is_empty() {
+                self.evidence.borrow_mut().apply_resolved_continuation(
+                    next,
+                    Err(ContinuationFailure::CdpEvictedOrUnavailable(
+                        "invalid stackTraceId".into(),
+                    )),
+                );
+                continue;
+            }
+            let mut id = json!({"id":next.stack_trace_id});
+            if let Some(debugger_id) = &next.debugger_id {
+                id["debuggerId"] = json!(debugger_id);
+            }
+            next.attempts += 1;
+            let session = next.session_id.clone();
+            *self.in_flight.borrow_mut() = Some(next);
+            let weak = Rc::downgrade(self);
+            let done = move |reply| {
+                if let Some(drain) = weak.upgrade() {
+                    drain.receive(reply);
+                }
+            };
+            let params = json!({"stackTraceId":id});
+            if let Some(session) = session.as_deref() {
+                Target::command_raw_on(
+                    &self.target.core,
+                    GET_STACK_TRACE,
+                    params,
+                    Some(session),
+                    done,
+                );
+            } else {
+                Target::command_raw(&self.target.core, GET_STACK_TRACE, params, done);
+            }
+        }
+        self.driving.set(false);
+    }
+
+    fn receive(self: &Rc<Self>, reply: super::RawReply) {
+        if self.done.borrow().is_none() {
+            return;
+        }
+        if let Some(reason) = self.stop_reason() {
+            self.finish(Some(reason));
+            return;
+        }
+        let Some(next) = self.in_flight.take() else {
+            return;
+        };
+        match classify_get_stack_trace_reply(reply) {
+            Err((_, true)) if next.attempts == 1 => self.queue.borrow_mut().push_front(next),
+            result => self
+                .evidence
+                .borrow_mut()
+                .apply_resolved_continuation(next, result.map_err(|(failure, _)| failure)),
+        }
+        self.drive();
+    }
+}
+
+type ContinuationKey = (Option<String>, Option<String>, Option<String>, String);
 type ContinuationResult = Result<String, ContinuationFailure>;
 
 impl PendingContinuation {
     fn key(&self) -> ContinuationKey {
-        (self.debugger_id.clone(), self.stack_trace_id.clone())
+        (
+            self.target_id.clone(),
+            self.session_id.clone(),
+            self.debugger_id.clone(),
+            self.stack_trace_id.clone(),
+        )
     }
 }
 
@@ -560,12 +787,39 @@ pub(super) struct StackContext {
     pub execution_context_id: Option<String>,
 }
 
+pub(super) struct ScriptProvenance {
+    pub script_id: Option<String>,
+    pub name: String,
+    pub sha256_prefix: String,
+    pub registration_source: String,
+    pub execution_context_id: Option<String>,
+    pub nav_id: String,
+    pub line: Option<u64>,
+    pub col: Option<u64>,
+}
+
+impl ScriptProvenance {
+    fn into_value(self) -> Value {
+        json!({
+            "script_id":self.script_id,
+            "name":self.name,
+            "sha256_prefix":self.sha256_prefix,
+            "registration_source":self.registration_source,
+            "execution_context_id":self.execution_context_id,
+            "nav_id":self.nav_id,
+            "line":self.line,
+            "col":self.col
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Evidence {
     pub(super) depth_enabled: bool,
     pub(super) setup_status: Option<&'static str>,
     pub(super) initialization_diagnostics: Vec<Value>,
     events: Vec<Value>,
+    script_provenance: Vec<ScriptProvenance>,
     event_positions: HashMap<String, usize>,
     segments: HashMap<SegmentKey, String>,
     pending: Vec<PendingContinuation>,
@@ -602,12 +856,23 @@ fn safe_frame_url(raw: &Value) -> Option<String> {
 }
 
 impl Evidence {
-    pub(super) fn record(
-        &mut self,
-        stack: &Value,
-        nav_id: &str,
-        collected_epoch_ms: u64,
-    ) -> Option<String> {
+    pub(super) fn record_script_provenance(&mut self, script: ScriptProvenance) {
+        if !self.script_provenance.iter().any(|prior| {
+            prior.name == script.name
+                && prior.sha256_prefix == script.sha256_prefix
+                && prior.nav_id == script.nav_id
+                && prior.script_id == script.script_id
+        }) {
+            self.script_provenance.push(script);
+        }
+    }
+
+    pub(super) fn has_pending_continuations(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    #[cfg(test)]
+    fn record(&mut self, stack: &Value, nav_id: &str, collected_epoch_ms: u64) -> Option<String> {
         self.record_with_context(stack, nav_id, collected_epoch_ms, None)
     }
 
@@ -778,12 +1043,10 @@ impl Evidence {
         }
     }
 
-    #[allow(dead_code)] // Resolver entry point.
     pub(super) fn take_pending_continuations(&mut self) -> Vec<PendingContinuation> {
         std::mem::take(&mut self.pending)
     }
 
-    #[allow(dead_code)] // Resolver entry point.
     pub(super) fn apply_resolved_continuation(
         &mut self,
         pending: PendingContinuation,
@@ -910,6 +1173,7 @@ impl Evidence {
             "async_stack_source":if self.depth_enabled {"cdp_native"} else {"unavailable"},
             "cdp_async_depth":self.depth_enabled.then_some(DEPTH),
             "initialization_diagnostics":self.initialization_diagnostics,
+            "script_provenance":self.script_provenance.into_iter().map(ScriptProvenance::into_value).collect::<Vec<_>>(),
             "min_timer_ms":options.min_timer_ms,
             "total_registered":null,"total_executed":null,"unobserved_count":null,
             "dropped_count":self.dropped,"dropped_range":self.dropped_range,
@@ -941,7 +1205,110 @@ impl Evidence {
     }
 }
 
+#[derive(Eq, Hash, PartialEq)]
+enum CorrelationKey<'a> {
+    Identifier(&'a str, &'a str),
+    Location(&'a str, &'a str, u64, u64),
+}
+
+fn correlation_location<'a>(nav: &'a str, frame: &'a Value) -> Option<CorrelationKey<'a>> {
+    Some(CorrelationKey::Location(
+        nav,
+        frame["script_id"].as_str().filter(|id| !id.is_empty())?,
+        frame["line"].as_u64()?,
+        frame["col"].as_u64()?,
+    ))
+}
+
+fn correlation_keys(row: &Value) -> impl Iterator<Item = CorrelationKey<'_>> {
+    let nav = row["nav_id"].as_str().filter(|id| !id.is_empty());
+    let identifier = |key: &str| {
+        Some(CorrelationKey::Identifier(
+            nav?,
+            row[key].as_str().filter(|id| !id.is_empty())?,
+        ))
+    };
+    let location = move |frame| correlation_location(nav?, frame);
+    [
+        identifier("request_id"),
+        identifier("event_id"),
+        location(row),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(
+        row["caller_stack"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(location),
+    )
+}
+
+fn event_epoch(row: &Value) -> Option<u64> {
+    row["epoch_ms"]
+        .as_u64()
+        .or_else(|| row["collected_epoch_ms"].as_u64())
+}
+
+pub(super) fn correlate_page_and_cdp_events(
+    page_events: &[Value],
+    cdp_segments: &[Value],
+) -> Value {
+    const MAX_DELTA_MS: u64 = 250;
+    let mut candidates: HashMap<_, BTreeSet<_>> = HashMap::new();
+    for (index, row) in cdp_segments.iter().enumerate() {
+        if let Some(epoch) = event_epoch(row) {
+            for key in correlation_keys(row) {
+                candidates.entry(key).or_default().insert((epoch, index));
+            }
+        }
+    }
+    let mut matched = 0;
+    let mut max_skew = None;
+    for row in page_events {
+        let Some(epoch) = event_epoch(row) else {
+            continue;
+        };
+        let best = correlation_keys(row)
+            .filter_map(|key| candidates.get(&key))
+            .flat_map(|rows| {
+                [
+                    rows.range(..=(epoch, usize::MAX)).next_back(),
+                    rows.range((epoch, 0)..).next(),
+                ]
+            })
+            .flatten()
+            .map(|&(time, index)| (epoch.abs_diff(time), index, time))
+            .min();
+        if let Some((delta, index, time)) = best.filter(|(delta, _, _)| *delta <= MAX_DELTA_MS) {
+            matched += 1;
+            max_skew = Some(max_skew.map_or(delta, |prior: u64| prior.max(delta)));
+            for key in correlation_keys(&cdp_segments[index]) {
+                if let Some(rows) = candidates.get_mut(&key) {
+                    rows.remove(&(time, index));
+                }
+            }
+        }
+    }
+    json!({
+        "matched_count":matched,
+        "unmatched_page_count":page_events.len() - matched,
+        "unmatched_cdp_count":cdp_segments.len() - matched,
+        "max_clock_skew_ms":max_skew
+    })
+}
+
 pub(super) fn finalize_status(payload: &mut Value) {
+    let page_events = payload
+        .pointer("/runtime_diagnostics/async_lifecycle/events")
+        .and_then(Value::as_array)
+        .or_else(|| payload["_async_lifecycle_events"].as_array());
+    let cdp_segments = payload["_async_cdp_segments"].as_array();
+    let correlation = correlate_page_and_cdp_events(
+        page_events.map_or(&[], Vec::as_slice),
+        cdp_segments.map_or(&[], Vec::as_slice),
+    );
     let completed = payload["ok"] == true
         && payload["runtime_diagnostics"]["async_lifecycle"]["capture_completed"] == true;
     let cdp_dropped = payload["async_causality"]["cdp_segments_dropped"].as_u64();
@@ -959,6 +1326,7 @@ pub(super) fn finalize_status(payload: &mut Value) {
     lifecycle["cdp_segments_dropped"] = json!(cdp_dropped);
     lifecycle["cdp_segments_truncated"] = json!(cdp_truncated);
     let evidence = &mut payload["async_causality"];
+    evidence["page_cdp_correlation"] = correlation;
     evidence["capture_completed"] = json!(completed);
     evidence["lossless"] = json!(lossless);
     evidence["truncated"] = json!(truncated);
@@ -968,6 +1336,115 @@ pub(super) fn finalize_status(payload: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zeus_developer_async_get_stack_trace_reply_classification() {
+        for reply in [
+            json!({"stackTrace":{"callFrames":[]}}),
+            json!({"result":{"stackTrace":{"callFrames":[]}}}),
+        ] {
+            assert!(matches!(
+                classify_get_stack_trace_reply(Ok((None, reply.to_string()))),
+                Ok(stack) if stack == json!({"callFrames":[]})
+            ));
+        }
+        let mut evidence = Evidence::default();
+        for (id, reply, expected_retry) in [
+            (
+                "evicted",
+                Ok((
+                    None,
+                    json!({"error":{"code":-32000,"message":"Stack trace not found"}}).to_string(),
+                )),
+                false,
+            ),
+            (
+                "unsupported",
+                Ok((
+                    None,
+                    json!({"error":{"code":-32601,"message":"Method not found"}}).to_string(),
+                )),
+                false,
+            ),
+            (
+                "cross_target",
+                Ok((
+                    None,
+                    json!({"error":{"code":-32000,"message":"Invalid debuggerId"}}).to_string(),
+                )),
+                false,
+            ),
+            (
+                "transport",
+                Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_FAIL,
+                )),
+                true,
+            ),
+        ] {
+            let Err((failure, retry)) = classify_get_stack_trace_reply(reply) else {
+                panic!("expected failure for {id}");
+            };
+            assert_eq!(retry, expected_retry);
+            evidence.record(&json!({"parentId":{"id":id}}), "nav", 500);
+            let pending = evidence.take_pending_continuations().pop().unwrap();
+            evidence.apply_resolved_continuation(pending, Err(failure));
+        }
+        let payload = evidence_payload(evidence);
+        assert_eq!(
+            payload["async_causality"]["cdp_boundary_limits"]["unresolved_cdp_count"],
+            3
+        );
+        assert_eq!(
+            payload["async_causality"]["impl_loss"]["unresolved_impl_count"],
+            1
+        );
+    }
+
+    #[test]
+    fn zeus_developer_async_script_provenance_and_page_cdp_correlation() {
+        let mut evidence = Evidence::default();
+        for _ in 0..2 {
+            evidence.record_script_provenance(ScriptProvenance {
+                script_id: Some("script".into()),
+                name: "observer".into(),
+                sha256_prefix: "0123456789abcdef".into(),
+                registration_source: "Runtime.evaluate".into(),
+                execution_context_id: Some("context".into()),
+                nav_id: "nav".into(),
+                line: Some(0),
+                col: Some(1),
+            });
+        }
+        let mut payload = evidence_payload(evidence);
+        let location = |nav, epoch| json!({"nav_id":nav,"epoch_ms":epoch,"script_id":"script","line":0,"col":1});
+        payload["runtime_diagnostics"]["async_lifecycle"]["events"] = json!([
+            location("nav", 1000),
+            location("other_nav", 1000),
+            location("nav", 2000),
+            {"nav_id":"nav","epoch_ms":1000,"event_id":"request"}
+        ]);
+        payload["_async_cdp_segments"] = json!([
+            {"nav_id":"nav","collected_epoch_ms":1250,"caller_stack":[{"script_id":"script","line":0,"col":1}]},
+            location("nav", 2251),
+            {"nav_id":"nav","collected_epoch_ms":1100,"request_id":"request"}
+        ]);
+        finalize_status(&mut payload);
+        assert_eq!(
+            payload["async_causality"]["page_cdp_correlation"],
+            json!({
+                "matched_count":2,"unmatched_page_count":2,"unmatched_cdp_count":1,"max_clock_skew_ms":250
+            })
+        );
+        assert_eq!(
+            payload["async_causality"]["script_provenance"],
+            json!([{
+                "script_id":"script","name":"observer","sha256_prefix":"0123456789abcdef",
+                "registration_source":"Runtime.evaluate","execution_context_id":"context",
+                "nav_id":"nav","line":0,"col":1
+            }])
+        );
+    }
 
     #[test]
     fn zeus_developer_async_setup_separates_protocol_and_transport_failures() {
