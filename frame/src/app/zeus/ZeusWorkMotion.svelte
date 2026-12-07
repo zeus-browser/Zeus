@@ -307,10 +307,10 @@
         ${pulseRing}
         ${filament}
         <g transform="translate(${ux.toFixed(2)}, ${uy.toFixed(2)}) scale(0.145) translate(92, 92)">
-          <path fill="${T.ink}" d="M 62 56 H 165 L 93 184 H 148 C 175 184 191 169 197 140 H 206 L 201 200 H 56 L 128 72 H 106 C 79 72 64 86 58 115 H 49 L 55 56 Z"/>
+          <path fill="${T.ink}" d="M 46 52 H 152 L 76 204 H 42 L 110 68 H 100 C 74 68 58 84 52 114 H 42 Z"/>
         </g>
         <g transform="translate(${lx.toFixed(2)}, ${ly.toFixed(2)}) scale(0.145) translate(92, 92)">
-          <path fill="${T.accent}" d="M 176 56 H 197 L 125 184 H 104 Z"/>
+          <path fill="${T.accent}" d="M 168 52 H 202 L 134 188 H 154 C 182 188 198 172 204 142 H 214 L 208 204 H 92 Z"/>
         </g>
         ${seam}
       `;

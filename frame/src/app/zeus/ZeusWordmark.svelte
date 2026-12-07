@@ -2,12 +2,12 @@
   let { height = 66 }: { height?: number } = $props();
 </script>
 
-<!-- Approved B-variant Zeus Wordmark: pure vector Z (identical to the App Icon) paired with
-     1:1 native-rendered editorial serif "eus" so Windows DirectWrite stays razor-sharp at any DPI. -->
+<!-- Approved Option 1 Zeus Wordmark: 1:2 parallel down-left through-cut split Z
+     (identical to the App Icon) paired with 1:1 native-rendered editorial serif "eus". -->
 <span class="zeus-wordmark" style:--wm-h={`${height}px`} role="img" aria-label="Zeus">
   <svg
     class="zeus-wordmark-z"
-    viewBox="0 0 116 116"
+    viewBox="32 36 194 184"
     fill="none"
     shape-rendering="geometricPrecision"
     xmlns="http://www.w3.org/2000/svg"
@@ -16,29 +16,28 @@
     <path
       fill="currentColor"
       d="
-        M 14 14
-        H 82
-        L 34 98
-        H 70
-        C 88 98 98 88 102 69
-        H 108
-        L 104 108
-        H 10
-        L 58 24
-        H 43
-        C 25 24 15 34 11 53
-        H 5
-        L 9 14
+        M 46 52
+        H 152
+        L 76 204
+        H 42
+        L 110 68
+        H 100
+        C 74 68 58 84 52 114
+        H 42
         Z
       "
     />
     <path
       fill="var(--zeus-native-glow, #8fa9bd)"
       d="
-        M 89 14
-        H 103
-        L 55 98
-        H 41
+        M 168 52
+        H 202
+        L 134 188
+        H 154
+        C 182 188 198 172 204 142
+        H 214
+        L 208 204
+        H 92
         Z
       "
     />
@@ -56,7 +55,7 @@
 
   .zeus-wordmark-z {
     display: block;
-    width: var(--wm-h);
+    width: calc(var(--wm-h) * 1.054);
     height: var(--wm-h);
     flex: none;
   }
@@ -65,10 +64,10 @@
     font-family: Georgia, "Times New Roman", "Yu Mincho", serif;
     font-size: calc(var(--wm-h) * 0.88);
     font-weight: 600;
-    line-height: 0.82;
+    line-height: 0.80;
     letter-spacing: -0.025em;
-    margin-left: calc(var(--wm-h) * -0.04);
-    margin-bottom: calc(var(--wm-h) * 0.055);
+    margin-left: calc(var(--wm-h) * -0.05);
+    margin-bottom: calc(var(--wm-h) * 0.06);
     text-rendering: geometricPrecision;
     -webkit-font-smoothing: antialiased;
   }
