@@ -7,6 +7,9 @@
   if (!(window.top === window && location.protocol === "https:" &&
         location.hostname.toLowerCase().replace(/\.$/, "") === "open.spotify.com")) return;
 
+  if (globalThis.__zeusSpotifyV1) return;
+  Object.defineProperty(globalThis, "__zeusSpotifyV1", { value: true });
+
   const trace = typeof __ztMutation === "function" ? __ztMutation : null;
   const adLabels = new Set(["広告", "ad", "advertisement", "광고", "werbung", "publicidad", "annonce", "reclame"]);
   const cosmeticSlots = '#desktop-ad, [data-testid="upgrade-button"]';
@@ -16,6 +19,9 @@
   const fastRate = 16;
   let replacedMedia = new WeakSet();
   let adActive = false;
+  let tickTimer = null;
+  let suspended = false;
+  const retryTimers = new Set();
 
   function isAdWidget() {
     const widget = document.querySelector('[data-testid="now-playing-widget"]');
@@ -47,6 +53,10 @@
   function clearAd() {
     if (!adActive) return;
     adActive = false;
+    clearInterval(tickTimer);
+    tickTimer = null;
+    for (const timer of retryTimers) clearTimeout(timer);
+    retryTimers.clear();
     for (const [media, state] of saved) restore(media, state);
     replacedMedia = new WeakSet();
   }
@@ -86,7 +96,8 @@
   function nudgeCompletion(media, state) {
     if (state.pending || state.attempts >= 2) return;
     state.pending = true;
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      retryTimers.delete(timer);
       state.pending = false;
       try {
         if (saved.get(media) !== state || mediaSource(media) !== state.source ||
@@ -97,6 +108,7 @@
         media.play()?.catch(() => {});
       } catch {}
     }, 220);
+    retryTimers.add(timer);
   }
 
   function suppress(media) {
@@ -147,16 +159,20 @@
   }
 
   function tick() {
-    if (isAdWidget()) {
-      adActive = true;
-      for (const media of document.querySelectorAll("audio,video")) watch(media);
-    } else {
+    if (suspended) return;
+    if (!isAdWidget()) {
       clearAd();
+      return;
     }
+    if (!adActive) {
+      adActive = true;
+      tickTimer = setInterval(tick, 120);
+    }
+    for (const media of document.querySelectorAll("audio,video")) watch(media);
     for (const ref of mediaRefs) {
       const media = ref.deref();
       if (!media) mediaRefs.delete(ref);
-      else if (adActive) suppress(media);
+      else suppress(media);
     }
   }
 
@@ -168,9 +184,37 @@
     }
   }
 
-  new MutationObserver(() => {
-    if (adActive && !isAdWidget()) clearAd();
-  }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "href"] });
-  setInterval(tick, 120);
-  setInterval(refreshCosmetics, 250);
+  let cosmeticsInstalled = false;
+  function installCosmetics() {
+    const cosmeticsRoot = document.head || document.documentElement;
+    if (!cosmeticsRoot) return;
+    const style = document.createElement("style");
+    style.id = "zeus-spotify-cosmetics";
+    style.textContent = `${cosmeticSlots}{display:none!important}`;
+    cosmeticsRoot.appendChild(style);
+    cosmeticsInstalled = true;
+  }
+  installCosmetics();
+  if (!cosmeticsInstalled) refreshCosmetics();
+
+  const observer = new MutationObserver(() => {
+    if (!cosmeticsInstalled) installCosmetics();
+    if (!adActive) tick();
+    else if (!isAdWidget()) clearAd();
+  });
+  function observe() {
+    observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label", "href", "data-testid"] });
+    tick();
+  }
+  observe();
+  window.addEventListener?.("pagehide", () => {
+    suspended = true;
+    observer.disconnect();
+    clearAd();
+  });
+  window.addEventListener?.("pageshow", () => {
+    if (!suspended) return;
+    suspended = false;
+    observe();
+  });
 })();

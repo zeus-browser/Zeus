@@ -45,7 +45,7 @@ function youtube(options = {}) {
     location,
     MutationObserver: class {
       constructor(fn) { this.callback = fn; this.target = null; this.connected = false; observers.push(this); }
-      observe(target) { this.target = target; this.connected = true; }
+      observe(target, options) { this.target = target; this.options = options; this.connected = true; }
       disconnect() { this.connected = false; }
     },
     requestAnimationFrame(fn) { animation.push(fn); },
@@ -61,6 +61,8 @@ function youtube(options = {}) {
   return {
     context,
     video,
+    videoCallbacks,
+    playerObservers: () => observers.filter(observer => observer.target === player && observer.connected),
     location,
     callbacks,
     setAd(value) { ad = value; },
@@ -234,4 +236,26 @@ test("source does not override video identity, audio/video or network APIs", () 
   assert.doesNotThrow(() => new Script(source));
   assert.doesNotMatch(source, /(?:\.seekTo\s*\(|\.loadVideoById\s*\(|\.playbackRate\s*=|\.muted\s*=|\.currentTime\s*=|window\.fetch\s*=|XMLHttpRequest\.prototype\.open\s*=)/);
   assert.doesNotMatch(source, /chrome\.(?:runtime|storage|tabs)/);
+});
+
+test("the subtree observer runs only during ads and the content listener retires at confirmation", () => {
+  const page = youtube();
+  const [classObserver] = page.playerObservers();
+  assert.equal(page.playerObservers().length, 1);
+  assert.equal(classObserver.options.subtree, false);
+  assert.equal(classObserver.options.childList, undefined);
+  assert.deepEqual(Array.from(classObserver.options.attributeFilter), ["class"]);
+  page.played(9);
+  assert.equal(page.videoCallbacks.has("timeupdate"), true);
+  page.played(10);
+  assert.equal(page.videoCallbacks.has("timeupdate"), false);
+
+  page.setAd(true);
+  classObserver.callback();
+  const adObserver = page.playerObservers().find(observer => observer !== classObserver);
+  assert.equal(adObserver.options.subtree, true);
+  assert.equal(adObserver.options.childList, true);
+  page.setAd(false);
+  classObserver.callback();
+  assert.deepEqual(page.playerObservers(), [classObserver]);
 });

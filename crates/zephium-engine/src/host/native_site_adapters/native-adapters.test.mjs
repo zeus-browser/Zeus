@@ -138,3 +138,26 @@ test('Zeta starts observer immediately without extension runtime and suppresses 
   assert.equal(gate.dataset.liminalZetaSuppressed, '1');
   assert.equal(css.get('display'), 'none');
 });
+
+test('Zeta ignores text-only mutations and combines element and modal changes into one scan', () => {
+  const { context, observers } = documentContext('zeta-ai.io');
+  const frames = [];
+  context.requestAnimationFrame = fn => frames.push(fn);
+  let modalQueries = 0;
+  context.document.querySelectorAll = selector => {
+    if (selector.includes("div[role='dialog']")) modalQueries++;
+    return [];
+  };
+  vm.runInContext(zeta, context, { timeout: 500 });
+  assert.equal(modalQueries, 1);
+  const [{ callback }] = observers;
+  callback([{ type: 'childList', addedNodes: [{ nodeType: 3 }] }]);
+  assert.equal(frames.length, 0);
+  callback([{ type: 'childList', addedNodes: [{ nodeType: 1 }] }]);
+  callback([{ type: 'attributes', attributeName: 'aria-modal', target: {} }]);
+  assert.equal(frames.length, 1);
+  frames.shift()();
+  assert.equal(modalQueries, 2);
+  callback([{ type: 'attributes', attributeName: 'aria-modal', target: {} }]);
+  assert.equal(frames.length, 1);
+});

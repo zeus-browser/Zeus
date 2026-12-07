@@ -14,6 +14,7 @@
   let contentStarted = false;
   let route = location.pathname + location.search;
   let playerObserver = null;
+  let adObserver = null;
   let parentObserver = null;
   let scheduled = false;
   let attempted = new WeakMap();
@@ -36,7 +37,10 @@
   function observeContent() {
     if (!current || !media || adActive(current)) return;
     const time = Number(media.currentTime);
-    if (Number.isFinite(time) && time >= 10 && media.readyState >= 2 && !media.paused) contentStarted = true;
+    if (Number.isFinite(time) && time >= 10 && media.readyState >= 2 && !media.paused) {
+      contentStarted = true;
+      media?.removeEventListener?.("timeupdate", observeContent);
+    }
   }
   function eligible(button) {
     if (!button || button.disabled || button.getAttribute?.("aria-disabled") === "true") return false;
@@ -60,9 +64,21 @@
     // A player can reuse the same Skip button for later midroll breaks.
     // Exhaust retries within one continuous ad break, never for the entire
     // content video. A brief DOM mutation *within* the ad cannot rearm it.
-    if (adWasActive && !active) attempted = new WeakMap();
+    if (adWasActive && !active) {
+      attempted = new WeakMap();
+      adObserver?.disconnect();
+    }
+    if (active && !adWasActive) {
+      adObserver ??= new MutationObserver(onPlayerChange);
+      adObserver.observe(current, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["class", "disabled", "aria-disabled", "style"],
+      });
+    }
     adWasActive = active;
-    if (scheduled) return;
+    if (!active || scheduled) return;
     scheduled = true;
     if (typeof requestAnimationFrame === "function") requestAnimationFrame(trySkip);
     else queueMicrotask(trySkip);
@@ -70,6 +86,8 @@
   function detach() {
     playerObserver?.disconnect();
     playerObserver = null;
+    adObserver?.disconnect();
+    adObserver = null;
     parentObserver?.disconnect();
     parentObserver = null;
     if (media) media.removeEventListener?.("timeupdate", observeContent);
@@ -105,20 +123,18 @@
     current = player;
     media = video;
     media?.addEventListener?.("timeupdate", observeContent, { passive: true });
-    playerObserver = new MutationObserver(() => {
-      // An SPA route can replace the media element inside the same player.
-      // Never carry a previous video's "content started" fact into it.
-      if (playerVideo(current) !== media) attach();
-      else schedule();
-    });
-    playerObserver.observe(player, {
-      subtree: true,
-      childList: true,
-      attributes: true,
-      attributeFilter: ["class", "disabled", "aria-disabled", "style"],
-    });
+    playerObserver = new MutationObserver(onPlayerChange);
+    playerObserver.observe(player, { attributes: true, attributeFilter: ["class"], subtree: false });
     schedule();
   }
+  function onPlayerChange() {
+    if (!current) return;
+    if (playerVideo(current) !== media || location.pathname + location.search !== route) onRoute();
+    else schedule();
+  }
+  document.addEventListener("loadstart", (event) => {
+    if (current && event.target === playerVideo(current)) onPlayerChange();
+  }, true);
   function onRoute() { attach(); watchForPlayer(); }
   document.addEventListener("yt-navigate-start", () => {
     detach();

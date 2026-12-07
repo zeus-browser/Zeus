@@ -15,9 +15,8 @@ const SHORT_TIMER_TEXT=/(?:^|\s)\d{1,3}\s*(?:s|秒|초)(?:\s|$)/i;
 const AD_COUNTDOWN_TEXT=/(?:広告[^\n]{0,32}(?:開始|再生|表示)?[^\d\n]{0,16}\d{1,3}\s*秒(?:前|後)?|\d{1,3}\s*秒(?:前|後)?[^\n]{0,32}広告|ad[^\n]{0,32}\d{1,3}\s*(?:s|sec|second)s?|광고[^\n]{0,32}\d{1,3}\s*초)/i;
 const PASS_GATE_CANDIDATE_SELECTOR="div,section,aside,[role='dialog'],[aria-modal='true'],[role='presentation']";
 const MAX_PASS_GATE_CANDIDATES=700;
-let observer=null,sessionLogged=false;
-
-function diag(_event){}
+const MODAL_SELECTOR="div[role='dialog'],[aria-modal='true'],div.fixed";
+const DIALOG_SELECTOR=MODAL_SELECTOR+",[role='presentation']";
 function rectLarge(el){
  const r=el?.getBoundingClientRect?.();
  return !!r&&r.width>=Math.min(320,innerWidth*0.35)&&r.height>=Math.min(240,innerHeight*0.35);
@@ -53,34 +52,28 @@ function suppress(target){
  if(target.dataset)target.dataset.liminalZetaSuppressed="1";
  try{target.style.setProperty("display","none","important");}catch{}
  try{target.style.setProperty("pointer-events","none","important");}catch{}
- diag("zeta_interstitial_suppressed");
  return true;
 }
 function scan(){
- let detected=false;
  for(const frame of document.querySelectorAll(AD_FRAME_SELECTOR)){
   if(rewardContainer(frame.parentElement))continue;
   const overlay=overlayFor(frame);
-  if(!overlay)continue;
-  detected=true;
-  if(overlay.dataset?.liminalZetaSuppressed!=="1"){
-
-   diag("zeta_interstitial_detected");
+  suppress(overlay);
+ }
+ const countdowns=[];
+ for(const node of document.querySelectorAll(DIALOG_SELECTOR)){
+  if(node.dataset?.liminalZetaSuppressed==="1")continue;
+  if(looksLikeZetaPassInterstitialText(textOf(node))){
+   const overlay=looksFixed(node)?node:overlayFor(node);
    suppress(overlay);
   }
- }
- for(const node of document.querySelectorAll("div[role='dialog'],[aria-modal='true'],div.fixed,[role='presentation']")){
-  if(node.dataset?.liminalZetaSuppressed==="1")continue;
-  if(!looksLikeZetaPassInterstitialText(textOf(node)))continue;
-  const overlay=looksFixed(node)?node:overlayFor(node);
-  if(!overlay||rewardContainer(overlay))continue;
-  detected=true;diag("zeta_interstitial_detected");suppress(overlay);
+  if(node.matches?.(MODAL_SELECTOR))countdowns.push(node);
  }
  for(const control of document.querySelectorAll("button,[role='button']")){
   if(!ZETA_PASS_CONTINUE_TEXT.test(textOf(control)))continue;
   const overlay=overlayFor(control);
   if(!overlay||!looksLikeZetaPassInterstitialText(textOf(overlay))||overlay.dataset?.liminalZetaSuppressed==="1")continue;
-  detected=true;diag("zeta_interstitial_detected");suppress(overlay);
+  suppress(overlay);
  }
  // Zeta also renders first-party ad gates without stable dialog/fixed selectors.
  // Search recent structural containers only when their aggregated text carries
@@ -93,25 +86,37 @@ function scan(){
   if(!looksLikeZetaPassInterstitialText(text))continue;
   const overlay=looksFixed(node)?node:overlayFor(node);
   if(!overlay||rewardContainer(overlay))continue;
-  detected=true;diag("zeta_interstitial_detected");suppress(overlay);
+  suppress(overlay);
   break;
  }
  // Fallback for zeta-owned countdown shells where the Google frame was already detached.
- for(const node of document.querySelectorAll("div[role='dialog'],[aria-modal='true'],div.fixed")){
+ for(const node of countdowns){
   if(node.dataset?.liminalZetaSuppressed==="1"||rewardContainer(node))continue;
   const text=String(node.textContent||"").slice(0,1600);
-  if(!TIMER_TEXT.test(text))continue;
-  detected=true;diag("zeta_interstitial_detected");suppress(node);
+  if(TIMER_TEXT.test(text))suppress(node);
  }
- return detected;
 }
-(()=>{
- if(!sessionLogged){diag("zeta_session");sessionLogged=true;}
- scan();
- if(!observer){
-  observer=new MutationObserver(()=>scan());
-  observer.observe(document.documentElement||document,{subtree:true,childList:true});
- }
-})();
-window.addEventListener("pagehide",()=>observer?.disconnect(),{once:true});
+
+let scheduled=false,hidden=false;
+function runScheduledScan(){
+ scheduled=false;
+ if(!hidden)scan();
+}
+scan();
+const observer=new MutationObserver(records=>{
+ if(hidden||scheduled||!records.some(record=>
+  record.type==="attributes"
+   ? record.target.dataset?.liminalZetaSuppressed!=="1"&&
+     (record.attributeName==="role"||record.attributeName==="aria-modal"||record.target.matches?.(DIALOG_SELECTOR))
+   : Array.from(record.addedNodes).some(node=>node.nodeType===1)
+ ))return;
+ scheduled=true;
+ if(typeof requestAnimationFrame==="function")requestAnimationFrame(runScheduledScan);
+ else if(typeof queueMicrotask==="function")queueMicrotask(runScheduledScan);
+ else Promise.resolve().then(runScheduledScan);
+});
+observer.observe(document.documentElement||document,{
+ subtree:true,childList:true,attributes:true,attributeFilter:["role","aria-modal","class","style"]
+});
+window.addEventListener("pagehide",()=>{hidden=true;observer.disconnect();},{once:true});
 })();

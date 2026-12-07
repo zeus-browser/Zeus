@@ -5,12 +5,14 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('./spotify.js', import.meta.url), 'utf8');
 
-function player(url = 'https://open.spotify.com/', { framed = false, qa = false } = {}) {
+function player(url = 'https://open.spotify.com/', { framed = false, qa = false, styleRoot = false } = {}) {
   const intervals = new Map();
   const timeouts = [];
   const observers = [];
   const records = [];
   const cosmeticWrites = [];
+  const styles = [];
+  const windowEvents = new EventTarget();
   const mediaElements = [];
   let widget = null;
 
@@ -33,7 +35,8 @@ function player(url = 'https://open.spotify.com/', { framed = false, qa = false 
   }
 
   class Document {
-    createElement() { return new Media(); }
+    head = styleRoot ? { appendChild: style => styles.push(style) } : null;
+    createElement(tag) { return tag === "style" ? {} : new Media(); }
     querySelector(selector) {
       assert.equal(selector, '[data-testid="now-playing-widget"]');
       return widget;
@@ -58,9 +61,13 @@ function player(url = 'https://open.spotify.com/', { framed = false, qa = false 
     Audio: Media,
     MutationObserver: class {
       constructor(callback) { observers.push(callback); }
-      observe() {}
+      observe() { this.connected = true; }
+      disconnect() { this.connected = false; }
     },
-    setInterval: (fn, ms) => intervals.set(ms, fn),
+    addEventListener: windowEvents.addEventListener.bind(windowEvents),
+    setInterval: (fn, ms) => { intervals.set(ms, fn); return ms; },
+    clearInterval: ms => intervals.delete(ms),
+    clearTimeout: () => {},
     setTimeout: (fn, ms) => { assert.equal(ms, 220); timeouts.push(fn); },
   });
   context.window = context;
@@ -73,8 +80,8 @@ function player(url = 'https://open.spotify.com/', { framed = false, qa = false 
   vm.runInContext(source, context, { timeout: 500 });
 
   return {
-    context, Media, nativeCreate, intervals, timeouts, observers, records, cosmeticWrites, mediaElements,
-    tick: () => intervals.get(120)(),
+    context, Media, nativeCreate, intervals, timeouts, observers, records, cosmeticWrites, mediaElements, styles, windowEvents,
+    tick: () => intervals.get(120)?.(),
     setWidget(label, adLink = false) {
       widget = label === null ? null : {
         getAttribute: () => label,
@@ -197,6 +204,27 @@ test('a cleared ad widget invalidates a queued completion retry for an unchanged
 
 test('cosmetic slots are hidden through display only', () => {
   const p = player('https://OPEN.SPOTIFY.COM./');
-  p.intervals.get(250)();
+  assert.equal(p.intervals.size, 0);
   assert.deepEqual(p.cosmeticWrites, [['display', 'none', 'important']]);
+});
+
+test('Spotify injects one style and runs its interval only during an ad', () => {
+  const p = player(undefined, { styleRoot: true });
+  const wrappedAudio = p.context.Audio;
+  vm.runInContext(source, p.context, { timeout: 500 });
+  assert.equal(p.context.Audio, wrappedAudio);
+  assert.equal(p.observers.length, 1);
+  assert.equal(p.styles.length, 1);
+  assert.equal(p.styles[0].id, 'zeus-spotify-cosmetics');
+  assert.equal(p.styles[0].textContent, '#desktop-ad, [data-testid="upgrade-button"]{display:none!important}');
+  assert.equal(p.intervals.size, 0);
+  const audio = new p.context.Audio();
+  p.setWidget('Ad');
+  assert.deepEqual([...p.intervals.keys()], [120]);
+  p.setWidget(null);
+  assert.equal(p.intervals.size, 0);
+  p.setWidget('Ad');
+  p.windowEvents.dispatchEvent(new Event('pagehide'));
+  assert.equal(p.intervals.size, 0);
+  assert.equal(audio.muted, false);
 });
