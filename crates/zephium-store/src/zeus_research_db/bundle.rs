@@ -27,6 +27,8 @@ const TABLES: [(&str, &[&str]); 7] = [
             "detail_bytes",
             "build_id",
             "git_commit",
+            "initial_visibility",
+            "visibility_confounded",
         ],
     ),
     (
@@ -307,11 +309,15 @@ impl ZeusResearchDb {
                         }
                     }
                     let mut values = vec![SqlValue::Text(scope_key.to_owned())];
+                    let default_visibility_confounded = json!(0);
                     for key in columns {
                         let value = record
                             .get(*key)
                             .or_else(|| match (table, *key) {
-                                ("runs", "build_id" | "git_commit")
+                                ("runs", "visibility_confounded") => {
+                                    Some(&default_visibility_confounded)
+                                }
+                                ("runs", "build_id" | "git_commit" | "initial_visibility")
                                 | ("events", "event_epoch_ms" | "collected_epoch_ms") => {
                                     Some(&Value::Null)
                                 }
@@ -491,10 +497,11 @@ fn import_line(
     let record = &line["record"];
     let mut values = vec![SqlValue::Text(scope.to_owned())];
     for column in columns {
-        let value = match record.get(*column) {
-            Some(Value::Null) => SqlValue::Null,
-            Some(Value::String(text)) => SqlValue::Text(text.clone()),
-            Some(Value::Number(n)) if n.is_i64() => {
+        let value = match (table, *column, record.get(*column)) {
+            ("runs", "initial_visibility", None) | (_, _, Some(Value::Null)) => SqlValue::Null,
+            ("runs", "visibility_confounded", None) => SqlValue::Integer(0),
+            (_, _, Some(Value::String(text))) => SqlValue::Text(text.clone()),
+            (_, _, Some(Value::Number(n))) if n.is_i64() => {
                 SqlValue::Integer(n.as_i64().unwrap_or_default())
             }
             _ => return Ok(None),

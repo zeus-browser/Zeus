@@ -1116,6 +1116,8 @@ const SNAPSHOT: &str = r#"(since, cutoff, isYouTube) => {
         ad_showing_now:isYouTube && elapsed <= cutoff &&
             document.getElementById('movie_player')?.classList.contains('ad-showing') === true,
         player_timings:playerTimings,
+        document_visibility:document.visibilityState,
+        has_focus:document.hasFocus(),
         slow_resources:resources.slice(0, 10), resources_truncated:entries.length > 2500,
         page_epoch_ms:Date.now(),
         clock_origin_epoch_ms:Math.round(timeOrigin), epoch_ms:Math.round(timeOrigin + elapsed),
@@ -1127,6 +1129,7 @@ pub(super) const STARTUP_TIMELINE: &str = r#"((captureId) => {
     const st = window.__zeusQaScriptletTrace;
     const pipeline = window.__zeusQaMediaPipeline;
     const nav = window.__zeusQaNavTransitions;
+    const vis = window.__zeusQaVisibility;
     const runtime = window.__zeusQaRuntimeDiag;
     const configured = captureId !== null && runtime?.capture_id === captureId;
     const scriptlet = st?.summary;
@@ -1143,6 +1146,9 @@ pub(super) const STARTUP_TIMELINE: &str = r#"((captureId) => {
         caller_stacks_total:window.__zeusQaCallerStacks?.count?.() ?? null,
         events: qa?.events,
         startup: qa?.startup,
+        initial_visibility:vis?.initial_visibility ?? document.visibilityState,
+        final_visibility:document.visibilityState,
+        visibility_changes:vis?.changes ?? [],
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events},
         runtime_diagnostics: {long_timers:timers?.events ?? runtime?.long_timers,
@@ -1169,6 +1175,12 @@ fn nonnegative(value: &Value) -> Option<f64> {
     value.as_f64().filter(|n| n.is_finite() && *n >= 0.0)
 }
 
+fn visibility_state(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|state| matches!(*state, "visible" | "hidden"))
+}
+
 fn payload(
     raw: Value,
     qa: Value,
@@ -1178,6 +1190,19 @@ fn payload(
     (since, cutoff): (f64, f64),
 ) -> Option<Value> {
     let sampled_at_ms = nonnegative(&raw["sampled_at_ms"])?;
+    let visibility_changes: Vec<_> = qa["visibility_changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(32)
+        .filter_map(|change| {
+            Some(json!({
+                "state": visibility_state(&change["state"])?,
+                "t_ms": change["t_ms"].as_u64()?,
+                "epoch_ms": change["epoch_ms"].as_u64()?,
+            }))
+        })
+        .collect();
     let within = |value: &Value| nonnegative(value).filter(|n| *n >= since && *n <= cutoff);
     let reload = experiment.reload;
     let navigation = json!({
@@ -1344,6 +1369,11 @@ fn payload(
             "stop_reason":"completed"
         }
     });
+    result["document_visibility"] = json!(visibility_state(&raw["document_visibility"]));
+    result["has_focus"] = json!(raw["has_focus"].as_bool());
+    result["initial_visibility"] = json!(visibility_state(&qa["initial_visibility"]));
+    result["final_visibility"] = json!(visibility_state(&qa["final_visibility"]));
+    result["visibility_changes"] = json!(visibility_changes);
     let scriptlet_projection_drops = qa["scriptlet"].as_array().map_or(0, |rows| {
         rows.len().saturating_sub(MAX_SCRIPTLET_TRACE_EVENTS)
     });
@@ -2954,6 +2984,15 @@ mod cleanup_tests {
     use super::*;
 
     #[test]
+    fn experiment_scripts_expose_visibility_and_focus() {
+        assert!(SNAPSHOT.contains("document_visibility:document.visibilityState"));
+        assert!(SNAPSHOT.contains("has_focus:document.hasFocus()"));
+        assert!(STARTUP_TIMELINE.contains("initial_visibility:vis?.initial_visibility"));
+        assert!(STARTUP_TIMELINE.contains("final_visibility:document.visibilityState"));
+        assert!(STARTUP_TIMELINE.contains("visibility_changes:vis?.changes ?? []"));
+    }
+
+    #[test]
     fn preload_cleanup_distinguishes_transport_hresult_and_protocol_failure() {
         let denied = windows_core::HRESULT(0x80070005_u32 as i32);
         assert_eq!(
@@ -2985,7 +3024,9 @@ mod tests {
     #[test]
     fn startup_payload_preserves_loss_metadata_and_caller_pool() {
         let experiment = ZeusPageExperiment::parse(&json!({"mode":"measure_now"})).unwrap();
-        let raw = json!({"sampled_at_ms":10,"media":[],"slow_resources":[]});
+        let raw = json!({"sampled_at_ms":10,"media":[],"slow_resources":[],
+                         "document_visibility":"hidden","has_focus":false});
+        let visibility_change = json!({"state":"hidden","t_ms":5,"epoch_ms":105});
         let stack = json!({
             "stack_hash":"stk_0123456789abcdef","frame_count":1,
             "frames":[{
@@ -3002,11 +3043,18 @@ mod tests {
             let stacks = observed.then(|| vec![stack.clone()]);
             let total = observed.then_some(1);
             let qa = json!({
+                "initial_visibility":"visible","final_visibility":"hidden",
+                "visibility_changes":[visibility_change, {"state":"invalid","t_ms":6,"epoch_ms":106}],
                 "caller_stacks":stacks,"caller_stacks_total":total,
                 "media_pipeline":loss,"scriptlet_loss":loss,
                 "runtime_diagnostics":{"long_timers_summary":loss}
             });
             let result = payload(raw.clone(), qa, None, &experiment, false, (0.0, 10.0)).unwrap();
+            assert_eq!(result["document_visibility"], "hidden");
+            assert_eq!(result["has_focus"], false);
+            assert_eq!(result["initial_visibility"], "visible");
+            assert_eq!(result["final_visibility"], "hidden");
+            assert_eq!(result["visibility_changes"], json!([visibility_change]));
             assert_eq!(result["caller_stacks"], json!(stacks));
             assert_eq!(result["caller_stacks_total"], json!(total));
             for report in [

@@ -1040,9 +1040,19 @@ impl ZeusResearchDb {
         let metadata = |id| -> Result<Option<RunConditions>, String> {
             tx.query_row(
                 "SELECT degraded,(SELECT count(*) FROM events e WHERE e.scope_key=r.scope_key
-                    AND e.run_id=r.run_id), build_id,navigation_kind FROM runs r WHERE scope_key=?1 AND run_id=?2",
+                    AND e.run_id=r.run_id), build_id,navigation_kind,initial_visibility,
+                    visibility_confounded FROM runs r WHERE scope_key=?1 AND run_id=?2",
                 params![scope_key, id],
-                |r| Ok(RunConditions { degraded:r.get(0)?, count:r.get(1)?, build:r.get(2)?, navigation:r.get(3)? }),
+                |r| {
+                    Ok(RunConditions {
+                        degraded: r.get(0)?,
+                        count: r.get(1)?,
+                        build: r.get(2)?,
+                        navigation: r.get(3)?,
+                        initial_visibility: r.get(4)?,
+                        visibility_confounded: r.get(5)?,
+                    })
+                },
             )
             .optional()
             .map_err(db_error)
@@ -1069,6 +1079,19 @@ impl ZeusResearchDb {
             ),
             (left_run.degraded, "left_run_degraded"),
             (right_run.degraded, "right_run_degraded"),
+            (
+                left_run
+                    .initial_visibility
+                    .as_ref()
+                    .zip(right_run.initial_visibility.as_ref())
+                    .is_some_and(|(left, right)| left != right),
+                "visibility_state_mismatch",
+            ),
+            (left_run.visibility_confounded, "left_visibility_confounded"),
+            (
+                right_run.visibility_confounded,
+                "right_visibility_confounded",
+            ),
             (
                 align_by == "semantic" && left_run.count > MAX_SEMANTIC_EVENTS,
                 "left_sequence_truncated",
@@ -1169,6 +1192,8 @@ struct RunConditions {
     count: usize,
     build: Option<String>,
     navigation: Option<String>,
+    initial_visibility: Option<String>,
+    visibility_confounded: bool,
 }
 
 fn anchor_weight(left: &Value, right: &Value) -> usize {

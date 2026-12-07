@@ -819,6 +819,21 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
     let lastTransition = null;
     let lastSpaPlayback = null;
     let checkUrl = () => {};
+    if (!window.__zeusQaVisibility) {
+        const changes = [];
+        __traceDefine(window, "__zeusQaVisibility", {
+            value: __traceFreeze({ initial_visibility: document.visibilityState, changes })
+        });
+        document.addEventListener("visibilitychange", () => {
+            if (changes.length < 32) {
+                __arrayPush(changes, {
+                    state: document.visibilityState,
+                    t_ms: Math.round(performance.now()),
+                    epoch_ms: Date.now()
+                });
+            }
+        });
+    }
     if (!window.__zeusQaNavTransitions) {
         const pageHistory = history;
         const path = () => location.origin + location.pathname;

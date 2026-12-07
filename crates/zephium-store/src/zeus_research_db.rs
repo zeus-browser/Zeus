@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS runs (
     epoch_ms INTEGER NOT NULL, nav_id TEXT, parent_run_id TEXT, tab_id TEXT,
     navigation_kind TEXT, page_session_id TEXT, degraded INTEGER NOT NULL DEFAULT 0,
     build_id TEXT, git_commit TEXT,
+    initial_visibility TEXT, visibility_confounded INTEGER NOT NULL DEFAULT 0,
     summary_json TEXT NOT NULL CHECK(json_valid(summary_json)), detail_bytes INTEGER NOT NULL,
     PRIMARY KEY(scope_key, run_id)
 ) STRICT;
@@ -391,6 +392,14 @@ impl ZeusResearchDb {
         for (name, alter) in [
             ("build_id", "ALTER TABLE runs ADD COLUMN build_id TEXT"),
             ("git_commit", "ALTER TABLE runs ADD COLUMN git_commit TEXT"),
+            (
+                "initial_visibility",
+                "ALTER TABLE runs ADD COLUMN initial_visibility TEXT",
+            ),
+            (
+                "visibility_confounded",
+                "ALTER TABLE runs ADD COLUMN visibility_confounded INTEGER NOT NULL DEFAULT 0",
+            ),
         ] {
             let exists: bool = tx
                 .query_row(
@@ -695,17 +704,33 @@ impl ZeusResearchDb {
             let (run_id, summary_json, expanded_events) = (&id, &raw, &events);
             let (nav_id, parent_run_id, tab_id) = (nav.as_deref(), parent.as_deref(), tab.as_deref());
             let details = summary.get("summary").unwrap_or(&summary);
+            let initial_visibility = summary["initial_visibility"]
+                .as_str()
+                .or_else(|| summary["document_visibility"].as_str())
+                .or_else(|| summary["timeline"]["initial_visibility"].as_str())
+                .or_else(|| summary["startup_timeline"]["initial_visibility"].as_str())
+                .or_else(|| summary["summary"]["initial_visibility"].as_str())
+                .or_else(|| summary["summary"]["document_visibility"].as_str());
+            let visibility_confounded = i64::from(
+                summary["visibility_confounded"]
+                    .as_bool()
+                    .or_else(|| summary["summary"]["visibility_confounded"].as_bool())
+                    .unwrap_or(false),
+            );
             let tx = conn.transaction()?;
             tx.execute(
                 "INSERT INTO runs
                 (scope_key, run_id, kind, epoch_ms, nav_id, parent_run_id, tab_id, navigation_kind,
-                 page_session_id, degraded, summary_json, detail_bytes, build_id, git_commit, checksum)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                 page_session_id, degraded, summary_json, detail_bytes, build_id, git_commit,
+                 initial_visibility, visibility_confounded, checksum)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
                  ON CONFLICT(scope_key,run_id) DO UPDATE SET kind=excluded.kind,epoch_ms=excluded.epoch_ms,
                  nav_id=excluded.nav_id,parent_run_id=excluded.parent_run_id,tab_id=excluded.tab_id,
                  navigation_kind=excluded.navigation_kind,page_session_id=excluded.page_session_id,
                  degraded=excluded.degraded,summary_json=excluded.summary_json,detail_bytes=excluded.detail_bytes,
-                 build_id=excluded.build_id,git_commit=excluded.git_commit,checksum=excluded.checksum",
+                 build_id=excluded.build_id,git_commit=excluded.git_commit,
+                 initial_visibility=excluded.initial_visibility,
+                 visibility_confounded=excluded.visibility_confounded,checksum=excluded.checksum",
                 params![
                     scope_key,
                     run_id,
@@ -723,6 +748,8 @@ impl ZeusResearchDb {
                         .unwrap_or(summary_json.len() as u64),
                     summary["build_id"].as_str(),
                     summary["git_commit"].as_str(),
+                    initial_visibility,
+                    visibility_confounded,
                     checksum(summary_json.as_bytes())
                 ],
             )?;
@@ -2478,6 +2505,71 @@ mod tests {
                 .unwrap();
             assert_eq!(graph["nodes"].as_array().unwrap().len(), 2);
             assert_eq!(graph["edges"], json!([]));
+        }
+    }
+
+    #[test]
+    fn run_visibility_survives_migration_and_bundle_transfer_and_warns_on_divergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("research.sqlite");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&BASE_SCHEMA.replace(
+                "    initial_visibility TEXT, visibility_confounded INTEGER NOT NULL DEFAULT 0,\n",
+                "",
+            ))
+            .unwrap();
+
+        let db = ZeusResearchDb::open(&path).unwrap();
+        for (id, details) in [
+            ("left", json!({"initial_visibility":"visible"})),
+            (
+                "right",
+                json!({"startup_timeline":{"initial_visibility":"hidden"},
+                       "summary":{"visibility_confounded":true}}),
+            ),
+        ] {
+            db.upsert_run(
+                "scope",
+                id,
+                "observe",
+                0,
+                None,
+                None,
+                None,
+                &details.to_string(),
+                &[],
+            )
+            .unwrap();
+            let persisted: (String, i64) = db
+                .connection()
+                .unwrap()
+                .query_row(
+                    "SELECT initial_visibility, visibility_confounded FROM runs
+                     WHERE scope_key='scope' AND run_id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            let expected = if id == "left" {
+                ("visible".to_owned(), 0)
+            } else {
+                ("hidden".to_owned(), 1)
+            };
+            assert_eq!(persisted, expected);
+        }
+
+        let bundle = db.export_bundle("scope", None, false, 64 * 1024).unwrap();
+        db.import_bundle("imported", &bundle).unwrap();
+        for scope in ["scope", "imported"] {
+            let diff = db
+                .find_first_divergence(scope, "left", "right", "signature")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                diff["condition_warnings"],
+                json!(["visibility_state_mismatch", "right_visibility_confounded"])
+            );
         }
     }
 
