@@ -400,13 +400,26 @@ impl EngineHost {
         true
     }
     pub(super) fn refresh_profile_document_styles(&mut self, profile: ProfileId) {
-        let ids: Vec<_> = self
+        let mut ids: Vec<_> = self
             .partitions
             .iter()
             .filter_map(|(id, p)| (p.profile() == profile).then_some(*id))
             .collect();
+        ids.sort_by_key(|id| !self.document_style_priority(*id));
         for id in ids {
             self.refresh_document_styles(id);
+        }
+    }
+
+    fn document_style_priority(&self, id: ItemId) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            self.stages.values().any(|stage| stage.wants_visible(id))
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = id;
+            false
         }
     }
 
@@ -598,7 +611,12 @@ impl EngineHost {
         let Some(worker) = &self.style_worker else {
             return;
         };
-        worker.submit(move || {
+        // A delayed inspection for an older document must not replace the
+        // current document's queued delivery.
+        if delivery.state.lock().active != Some(delivery.sequence) {
+            return;
+        }
+        worker.submit_document(id, self.document_style_priority(id), move || {
             if !delivery
                 .navigation
                 .matches_committed_snapshot(delivery.key.epoch, &delivery.key.url)
