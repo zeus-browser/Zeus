@@ -93,7 +93,7 @@
     }
     let isActivelyStrippingAds = false;
     let localStorageHookFailed = false;
-    const twitchWorkers = [];
+    const twitchWorkers = new Set();
     // The original page fetch stays private to this adapter. Twitch page JS
     // needs no globally exposed escape hatch to bypass our worker routing.
     let pristinePageFetch = null;
@@ -238,8 +238,15 @@
                     hookWorkerFetch();
                     eval(workerString);
                 `;
-                super(URL.createObjectURL(new Blob([newBlobStr])), options);
-                twitchWorkers.push(this);
+                const blobUrl = URL.createObjectURL(new Blob([newBlobStr]));
+                try {
+                    super(blobUrl, options);
+                } finally {
+                    queueMicrotask(() => {
+                        try { URL.revokeObjectURL(blobUrl); } catch {}
+                    });
+                }
+                twitchWorkers.add(this);
                 this.addEventListener('message', (e) => {
                     if (e.data.key == 'UpdateAdBlockBanner') {
                         updateAdblockBanner(e.data);
@@ -259,6 +266,10 @@
                         });
                     }
                 });
+            }
+            terminate() {
+                twitchWorkers.delete(this);
+                return super.terminate();
             }
         };
         let workerInstance = reinsertWorkers(newWorker, reinsert);
@@ -956,7 +967,11 @@
     }
     function postTwitchWorkerMessage(key, value) {
         twitchWorkers.forEach((worker) => {
-            worker.postMessage({key: key, value: value});
+            try {
+                worker.postMessage({key: key, value: value});
+            } catch {
+                twitchWorkers.delete(worker);
+            }
         });
     }
     async function handleWorkerFetchRequest(fetchRequest) {
@@ -1009,30 +1024,33 @@
                     if (typeof init.headers['Authorization'] === 'string' && init.headers['Authorization'] !== AuthorizationHeader) {
                         postTwitchWorkerMessage('UpdateAuthorizationHeader', AuthorizationHeader = init.headers['Authorization']);
                     }
-                    // Get rid of mini player above chat - TODO: Reject this locally instead of having server reject it
-                    if (init && typeof init.body === 'string' && init.body.includes('PlaybackAccessToken') && init.body.includes('picture-by-picture')) {
-                        init.body = '';
-                    }
-                    if (ForceAccessTokenPlayerType && typeof init.body === 'string' && init.body.includes('PlaybackAccessToken')) {
-                        let replacedPlayerType = '';
-                        const newBody = JSON.parse(init.body);
-                        if (Array.isArray(newBody)) {
-                            for (let i = 0; i < newBody.length; i++) {
-                                if (newBody[i]?.variables?.playerType && newBody[i]?.variables?.playerType !== ForceAccessTokenPlayerType) {
-                                    replacedPlayerType = newBody[i].variables.playerType;
-                                    newBody[i].variables.playerType = ForceAccessTokenPlayerType;
+                    if (typeof init.body === 'string' && init.body.includes('PlaybackAccessToken')) {
+                        try {
+                            const newBody = JSON.parse(init.body);
+                            // Get rid of the mini player above chat.
+                            if (init.body.includes('picture-by-picture')) {
+                                init.body = '';
+                            } else if (ForceAccessTokenPlayerType) {
+                                let replacedPlayerType = '';
+                                if (Array.isArray(newBody)) {
+                                    for (let i = 0; i < newBody.length; i++) {
+                                        if (newBody[i]?.variables?.playerType && newBody[i]?.variables?.playerType !== ForceAccessTokenPlayerType) {
+                                            replacedPlayerType = newBody[i].variables.playerType;
+                                            newBody[i].variables.playerType = ForceAccessTokenPlayerType;
+                                        }
+                                    }
+                                } else {
+                                    if (newBody?.variables?.playerType && newBody?.variables?.playerType !== ForceAccessTokenPlayerType) {
+                                        replacedPlayerType = newBody.variables.playerType;
+                                        newBody.variables.playerType = ForceAccessTokenPlayerType;
+                                    }
+                                }
+                                if (replacedPlayerType) {
+                                    console.log(`Replaced '${replacedPlayerType}' player type with '${ForceAccessTokenPlayerType}' player type`);
+                                    init.body = JSON.stringify(newBody);
                                 }
                             }
-                        } else {
-                            if (newBody?.variables?.playerType && newBody?.variables?.playerType !== ForceAccessTokenPlayerType) {
-                                replacedPlayerType = newBody.variables.playerType;
-                                newBody.variables.playerType = ForceAccessTokenPlayerType;
-                            }
-                        }
-                        if (replacedPlayerType) {
-                            console.log(`Replaced '${replacedPlayerType}' player type with '${ForceAccessTokenPlayerType}' player type`);
-                            init.body = JSON.stringify(newBody);
-                        }
+                        } catch {}
                     }
                 }
             }
@@ -1042,19 +1060,21 @@
     function onContentLoaded() {
         // This stops Twitch from pausing the player when in another tab and an ad shows.
         // Taken from https://github.com/saucettv/VideoAdBlockForTwitch/blob/cefce9d2b565769c77e3666ac8234c3acfe20d83/chrome/content.js#L30
+        const hasPlayer = () => twitchWorkers.size > 0 || document.querySelector('video') !== null;
+        const visibilityState = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState')?.get;
+        const hidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden')?.get;
+        const webkitHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'webkitHidden')?.get;
         try {
             Object.defineProperty(document, 'visibilityState', {
                 get() {
-                    return 'visible';
+                    return hasPlayer() ? 'visible' : visibilityState?.apply(document);
                 }
             });
         }catch{}
-        let hidden = document.__lookupGetter__('hidden');
-        let webkitHidden = document.__lookupGetter__('webkitHidden');
         try {
             Object.defineProperty(document, 'hidden', {
                 get() {
-                    return false;
+                    return hasPlayer() ? false : hidden?.apply(document);
                 }
             });
         }catch{}
@@ -1065,10 +1085,11 @@
         };
         let wasVideoPlaying = true;
         const visibilityChange = e => {
+            if (!hasPlayer()) return;
             const isChrome = typeof chrome !== 'undefined';
             const videos = document.getElementsByTagName('video');
             if (videos.length > 0) {
-                if (hidden.apply(document) === true || (webkitHidden && webkitHidden.apply(document) === true)) {
+                if (hidden?.apply(document) === true || webkitHidden?.apply(document) === true) {
                     wasVideoPlaying = !videos[0].paused && !videos[0].ended;
                 } else {
                     if (!playerBufferState.hasStreamStarted) {
@@ -1088,15 +1109,16 @@
         document.addEventListener('hasFocus', block, true);
         try {
             if (/Firefox/.test(navigator.userAgent)) {
+                const mozHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'mozHidden')?.get;
                 Object.defineProperty(document, 'mozHidden', {
                     get() {
-                        return false;
+                        return hasPlayer() ? false : mozHidden?.apply(document);
                     }
                 });
             } else {
                 Object.defineProperty(document, 'webkitHidden', {
                     get() {
-                        return false;
+                        return hasPlayer() ? false : webkitHidden?.apply(document);
                     }
                 });
             }

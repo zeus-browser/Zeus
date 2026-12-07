@@ -7,6 +7,7 @@ const twitch = readFileSync(new URL('./twitch.js', import.meta.url), 'utf8');
 
 function fixture({ hostname = 'www.twitch.tv', protocol = 'https:', framed = false, path = '/somechannel' } = {}) {
   const createdBlobs = [];
+  const revokedUrls = [];
   const workerRequests = [];
   const fetched = [];
   const events = [];
@@ -20,6 +21,7 @@ function fixture({ hostname = 'www.twitch.tv', protocol = 'https:', framed = fal
     }
     addEventListener(type, listener) { this.events.push({ type, listener }); }
     postMessage(message) { this.lastMessage = message; }
+    terminate() { this.terminated = true; }
   }
 
   class MockBlob {
@@ -28,6 +30,8 @@ function fixture({ hostname = 'www.twitch.tv', protocol = 'https:', framed = fal
 
   class MockURL extends URL {}
   MockURL.createObjectURL = () => 'blob:https://www.twitch.tv/zeus-native';
+
+  MockURL.revokeObjectURL = url => revokedUrls.push(url);
 
   const realFetch = (...args) => {
     fetched.push(args);
@@ -41,13 +45,14 @@ function fixture({ hostname = 'www.twitch.tv', protocol = 'https:', framed = fal
     fetch: realFetch,
     document: { readyState: 'loading', querySelector: () => null },
     console: { log() {}, error() {} },
+    queueMicrotask,
     setTimeout() {},
     clearTimeout() {},
   });
   context.window = context;
   context.top = framed ? {} : context;
   context.addEventListener = (...args) => events.push(args);
-  return { context, NativeWorker, realFetch, createdBlobs, workerRequests, fetched, events };
+  return { context, NativeWorker, realFetch, createdBlobs, revokedUrls, workerRequests, fetched, events };
 }
 
 function execute(f) {
@@ -144,6 +149,92 @@ test('unrelated fetches stay untouched; header collection requires exact Twitch 
   await f.context.fetch('https://gql.twitch.tv/gql', undefined);
   assert.equal(f.fetched.length, 2);
   assert.equal(f.workerRequests.length, 0);
+});
+
+test('patched Worker revokes its Blob URL and stops receiving broadcasts after termination', async () => {
+  const f = fixture();
+  execute(f);
+  const worker = new f.context.Worker('blob:https://www.twitch.tv/original');
+  assert.deepEqual(f.revokedUrls, []);
+  await Promise.resolve();
+  assert.deepEqual(f.revokedUrls, [worker.url]);
+
+  const gql = 'https://gql.twitch.tv/gql';
+  await f.context.fetch(gql, { headers: { 'X-Device-Id': 'before-terminate' } });
+  assert.equal(worker.lastMessage.value, 'before-terminate');
+  worker.terminate();
+  assert.equal(worker.terminated, true);
+  await f.context.fetch(gql, { headers: { 'X-Device-Id': 'after-terminate' } });
+  assert.equal(worker.lastMessage.value, 'before-terminate');
+});
+
+test('a detached Twitch worker is dropped when postMessage throws', async () => {
+  const f = fixture();
+  execute(f);
+  const detached = new f.context.Worker('blob:https://www.twitch.tv/detached');
+  const active = new f.context.Worker('blob:https://www.twitch.tv/active');
+  let attempts = 0;
+  detached.postMessage = () => {
+    attempts++;
+    throw new Error('detached worker');
+  };
+  for (const deviceId of ['first', 'second']) {
+    await f.context.fetch('https://gql.twitch.tv/gql', { headers: { 'X-Device-Id': deviceId } });
+    assert.equal(active.lastMessage.value, deviceId);
+  }
+  assert.equal(attempts, 1);
+});
+
+test('malformed playback-token bodies reach the original fetch unchanged', async () => {
+  const f = fixture();
+  execute(f);
+  const url = 'https://gql.twitch.tv/gql';
+  for (const body of ['{PlaybackAccessToken', '{PlaybackAccessToken picture-by-picture']) {
+    const init = { body, headers: {} };
+    let result;
+    assert.doesNotThrow(() => { result = f.context.fetch(url, init); });
+    await result;
+    assert.deepEqual(f.fetched.at(-1), [url, init]);
+    assert.equal(init.body, body);
+  }
+});
+
+test('visibility handling tolerates a missing hidden getter and only blocks with a player or worker', () => {
+  const f = fixture();
+  const listeners = new Map();
+  const videos = [];
+  class Document {
+    get visibilityState() { return 'hidden'; }
+    querySelector() { return videos[0] ?? null; }
+    getElementsByTagName() { return videos; }
+    addEventListener(type, listener) { listeners.set(type, listener); }
+  }
+  f.context.Document = Document;
+  f.context.document = Object.assign(new Document(), { readyState: 'complete' });
+  execute(f);
+  const onVisibilityChange = listeners.get('visibilitychange');
+  let blocked = 0;
+  const event = {
+    preventDefault() {},
+    stopPropagation() {},
+    stopImmediatePropagation() { blocked++; },
+  };
+
+  onVisibilityChange(event);
+  assert.equal(blocked, 0);
+  assert.equal(f.context.document.visibilityState, 'hidden');
+
+  const worker = new f.context.Worker('blob:https://www.twitch.tv/active');
+  onVisibilityChange(event);
+  assert.equal(blocked, 1);
+  worker.terminate();
+  onVisibilityChange(event);
+  assert.equal(blocked, 1);
+
+  videos.push({ paused: false, ended: false });
+  assert.doesNotThrow(() => onVisibilityChange(event));
+  assert.equal(blocked, 2);
+  assert.equal(f.context.document.visibilityState, 'visible');
 });
 
 test('intercepted Twitch worker marks ad segments and fetches inert media in place of ads', async () => {
