@@ -75,6 +75,7 @@ struct StoredBody {
     binary_summary: Option<Value>,
     response_summary: Option<Value>,
     transition_phase: Option<&'static str>,
+    page_session_id: Option<String>,
     spa_nav_seq: Option<u64>,
     charge: usize,
     evidence: BodyEvidence,
@@ -149,7 +150,7 @@ impl StoredBody {
             "is_json":self.is_json, "stored_full":self.stored_full,
             "is_binary":self.raw_binary.is_some(), "detected_format":self.detected_format,
             "source":"server_raw", "transition_phase":self.transition_phase,
-            "spa_nav_seq":self.spa_nav_seq
+            "page_session_id":self.page_session_id, "spa_nav_seq":self.spa_nav_seq
         });
         self.evidence.write(&mut metadata);
         if let Some(summary) = &self.response_summary {
@@ -353,6 +354,7 @@ fn prepare(
         binary_summary,
         response_summary,
         transition_phase: None,
+        page_session_id: None,
         spa_nav_seq: None,
         charge,
         evidence: BodyEvidence::default(),
@@ -687,6 +689,7 @@ fn page(
     let end = start + page.len();
     Some(json!({
         "body_id":body.body_id, "nav_id":body.nav_id, "offset":start, "total_bytes":text.len(),
+        "page_session_id":body.page_session_id, "spa_nav_seq":body.spa_nav_seq,
         "next_offset":(end < text.len()).then_some(end), "text":page
     }))
 }
@@ -787,6 +790,29 @@ pub(crate) fn diff(scope: Scope, left: &str, right: &str, path: Option<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn body_metadata_exposes_navigation_join_keys() {
+        let scope = (ProfileId::from(109), None);
+        let mut body = binary("application/octet-stream", false, b"body");
+        body.scope = scope;
+        let missing = body.metadata();
+        assert_eq!(missing.get("page_session_id"), Some(&Value::Null));
+        assert_eq!(missing.get("spa_nav_seq"), Some(&Value::Null));
+
+        body.page_session_id = Some("session109".into());
+        let preview = save(body, (None, Some(7)), 0).unwrap();
+        let id = preview["body_id"].as_str().unwrap();
+        let listed = list(scope)
+            .into_iter()
+            .find(|metadata| metadata["body_id"] == id)
+            .unwrap();
+        let read = get(scope, id, None, None, 0, 4096).unwrap();
+        for metadata in [preview, listed, read] {
+            assert_eq!(metadata["page_session_id"], "session109");
+            assert_eq!(metadata["spa_nav_seq"], 7);
+        }
+    }
 
     fn store_body(store: &mut Store, text: &str) -> Value {
         let body = prepare(

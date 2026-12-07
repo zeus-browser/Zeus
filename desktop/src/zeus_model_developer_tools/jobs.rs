@@ -283,6 +283,18 @@ struct Row {
     nav_id: Option<String>,
 }
 
+fn inherit_navigation(data: &mut Value, navigation: &Value) {
+    if let Some(fields) = data.as_object_mut() {
+        for key in ["page_session_id", "spa_nav_seq"] {
+            if fields.get(key).is_none_or(Value::is_null) {
+                if let Some(value) = navigation.get(key).filter(|value| !value.is_null()) {
+                    fields.insert(key.into(), value.clone());
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Filter {
     kind: Option<usize>,
     query: String,
@@ -301,6 +313,8 @@ impl Store {
             };
             for data in values {
                 self.received += 1;
+                let mut data = data.clone();
+                inherit_navigation(&mut data, &payload["navigation"]);
                 let searchable = data.to_string();
                 if (*kind == "youtube_timeline" || *kind == "adblock_decisions")
                     && self.rows.iter().any(|row| {
@@ -333,7 +347,7 @@ impl Store {
                 events.push(json!({"kind":kind,"data":data}));
                 self.rows.push_back(Row {
                     kind: index,
-                    data: data.clone(),
+                    data,
                     searchable,
                     nav_id: nav_id.map(str::to_owned),
                 });
@@ -343,13 +357,17 @@ impl Store {
     }
 
     fn counts(&self) -> Value {
-        Value::Object(
+        let mut counts = Value::Object(
             KINDS
                 .into_iter()
                 .zip(self.counts)
                 .map(|(kind, count)| (kind.to_owned(), json!(count)))
                 .collect(),
-        )
+        );
+        counts["received_events"] = json!(self.received);
+        counts["stored_events"] = json!(self.rows.len());
+        counts["synthetic_or_meta_rows"] = json!(0);
+        counts
     }
 
     fn page(&self, filter: &Filter) -> (u64, Vec<Value>) {
@@ -682,6 +700,11 @@ pub(super) async fn execute(
         }
         Request::Status { id, filter } => {
             let active = work.developer_jobs.get(&id, owner);
+            // Keep the archived metadata and page on the same job revision.
+            let state = match &active {
+                Some(job) => Some(job.state.lock().ok()?),
+                None => None,
+            };
             let db = super::research_db();
             let key = super::runs_store::research_scope_key((owner.profile, owner.work));
             if let Some(mut row) = db
@@ -692,17 +715,15 @@ pub(super) async fn execute(
                 if !live_tools_allowed(work, row["meta"]["explicit_tab"] == true) {
                     return None;
                 }
-                let page = archived_status(db.ok()?, &key, &id, &filter).ok()?;
+                let page = archived_status(db.ok()?, &key, &id, &filter, &row).ok()?;
                 row.as_object_mut()?.extend(page.as_object()?.clone());
                 row["elapsed_ms"] = row["meta"]["elapsed_ms"].clone();
-                row["counts"] = row["meta"]["counts"].clone();
                 row["ok"] = json!(true);
-                if let Some(job) = active {
-                    let state = job.state.lock().ok()?;
+                if let Some((job, state)) = active.as_ref().zip(state.as_deref()) {
                     row["storage_error"] = json!(state.storage_error);
                     row["status"] = json!(state.status.name());
                     if state.storage_error.is_some() && job.async_capture.enabled {
-                        let mut report = job.completeness(&state)["async_lifecycle"].take();
+                        let mut report = job.completeness(state)["async_lifecycle"].take();
                         report["lossless"] = json!(false);
                         row["completeness"]["async_lifecycle"] = report;
                     }
@@ -711,13 +732,13 @@ pub(super) async fn execute(
                 }
                 return Some(row);
             }
-            let job = active?;
-            let state = job.state.lock().ok()?;
+            let job = active.as_ref()?;
+            let state = state.as_deref()?;
             if !live_tools_allowed(work, job.target.explicit_tab()) {
                 return None;
             }
             let (total, items) = state.store.page(&filter);
-            let mut completeness = job.completeness(&state);
+            let mut completeness = job.completeness(state);
             if state.storage_error.is_some() && job.async_capture.enabled {
                 completeness["async_lifecycle"]["lossless"] = json!(false);
             }
@@ -786,15 +807,38 @@ fn archived_status(
     key: &str,
     id: &str,
     filter: &Filter,
+    job: &Value,
 ) -> Result<Value, String> {
-    db.job_events_page(
+    let mut page = db.job_events_page(
         key,
         id,
         filter.kind.map(|kind| KINDS[kind]),
         &filter.query,
         usize::try_from(filter.offset).unwrap_or(usize::MAX),
         filter.limit,
-    )
+    )?;
+    let unfiltered_total = if filter.kind.is_none() && filter.query.is_empty() {
+        page["total_matched"].as_u64().unwrap_or(0)
+    } else {
+        db.job_events_page(key, id, None, "", 0, 1)?["total_matched"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let mut counts = job["meta"]["counts"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let received = job["completeness"]["received_events"].as_u64().unwrap_or(0);
+    // The archive keeps regular events after they roll out of the in-memory ring.
+    let stored = job["completeness"]["stored_events"].as_u64().unwrap_or(0);
+    counts.insert("received_events".into(), json!(received));
+    counts.insert("stored_events".into(), json!(stored));
+    counts.insert(
+        "synthetic_or_meta_rows".into(),
+        json!(unfiltered_total.saturating_sub(stored)),
+    );
+    page["counts"] = Value::Object(counts);
+    Ok(page)
 }
 
 fn mark_interrupted(job: &mut Value) {
@@ -959,6 +1003,7 @@ async fn collect(
             let mut events = state.store.append(&sample);
             let mut segment = json!({"epoch_ms":epoch_ms(),"nav_id":sample["nav_id"],
                 "completeness":sample["completeness"],"failure_reason":sample["failure_reason"]});
+            inherit_navigation(&mut segment, &sample["navigation"]);
             let mut async_events = Vec::new();
             if job.async_capture.enabled {
                 if let Value::Array(rows) = sample["_async_lifecycle_events"].take() {
@@ -996,6 +1041,71 @@ async fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_counts_and_navigation_match_live_and_archived_rows() {
+        use zephium_store::zeus_research_db::{ObserveJob, ZeusResearchDb};
+
+        let mut store = Store::default();
+        let mut events = store.append(&json!({
+            "navigation":{"page_session_id":"sample-session","spa_nav_seq":7},
+            "console":[{"message":"inherited"}, {"message":"own","page_session_id":"own-session","spa_nav_seq":0}]
+        }));
+        let mut filter = Filter {
+            kind: None,
+            query: String::new(),
+            offset: 0,
+            limit: 10,
+        };
+        let (total, live) = store.page(&filter);
+        assert_eq!(live, events);
+        assert_eq!(live[0]["data"]["page_session_id"], "sample-session");
+        assert_eq!(live[0]["data"]["spa_nav_seq"], 7);
+        assert_eq!(live[1]["data"]["page_session_id"], "own-session");
+        assert_eq!(live[1]["data"]["spa_nav_seq"], 0);
+        let counts = store.counts();
+        assert_eq!(counts["received_events"], 2);
+        assert_eq!(counts["stored_events"], 2);
+        assert_eq!(counts["synthetic_or_meta_rows"], 0);
+        assert_eq!(total, 2);
+
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        events.push(json!({"kind":"segment","data":{"epoch_ms":3}}));
+        db.upsert_job(
+            "owner",
+            ObserveJob {
+                job_id: "job".into(),
+                state: "completed".into(),
+                started_epoch_ms: 1,
+                updated_epoch_ms: 3,
+                tab_id: None,
+                nav_id: None,
+                completeness: json!({"received_events":3}),
+                // Older archives only stored per-kind ring counts here.
+                meta: json!({"counts":{"console":1}}),
+            },
+            events,
+        )
+        .unwrap();
+        let job = db.get_job("owner", "job").unwrap().unwrap();
+        let page = archived_status(&db, "owner", "job", &filter, &job).unwrap();
+        assert_eq!(page["items"][0], live[0]);
+        assert_eq!(
+            page["counts"],
+            json!({
+                "console":1,"received_events":3,"stored_events":2,"synthetic_or_meta_rows":1
+            })
+        );
+        assert_eq!(
+            page["total_matched"].as_u64().unwrap(),
+            page["counts"]["stored_events"].as_u64().unwrap()
+                + page["counts"]["synthetic_or_meta_rows"].as_u64().unwrap()
+        );
+        filter.query = "inherited".into();
+        let filtered = archived_status(&db, "owner", "job", &filter, &job).unwrap();
+        assert_eq!(filtered["total_matched"], 1);
+        assert_eq!(filtered["counts"], page["counts"]);
+    }
 
     #[test]
     fn zeus_model_observe_job_reports_partial_segments_and_known_counts() {
