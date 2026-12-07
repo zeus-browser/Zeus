@@ -479,7 +479,7 @@ enum Request {
         capture_body_patterns: Vec<String>,
         limits: zephium_engine::ZeusBodyCaptureLimits,
     },
-    Experiment(ZeusPageExperiment),
+    Experiment(ZeusPageExperiment, bool),
     AbExperiment(ab_experiment::Request),
     Job(jobs::Request),
     NativeControl(NativeControl),
@@ -839,7 +839,17 @@ fn page_request(call: &WorkModelToolCall) -> Option<Request> {
                 async_capture,
             },
         ),
-        EXPERIMENT => ZeusPageExperiment::parse(args).map(Request::Experiment),
+        EXPERIMENT => {
+            let mut args = args.clone();
+            let ensure_visible = match args.as_object_mut()?.remove("ensure_visible") {
+                Some(value) => value.as_bool()?,
+                None => false,
+            };
+            Some(Request::Experiment(
+                ZeusPageExperiment::parse(&args)?,
+                ensure_visible,
+            ))
+        }
         ab_experiment::NAME => ab_experiment::parse(args).map(Request::AbExperiment),
         jobs::NAME => jobs::parse(args).map(Request::Job),
         NATIVE_CONTROL => parse_native_control(args).map(Request::NativeControl),
@@ -1238,6 +1248,7 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
                 schema: page_capture_schema(json!({
                     "type":"object","properties":{
                         "mode":{"enum":["measure_now","reload_benchmark"]},
+                        "ensure_visible":{"type":"boolean","default":false,"description":"With browser control, select the target tab before measuring and report observed visibility confounds."},
                         "transition_mode":{"type":"string","enum":["reload","spa_navigate"],"default":"reload","description":"For reload_benchmark only. Choose a document reload or a same-document SPA transition."},
                         "transition_script":{"type":"string","minLength":1,"maxLength":8192,"description":"Required for spa_navigate. Omit for reload and measure_now. Guarded script up to 8192 bytes that triggers a same-document transition."},
                         "tab_id":{"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION},
@@ -1681,13 +1692,43 @@ impl LeadToolSet for NativeDeveloperTools {
             let Some(shell) = self.0.try_state::<zephium_app::Handle>() else {
                 return LeadToolOutcome::error("The browser tab state is unavailable.");
             };
-            if let Request::Experiment(experiment) = &request {
+            if let Request::Experiment(experiment, ensure_visible) = &request {
                 if let Err(error) = require_experiment(
                     Some(work.native_diagnostic_preference()),
                     work.developer_control.enabled(),
                     experiment,
                 ) {
                     return LeadToolOutcome::error(error);
+                }
+                if *ensure_visible && work.developer_control.enabled() {
+                    if !live_tools_allowed(&work, true) {
+                        return LeadToolOutcome::error(NATIVE_CONTROL_REQUIRED);
+                    }
+                    let Some(scope) = target
+                        .query(&shell)
+                        .await
+                        .filter(|scope| scope.profile == context.profile())
+                    else {
+                        return LeadToolOutcome::error("Target browser tab could not be resolved.");
+                    };
+                    let focused = live_page_action(
+                        &work,
+                        &shell,
+                        context,
+                        target,
+                        LivePageOperation::FocusTab(scope.tab),
+                        &mut telemetry.tab,
+                    )
+                    .await;
+                    if focused.is_error {
+                        return focused;
+                    }
+                    if target.query(&shell).await != Some(scope)
+                        || !live_tools_allowed(&work, true)
+                        || context.cancelled().await
+                    {
+                        return LeadToolOutcome::error(CANCELLED);
+                    }
                 }
             }
             if call.name == ACTION && matches!(request, Request::ReadDom | Request::Wait(_)) {
@@ -1761,10 +1802,14 @@ impl LeadToolSet for NativeDeveloperTools {
                     return LeadToolOutcome::error(CANCELLED);
                 }
                 if let Err((failed_index, results, reason)) = result {
-                    let failure = json!({
+                    let mut failure = json!({
                         "ok":false,"runner_ok":false,"failure_stage":"scenario_step",
                         "failed_step_index":failed_index,"failure_reason":reason,"step_results":results
                     });
+                    apply_visibility_confounded(
+                        &mut failure,
+                        matches!(&request, Request::Experiment(_, true)),
+                    );
                     let reply = record_page_experiment(
                         &work,
                         (scope.profile, Some(context.work())),
@@ -1775,6 +1820,7 @@ impl LeadToolSet for NativeDeveloperTools {
                     return diagnostic_outcome(reply);
                 }
             }
+            let ensure_visible = matches!(&request, Request::Experiment(_, true));
             let operation = match request {
                 Request::AbExperiment(request) => {
                     return ab_experiment::execute(
@@ -1961,7 +2007,7 @@ impl LeadToolSet for NativeDeveloperTools {
                 Request::OpenTab { url, background } => {
                     LivePageOperation::OpenTab { url, background }
                 }
-                Request::Experiment(experiment) if experiment.reload_options().is_some() => {
+                Request::Experiment(experiment, _) if experiment.reload_options().is_some() => {
                     LivePageOperation::Benchmark(experiment)
                 }
                 request => {
@@ -1995,7 +2041,7 @@ impl LeadToolSet for NativeDeveloperTools {
                     };
                 }
             };
-            let result = live_page_action(
+            let mut result = live_page_action(
                 &work,
                 &shell,
                 context,
@@ -2004,6 +2050,12 @@ impl LeadToolSet for NativeDeveloperTools {
                 &mut telemetry.tab,
             )
             .await;
+            if ensure_visible {
+                if let Ok(mut payload) = serde_json::from_str::<Value>(&result.content) {
+                    apply_visibility_confounded(&mut payload, true);
+                    result.content = payload.to_string();
+                }
+            }
             probe_history.finish_reply(&result.content);
             result
         };
@@ -2271,9 +2323,9 @@ fn capabilities_report(
             "metric_script","stop_condition_script","target_ok_script","clear_cache","disable_cache",
             "capture_body_url_patterns","transition_mode","transition_script","spa_transition_to_playing_ms",
             "probe_name","probe_names","probe_params","steps","sweep_params","order","seed",
-            "pause","resume","list","stop_after_consecutive_failures"
+            "pause","resume","list","stop_after_consecutive_failures","ensure_visible"
         ],
-        "zeus_page_experiment":["transition_mode","transition_script","spa_transition_to_playing_ms","probe_name","probe_names","probe_params","steps"],
+        "zeus_page_experiment":["transition_mode","transition_script","spa_transition_to_playing_ms","probe_name","probe_names","probe_params","steps","ensure_visible"],
         "zeus_page_action": if browser_control {
             json!(["list_tabs","focus_tab","webview_ready","committed","open_tab","close_tab","wait_for_condition","capture_beyond_viewport","duration_ms","completed_epoch_ms"])
         } else {
@@ -2764,12 +2816,14 @@ async fn observe(
 ) -> Option<Value> {
     let run_kind = match &request {
         Request::Observe { .. } => Some(runs_store::Kind::Observe),
-        Request::Experiment(_) => Some(runs_store::Kind::Experiment),
+        Request::Experiment(..) => Some(runs_store::Kind::Experiment),
         _ => None,
     };
+    let ensure_visible = matches!(&request, Request::Experiment(_, true));
     let requires_control = target.explicit_tab()
+        || (ensure_visible && work.developer_control.enabled())
         || matches!(&request, Request::Cdp(_))
-        || matches!(&request, Request::Experiment(exp) if exp.has_script());
+        || matches!(&request, Request::Experiment(exp, _) if exp.has_script());
     let allowed = || live_tools_allowed(work, requires_control);
     let consent = work.developer_observe.begin_live_tool_consent(target)?;
     let engine = work.developer_engine();
@@ -2798,7 +2852,7 @@ async fn observe(
     let budget = match &request {
         Request::Observe { duration_ms, .. } => Duration::from_millis(duration_ms + 5000),
         Request::ReadDom => page_action_budget(&args),
-        Request::Experiment(experiment) => experiment_sample_budget(experiment),
+        Request::Experiment(experiment, _) => experiment_sample_budget(experiment),
         Request::Wait(duration) => *duration + Duration::from_secs(1),
         Request::Cdp(CdpRequest::Subscribe { duration_ms, .. }) => {
             Duration::from_millis(duration_ms + 5000)
@@ -2930,7 +2984,7 @@ async fn observe(
         Request::ReadDom => {
             engine.zeus_developer_page_action(identity, args, None, revoked.clone(), deadline, done)
         }
-        Request::Experiment(experiment) => engine.zeus_experiment_sample(
+        Request::Experiment(experiment, _) => engine.zeus_experiment_sample(
             identity,
             (experiment, Some(context.work())),
             None,
@@ -2966,6 +3020,7 @@ async fn observe(
     {
         return None;
     }
+    apply_visibility_confounded(&mut payload, ensure_visible);
     Some(match run_kind {
         Some(kind) => store_capture_reply(
             &work.developer_runs,
@@ -3103,7 +3158,7 @@ async fn dispatch_owner_bridge_tool(
                 | Request::Cdp(_)
         )
         || !scenario_steps.is_empty()
-        || matches!(&req, Request::Experiment(exp) if exp.reload_options().is_some() || exp.has_script());
+        || matches!(&req, Request::Experiment(exp, ensure_visible) if (*ensure_visible && work.developer_control.enabled()) || exp.reload_options().is_some() || exp.has_script());
     if needs_control && !work.developer_control.enabled() {
         if matches!(req, Request::CloseTab(_)) {
             return diagnostic_reply(&close_tab_denied());
@@ -3557,7 +3612,23 @@ async fn dispatch_owner_bridge_tool(
                 out,
             ))
         }
-        Request::Experiment(experiment) => {
+        Request::Experiment(experiment, ensure_visible) => {
+            if ensure_visible && needs_control {
+                let control = work
+                    .developer_control
+                    .begin_owner_batch(scope, target.explicit_tab())
+                    .ok_or(OPERATIONS_UNAVAILABLE)?;
+                if !current(identity).await
+                    || !control.current()
+                    || dispatch_focus_tab(&shell, scope.profile, scope.tab, &control)
+                        .await
+                        .is_none()
+                    || !current(identity).await
+                    || !control.current()
+                {
+                    return Err(CANCELLED.into());
+                }
+            }
             let mut probe_history =
                 work.probe_execution((scope.profile, None), &prepared.page_chain);
             let mut identity = identity;
@@ -3599,7 +3670,7 @@ async fn dispatch_owner_bridge_tool(
                         Some(results)
                     }
                     Err((failed_index, results, reason)) => {
-                        let failure = json!({
+                        let mut failure = json!({
                             "ok": false,
                             "runner_ok": false,
                             "failure_stage": "scenario_step",
@@ -3607,6 +3678,7 @@ async fn dispatch_owner_bridge_tool(
                             "failure_reason": reason,
                             "step_results": results
                         });
+                        apply_visibility_confounded(&mut failure, ensure_visible);
                         return probe_history.page_reply(&work, identity.tab, failure);
                     }
                 }
@@ -3646,12 +3718,13 @@ async fn dispatch_owner_bridge_tool(
                     .ok_or_else(|| "Reload benchmark failed to start.".to_owned())?;
                 let reload = match started {
                     Ok(reload) => reload,
-                    Err(failure) => {
+                    Err(mut failure) => {
                         if target.query(&shell).await != Some(scope)
                             || !live_tools_allowed(&work, needs_control)
                         {
                             return Err("Experiment scope or permission changed.".to_owned());
                         }
+                        apply_visibility_confounded(&mut failure, ensure_visible);
                         return probe_history.page_reply(&work, identity.tab, failure);
                     }
                 };
@@ -3695,6 +3768,7 @@ async fn dispatch_owner_bridge_tool(
                 if let Some(results) = step_results {
                     out["step_results"] = json!(results);
                 }
+                apply_visibility_confounded(&mut out, ensure_visible);
                 probe_history.page_reply(&work, identity.tab, out)
             } else {
                 let deadline = Instant::now() + experiment_sample_budget(&experiment);
@@ -3721,6 +3795,7 @@ async fn dispatch_owner_bridge_tool(
                 if let Some(results) = step_results {
                     out["step_results"] = json!(results);
                 }
+                apply_visibility_confounded(&mut out, ensure_visible);
                 probe_history.page_reply(&work, identity.tab, out)
             }
         }
@@ -3739,6 +3814,31 @@ async fn dispatch_owner_bridge_tool(
             unreachable!()
         }
     }
+}
+
+fn apply_visibility_confounded(result: &mut Value, ensure_visible: bool) {
+    if !ensure_visible || !result.is_object() {
+        return;
+    }
+    let confounded = [
+        &result["document_visibility"],
+        &result["initial_visibility"],
+        &result["final_visibility"],
+        &result["timeline"]["initial_visibility"],
+        &result["timeline"]["final_visibility"],
+    ]
+    .into_iter()
+    .chain(
+        result["visibility_changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|change| &change["state"]),
+    )
+    .filter_map(Value::as_str)
+    .any(|state| state != "visible");
+    result["ensure_visible"] = json!(true);
+    result["visibility_confounded"] = json!(confounded);
 }
 
 fn experiment_sample_budget(experiment: &ZeusPageExperiment) -> Duration {
@@ -4891,7 +4991,7 @@ mod tests {
         let mut args = json!({"mode":"reload_benchmark","clear_cache":true,"disable_cache":true,
             "capture_body_url_patterns":["/data.json"],"metric_script":"({duration: 5})",
             "stop_condition_script":"true","target_ok_script":"false"});
-        let Some(Request::Experiment(experiment)) = parse(EXPERIMENT, args.clone()) else {
+        let Some(Request::Experiment(experiment, false)) = parse(EXPERIMENT, args.clone()) else {
             panic!("valid reload experiment");
         };
         assert!(experiment.clear_cache && experiment.disable_cache);
@@ -4912,7 +5012,7 @@ mod tests {
             "mode":"reload_benchmark","transition_mode":"spa_navigate",
             "transition_script":"history.pushState({}, '', '/next')"
         });
-        let Some(Request::Experiment(experiment)) = parse(EXPERIMENT, args.clone()) else {
+        let Some(Request::Experiment(experiment, false)) = parse(EXPERIMENT, args.clone()) else {
             panic!("expected an SPA experiment");
         };
         assert_eq!(experiment.transition_mode.as_deref(), Some(SPA_MODE));
@@ -4972,11 +5072,12 @@ mod tests {
 
     #[test]
     fn experiment_requires_full_and_only_reload_needs_control() {
-        let Some(Request::Experiment(measure)) = parse(EXPERIMENT, json!({"mode":"measure_now"}))
+        let Some(Request::Experiment(measure, false)) =
+            parse(EXPERIMENT, json!({"mode":"measure_now"}))
         else {
             panic!("measure_now must be registered");
         };
-        let Some(Request::Experiment(reload)) = parse(
+        let Some(Request::Experiment(reload, false)) = parse(
             EXPERIMENT,
             json!({"mode":"reload_benchmark", "block_url_patterns":["*/asset.js"]}),
         ) else {
@@ -4992,7 +5093,7 @@ mod tests {
             Err(RELOAD_CONTROL_REQUIRED)
         );
         assert!(require_experiment(Some("full"), true, &reload).is_ok());
-        let Some(Request::Experiment(scripted)) = parse(
+        let Some(Request::Experiment(scripted, false)) = parse(
             EXPERIMENT,
             json!({"mode":"measure_now","script":"performance.now()"}),
         ) else {
@@ -5002,6 +5103,44 @@ mod tests {
             require_experiment(Some("full"), false, &scripted),
             Err(SCRIPT_CONTROL_REQUIRED)
         );
+    }
+
+    #[test]
+    fn page_experiment_parses_ensure_visible() {
+        for mode in ["measure_now", "reload_benchmark"] {
+            assert!(matches!(
+                parse(EXPERIMENT, json!({"mode":mode})),
+                Some(Request::Experiment(_, false))
+            ));
+            assert!(matches!(
+                parse(EXPERIMENT, json!({"mode":mode,"ensure_visible":true})),
+                Some(Request::Experiment(_, true))
+            ));
+            assert!(parse(EXPERIMENT, json!({"mode":mode,"ensure_visible":"true"})).is_none());
+        }
+    }
+
+    #[test]
+    fn ensure_visible_reports_observed_visibility_confounds() {
+        for mut result in [
+            json!({"document_visibility":"hidden"}),
+            json!({"initial_visibility":"hidden"}),
+            json!({"final_visibility":"hidden"}),
+            json!({"timeline":{"initial_visibility":"hidden"}}),
+            json!({"timeline":{"final_visibility":"hidden"}}),
+            json!({"visibility_changes":[{"state":"visible"},{"state":"hidden"}]}),
+        ] {
+            let original = result.clone();
+            apply_visibility_confounded(&mut result, false);
+            assert_eq!(result, original);
+            apply_visibility_confounded(&mut result, true);
+            assert_eq!(result["ensure_visible"], true);
+            assert_eq!(result["visibility_confounded"], true);
+        }
+        for mut result in [json!({"document_visibility":"visible"}), json!({})] {
+            apply_visibility_confounded(&mut result, true);
+            assert_eq!(result["visibility_confounded"], false);
+        }
     }
 
     fn parse(name: &str, arguments: Value) -> Option<Request> {

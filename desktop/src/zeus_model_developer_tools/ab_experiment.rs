@@ -1,6 +1,6 @@
 use super::{
-    jobs::Owner, live_tools_allowed, receive_shell, witness, BrowseTarget, WorkProductState,
-    TAB_ID_DESCRIPTION,
+    apply_visibility_confounded, jobs::Owner, live_tools_allowed, receive_shell, witness,
+    BrowseTarget, WorkProductState, TAB_ID_DESCRIPTION,
 };
 use serde::Serialize;
 use serde_json::{json, Map, Value};
@@ -118,6 +118,7 @@ pub(super) fn definition() -> WorkModelTool {
                 "target_ok_script":{"type":"string","maxLength":8192,"description":"Shared diagnostic script. Return a boolean for target success at sample time."},
                 "trials_per_arm":{"type":"integer","minimum":1,"maximum":MAX_TRIALS_PER_ARM,"default":3},
                 "observe_ms":{"type":"integer","minimum":1500,"maximum":super::ZEUS_MAX_OBSERVE_MS,"default":6000},
+                "ensure_visible":{"type":"boolean","default":false,"description":"Select the target tab before each trial and report observed visibility confounds."},
                 "interleave":{"type":"boolean","description":"Legacy order selector when order is omitted."},
                 "experiment_id":{"type":"string","pattern":"^[0-9A-Fa-f]{32}$","description":"Required for status, pause, resume and stop."},
                 "include_raw_trials":{"type":"boolean","default":false,"description":"Status only."}
@@ -152,6 +153,7 @@ pub(super) struct Plan {
     arms: Vec<Arm>,
     trials_per_arm: usize,
     observe_ms: u64,
+    ensure_visible: bool,
     order: Order,
     seed: Option<u64>,
     sweep_params: Value,
@@ -325,6 +327,7 @@ pub(super) fn parse_prepared(
                 "arms",
                 "trials_per_arm",
                 "observe_ms",
+                "ensure_visible",
                 "interleave",
                 "order",
                 "seed",
@@ -424,6 +427,7 @@ pub(super) fn parse_prepared(
                 arms,
                 trials_per_arm,
                 observe_ms,
+                ensure_visible: optional_bool(args, "ensure_visible", false)?,
                 order,
                 seed,
                 sweep_params: args["sweep_params"].clone(),
@@ -604,6 +608,8 @@ struct TrialOutcome {
     failure_reason: Option<String>,
     #[serde(skip_serializing_if = "Value::is_null")]
     observer_diagnostics: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visibility_confounded: Option<bool>,
     epoch_ms: u64,
     nav_to_playing_ms: Option<f64>,
     spa_transition_to_playing_ms: Option<f64>,
@@ -665,6 +671,7 @@ impl TrialOutcome {
             failure_stage: sample["failure_stage"].as_str().map(str::to_owned),
             failure_reason: sample["failure_reason"].as_str().map(str::to_owned),
             observer_diagnostics: sample["observer_diagnostics"].clone(),
+            visibility_confounded: sample["visibility_confounded"].as_bool(),
             epoch_ms: time_end.unwrap_or_else(epoch_ms),
             nav_to_playing_ms: sample["nav_to_playing_ms"].as_f64(),
             spa_transition_to_playing_ms: number(&sample["spa_transition_to_playing_ms"]),
@@ -1202,6 +1209,13 @@ impl Experiment {
             "runner_ok":progress.status == Status::Completed && progress.restored && progress.trials.iter().all(|trial| trial.runner_ok),
             "trial_run_ids":progress.trials.iter().filter_map(|trial| trial.trial_run_id.as_deref()).collect::<Vec<_>>()
         });
+        if self.plan_summary["ensure_visible"] == true {
+            value["ensure_visible"] = json!(true);
+            value["visibility_confounded"] = json!(progress
+                .trials
+                .iter()
+                .any(|trial| trial.visibility_confounded == Some(true)));
+        }
         if include_raw_trials {
             let mut remaining_metrics_bytes = 48 * 1024;
             let mut omitted = 0;
@@ -1320,7 +1334,7 @@ pub(super) async fn execute(
                 .collect::<Vec<_>>();
             let total_trials = arms.len() * plan.trials_per_arm;
             let seed = plan.seed.unwrap_or_else(epoch_ms);
-            let plan_summary = json!({
+            let mut plan_summary = json!({
                 "arms":plan.arms.iter().map(|arm| json!({
                     "name":arm.name,"probe_params":arm.probe_params,"probe_chain":arm.probe_chain,
                     "steps":arm.steps.len()
@@ -1328,6 +1342,9 @@ pub(super) async fn execute(
                 "baseline":arms.first(),"trials_per_arm":plan.trials_per_arm,"observe_ms":plan.observe_ms,
                 "stop_after_consecutive_failures":plan.stop_after_consecutive_failures
             });
+            if plan.ensure_visible {
+                plan_summary["ensure_visible"] = json!(true);
+            }
             let experiment = Arc::new(Experiment {
                 id: id.clone(),
                 run_id: work.developer_runs.reserve_id(),
@@ -1600,6 +1617,24 @@ async fn run(
                 _ = &mut work_stopped => None,
                 _ = &mut interrupted => None,
                 result = async {
+                    if plan.ensure_visible {
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        let focused = tokio::time::timeout_at(
+                            deadline.into(),
+                            shell.zeus_focus_browse_tab(
+                                scope.profile,
+                                scope.tab,
+                                cleanup.attempt.clone(),
+                                deadline,
+                            ),
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                        if focused != Some(scope.tab) || !permitted() {
+                            return Err("The experiment tab could not be selected.");
+                        }
+                    }
                     let sample_ttl_ms = plan.observe_ms + 20_000;
                     let ttl_ms = if arm.steps.is_empty() {
                         sample_ttl_ms
@@ -1679,7 +1714,7 @@ async fn run(
                 status = Status::Stopped;
                 break;
             };
-            let (payload, abort) = match result {
+            let (mut payload, abort) = match result {
                 Ok((Some(fresh), payload)) => {
                     document = fresh;
                     (Ok(payload), false)
@@ -1687,6 +1722,9 @@ async fn run(
                 Ok((None, failure)) => (Ok(failure), true),
                 Err(error) => (Err(error), trial_dispatched || error == SCOPE_CHANGED),
             };
+            if let Ok(payload) = &mut payload {
+                apply_visibility_confounded(payload, plan.ensure_visible);
+            }
             let (run_id, runner_ok) =
                 experiment.record_trial(&arm.name, trial_index, payload, restored && cdp_restored);
             let (outcome, error) = if runner_ok {
@@ -1887,6 +1925,22 @@ async fn sample_trial(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ab_experiment_parses_ensure_visible() {
+        let mut args = json!({"op":"start","arms":[{"name":"baseline"},{"name":"treatment"}]});
+        let Some(Request::Start(defaults)) = parse(&args) else {
+            panic!("valid A/B plan");
+        };
+        assert!(!defaults.ensure_visible);
+        args["ensure_visible"] = json!(true);
+        let Some(Request::Start(opt_in)) = parse(&args) else {
+            panic!("valid A/B plan with visibility guard");
+        };
+        assert!(opt_in.ensure_visible);
+        args["ensure_visible"] = json!("true");
+        assert!(parse(&args).is_none());
+    }
 
     #[test]
     fn zeus_model_ab_experiment_parse_validates_operation_and_bounds() {
