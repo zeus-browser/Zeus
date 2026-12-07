@@ -155,6 +155,18 @@ impl ZeusResearchDb {
                     )
                     .map_err(db_error)?;
                 }
+                if kind == "run" {
+                    tx.execute(
+                        "DELETE FROM unresolved_references WHERE scope_key=?1 AND run_id=?2",
+                        params![scope, item],
+                    )
+                    .map_err(db_error)?;
+                    tx.execute(
+                        "DELETE FROM async_loss_records WHERE scope_key=?1 AND run_id=?2",
+                        params![scope, item],
+                    )
+                    .map_err(db_error)?;
+                }
                 tx.execute(delete, [id]).map_err(db_error)?;
                 if page_usage(&tx)?.0 < target {
                     break;

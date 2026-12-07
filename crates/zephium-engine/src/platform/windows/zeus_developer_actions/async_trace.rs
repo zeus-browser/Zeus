@@ -1384,110 +1384,212 @@ impl Evidence {
     }
 }
 
-#[derive(Eq, Hash, PartialEq)]
-enum CorrelationKey<'a> {
-    Identifier(&'a str, &'a str),
-    Location(&'a str, &'a str, u64, u64),
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+enum CorrelationBasis<'a> {
+    Identifier(&'a str),
+    ScriptLocation(&'a str, u64, u64),
+    ScriptFilename(&'a str, u64),
+    Timestamp,
 }
 
-fn correlation_location<'a>(nav: &'a str, frame: &'a Value) -> Option<CorrelationKey<'a>> {
-    Some(CorrelationKey::Location(
-        nav,
-        frame["script_id"].as_str().filter(|id| !id.is_empty())?,
-        frame["line"].as_u64()?,
-        frame["col"].as_u64()?,
-    ))
-}
-
-fn correlation_keys(row: &Value) -> impl Iterator<Item = CorrelationKey<'_>> {
-    let nav = row["nav_id"].as_str().filter(|id| !id.is_empty());
-    let identifier = |key: &str| {
-        Some(CorrelationKey::Identifier(
-            nav?,
-            row[key].as_str().filter(|id| !id.is_empty())?,
-        ))
-    };
-    let location = move |frame| correlation_location(nav?, frame);
-    [
-        identifier("request_id"),
-        identifier("event_id"),
-        location(row),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(
-        row["caller_stack"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(location),
-    )
+fn correlation_bases<'a>(
+    row: &'a Value,
+    stacks: &HashMap<&str, &'a Vec<Value>>,
+) -> impl Iterator<Item = CorrelationBasis<'a>> {
+    let pooled = row["caller_stack_hash"]
+        .as_str()
+        .and_then(|hash| stacks.get(hash).copied());
+    let frames = std::iter::once(row)
+        .chain(std::iter::once(&row["primary_caller"]))
+        .chain(row["caller_stack"].as_array().into_iter().flatten())
+        .chain(pooled.into_iter().flatten());
+    ["event_id", "request_id"]
+        .into_iter()
+        .filter_map(|key| row[key].as_str().filter(|id| !id.is_empty()))
+        .map(CorrelationBasis::Identifier)
+        .chain(frames.flat_map(|frame| {
+            let line = frame["line"].as_u64();
+            let location = frame["script_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .zip(line)
+                .zip(frame["col"].as_u64())
+                .map(|((script, line), col)| CorrelationBasis::ScriptLocation(script, line, col));
+            // V8 Error.stack locations use one-based lines, while CDP call frames use zero-based lines.
+            let source_line = if row["sub_kind"] == "native_async_stack_segment" {
+                line.and_then(|line| line.checked_add(1))
+            } else {
+                line
+            };
+            let filename = ["script_url", "url", "filename", "path"]
+                .into_iter()
+                .filter_map(|key| frame[key].as_str())
+                .find_map(|url| {
+                    let path = url.split(['?', '#']).next()?;
+                    let path = match path.split_once("://") {
+                        Some(("http" | "https", rest)) => rest.split_once('/')?.1,
+                        Some(_) => return None,
+                        None => path,
+                    };
+                    path.rsplit('/').next().filter(|name| !name.is_empty())
+                })
+                .zip(source_line)
+                .map(|(file, line)| CorrelationBasis::ScriptFilename(file, line));
+            [location, filename].into_iter().flatten()
+        }))
+        .chain(std::iter::once(CorrelationBasis::Timestamp))
 }
 
 fn event_epoch(row: &Value) -> Option<u64> {
-    row["epoch_ms"]
-        .as_u64()
-        .or_else(|| row["collected_epoch_ms"].as_u64())
+    zephium_core::time::json_u64_ms(&row["epoch_ms"])
+        .or_else(|| zephium_core::time::json_u64_ms(&row["collected_epoch_ms"]))
 }
 
-pub(super) fn correlate_page_and_cdp_events(
-    page_events: &[Value],
-    cdp_segments: &[Value],
-) -> Value {
-    const MAX_DELTA_MS: u64 = 250;
+fn pooled_stacks(payload: &Value) -> impl Iterator<Item = &Value> {
+    [
+        &payload["caller_stacks"],
+        &payload["media_pipeline"]["caller_stacks"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_array)
+    .flatten()
+}
+
+pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
+    use CorrelationBasis::{Identifier, ScriptFilename, ScriptLocation, Timestamp};
+
+    let mut seen = HashSet::new();
+    let page: Vec<_> = [
+        "/_async_page_events",
+        "/_async_lifecycle_events",
+        "/runtime_diagnostics/async_lifecycle/events",
+        "/media_pipeline/events",
+        "/scriptlet_trace/events",
+        "/scriptlet_trace",
+    ]
+    .into_iter()
+    .filter_map(|path| payload.pointer(path).and_then(Value::as_array))
+    .flatten()
+    .filter(|row| row.is_object())
+    .filter(|row| {
+        row["event_id"].as_str().is_none_or(|id| {
+            seen.insert((row["nav_id"].as_str(), row["media_session_id"].as_str(), id))
+        })
+    })
+    .collect();
+    let cdp = payload["_async_cdp_segments"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let stacks: HashMap<_, _> = pooled_stacks(payload)
+        .filter_map(|entry| Some((entry["stack_hash"].as_str()?, entry["frames"].as_array()?)))
+        .collect();
+    let skew = payload["clock_skew_ms"].as_i64();
     let mut candidates: HashMap<_, BTreeSet<_>> = HashMap::new();
-    for (index, row) in cdp_segments.iter().enumerate() {
-        if let Some(epoch) = event_epoch(row) {
-            for key in correlation_keys(row) {
-                candidates.entry(key).or_default().insert((epoch, index));
+    for (index, row) in cdp.iter().enumerate() {
+        if let Some(nav) = row["nav_id"].as_str().filter(|id| !id.is_empty()) {
+            for basis in correlation_bases(row, &stacks) {
+                candidates
+                    .entry((nav, row["media_session_id"].as_str(), basis))
+                    .or_default()
+                    .insert((event_epoch(row), index));
             }
         }
     }
-    let mut matched = 0;
-    let mut max_skew = None;
-    for row in page_events {
-        let Some(epoch) = event_epoch(row) else {
-            continue;
-        };
-        let best = correlation_keys(row)
-            .filter_map(|key| candidates.get(&key))
-            .flat_map(|rows| {
-                [
-                    rows.range(..=(epoch, usize::MAX)).next_back(),
-                    rows.range((epoch, 0)..).next(),
-                ]
-            })
-            .flatten()
-            .map(|&(time, index)| (epoch.abs_diff(time), index, time))
-            .min();
-        if let Some((delta, index, time)) = best.filter(|(delta, _, _)| *delta <= MAX_DELTA_MS) {
-            matched += 1;
-            max_skew = Some(max_skew.map_or(delta, |prior: u64| prior.max(delta)));
-            for key in correlation_keys(&cdp_segments[index]) {
-                if let Some(rows) = candidates.get_mut(&key) {
-                    rows.remove(&(time, index));
+
+    let mut used_page = vec![false; page.len()];
+
+    let mut counts = [0; 4];
+    let mut max_delta = None;
+    let mut links = Vec::new();
+    // Reserve stronger evidence across all rows before allowing weaker links.
+    for (tier, (certainty, match_basis, window)) in [
+        ("confirmed", "event_or_request_id", None),
+        ("confirmed", "script_id_line_col", None),
+        ("inferred", "script_filename_line", Some(250)),
+        ("temporal_only", "timestamp", Some(50)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for (page_index, row) in page.iter().enumerate() {
+            let Some(nav) = row["nav_id"].as_str().filter(|nav| !nav.is_empty()) else {
+                continue;
+            };
+            if used_page[page_index] {
+                continue;
+            }
+            let session = row["media_session_id"].as_str();
+            let epoch =
+                event_epoch(row).map(|time| i128::from(time) + i128::from(skew.unwrap_or(0)));
+            let best = correlation_bases(row, &stacks)
+                .filter(|basis| match basis {
+                    Identifier(_) => tier == 0,
+                    ScriptLocation(..) => tier == 1,
+                    ScriptFilename(..) => tier == 2,
+                    Timestamp => tier == 3,
+                })
+                .filter_map(|basis| candidates.get(&(nav, session, basis)))
+                .flat_map(|rows| match epoch {
+                    Some(epoch) => {
+                        let pivot = Some(
+                            u64::try_from(epoch.clamp(0, i128::from(u64::MAX)))
+                                .expect("clamped epoch"),
+                        );
+                        [
+                            rows.range(..(pivot, 0)).next_back(),
+                            rows.range((pivot, 0)..).next(),
+                        ]
+                    }
+                    None => [rows.first(), None],
+                })
+                .flatten()
+                .filter_map(|&(time, index)| {
+                    let delta = epoch.zip(time).map(|(page, cdp)| {
+                        page.abs_diff(i128::from(cdp)).min(u128::from(u64::MAX)) as u64
+                    });
+                    if window.is_some_and(|limit| delta.is_none_or(|delta| delta > limit)) {
+                        return None;
+                    }
+                    Some((delta.unwrap_or(u64::MAX), index, delta))
+                })
+                .min();
+            if let Some((_, index, delta)) = best {
+                counts[tier] += 1;
+                used_page[page_index] = true;
+                for basis in correlation_bases(&cdp[index], &stacks) {
+                    if let Some(rows) = candidates.get_mut(&(nav, session, basis)) {
+                        rows.remove(&(event_epoch(&cdp[index]), index));
+                    }
+                }
+                max_delta = max_delta.max(delta);
+                if links.len() < 256 {
+                    let event_id = |event: &Value| {
+                        event["event_id"]
+                            .as_str()
+                            .or_else(|| event["request_id"].as_str())
+                            .map(str::to_owned)
+                    };
+                    links.push(json!({
+                        "page_event_id":event_id(row),"cdp_event_id":event_id(&cdp[index]),
+                        "certainty":certainty,"match_basis":match_basis,"nav_id":nav,
+                        "delta_ms":delta,"media_session_id":session
+                    }));
                 }
             }
         }
     }
+    let confirmed = counts[0] + counts[1];
+    let matched = confirmed + counts[2];
     json!({
-        "matched_count":matched,
-        "unmatched_page_count":page_events.len() - matched,
-        "unmatched_cdp_count":cdp_segments.len() - matched,
-        "max_clock_skew_ms":max_skew
+        "matched_count":matched,"confirmed_count":confirmed,"inferred_count":counts[2],
+        "temporal_only_count":counts[3],"unmatched_page_count":page.len()-matched-counts[3],
+        "unmatched_cdp_count":cdp.len()-matched-counts[3],
+        "clock_skew_ms":skew,"max_observed_delta_ms":max_delta,"links":links
     })
 }
 
 pub(super) fn finalize_status(payload: &mut Value) {
-    let page_events = payload
-        .pointer("/runtime_diagnostics/async_lifecycle/events")
-        .and_then(Value::as_array)
-        .or_else(|| payload["_async_lifecycle_events"].as_array());
-    let cdp_segments = payload["_async_cdp_segments"].as_array();
-    let correlation = correlate_page_and_cdp_events(
-        page_events.map_or(&[], Vec::as_slice),
-        cdp_segments.map_or(&[], Vec::as_slice),
-    );
+    let correlation = correlate_page_and_cdp_events(payload);
     let completed = payload["ok"] == true
         && payload["runtime_diagnostics"]["async_lifecycle"]["capture_completed"] == true;
     let cdp_dropped = payload["async_causality"]["cdp_segments_dropped"].as_u64();
@@ -1769,6 +1871,67 @@ mod tests {
     }
 
     #[test]
+    fn page_cdp_matches_all_sources_with_explicit_certainty_and_spa_isolation() {
+        let payload = json!({
+            "clock_skew_ms": 20,
+            "_async_page_events": [
+                {"event_id":"temporal","epoch_ms":1000,"nav_id":"nav"},
+                {"event_id":"exact","request_id":"shared","nav_id":"nav"},
+                {"event_id":"before","request_id":"after","nav_id":"spa","media_session_id":"before","epoch_ms":1000},
+                {"event_id":"correct","nav_id":"spa","media_session_id":"after","script_id":"s","line":8,"col":9}
+            ],
+            "runtime_diagnostics":{"async_lifecycle":{"events":[
+                {"event_id":"inferred","nav_id":"nav","epoch_ms":2000,"caller_stack_hash":"stk_test"}
+            ]}},
+            "caller_stacks":[{"stack_hash":"stk_test","frames":[{"path":"/app/code.js","line":8}]}],
+            "media_pipeline":{"events":[
+                {"event_id":"media","nav_id":"nav","epoch_ms":3000}
+            ]},
+            "_async_cdp_segments":[
+                {"event_id":"id","request_id":"shared","nav_id":"nav","epoch_ms":1020},
+                {"event_id":"time","nav_id":"nav","epoch_ms":1070},
+                {"event_id":"file","nav_id":"nav","epoch_ms":2270,"sub_kind":"native_async_stack_segment",
+                 "caller_stack":[{"url":"https://example.test/code.js?ignored#fragment","line":7}]},
+                {"event_id":"after","nav_id":"spa","media_session_id":"after","epoch_ms":1020},
+                {"event_id":"location","nav_id":"spa","media_session_id":"after","script_id":"s","line":8,"col":9},
+                {"event_id":"media-time","nav_id":"nav","epoch_ms":3070}
+            ]
+        });
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["matched_count"], 3);
+        assert_eq!(report["confirmed_count"], 2);
+        assert_eq!(report["inferred_count"], 1);
+        assert_eq!(report["temporal_only_count"], 2);
+        assert_eq!(report["unmatched_page_count"], 1);
+        assert_eq!(report["unmatched_cdp_count"], 1);
+        assert_eq!(report["clock_skew_ms"], 20);
+        assert_eq!(report["max_observed_delta_ms"], 250);
+        let links = report["links"].as_array().unwrap();
+        assert_eq!(links[0]["cdp_event_id"], "id");
+        assert_eq!(links[1]["media_session_id"], "after");
+        assert_eq!(links[2]["certainty"], "inferred");
+        assert_eq!(links[3]["certainty"], "temporal_only");
+        assert_eq!(links[3]["cdp_event_id"], "time");
+    }
+
+    #[test]
+    fn page_cdp_caps_links_without_capping_counts_or_counting_mirrors() {
+        let rows: Vec<_> = (0..257)
+            .map(|id| json!({"nav_id":"nav","event_id":id.to_string()}))
+            .collect();
+        let report = correlate_page_and_cdp_events(&json!({
+            "_async_page_events":rows,
+            "_async_lifecycle_events":rows,
+            "_async_cdp_segments":rows
+        }));
+        assert_eq!(report["confirmed_count"], 257);
+        assert_eq!(report["unmatched_page_count"], 0);
+        assert_eq!(report["clock_skew_ms"], Value::Null);
+        assert_eq!(report["max_observed_delta_ms"], Value::Null);
+        assert_eq!(report["links"].as_array().unwrap().len(), 256);
+    }
+
+    #[test]
     fn zeus_developer_async_script_provenance_and_page_cdp_correlation() {
         let mut evidence = Evidence::default();
         for _ in 0..2 {
@@ -1798,12 +1961,11 @@ mod tests {
             {"nav_id":"nav","collected_epoch_ms":1100,"request_id":"request"}
         ]);
         finalize_status(&mut payload);
-        assert_eq!(
-            payload["async_causality"]["page_cdp_correlation"],
-            json!({
-                "matched_count":2,"unmatched_page_count":2,"unmatched_cdp_count":1,"max_clock_skew_ms":250
-            })
-        );
+        let correlation = &payload["async_causality"]["page_cdp_correlation"];
+        assert_eq!(correlation["confirmed_count"], 3);
+        assert_eq!(correlation["unmatched_page_count"], 1);
+        assert_eq!(correlation["unmatched_cdp_count"], 0);
+        assert_eq!(correlation["max_observed_delta_ms"], 251);
         assert_eq!(
             payload["async_causality"]["script_provenance"],
             json!([{

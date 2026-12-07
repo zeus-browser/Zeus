@@ -271,7 +271,7 @@ impl RunsStore {
                 json!(run).to_string()
             };
             let metadata = &run.metadata;
-            database.upsert_run(
+            database.upsert_run_with_async_evidence(
                 &research_scope_key(scope),
                 &metadata.run_id,
                 kind.as_str(),
@@ -281,6 +281,7 @@ impl RunsStore {
                 metadata.tab_id.as_deref(),
                 &archived,
                 &events,
+                Some(result),
             )?;
             Ok(true)
         });
@@ -995,6 +996,39 @@ mod tests {
         }
         assert_eq!(first["edges"].as_array().unwrap().len(), 6);
         assert_eq!(second["edges"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn runs_store_persists_full_async_evidence_outside_the_bounded_summary() {
+        let db = Arc::new(ZeusResearchDb::open_in_memory().unwrap());
+        let runs = RunsStore::with_test_database(db.clone());
+        let scope = (ProfileId::from(1), None);
+        let key = research_scope_key(scope);
+        let frames = json!([{"fn_name":"pooled","line":7}]);
+        let run_id = runs.record(scope, Kind::Observe, &json!({
+            "ok":true,
+            "caller_stacks":[{"stack_hash":"stk_root","frames":frames,"frame_count":1}],
+            "media_pipeline":{"caller_stacks":[{"stack_hash":"stk_media","frames":frames,"frame_count":1}]},
+            "async_causality":{
+                "impl_loss":{"dropped_segments":3},
+                "unresolved_references":[{"kind":"continuation","reference_id":"ref","category":"impl_loss",
+                    "reason":"pending","diagnostic":"x".repeat(MAX_SUMMARY_BYTES)}]
+            }
+        }));
+        for hash in ["stk_root", "stk_media"] {
+            assert_eq!(
+                db.get_caller_stack(&key, hash).unwrap().unwrap()["frames"],
+                frames
+            );
+        }
+        let refs = db
+            .list_unresolved_references(&key, Some(&run_id), true, 10)
+            .unwrap();
+        assert_eq!(refs.len(), 1);
+        assert_eq!(
+            refs[0]["detail"]["diagnostic"].as_str().unwrap().len(),
+            MAX_SUMMARY_BYTES
+        );
     }
 
     #[test]

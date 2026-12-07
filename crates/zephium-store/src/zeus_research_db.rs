@@ -70,7 +70,7 @@ CREATE INDEX IF NOT EXISTS snapshots_nav ON snapshots(scope_key, nav_id);
 CREATE INDEX IF NOT EXISTS queries_epoch ON saved_queries(scope_key, updated_epoch_ms);
 ";
 
-const SCHEMA: &[&str] = &[BASE_SCHEMA, CALLER_STACK_SCHEMA];
+const SCHEMA: &[&str] = &[BASE_SCHEMA, CALLER_STACK_SCHEMA, ASYNC_EVIDENCE_SCHEMA];
 
 // Applied to both new databases and existing version-1 databases.
 const CALLER_STACK_SCHEMA: &str = "
@@ -83,6 +83,33 @@ CREATE TABLE IF NOT EXISTS caller_stacks (
     PRIMARY KEY(scope_key, stack_hash)
 ) STRICT;
 CREATE INDEX IF NOT EXISTS caller_stacks_epoch ON caller_stacks(scope_key, created_epoch_ms);
+";
+
+const ASYNC_EVIDENCE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS unresolved_references (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope_key TEXT NOT NULL,
+    run_id TEXT,
+    kind TEXT NOT NULL,
+    reference_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    child_event_id TEXT,
+    nav_id TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    resolved INTEGER NOT NULL DEFAULT 0,
+    epoch_ms INTEGER NOT NULL,
+    detail_json TEXT NOT NULL CHECK(json_valid(detail_json))
+) STRICT;
+CREATE INDEX IF NOT EXISTS unresolved_refs_scope ON unresolved_references(scope_key, run_id, resolved);
+CREATE TABLE IF NOT EXISTS async_loss_records (
+    scope_key TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    category TEXT NOT NULL,
+    epoch_ms INTEGER NOT NULL,
+    detail_json TEXT NOT NULL CHECK(json_valid(detail_json)),
+    PRIMARY KEY(scope_key, run_id, category)
+) STRICT;
 ";
 
 pub struct ZeusResearchDb {
@@ -325,7 +352,10 @@ impl ZeusResearchDb {
                 tx.pragma_update(None, "user_version", 1)
                     .map_err(db_error)?;
             }
-            1 => tx.execute_batch(CALLER_STACK_SCHEMA).map_err(db_error)?,
+            1 => {
+                tx.execute_batch(CALLER_STACK_SCHEMA).map_err(db_error)?;
+                tx.execute_batch(ASYNC_EVIDENCE_SCHEMA).map_err(db_error)?;
+            }
             _ => return Err("Unsupported research SQLite schema version.".into()),
         }
         let columns = {
@@ -397,6 +427,212 @@ impl ZeusResearchDb {
             .map_err(|_| "Research SQLite connection unavailable.".into())
     }
 
+    pub fn upsert_caller_stacks(
+        &self,
+        scope_key: &str,
+        stacks: &[Value],
+        epoch_ms: i64,
+    ) -> Result<usize, String> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let result =
+            Self::upsert_caller_stacks_in_tx(&tx, scope_key, stacks, epoch_ms).map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(result)
+    }
+
+    fn upsert_caller_stacks_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        scope_key: &str,
+        stacks: &[Value],
+        epoch_ms: i64,
+    ) -> Result<usize, rusqlite::Error> {
+        let inserted = {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO caller_stacks
+                 (stack_hash, scope_key, frames_json, frame_count, created_epoch_ms)
+                 VALUES (?1,?2,?3,?4,?5)",
+            )?;
+            let mut inserted = 0;
+            for stack in stacks {
+                let (Some(hash), Some(frames)) = (
+                    stack["stack_hash"].as_str().filter(|hash| !hash.is_empty()),
+                    stack["frames"].as_array(),
+                ) else {
+                    continue;
+                };
+                if stack["frame_count"].as_u64() != Some(frames.len() as u64) {
+                    continue;
+                }
+                inserted += stmt.execute(params![
+                    hash,
+                    scope_key,
+                    stack["frames"].to_string(),
+                    frames.len(),
+                    epoch_ms
+                ])?;
+            }
+            inserted
+        };
+        Ok(inserted)
+    }
+
+    pub fn record_unresolved_references(
+        &self,
+        scope_key: &str,
+        run_id: Option<&str>,
+        refs: &[Value],
+        epoch_ms: i64,
+    ) -> Result<usize, String> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let result =
+            Self::record_unresolved_references_in_tx(&tx, scope_key, run_id, refs, epoch_ms)
+                .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(result)
+    }
+
+    fn record_unresolved_references_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        scope_key: &str,
+        run_id: Option<&str>,
+        refs: &[Value],
+        epoch_ms: i64,
+    ) -> Result<usize, rusqlite::Error> {
+        let inserted = {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO unresolved_references
+                 (scope_key,run_id,kind,reference_id,category,reason,child_event_id,
+                  nav_id,attempts,resolved,epoch_ms,detail_json)
+                 SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM unresolved_references
+                     WHERE scope_key=?1 AND run_id IS ?2 AND epoch_ms=?11 AND detail_json=?12
+                 )",
+            )?;
+            let mut inserted = 0;
+            for row in refs {
+                let (Some(kind), Some(id), Some(category), Some(reason)) = (
+                    row["kind"].as_str(),
+                    row["reference_id"].as_str(),
+                    row["category"].as_str(),
+                    row["reason"].as_str(),
+                ) else {
+                    continue;
+                };
+                inserted += stmt.execute(params![
+                    scope_key,
+                    run_id,
+                    kind,
+                    id,
+                    category,
+                    reason,
+                    row["child_event_id"].as_str(),
+                    row["nav_id"].as_str(),
+                    row["attempts"].as_i64().unwrap_or(0).max(0),
+                    row["resolved"].as_bool().unwrap_or(false),
+                    epoch_ms,
+                    row.to_string()
+                ])?;
+            }
+            inserted
+        };
+        Ok(inserted)
+    }
+
+    pub fn list_unresolved_references(
+        &self,
+        scope_key: &str,
+        run_id: Option<&str>,
+        only_unresolved: bool,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let conn = self.connection()?;
+        select_rows(
+            &conn,
+            "SELECT id,run_id,kind,reference_id,category,reason,child_event_id,nav_id,
+                    attempts,resolved,epoch_ms,detail_json
+             FROM unresolved_references
+             WHERE scope_key=?1 AND (?2 IS NULL OR run_id=?2) AND (NOT ?3 OR resolved=0)
+             ORDER BY id DESC LIMIT ?4",
+            params![
+                scope_key,
+                run_id,
+                only_unresolved,
+                i64::try_from(limit).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                Ok(json!({
+                    "id":row.get::<_, i64>(0)?, "run_id":row.get::<_, Option<String>>(1)?,
+                    "kind":row.get::<_, String>(2)?, "reference_id":row.get::<_, String>(3)?,
+                    "category":row.get::<_, String>(4)?, "reason":row.get::<_, String>(5)?,
+                    "child_event_id":row.get::<_, Option<String>>(6)?, "nav_id":row.get::<_, Option<String>>(7)?,
+                    "attempts":row.get::<_, i64>(8)?, "resolved":row.get::<_, bool>(9)?,
+                    "epoch_ms":row.get::<_, i64>(10)?, "detail":read_text_json(row, 11)?
+                }))
+            },
+        )
+    }
+
+    pub fn record_async_loss(
+        &self,
+        scope_key: &str,
+        run_id: &str,
+        causality: &Value,
+        epoch_ms: i64,
+    ) -> Result<(), String> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction().map_err(db_error)?;
+        let result = Self::record_async_loss_in_tx(&tx, scope_key, run_id, causality, epoch_ms)
+            .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
+        Ok(result)
+    }
+
+    fn record_async_loss_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        scope_key: &str,
+        run_id: &str,
+        causality: &Value,
+        epoch_ms: i64,
+    ) -> Result<(), rusqlite::Error> {
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO async_loss_records (scope_key,run_id,category,epoch_ms,detail_json)
+                 VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(scope_key,run_id,category) DO UPDATE SET
+                    epoch_ms=excluded.epoch_ms,detail_json=excluded.detail_json",
+            )?;
+            for category in [
+                "impl_loss",
+                "cdp_boundary_limits",
+                "loss_records",
+                "dropped_count",
+                "dropped_range",
+                "dropped_range_timestamp_source",
+                "cdp_segments_dropped",
+                "cdp_segments_truncated",
+                "omitted_frame_count",
+                "unresolved_stack_continuations",
+                "unobserved_reasons",
+                "native_cap_dropped",
+                "truncated",
+            ] {
+                if let Some(detail) = causality.get(category) {
+                    stmt.execute(params![
+                        scope_key,
+                        run_id,
+                        category,
+                        epoch_ms,
+                        detail.to_string()
+                    ])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_run(
         &self,
@@ -410,6 +646,34 @@ impl ZeusResearchDb {
         summary_json: &str,
         expanded_events: &[Value],
     ) -> Result<(), String> {
+        self.upsert_run_with_async_evidence(
+            scope_key,
+            run_id,
+            kind,
+            epoch_ms,
+            nav_id,
+            parent_run_id,
+            tab_id,
+            summary_json,
+            expanded_events,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_run_with_async_evidence(
+        &self,
+        scope_key: &str,
+        run_id: &str,
+        kind: &str,
+        epoch_ms: i64,
+        nav_id: Option<&str>,
+        parent_run_id: Option<&str>,
+        tab_id: Option<&str>,
+        summary_json: &str,
+        expanded_events: &[Value],
+        capture: Option<&Value>,
+    ) -> Result<(), String> {
         let summary: Value = serde_json::from_str(summary_json)
             .map_err(|_| "Invalid research run JSON.".to_owned())?;
         let (scope, id, kind) = (scope_key.to_owned(), run_id.to_owned(), kind.to_owned());
@@ -420,6 +684,13 @@ impl ZeusResearchDb {
         );
         let raw = summary_json.to_owned();
         let events = expanded_events.to_vec();
+        let capture = capture.map(|payload| {
+            json!({
+                "caller_stacks":payload["caller_stacks"],
+                "media_pipeline":{"caller_stacks":payload["media_pipeline"]["caller_stacks"]},
+                "async_causality":payload["async_causality"]
+            })
+        });
         self.write(scope, move |conn, scope_key| {
             let (run_id, summary_json, expanded_events) = (&id, &raw, &events);
             let (nav_id, parent_run_id, tab_id) = (nav.as_deref(), parent.as_deref(), tab.as_deref());
@@ -459,6 +730,20 @@ impl ZeusResearchDb {
                 "DELETE FROM events WHERE scope_key=?1 AND run_id=?2 AND layer!='jobs'",
                 params![scope_key, run_id],
             )?;
+            if let Some(capture) = &capture {
+                for stacks in [&capture["caller_stacks"], &capture["media_pipeline"]["caller_stacks"]]
+                    .into_iter().filter_map(Value::as_array)
+                {
+                    Self::upsert_caller_stacks_in_tx(&tx, scope_key, stacks, epoch_ms)?;
+                }
+                let causality = &capture["async_causality"];
+                if let Some(refs) = causality["unresolved_references"].as_array() {
+                    Self::record_unresolved_references_in_tx(&tx, scope_key, Some(run_id), refs, epoch_ms)?;
+                }
+                if causality.is_object() {
+                    Self::record_async_loss_in_tx(&tx, scope_key, run_id, causality, epoch_ms)?;
+                }
+            }
             insert_capture_events(&tx, scope_key, run_id, nav_id, tab_id, epoch_ms, expanded_events)?;
             Ok(tx.commit()?)
         })
@@ -1019,6 +1304,110 @@ fn encode_base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn zeus_research_db_pooled_stacks_and_async_evidence_survive_legacy_open() {
+        let legacy = Connection::open_in_memory().unwrap();
+        legacy.execute_batch(BASE_SCHEMA).unwrap();
+        legacy.pragma_update(None, "user_version", 1).unwrap();
+        let db = ZeusResearchDb::initialize(legacy, None).unwrap();
+        let frames = json!([{"fn_name":"pooled","line":7}]);
+        let pool = [json!({"stack_hash":"stk_pool","frames":frames,"frame_count":1})];
+        assert_eq!(db.upsert_caller_stacks("owner", &pool, 1).unwrap(), 1);
+        assert_eq!(db.upsert_caller_stacks("owner", &pool, 1).unwrap(), 0);
+        assert!(db.get_caller_stack("other", "stk_pool").unwrap().is_none());
+
+        let event = json!({"event_id":"child","caller_stack_hash":"stk_pool","epoch_ms":1});
+        db.upsert_run(
+            "owner",
+            "run",
+            "observe",
+            1,
+            None,
+            None,
+            None,
+            "{}",
+            &[event],
+        )
+        .unwrap();
+        let graph = db
+            .traverse_event_graph(
+                "owner",
+                Some("run"),
+                Some("child"),
+                None,
+                None,
+                "reverse",
+                2,
+                10,
+                false,
+            )
+            .unwrap();
+        assert_eq!(graph["nodes"][0]["caller_stack"], frames);
+
+        let refs = [
+            json!({"kind":"cdp_async_stack_continuation","reference_id":"p","category":"impl_loss",
+                "reason":"pending","child_event_id":"child","attempts":2,"debugger_id":"dbg"}),
+            json!({"kind":"cdp_async_stack_continuation","reference_id":"q","category":"cdp_boundary_limit",
+                "reason":"fixture","resolved":true}),
+        ];
+        assert_eq!(
+            db.record_unresolved_references("owner", Some("run"), &refs, 1)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.record_unresolved_references("owner", Some("run"), &refs, 1)
+                .unwrap(),
+            0
+        );
+        let pending = db
+            .list_unresolved_references("owner", Some("run"), true, 10)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["reference_id"], "p");
+        assert_eq!(pending[0]["attempts"], 2);
+        assert_eq!(pending[0]["detail"], refs[0]);
+        assert_eq!(
+            db.list_unresolved_references("owner", None, false, 10)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(
+            db.list_unresolved_references("owner", Some("other"), false, 10)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.list_unresolved_references("other", None, false, 10)
+                .unwrap()
+                .is_empty()
+        );
+
+        db.record_async_loss(
+            "owner",
+            "run",
+            &json!({"impl_loss":{"dropped_segments":2}}),
+            1,
+        )
+        .unwrap();
+        let loss_count = || {
+            db.connection().unwrap().query_row(
+            "SELECT count(*) FROM async_loss_records WHERE json_extract(detail_json,'$.dropped_segments')=2",
+            [], |row| row.get::<_, usize>(0),
+        ).unwrap()
+        };
+        assert_eq!(loss_count(), 1);
+        db.clear_all_research_data().unwrap();
+        assert_eq!(loss_count(), 0);
+        assert!(db.get_caller_stack("owner", "stk_pool").unwrap().is_none());
+        assert!(
+            db.list_unresolved_references("owner", None, false, 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn zeus_research_db_chunked_persistence_and_deduplicated_caller_stacks() {
         let legacy = Connection::open_in_memory().unwrap();
