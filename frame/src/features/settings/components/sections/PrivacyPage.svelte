@@ -12,12 +12,14 @@
   import SiteData from "../SiteData.svelte";
   import SiteExceptions from "../SiteExceptions.svelte";
   import PasskeysGroup from "../PasskeysGroup.svelte";
+  import ZeusAutofillSettings from "../ZeusAutofillSettings.svelte";
   import SiteSettings from "../SiteSettings.svelte";
 </script>
 
 <ProtectionControls />
 {#if IS_WINDOWS}<WindowsPrivacy />{/if}
 <PasskeysGroup />
+<ZeusAutofillSettings />
 <SettingsGroup title={m.site_settings_title()} description={m.site_settings_help()}>
   <SiteSettings />
 </SettingsGroup>
