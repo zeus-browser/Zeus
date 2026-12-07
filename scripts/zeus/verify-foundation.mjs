@@ -7,15 +7,16 @@ import {fileURLToPath} from "node:url";
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),"..","..");
 const parent=path.dirname(root);
+const liminalRoot=process.env.ZEUS_LIMINAL_ROOT
+ ? path.resolve(process.env.ZEUS_LIMINAL_ROOT)
+ : existsSync(path.join(parent,"extension","manifest.json")) ? parent : null;
 const git=(dir,...args)=>execFileSync("git",["-C",dir,...args],{
  encoding:"utf8",windowsHide:true
 }).trim();
 const match=(actual,expected,context)=>assert.equal(actual,expected,context);
 const base="1c4846cec9a9a0ab40ed45113d69a3f3c244d279";
-match(path.basename(root),"Zeusproject","Zeus must be a separate nested repository");
+match(path.basename(root),"Zeusproject","Zeus checkout directory name");
 match(path.resolve(git(root,"rev-parse","--show-toplevel")),root,"Zeus .git root");
-match(path.resolve(git(parent,"rev-parse","--show-toplevel")),parent,"Liminal .git root");
-assert.notEqual(root,parent,"never merge Git worktrees");
 match(git(root,"remote","get-url","upstream"),
  "https://github.com/zephium-browser/Zephium.git","upstream fetch URL");
 match(git(root,"remote","get-url","--push","upstream"),
@@ -23,8 +24,6 @@ match(git(root,"remote","get-url","--push","upstream"),
 assert.ok(git(root,"branch","--list","zeus/main").includes("zeus/main"),
  "independent Zeus product branch");
 match(git(root,"merge-base",base,"HEAD"),base,"Zephium source provenance");
-assert.ok(git(parent,"check-ignore","-v","Zeusproject/").includes("Zeusproject/"),
- "parent Liminal repository must ignore nested Zeus checkout");
 for(const file of [
  "LICENSE","README.md","ZEUS.md","rust-toolchain.toml",
  "docs/zeus/FOUNDATION.md","docs/zeus/LIMINAL_INVENTORY.md",
@@ -37,11 +36,19 @@ assert.match(readFileSync(path.join(root,"LICENSE"),"utf8"),/Mozilla Public Lice
 const pkg=JSON.parse(readFileSync(path.join(root,"package.json"),"utf8"));
 match(pkg.packageManager,"pnpm@11.17.0","upstream pinned package manager");
 assert.match(readFileSync(path.join(root,"rust-toolchain.toml"),"utf8"),/channel = "1\.95\.0"/);
-const manifest=readFileSync(path.join(parent,"extension","manifest.json"),"utf8");
-assert.match(manifest,/"name": "Liminal Shield"/,"keep original Liminal independent");
+if(liminalRoot!==null){
+ match(path.resolve(git(liminalRoot,"rev-parse","--show-toplevel")),liminalRoot,"Liminal .git root");
+ assert.notEqual(root,liminalRoot,"never merge Git worktrees");
+ if(parent===liminalRoot){
+  assert.ok(git(liminalRoot,"check-ignore","-v","Zeusproject/").includes("Zeusproject/"),
+   "parent Liminal repository must ignore nested Zeus checkout");
+ }
+ const manifest=readFileSync(path.join(liminalRoot,"extension","manifest.json"),"utf8");
+ assert.match(manifest,/"name": "Liminal Shield"/,"keep original Liminal independent");
+}
 console.log("ZEUS_FOUNDATION_OK");
 console.log("git_branch="+git(root,"branch","--show-current"));
 console.log("upstream_base="+base);
-console.log("parent_git_isolated=YES");
+console.log("parent_git_isolated="+(liminalRoot===null?"STANDALONE":"YES"));
 console.log("licensed_source=UNCHANGED");
 console.log("native_build_tested=NO");

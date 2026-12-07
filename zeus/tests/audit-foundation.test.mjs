@@ -4,17 +4,29 @@ import {readFileSync} from "node:fs";
 import path from "node:path";
 import {checkFoundation,zeusRoot,liminalRoot} from "../scripts/audit-foundation.mjs";
 
-test("Zeus is its own Git repository, grounded on real Zephium and MIT Liminal sources",()=>{
+test("Zeus has an independent Git root and audits Liminal when available",()=>{
  const r=checkFoundation();
  assert.equal(r.project,"Zeus");
  assert.equal(r.summary.siteGroups,8);
- assert.ok(r.summary.sourceFiles>=25);
- assert.ok(r.files.every(f=>/^[a-f0-9]{64}$/.test(f.sha256)));
- assert.equal(path.dirname(zeusRoot),liminalRoot);
+ if(liminalRoot===null){
+  assert.equal(r.summary.standalone,true);
+  assert.equal(r.liminalGitHead,null);
+  assert.ok(r.notes.includes("LIMINAL_SOURCE_UNSET_STANDALONE"));
+ }else{
+  assert.equal(r.summary.standalone,false);
+  assert.notEqual(zeusRoot,liminalRoot);
+  assert.ok(r.summary.sourceFiles>=25);
+  assert.ok(r.files.every(f=>/^[a-f0-9]{64}$/.test(f.sha256)));
+ }
 });
 
 test("Zeus source inventory never reads private FULL gzip, sessions or external credentials",()=>{
  const r=checkFoundation();
+ if(liminalRoot===null){
+  assert.equal(r.summary.sourceFiles,0);
+  assert.deepEqual(r.files,[]);
+  return;
+ }
  for(const file of r.files){
   assert.match(file.path,/^extension\//);
   assert.doesNotMatch(file.path,/JSON|research|\.json\.gz|\.env|\.git/);

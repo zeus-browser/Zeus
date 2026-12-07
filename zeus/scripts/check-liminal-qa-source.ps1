@@ -1,13 +1,24 @@
-param([switch]$Refresh)
+param(
+  [switch]$Refresh,
+  [string]$LiminalRoot = $env:ZEUS_LIMINAL_ROOT
+)
 
 $ErrorActionPreference = 'Stop'
 $zeusProject = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$liminalProject = [System.IO.Path]::GetFullPath((Join-Path $zeusProject '..'))
+$liminalProject = if (-not [string]::IsNullOrWhiteSpace($LiminalRoot)) {
+  [System.IO.Path]::GetFullPath($LiminalRoot)
+} else {
+  [System.IO.Path]::GetFullPath((Join-Path $zeusProject '..'))
+}
 $targetRoot = Join-Path $zeusProject 'zeus\liminal-qa-extension'
 $sourceManifest = Join-Path $liminalProject 'extension\manifest.json'
 
 if (-not (Test-Path -LiteralPath $sourceManifest -PathType Leaf)) {
-  throw 'Adjacent Liminal source is unavailable. The committed Zeus QA extension remains self-contained and can still be installed.'
+  if ($Refresh) {
+    throw 'Refreshing the Zeus QA extension requires Liminal source. Set ZEUS_LIMINAL_ROOT or -LiminalRoot to a source checkout.'
+  }
+  Write-Output 'SKIP: External Liminal source unavailable (set ZEUS_LIMINAL_ROOT or -LiminalRoot to audit); committed zeus/liminal-qa-extension remains self-contained.'
+  exit 0
 }
 
 $version = (Get-Content -LiteralPath $sourceManifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
