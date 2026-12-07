@@ -1064,6 +1064,13 @@ impl Handle {
     }
 
     #[cfg(feature = "zeus")]
+    pub fn zeus_research_profile(&self) -> Receiver<Option<ProfileId>> {
+        let (reply, receiver) = sync_channel(1);
+        let _ = self.queue.try_push(Command::ZeusResearchProfile { reply });
+        receiver
+    }
+
+    #[cfg(feature = "zeus")]
     pub fn zeus_browse_scope_for_tab(
         &self,
         profile: ProfileId,
@@ -1408,6 +1415,10 @@ fn finish_unprocessed_command(command: Command, outcome: ShutdownOutcome) {
         }
         #[cfg(feature = "zeus")]
         Command::ZeusBrowseProfile { reply } => {
+            let _ = reply.try_send(None);
+        }
+        #[cfg(feature = "zeus")]
+        Command::ZeusResearchProfile { reply } => {
             let _ = reply.try_send(None);
         }
         #[cfg(feature = "zeus")]

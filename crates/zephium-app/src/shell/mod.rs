@@ -1451,6 +1451,10 @@ impl Shell {
                 let _ = reply.send(self.zeus_browse_profile());
             }
             #[cfg(feature = "zeus")]
+            Command::ZeusResearchProfile { reply } => {
+                let _ = reply.send(self.zeus_research_profile());
+            }
+            #[cfg(feature = "zeus")]
             Command::ZeusBrowseScopeForTab {
                 profile,
                 tab,

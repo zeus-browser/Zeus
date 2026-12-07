@@ -163,6 +163,51 @@ pub(super) enum Request {
     Batch(Vec<(String, Request)>),
 }
 
+impl Request {
+    pub(super) fn is_read_only(&self) -> bool {
+        match self {
+            Self::List { .. }
+            | Self::Get { .. }
+            | Self::Diff { .. }
+            | Self::ListRuns { .. }
+            | Self::GetRun { .. }
+            | Self::DiffRuns { .. }
+            | Self::QueryTimeline(_)
+            | Self::TraceChain(_)
+            | Self::Aggregate(_) => true,
+            Self::Batch(requests) => requests.iter().all(|(_, request)| request.is_read_only()),
+            Self::Research(request) => match request {
+                ResearchRequest::EventGraph { .. }
+                | ResearchRequest::FirstDivergence { .. }
+                | ResearchRequest::ListHypotheses { .. }
+                | ResearchRequest::GetHypothesis { .. }
+                | ResearchRequest::ListEvidence { .. }
+                | ResearchRequest::Sql { .. }
+                | ResearchRequest::ListQueries {}
+                | ResearchRequest::ListBlobs { .. }
+                | ResearchRequest::GetBlob { .. }
+                | ResearchRequest::ListSnapshots { .. }
+                | ResearchRequest::GetSnapshot { .. }
+                | ResearchRequest::DiffSnapshots { .. }
+                | ResearchRequest::VerifyIntegrity {}
+                | ResearchRequest::CursorEvents { .. }
+                | ResearchRequest::ExportJsonl { .. }
+                | ResearchRequest::ExportBundle { .. } => true,
+                ResearchRequest::SaveQuery { .. }
+                | ResearchRequest::DeleteQuery { .. }
+                | ResearchRequest::SaveSnapshot { .. }
+                | ResearchRequest::ImportBundle { .. }
+                | ResearchRequest::Pin { .. }
+                | ResearchRequest::ImportJsonl { .. }
+                | ResearchRequest::FlushPendingWrites {}
+                | ResearchRequest::SaveHypothesis { .. }
+                | ResearchRequest::RefuteHypothesis { .. }
+                | ResearchRequest::RecordEvidence { .. } => false,
+            },
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum ResearchRequest {
@@ -1815,6 +1860,25 @@ fn execute_scoped(
 mod tests {
     use super::*;
     use zephium_core::ids::{ProfileId, WorkId};
+
+    #[test]
+    fn is_read_only_classifies_data_requests_and_batches() {
+        let reads = [
+            json!({"op":"sql","sql":"SELECT 1"}),
+            json!({"op":"get_run","run_id":"r1"}),
+            json!({"op":"event_graph","run_id":"r1"}),
+            json!({"op":"list_runs"}),
+        ];
+        for args in &reads {
+            assert!(parse(args).unwrap().is_read_only(), "{args}");
+        }
+        assert!(parse(&json!({"op":"batch","queries":reads}))
+            .unwrap()
+            .is_read_only());
+        let write = parse(&json!({"op":"flush_pending_writes"})).unwrap();
+        assert!(!write.is_read_only());
+        assert!(!Request::Batch(vec![("flush_pending_writes".into(), write)]).is_read_only());
+    }
 
     #[test]
     fn zeus_model_data_body_fallback_pages_archive_and_distinguishes_missing() {

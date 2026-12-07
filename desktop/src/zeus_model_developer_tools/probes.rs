@@ -141,6 +141,12 @@ pub(super) enum Request {
     Import(Bundle),
 }
 
+impl Request {
+    pub(super) fn is_read_only(&self) -> bool {
+        matches!(self, Self::List | Self::Get { .. } | Self::History { .. })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum ScenarioStep {
     Wait { ms: u64 },
@@ -1291,6 +1297,27 @@ pub(super) async fn run_scenario_steps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_read_only_classifies_probe_requests() {
+        for (args, expected) in [
+            (json!({"op":"list"}), true),
+            (json!({"op":"get","name":"probe"}), true),
+            (json!({"op":"history"}), true),
+            (
+                json!({"op":"save","name":"probe","metric_script":"1"}),
+                false,
+            ),
+            (json!({"op":"delete","name":"probe"}), false),
+            (json!({"op":"export"}), false),
+            (
+                json!({"op":"import","bundle_json":{"schema_version":1,"probes":[]}}),
+                false,
+            ),
+        ] {
+            assert_eq!(parse(&args).unwrap().is_read_only(), expected, "{args}");
+        }
+    }
 
     #[test]
     fn zeus_model_probes_save_list_get_delete_and_scope_isolation() {

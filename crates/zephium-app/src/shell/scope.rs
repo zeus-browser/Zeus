@@ -101,6 +101,32 @@ impl Shell {
     }
 
     #[cfg(feature = "zeus")]
+    pub(super) fn zeus_research_profile(&self) -> Option<ProfileId> {
+        let eligible = |profile| {
+            !self.profile_deletion_quarantines(profile)
+                && self
+                    .profiles
+                    .get(profile)
+                    .is_some_and(|p| p.kind != zephium_core::profiles::ProfileKind::Incognito)
+        };
+        let main = |window: &&zephium_core::windows::Window| {
+            matches!(window.kind, zephium_core::windows::WindowKind::Main)
+                && eligible(window.profile)
+        };
+        self.windows
+            .focused()
+            .filter(main)
+            .or_else(|| self.windows.iter().find(main))
+            .map(|window| window.profile)
+            .or_else(|| {
+                self.profiles
+                    .iter()
+                    .map(|profile| profile.id)
+                    .find(|profile| eligible(*profile))
+            })
+    }
+
+    #[cfg(feature = "zeus")]
     fn zeus_preferred_main_window(
         &self,
         profile: Option<ProfileId>,
@@ -487,6 +513,44 @@ impl Shell {
             .copied()
             .filter(|id| self.items.tab(*id).is_some())
             .collect()
+    }
+}
+
+#[cfg(all(feature = "zeus", test))]
+mod tests {
+    use super::*;
+    use crate::shell::profile_deletion::{ProfileDeletionPhase, ProfileDeletionState};
+    use crate::shell::tests::{setup_with, FakeStore};
+    use zephium_core::profiles::{Profile, ProfileKind};
+
+    #[test]
+    fn zeus_research_profile_works_when_hidden_and_excludes_ineligible_profiles() {
+        let (mut shell, _, _) = setup_with(Arc::new(FakeStore::default()));
+        shell.handle(Command::Bootstrap);
+        let regular = shell.windows.focused().unwrap().profile;
+        shell.window_visible = false;
+        assert_eq!(shell.zeus_browse_profile(), None);
+        assert_eq!(shell.zeus_research_profile(), Some(regular));
+
+        let private = ProfileId::from(2);
+        assert!(shell.profiles.insert(Profile {
+            id: private,
+            name: "Private".into(),
+            kind: ProfileKind::Incognito,
+        }));
+        shell.profile_deletion.states.insert(
+            regular,
+            ProfileDeletionState::new(ProfileDeletionPhase::FailedClosed, None, 0),
+        );
+        assert_eq!(shell.zeus_research_profile(), None);
+
+        let named = ProfileId::from(3);
+        assert!(shell.profiles.insert(Profile {
+            id: named,
+            name: "Research".into(),
+            kind: ProfileKind::Named,
+        }));
+        assert_eq!(shell.zeus_research_profile(), Some(named));
     }
 }
 

@@ -1827,11 +1827,20 @@ impl LeadToolSet for NativeDeveloperTools {
                     );
                 }
                 Request::Capabilities => {
-                    let scope = receive_shell(shell.zeus_browse_profile())
+                    let live_profile = receive_shell(shell.zeus_browse_profile())
                         .await
-                        .filter(|(profile, _)| *profile == context.profile())
-                        .map(|(profile, _)| (profile, Some(context.work())));
-                    let value = capabilities_snapshot(&work, scope).to_string();
+                        .map(|(profile, _)| profile);
+                    let in_context = |profile: &ProfileId| *profile == context.profile();
+                    let research_profile = resolve_tool_profile(&shell, live_profile, true)
+                        .await
+                        .filter(in_context);
+                    let value = capabilities_snapshot(
+                        &work,
+                        live_profile.filter(in_context),
+                        research_profile,
+                        Some(context.work()),
+                    )
+                    .to_string();
                     if context.cancelled().await
                         || !live_tools_allowed(&work, false)
                         || super::shutdown_started(&self.0)
@@ -1844,9 +1853,13 @@ impl LeadToolSet for NativeDeveloperTools {
                     let Some(generation) = work.native_control_generation() else {
                         return LeadToolOutcome::error(OPERATIONS_UNAVAILABLE);
                     };
-                    let browse = receive_shell(shell.zeus_browse_profile()).await;
-                    let Some((profile, _)) =
-                        browse.filter(|(profile, _)| *profile == context.profile())
+                    let read_only = request.is_read_only();
+                    let browse = receive_shell(shell.zeus_browse_profile())
+                        .await
+                        .map(|(profile, _)| profile);
+                    let Some(profile) = resolve_tool_profile(&shell, browse, read_only)
+                        .await
+                        .filter(|profile| *profile == context.profile())
                     else {
                         return LeadToolOutcome::error(
                             "The regular Browse profile is unavailable.",
@@ -1870,8 +1883,11 @@ impl LeadToolSet for NativeDeveloperTools {
                         request,
                     )
                     .map(|value| value.to_string());
-                    let current_profile = receive_shell(shell.zeus_browse_profile()).await;
-                    if current_profile.map(|(profile, _)| profile) != Some(profile)
+                    let browse = receive_shell(shell.zeus_browse_profile())
+                        .await
+                        .map(|(profile, _)| profile);
+                    let current_profile = resolve_tool_profile(&shell, browse, read_only).await;
+                    if current_profile != Some(profile)
                         || context.cancelled().await
                         || !live_tools_allowed(&work, true)
                         || super::shutdown_started(&self.0)
@@ -1885,9 +1901,13 @@ impl LeadToolSet for NativeDeveloperTools {
                     );
                 }
                 Request::Probes(probe_req) => {
-                    let browse = receive_shell(shell.zeus_browse_profile()).await;
-                    let Some((profile, _)) =
-                        browse.filter(|(profile, _)| *profile == context.profile())
+                    let browse = receive_shell(shell.zeus_browse_profile())
+                        .await
+                        .map(|(profile, _)| profile);
+                    let Some(profile) =
+                        resolve_tool_profile(&shell, browse, probe_req.is_read_only())
+                            .await
+                            .filter(|profile| *profile == context.profile())
                     else {
                         return LeadToolOutcome::error(
                             "The regular Browse profile is unavailable.",
@@ -2178,15 +2198,28 @@ async fn runtime_config_snapshot(work: &WorkProductState, shell: &zephium_app::H
     })
 }
 
+async fn resolve_tool_profile(
+    shell: &zephium_app::Handle,
+    browse_profile: Option<ProfileId>,
+    allow_research: bool,
+) -> Option<ProfileId> {
+    if allow_research && browse_profile.is_none() {
+        return receive_shell(shell.zeus_research_profile()).await;
+    }
+    browse_profile
+}
+
 fn capabilities_snapshot(
     work: &WorkProductState,
-    scope: Option<(ProfileId, Option<zephium_core::ids::WorkId>)>,
+    live_profile: Option<ProfileId>,
+    research_profile: Option<ProfileId>,
+    work_id: Option<zephium_core::ids::WorkId>,
 ) -> Value {
     let native_diagnostics = work.native_diagnostic_preference();
     let operations_available = work.operations.native_developer_operations_available();
     let browser_control = work.developer_control.enabled();
     let engine = work.developer_engine();
-    let health = scope.map(|(profile, work_id)| {
+    let health = live_profile.map(|profile| {
         (
             engine.zeus_body_store_list((profile, work_id)).len(),
             engine
@@ -2201,11 +2234,12 @@ fn capabilities_snapshot(
         operations_available,
         browser_control,
         health,
+        research_profile.is_some(),
     );
-    report["research_db"] = scope.map_or(Value::Null, |scope| {
+    report["research_db"] = research_profile.map_or(Value::Null, |profile| {
         research_db().map_or_else(
             |error| json!({"ok":false,"error":error}),
-            |db| db.stats(&runs_store::research_scope_key(scope)),
+            |db| db.stats(&runs_store::research_scope_key((profile, work_id))),
         )
     });
     report
@@ -2216,6 +2250,7 @@ fn capabilities_report(
     operations_available: bool,
     browser_control: bool,
     health: Option<(usize, usize, bool, Value)>,
+    research_scope_available: bool,
 ) -> Value {
     let tools: Vec<_> = developer_tool_definitions(
         Some(native_diagnostics),
@@ -2354,6 +2389,8 @@ fn capabilities_report(
         },
         "observability_health":{
             "scope_available":scope_available,
+            "live_browse_scope_available":scope_available,
+            "research_scope_available":research_scope_available,
             "stored_bodies_count":stored_bodies_count,
             "recent_adblock_decisions_count":recent_adblock_decisions_count,
             "active_blocker_override":active_blocker_override,
@@ -3102,16 +3139,23 @@ async fn dispatch_owner_bridge_tool(
     } else {
         None
     };
-    let browse_profile = receive_shell(shell.zeus_browse_profile()).await;
+    let browse_profile = receive_shell(shell.zeus_browse_profile())
+        .await
+        .map(|(profile, _)| profile);
     if matches!(req, Request::Capabilities) {
+        let research_profile = resolve_tool_profile(&shell, browse_profile, true).await;
         let value =
-            capabilities_snapshot(&work, browse_profile.map(|(profile, _)| (profile, None)))
-                .to_string();
+            capabilities_snapshot(&work, browse_profile, research_profile, None).to_string();
         return (live_tools_allowed(&work, false) && !super::shutdown_started(app))
             .then_some(value)
             .ok_or_else(|| CANCELLED.to_owned());
     }
-    let Some((profile, _)) = browse_profile else {
+    let read_only = match &req {
+        Request::Data(request) => request.is_read_only(),
+        Request::Probes(request) => request.is_read_only(),
+        _ => false,
+    };
+    let Some(profile) = resolve_tool_profile(&shell, browse_profile, read_only).await else {
         return if matches!(req, Request::CloseTab(_)) {
             diagnostic_reply(&close_tab_denied())
         } else {
@@ -3140,8 +3184,11 @@ async fn dispatch_owner_bridge_tool(
             request,
         )
         .map(|value| value.to_string());
-        let current_profile = receive_shell(shell.zeus_browse_profile()).await;
-        if current_profile.map(|(profile, _)| profile) != Some(profile)
+        let browse = receive_shell(shell.zeus_browse_profile())
+            .await
+            .map(|(profile, _)| profile);
+        let current_profile = resolve_tool_profile(&shell, browse, read_only).await;
+        if current_profile != Some(profile)
             || !live_tools_allowed(&work, true)
             || super::shutdown_started(app)
             || work.native_control_generation() != data_generation
@@ -3943,7 +3990,7 @@ mod tests {
                 control
             );
             assert_eq!(schema.get("interval_ms").is_some(), control);
-            let report = capabilities_report("full", true, control, None);
+            let report = capabilities_report("full", true, control, None, false);
             assert_eq!(
                 report["self_discovery_hints"][ACTION]
                     .as_array()
@@ -3974,7 +4021,7 @@ mod tests {
             set
         }
 
-        let report = capabilities_report("full", true, true, None);
+        let report = capabilities_report("full", true, true, None, false);
         let catalog = owner_bridge_tool_catalog_for_permissions(Some("full"), true, true);
         let tool = catalog
             .iter()
@@ -4052,7 +4099,7 @@ mod tests {
     #[test]
     fn zeus_model_async_capture_schema_and_arguments_agree() {
         let catalog = owner_bridge_tool_catalog_for_permissions(Some("full"), true, true);
-        let capabilities = capabilities_report("full", true, true, None);
+        let capabilities = capabilities_report("full", true, true, None, false);
         let capture = &capabilities["async_causality"];
         assert_eq!(capture["tools"], json!([OBSERVE, EXPERIMENT, jobs::NAME]));
         assert_eq!(
@@ -4783,7 +4830,7 @@ mod tests {
         ] {
             assert!(parse(NATIVE_CONTROL, args).is_none());
         }
-        let capabilities = capabilities_report("full", true, true, None);
+        let capabilities = capabilities_report("full", true, true, None, false);
         assert_eq!(
             capabilities["native_control_ops"],
             json!(NATIVE_CONTROL_OPS)
@@ -5037,7 +5084,7 @@ mod tests {
                     .contains(&json!("close_tab")),
                 control
             );
-            let capabilities = capabilities_report("full", true, control, None);
+            let capabilities = capabilities_report("full", true, control, None, false);
             let hints = capabilities["self_discovery_hints"][ACTION]
                 .as_array()
                 .unwrap();
@@ -5312,8 +5359,13 @@ mod tests {
         let runs = RunsStore::default();
         let scope = (ProfileId::from(1), None);
         runs.record(scope, runs_store::Kind::Observe, &json!({}));
-        let report =
-            capabilities_report("full", true, true, Some((2, 3, false, runs.stats(scope))));
+        let report = capabilities_report(
+            "full",
+            true,
+            true,
+            Some((2, 3, false, runs.stats(scope))),
+            true,
+        );
         let boundaries = report["limits_and_boundaries"].as_object().unwrap();
         for (name, status) in [
             ("remote_server_internals", "unobservable"),
@@ -5507,12 +5559,25 @@ mod tests {
         assert_eq!(report["cdp_ops"], json!(CDP_OPS));
         assert_eq!(report["cdp"]["session_routing"], true);
         assert_eq!(report["cdp"]["dynamic_domain_discovery"], true);
-        let unavailable = capabilities_report("full", true, false, None);
+        let unavailable = capabilities_report("full", true, false, None, false);
         assert_eq!(
             unavailable["observability_health"]["scope_available"],
             false
         );
         assert!(unavailable["observability_health"]["runs_store"].is_null());
+        assert_eq!(
+            unavailable["observability_health"]["research_scope_available"],
+            false
+        );
+        let research_only = capabilities_report("full", true, true, None, true);
+        let health = &research_only["observability_health"];
+        assert_eq!(health["scope_available"], false);
+        assert_eq!(health["live_browse_scope_available"], false);
+        assert_eq!(health["research_scope_available"], true);
+        let live_health = &report["observability_health"];
+        assert_eq!(live_health["scope_available"], true);
+        assert_eq!(live_health["live_browse_scope_available"], true);
+        assert_eq!(live_health["research_scope_available"], true);
     }
 
     #[test]

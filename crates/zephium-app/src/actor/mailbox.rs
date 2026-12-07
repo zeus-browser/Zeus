@@ -1385,6 +1385,7 @@ fn command_is_observational_query(command: &Command) -> bool {
         command,
         Command::ZeusSelectedBrowseScope { .. }
             | Command::ZeusBrowseProfile { .. }
+            | Command::ZeusResearchProfile { .. }
             | Command::ZeusBrowseScopeForTab { .. }
             | Command::ZeusBrowseTabs { .. }
     ) {
