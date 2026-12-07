@@ -642,7 +642,7 @@ impl ReloadNetwork {
         window: Duration,
         revoked: Arc<AtomicBool>,
         (patterns, document, limits): (Vec<String>, NetworkDocument, crate::ZeusBodyCaptureLimits),
-        cleanup: &CleanupDiagnostics,
+        (cleanup, async_capture): (&CleanupDiagnostics, crate::ZeusAsyncCapture),
     ) -> Option<Rc<Self>> {
         let trace = Arc::new(Mutex::new(network::Trace::for_scope(scope)));
         let finished = Arc::new(AtomicBool::new(false));
@@ -682,6 +682,29 @@ impl ReloadNetwork {
                         .is_ok_and(|bodies| bodies.drain_window.is_none())
             }
         };
+        if async_capture != crate::ZeusAsyncCapture::default() {
+            for method in async_trace::SCRIPT_EVENTS {
+                let trace = trace.clone();
+                let active = active.clone();
+                let event_core = core.clone();
+                if let Some(receiver) = network::listen(core, method, cleanup, move |args| {
+                    if active() {
+                        if let (Some(params), Ok(mut trace)) = (network::event(args), trace.lock())
+                        {
+                            let nav_id = trace.nav_id().to_owned();
+                            trace.async_evidence.record_cdp_script(
+                                method,
+                                params,
+                                &nav_id,
+                                &event_core,
+                            );
+                        }
+                    }
+                }) {
+                    receivers.push(receiver);
+                }
+            }
+        }
         for method in [network::REQUEST, network::RESPONSE, network::FAILED] {
             let trace = trace.clone();
             let active = active.clone();
@@ -812,20 +835,30 @@ impl ReloadNetwork {
         cleanup: CleanupDiagnostics,
         done: impl FnOnce() + 'static,
     ) {
-        if !options.enabled {
+        if options == crate::ZeusAsyncCapture::default() {
             done();
             return;
         }
         let network = self.clone();
-        async_trace::enable(target, cleanup, move |lease, status, diagnostics| {
-            if !network.finished.load(Ordering::Acquire) {
-                if let Ok(mut trace) = network.trace.lock() {
-                    trace.async_setup(lease.is_some(), (status, diagnostics), frame, reload);
+        async_trace::enable(
+            target,
+            cleanup,
+            options.enabled,
+            move |lease, status, diagnostics| {
+                if !network.finished.load(Ordering::Acquire) {
+                    if let Ok(mut trace) = network.trace.lock() {
+                        trace.async_setup(
+                            options.enabled && status == "available",
+                            (status, diagnostics),
+                            frame,
+                            reload,
+                        );
+                    }
+                    *network.async_lease.borrow_mut() = lease;
                 }
-                *network.async_lease.borrow_mut() = lease;
-            }
-            done();
-        });
+                done();
+            },
+        );
     }
 
     fn stop(&self) {
@@ -1637,8 +1670,52 @@ struct SpaTrial {
     network: Rc<ReloadNetwork>,
 }
 
+struct MeasureScripts {
+    nav_id: String,
+    evidence: Rc<RefCell<async_trace::Evidence>>,
+    receivers: Vec<Receiver>,
+    lease: Option<async_trace::Lease>,
+}
+
+impl MeasureScripts {
+    fn start(target: &Target, cleanup: CleanupDiagnostics, done: impl FnOnce(Self) + 'static) {
+        let nav_id = next_nav_id();
+        let evidence = Rc::new(RefCell::new(async_trace::Evidence::default()));
+        let receivers = async_trace::SCRIPT_EVENTS
+            .into_iter()
+            .filter_map(|method| {
+                let evidence = evidence.clone();
+                let nav_id = nav_id.clone();
+                let current = target.clone();
+                network::listen(&target.core, method, &cleanup, move |args| {
+                    if current.active() {
+                        if let Some(params) = network::event(args) {
+                            evidence.borrow_mut().record_cdp_script(
+                                method,
+                                params,
+                                &nav_id,
+                                &current.core,
+                            );
+                        }
+                    }
+                })
+            })
+            .collect();
+        async_trace::enable(target, cleanup, false, move |lease, status, diagnostics| {
+            evidence.borrow_mut().setup_status = Some(status);
+            evidence.borrow_mut().initialization_diagnostics = diagnostics;
+            done(Self {
+                nav_id,
+                evidence,
+                receivers,
+                lease,
+            });
+        });
+    }
+}
+
 enum Trial {
-    Measure,
+    Measure(Option<MeasureScripts>),
     Reload(ZeusReloadWitness),
     Spa(SpaTrial),
 }
@@ -1646,7 +1723,7 @@ enum Trial {
 impl Trial {
     fn started_at(&self) -> Option<Instant> {
         match self {
-            Self::Measure => None,
+            Self::Measure(_) => None,
             Self::Reload(witness) => Some(witness.started_at()),
             Self::Spa(trial) => Some(trial.started),
         }
@@ -1707,6 +1784,7 @@ pub(crate) fn sample(
         |witness| (witness.cleanup.clone(), Some(witness.attempt.clone())),
     );
     let collector = reload.as_ref().and_then(ReloadNetwork::for_witness);
+    let measure_cleanup = diagnostics.clone();
     let done: super::Done = Box::new(move |result| {
         stop_page_capture(&cleanup_target, cleanup_id.as_deref());
         if let Some(collector) = collector {
@@ -1772,8 +1850,20 @@ pub(crate) fn sample(
                     }
                 });
             } else {
-                let trial = reload.map_or(Trial::Measure, Trial::Reload);
-                sample_window((pending, adblock), experiment, trial, is_youtube, done);
+                let target = pending.clone();
+                let capture = experiment.async_capture;
+                let sample = move |trial| {
+                    sample_window((pending, adblock), experiment, trial, is_youtube, done);
+                };
+                if let Some(witness) = reload {
+                    sample(Trial::Reload(witness));
+                } else if capture != crate::ZeusAsyncCapture::default() {
+                    MeasureScripts::start(&target, measure_cleanup, move |scripts| {
+                        sample(Trial::Measure(Some(scripts)));
+                    });
+                } else {
+                    sample(Trial::Measure(None));
+                }
             }
         },
     );
@@ -1960,7 +2050,7 @@ fn start_spa(
                 },
                 experiment.body_capture_limits,
             ),
-            &capture_diagnostics,
+            (&capture_diagnostics, experiment.async_capture),
         ) else {
             done(failure("cdp_enable", "network_receivers_unavailable"));
             return;
@@ -2106,7 +2196,7 @@ fn sample_now(
     let captures = match &trial {
         Trial::Reload(witness) => Some((witness.bodies.clone(), witness.finished.clone())),
         Trial::Spa(spa) => Some((spa.network.bodies.clone(), spa.network.finished.clone())),
-        Trial::Measure => None,
+        Trial::Measure(_) => None,
     };
     let elapsed = trial.started_at().map(|started| started.elapsed());
     let collect = {
@@ -2165,7 +2255,7 @@ fn collect_sample(
     let sampling_started = Instant::now();
     let mut async_lease = None;
     let trace = match &trial {
-        Trial::Measure => None,
+        Trial::Measure(_) => None,
         Trial::Reload(witness) => {
             if let Some(collector) = ReloadNetwork::for_witness(witness) {
                 async_lease = collector.async_lease.take();
@@ -2195,9 +2285,12 @@ fn collect_sample(
             async_evidence,
         ))
     });
-    let nav_id = network
-        .as_ref()
-        .map_or_else(next_nav_id, |(id, ..)| id.clone());
+    let nav_id = match &trial {
+        Trial::Measure(Some(scripts)) => scripts.nav_id.clone(),
+        _ => network
+            .as_ref()
+            .map_or_else(next_nav_id, |(id, ..)| id.clone()),
+    };
     let since = match &trial {
         Trial::Spa(spa) => spa.clock.t0,
         _ => 0.0,
@@ -2216,7 +2309,7 @@ fn collect_sample(
         elapsed
     };
     let window = (since, since + elapsed as f64);
-    let had_trial = !matches!(trial, Trial::Measure);
+    let had_trial = !matches!(trial, Trial::Measure(_));
     let spa_baseline = match &trial {
         Trial::Spa(spa) => Some((spa.page_id.clone(), spa.clock.baseline_seq)),
         _ => None,
@@ -2249,6 +2342,13 @@ fn collect_sample(
         let mut async_evidence = async_trace::Evidence::default();
         let mut overhead = poll_overhead;
         let mut trial = trial;
+        if let Trial::Measure(scripts) = &mut trial {
+            if let Some(scripts) = scripts.take() {
+                drop(scripts.receivers);
+                drop(scripts.lease);
+                async_evidence = scripts.evidence.take();
+            }
+        }
         if let Trial::Spa(spa) = &mut trial {
             spa.clock.transitions = payload["spa_transitions"]
                 .as_array()
@@ -2294,7 +2394,7 @@ fn collect_sample(
         let bodies = match &trial {
             Trial::Reload(witness) => Some((witness.body_scope, &witness.bodies)),
             Trial::Spa(spa) => Some((spa.body_scope, &spa.network.bodies)),
-            Trial::Measure => None,
+            Trial::Measure(_) => None,
         };
         let (truncated_bodies, drain_diagnostics) = bodies
             .and_then(|(scope, bodies)| {
@@ -2778,7 +2878,7 @@ fn reload_document(
                     },
                     limits,
                 ),
-                &diagnostics,
+                (&diagnostics, async_capture),
             ) else {
                 drop(listener);
                 done(Err(super::failure_payload(

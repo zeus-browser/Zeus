@@ -4,7 +4,7 @@ use super::{CleanupDiagnostics, Target};
 use crate::ZeusAsyncCapture;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
@@ -12,6 +12,9 @@ use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2;
 const DEPTH: usize = 64;
 const MAX_INLINE_SEGMENTS: usize = 256;
 const MAX_SEGMENTS: usize = 8192;
+const MAX_SCRIPT_PROVENANCE: usize = 2048;
+pub(super) const SCRIPT_EVENTS: [&str; 2] =
+    ["Debugger.scriptParsed", "Debugger.scriptFailedToParse"];
 const DEBUGGER: &str = "Debugger.setAsyncCallStackDepth";
 const RUNTIME: &str = "Runtime.setAsyncCallStackDepth";
 
@@ -24,7 +27,7 @@ const DISABLE: &str = "Debugger.disable";
 
 pub(super) struct Lease {
     core: ICoreWebView2,
-    method: &'static str,
+    method: Option<&'static str>,
     enabled_debugger: bool,
     cleanup: CleanupDiagnostics,
 }
@@ -61,16 +64,7 @@ impl Drop for Lease {
         let method = self.method;
         let cleanup = self.cleanup.clone();
         let enabled_debugger = self.enabled_debugger;
-        Target::command_raw(&self.core, method, json!({"maxDepth":0}), move |reply| {
-            if let Err(error) = command_result(method, reply) {
-                cleanup.record(
-                    method,
-                    error["hresult_or_transport_error"]
-                        .as_i64()
-                        .map(|code| code as i32),
-                    "Async depth reset failed",
-                );
-            }
+        let disable = move || {
             if !enabled_debugger {
                 release(&core);
                 return;
@@ -88,7 +82,24 @@ impl Drop for Lease {
                     );
                 }
             });
-        });
+        };
+        if let Some(method) = method {
+            let cleanup = self.cleanup.clone();
+            Target::command_raw(&self.core, method, json!({"maxDepth":0}), move |reply| {
+                if let Err(error) = command_result(method, reply) {
+                    cleanup.record(
+                        method,
+                        error["hresult_or_transport_error"]
+                            .as_i64()
+                            .map(|code| code as i32),
+                        "Async depth reset failed",
+                    );
+                }
+                disable();
+            });
+        } else {
+            disable();
+        }
     }
 }
 
@@ -99,35 +110,10 @@ pub(super) fn session_diagnostic(reason: &'static str) -> Vec<Value> {
     })]
 }
 
-fn can_retry_depth(error: &Value) -> bool {
-    let message = error["cdp_error_message"]
-        .as_str()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let code = error["cdp_error_code"].as_i64();
-    let transport = error["hresult_or_transport_error"].as_i64();
-    if code == Some(-32601)
-        || [
-            windows::Win32::Foundation::E_NOINTERFACE,
-            windows::Win32::Foundation::E_NOTIMPL,
-        ]
-        .iter()
-        .any(|unsupported| transport == Some(i64::from(unsupported.0)))
-    {
-        return false;
-    }
-    // WebView2 can report protocol rejection as a COM error without the CDP
-    // payload. In that case one enable/depth attempt can disambiguate it.
-    transport.is_some() && code.is_none()
-        || code == Some(-32000)
-        || ["not enabled", "paused", "reattach", "session"]
-            .iter()
-            .any(|hint| message.contains(hint))
-}
-
 pub(super) fn enable(
     target: &Target,
     cleanup: CleanupDiagnostics,
+    capture_depth: bool,
     done: impl FnOnce(Option<Lease>, &'static str, Vec<Value>) + 'static,
 ) {
     if !target.active() {
@@ -154,99 +140,76 @@ pub(super) fn enable(
         return;
     }
     let next = target.clone();
-    let lease = Lease {
+    let mut lease = Lease {
         core: target.core.clone(),
-        method: DEBUGGER,
+        method: None,
         enabled_debugger: false,
         cleanup,
     };
+    Target::command_raw(&target.core, ENABLE, json!({}), move |reply| {
+        let mut diagnostics = Vec::new();
+        match command_result(ENABLE, reply) {
+            Ok(()) => lease.enabled_debugger = true,
+            Err(error) => diagnostics.push(error),
+        }
+        if !next.active() {
+            diagnostics.extend(session_diagnostic("document_unavailable"));
+            done(None, "document_unavailable", diagnostics);
+        } else if capture_depth {
+            let method = if lease.enabled_debugger {
+                DEBUGGER
+            } else {
+                RUNTIME
+            };
+            set_depth(next, lease, diagnostics, method, done);
+        } else if lease.enabled_debugger {
+            done(Some(lease), "available", diagnostics);
+        } else {
+            done(None, "cdp_debugger_unavailable", diagnostics);
+        }
+    });
+}
+
+fn set_depth(
+    target: Target,
+    mut lease: Lease,
+    mut diagnostics: Vec<Value>,
+    method: &'static str,
+    done: impl FnOnce(Option<Lease>, &'static str, Vec<Value>) + 'static,
+) {
+    let next = target.clone();
     Target::command_raw(
         &target.core,
-        DEBUGGER,
+        method,
         json!({"maxDepth":DEPTH}),
         move |reply| {
-            let mut failure = match command_result(DEBUGGER, reply) {
-                Ok(()) if next.active() => {
-                    done(Some(lease), "available", vec![]);
-                    return;
-                }
-                Ok(()) => {
-                    drop(lease);
-                    done(
-                        None,
-                        "document_unavailable",
-                        session_diagnostic("document_unavailable"),
-                    );
-                    return;
-                }
-                Err(failure) => failure,
-            };
+            let result = command_result(method, reply);
+            if result.is_ok() {
+                lease.method = Some(method);
+            }
             if !next.active() {
-                drop(lease);
-                done(None, "document_unavailable", vec![failure]);
-                return;
-            }
-            failure["retry_attempted"] = json!(true);
-            if !can_retry_depth(&failure) {
-                let mut lease = lease;
-                lease.method = RUNTIME;
-                let target = next.clone();
-                Target::command_raw(
-                    &next.core,
-                    RUNTIME,
-                    json!({"maxDepth":DEPTH}),
-                    move |reply| {
-                        let mut diagnostics = vec![failure];
-                        match command_result(RUNTIME, reply) {
-                            Ok(()) if target.active() => {
-                                diagnostics[0]["recovered"] = json!(true);
-                                done(Some(lease), "available", diagnostics);
-                            }
-                            result => {
-                                diagnostics.extend(result.err());
-                                drop(lease);
-                                done(None, "cdp_async_depth_unavailable", diagnostics);
-                            }
-                        }
-                    },
-                );
-                return;
-            }
-            let retry = next.clone();
-            Target::command_raw(&next.core, ENABLE, json!({}), move |reply| {
-                let mut lease = lease;
-                let mut diagnostics = vec![failure];
-                if let Err(error) = command_result(ENABLE, reply) {
-                    diagnostics.push(error);
-                    drop(lease);
-                    done(None, "cdp_async_depth_unavailable", diagnostics);
-                    return;
+                diagnostics.extend(result.err());
+                diagnostics.extend(session_diagnostic("document_unavailable"));
+                done(None, "document_unavailable", diagnostics);
+            } else if let Err(mut error) = result {
+                let retry = method == DEBUGGER;
+                error["retry_attempted"] = json!(retry);
+                diagnostics.push(error);
+                if retry {
+                    set_depth(next, lease, diagnostics, RUNTIME, done);
+                } else {
+                    done(
+                        lease.enabled_debugger.then_some(lease),
+                        "cdp_async_depth_unavailable",
+                        diagnostics,
+                    );
                 }
-                lease.enabled_debugger = true;
-                if !retry.active() {
-                    diagnostics.extend(session_diagnostic("document_unavailable"));
-                    drop(lease);
-                    done(None, "document_unavailable", diagnostics);
-                    return;
+            } else {
+                for error in &mut diagnostics {
+                    error["recovered"] = json!(true);
                 }
-                let target = retry.clone();
-                Target::command_raw(
-                    &retry.core,
-                    DEBUGGER,
-                    json!({"maxDepth":DEPTH}),
-                    move |reply| match command_result(DEBUGGER, reply) {
-                        Ok(()) if target.active() => {
-                            diagnostics[0]["recovered"] = json!(true);
-                            done(Some(lease), "available", diagnostics);
-                        }
-                        result => {
-                            diagnostics.extend(result.err());
-                            drop(lease);
-                            done(None, "cdp_async_depth_unavailable", diagnostics);
-                        }
-                    },
-                );
-            });
+                done(Some(lease), "available", diagnostics);
+            }
         },
     );
 }
@@ -803,6 +766,7 @@ pub(super) struct StackContext {
     pub execution_context_id: Option<String>,
 }
 
+#[derive(Default)]
 pub(super) struct ScriptProvenance {
     pub script_id: Option<String>,
     pub name: String,
@@ -812,21 +776,177 @@ pub(super) struct ScriptProvenance {
     pub nav_id: String,
     pub line: Option<u64>,
     pub col: Option<u64>,
+    target_id: Option<String>,
+    hash: Option<String>,
+    url: Option<String>,
+    source_map_url: Option<String>,
+    end_line: Option<u64>,
+    end_column: Option<u64>,
+    length: Option<u64>,
+    lifecycle: Option<&'static str>,
+    script_kind: Option<&'static str>,
+    unidentified_reason: Option<&'static str>,
+    parent_script_id: Option<String>,
+    collected_epoch_ms: Option<u64>,
 }
 
 impl ScriptProvenance {
     fn into_value(self) -> Value {
+        if self.lifecycle.is_none() {
+            return json!({
+                "script_id":self.script_id,"name":self.name,"sha256_prefix":self.sha256_prefix,
+                "registration_source":self.registration_source,
+                "execution_context_id":self.execution_context_id,"nav_id":self.nav_id,
+                "line":self.line,"col":self.col
+            });
+        }
         json!({
             "script_id":self.script_id,
-            "name":self.name,
-            "sha256_prefix":self.sha256_prefix,
             "registration_source":self.registration_source,
             "execution_context_id":self.execution_context_id,
             "nav_id":self.nav_id,
-            "line":self.line,
-            "col":self.col
+            "target_id":self.target_id,"hash":self.hash,"url":self.url,
+            "source_map_url":self.source_map_url,
+            "start_line":self.line,"start_column":self.col,
+            "end_line":self.end_line,"end_column":self.end_column,"length":self.length,
+            "lifecycle":self.lifecycle,"script_kind":self.script_kind,
+            "unidentified_reason":self.unidentified_reason,"parent_script_id":self.parent_script_id,
+            "collected_epoch_ms":self.collected_epoch_ms
         })
     }
+}
+
+fn provenance_url(raw: &str, source_map: bool) -> Option<String> {
+    let raw = raw.split(['?', '#']).next()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let safe = match url::Url::parse(raw) {
+        Ok(url) => match url.scheme() {
+            "http" | "https" => safe_http_url(&url),
+            "data" if source_map => "inline_data_sourcemap".into(),
+            "data" | "eval" if !source_map => format!("{}:", url.scheme()),
+            "blob" if !source_map => format!("blob:{}", url.origin().ascii_serialization()),
+            _ => return None,
+        },
+        Err(url::ParseError::RelativeUrlWithoutBase) if source_map => {
+            let base = url::Url::parse("https://example.invalid/").ok()?;
+            let resolved = base.join(raw).ok()?;
+            let path = super::super::zeus_developer_telemetry::diagnostic_path(&resolved);
+            if raw.starts_with(['/', '\\']) {
+                if resolved.origin() == base.origin() {
+                    path
+                } else {
+                    format!("{}{}", resolved.origin().ascii_serialization(), path)
+                }
+            } else {
+                // Keep relative references relative, including leading ../ segments.
+                if path == resolved.path() {
+                    raw.to_owned()
+                } else {
+                    path.trim_start_matches('/').to_owned()
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(safe.chars().take(512).collect())
+}
+
+pub(super) fn parse_cdp_script_event(
+    method: &str,
+    params: &Value,
+    nav_id: &str,
+    target_id: Option<&str>,
+    collected_epoch_ms: u64,
+) -> Option<ScriptProvenance> {
+    let lifecycle = match method {
+        "Debugger.scriptParsed" => "parsed",
+        "Debugger.scriptFailedToParse" => "failed_to_parse",
+        _ => return None,
+    };
+    let script_id = params["scriptId"].as_str().filter(|id| !id.is_empty())?;
+    let raw_url = params["url"].as_str().unwrap_or_default();
+    let source = params["source"].as_str().unwrap_or_default();
+    let mentions = |marker| raw_url.contains(marker) || source.contains(marker);
+    let start_line = params["startLine"].as_u64();
+    let safe_url = provenance_url(raw_url, false);
+    let document = params["documentURL"]
+        .as_str()
+        .and_then(|url| provenance_url(url, false));
+    let script_kind = if mentions("__zeusQa") || mentions("zeus-observer") {
+        "observer"
+    } else if mentions("zeus://") || mentions("zeus-scriptlet") || mentions("zephium") {
+        "zeus_injected"
+    } else if raw_url.is_empty()
+        && (params["stackTrace"].is_object()
+            || params["isLiveEdit"] == true
+            || params["evalOrigin"].as_str().is_some())
+    {
+        "eval"
+    } else if ["blob:", "data:", "eval:"]
+        .iter()
+        .any(|prefix| raw_url.starts_with(prefix))
+    {
+        "dynamic"
+    } else if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        let path = raw_url.split(['?', '#']).next().unwrap_or_default();
+        if safe_url.is_some() && document == safe_url {
+            "inline"
+        } else if path.ends_with(".js") || path.ends_with(".mjs") {
+            "external"
+        } else if start_line.is_some_and(|line| line > 0)
+            || params["startColumn"]
+                .as_u64()
+                .is_some_and(|column| column > 0)
+        {
+            "inline"
+        } else if document.is_some() && safe_url.is_some() {
+            "external"
+        } else {
+            "unknown"
+        }
+    } else {
+        "unknown"
+    };
+    let frame = &params["stackTrace"]["callFrames"][0];
+    let metadata = |key: &str| {
+        params[key]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(128).collect::<String>())
+    };
+    Some(ScriptProvenance {
+        script_id: Some(script_id.chars().take(128).collect()),
+        execution_context_id: params["executionContextId"]
+            .as_u64()
+            .map(|id| id.to_string()),
+        target_id: target_id.map(str::to_owned),
+        nav_id: nav_id.into(),
+        hash: metadata("hash"),
+        url: safe_url,
+        source_map_url: params["sourceMapURL"]
+            .as_str()
+            .and_then(|url| provenance_url(url, true)),
+        line: start_line,
+        col: params["startColumn"].as_u64(),
+        end_line: params["endLine"].as_u64(),
+        end_column: params["endColumn"].as_u64(),
+        length: params["length"].as_u64(),
+        lifecycle: Some(lifecycle),
+        script_kind: Some(script_kind),
+        unidentified_reason: (script_kind == "unknown").then_some("insufficient_origin_metadata"),
+        parent_script_id: frame["scriptId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| id.chars().take(128).collect()),
+        registration_source: frame["url"]
+            .as_str()
+            .and_then(|url| provenance_url(url, false))
+            .unwrap_or_default(),
+        collected_epoch_ms: Some(collected_epoch_ms),
+        ..ScriptProvenance::default()
+    })
 }
 
 #[derive(Default)]
@@ -836,6 +956,8 @@ pub(super) struct Evidence {
     pub(super) initialization_diagnostics: Vec<Value>,
     events: Vec<Value>,
     script_provenance: Vec<ScriptProvenance>,
+    script_provenance_keys: HashSet<(Option<String>, String, Option<&'static str>)>,
+    script_provenance_dropped: usize,
     event_positions: HashMap<String, usize>,
     segments: HashMap<SegmentKey, String>,
     pending: Vec<PendingContinuation>,
@@ -864,23 +986,63 @@ fn safe_frame_url(raw: &Value) -> Option<String> {
     if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
-    Some(format!(
+    Some(safe_http_url(&url))
+}
+
+fn safe_http_url(url: &url::Url) -> String {
+    format!(
         "{}{}",
         url.origin().ascii_serialization(),
-        super::super::zeus_developer_telemetry::diagnostic_path(&url)
-    ))
+        super::super::zeus_developer_telemetry::diagnostic_path(url)
+    )
 }
 
 impl Evidence {
-    pub(super) fn record_script_provenance(&mut self, script: ScriptProvenance) {
-        if !self.script_provenance.iter().any(|prior| {
-            prior.name == script.name
-                && prior.sha256_prefix == script.sha256_prefix
-                && prior.nav_id == script.nav_id
-                && prior.script_id == script.script_id
-        }) {
-            self.script_provenance.push(script);
+    pub(super) fn record_capture_configuration(&mut self, nav_id: String, sha256_prefix: String) {
+        self.record_script_provenance(ScriptProvenance {
+            name: "page_capture_configuration".into(),
+            sha256_prefix,
+            registration_source: "Runtime.evaluate".into(),
+            nav_id,
+            ..ScriptProvenance::default()
+        });
+    }
+
+    pub(super) fn record_cdp_script(
+        &mut self,
+        method: &str,
+        mut params: Value,
+        nav_id: &str,
+        core: &ICoreWebView2,
+    ) {
+        if let Some(object) = params.as_object_mut() {
+            object.insert(
+                "documentURL".into(),
+                json!(super::super::current_url_core(core)),
+            );
         }
+        if let Some(script) =
+            parse_cdp_script_event(method, &params, nav_id, None, super::epoch_ms())
+        {
+            self.record_script_provenance(script);
+        }
+    }
+
+    pub(super) fn record_script_provenance(&mut self, script: ScriptProvenance) {
+        let key = (
+            script.script_id.clone(),
+            script.nav_id.clone(),
+            script.lifecycle,
+        );
+        if self.script_provenance_keys.contains(&key) {
+            return;
+        }
+        if self.script_provenance.len() == MAX_SCRIPT_PROVENANCE {
+            self.script_provenance_dropped += 1;
+            return;
+        }
+        self.script_provenance_keys.insert(key);
+        self.script_provenance.push(script);
     }
 
     pub(super) fn has_pending_continuations(&self) -> bool {
@@ -1190,6 +1352,7 @@ impl Evidence {
             "cdp_async_depth":self.depth_enabled.then_some(DEPTH),
             "initialization_diagnostics":self.initialization_diagnostics,
             "script_provenance":self.script_provenance.into_iter().map(ScriptProvenance::into_value).collect::<Vec<_>>(),
+            "script_provenance_dropped":self.script_provenance_dropped,
             "min_timer_ms":options.min_timer_ms,
             "total_registered":null,"total_executed":null,"unobserved_count":null,
             "dropped_count":self.dropped,"dropped_range":self.dropped_range,
@@ -1501,6 +1664,111 @@ mod tests {
     }
 
     #[test]
+    fn zeus_developer_async_script_parsed_classifies_all_sources_and_preserves_sourcemap() {
+        let parse = |params: Value| {
+            parse_cdp_script_event(SCRIPT_EVENTS[0], &params, "nav", Some("target"), 42)
+                .unwrap()
+                .into_value()
+        };
+        let external = parse(json!({
+            "scriptId":"external","url":"https://user:secret@example.com/app.mjs?q=secret#fragment",
+            "sourceMapURL":"https://user:secret@example.com/app.map?q=secret#fragment",
+            "executionContextId":3,"startLine":0,"startColumn":1,"endLine":2,"endColumn":4,
+            "length":17,"hash":"script-hash"
+        }));
+        assert_eq!(external["script_kind"], "external");
+        assert_eq!(external["url"], "https://example.com/app.mjs");
+        assert_eq!(external["source_map_url"], "https://example.com/app.map");
+        for field in [
+            "execution_context_id",
+            "target_id",
+            "nav_id",
+            "start_line",
+            "start_column",
+            "end_line",
+            "end_column",
+            "length",
+            "hash",
+            "lifecycle",
+            "collected_epoch_ms",
+        ] {
+            assert!(!external[field].is_null(), "missing {field}");
+        }
+        for (params, expected) in [
+            (
+                json!({"url":"https://example.com/","startLine":2}),
+                "inline",
+            ),
+            (
+                json!({"url":"https://example.com/","documentURL":"https://example.com/?page=1"}),
+                "inline",
+            ),
+            (
+                json!({"url":"https://example.com/module","documentURL":"https://example.com/"}),
+                "external",
+            ),
+            (json!({"url":"blob:https://example.com/secret"}), "dynamic"),
+            (json!({"url":"zeus://internal"}), "zeus_injected"),
+            (json!({"source":"__zeusQa()"}), "observer"),
+        ] {
+            let mut params = params;
+            params["scriptId"] = json!("id");
+            assert_eq!(parse(params)["script_kind"], expected);
+        }
+        let eval = parse(json!({
+            "scriptId":"generated","url":"","sourceMapURL":"data:application/json;base64,c2VjcmV0",
+            "stackTrace":{"callFrames":[{"scriptId":"parent","url":"https://user:secret@example.com/p.js?secret"}]}
+        }));
+        assert_eq!(eval["script_kind"], "eval");
+        assert!(eval["url"].is_null());
+        assert_eq!(eval["parent_script_id"], "parent");
+        assert_eq!(eval["registration_source"], "https://example.com/p.js");
+        assert_eq!(eval["source_map_url"], "inline_data_sourcemap");
+        let failed = parse_cdp_script_event(
+            SCRIPT_EVENTS[1],
+            &json!({"scriptId":"failed","url":"https://example.com/broken.js","sourceMapURL":"../broken.map?q=secret#fragment"}),
+            "nav",
+            None,
+            43,
+        ).unwrap().into_value();
+        assert_eq!(failed["lifecycle"], "failed_to_parse");
+        assert_eq!(failed["source_map_url"], "../broken.map");
+        let partial = parse(
+            json!({"scriptId":"partial","executionContextId":9,"hash":"partial-hash","startLine":5}),
+        );
+        assert_eq!(partial["script_kind"], "unknown");
+        assert_eq!(partial["script_id"], "partial");
+        assert_eq!(partial["execution_context_id"], "9");
+        assert_eq!(partial["hash"], "partial-hash");
+        assert_eq!(partial["start_line"], 5);
+        assert!(partial["unidentified_reason"].is_string());
+        assert!(provenance_url("file:///private.map", true).is_none());
+    }
+
+    #[test]
+    fn script_provenance_deduplicates_per_lifecycle_and_counts_overflow() {
+        let mut evidence = Evidence::default();
+        let script = |id: usize, nav, lifecycle| ScriptProvenance {
+            script_id: Some(id.to_string()),
+            nav_id: String::from(nav),
+            lifecycle: Some(lifecycle),
+            ..ScriptProvenance::default()
+        };
+        for id in 0..MAX_SCRIPT_PROVENANCE - 2 {
+            evidence.record_script_provenance(script(id, "nav", "parsed"));
+        }
+        evidence.record_script_provenance(script(0, "nav", "failed_to_parse"));
+        evidence.record_script_provenance(script(0, "other_nav", "parsed"));
+        evidence.record_script_provenance(script(0, "nav", "parsed"));
+        evidence.record_script_provenance(script(MAX_SCRIPT_PROVENANCE, "nav", "parsed"));
+        assert_eq!(evidence.script_provenance.len(), MAX_SCRIPT_PROVENANCE);
+        assert_eq!(
+            evidence_payload(evidence)["async_causality"]["script_provenance_dropped"],
+            1
+        );
+    }
+
+    #[test]
     fn zeus_developer_async_script_provenance_and_page_cdp_correlation() {
         let mut evidence = Evidence::default();
         for _ in 0..2 {
@@ -1513,6 +1781,7 @@ mod tests {
                 nav_id: "nav".into(),
                 line: Some(0),
                 col: Some(1),
+                ..ScriptProvenance::default()
             });
         }
         let mut payload = evidence_payload(evidence);
@@ -1559,7 +1828,6 @@ mod tests {
         assert_eq!(disabled["cdp_error_code"], -32000);
         assert_eq!(disabled["cdp_error_message"], "Debugger is not enabled");
         assert!(disabled["hresult_or_transport_error"].is_null());
-        assert!(can_retry_depth(&disabled));
         assert_eq!(disabled["retry_attempted"], false);
         assert_eq!(disabled["recovered"], false);
 
@@ -1570,7 +1838,6 @@ mod tests {
         assert_eq!(transport["init_phase"], "debugger_enable");
         assert!(transport["cdp_error_code"].is_null());
         assert_eq!(transport["hresult_or_transport_error"], unsupported.0);
-        assert!(!can_retry_depth(&transport));
         assert_eq!(
             session_diagnostic("main_frame_unavailable")[0]["init_phase"],
             "session_attach"

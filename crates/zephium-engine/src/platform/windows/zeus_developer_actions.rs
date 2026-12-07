@@ -2969,8 +2969,11 @@ impl Observation {
                 let Some(sample) = sample.upgrade().filter(|s| s.target.active()) else {
                     return Ok(());
                 };
-                let Some(start) = sample.window_start.get() else {
-                    return Ok(());
+                let start = match sample.window_start.get() {
+                    Some(start) => start,
+                    // Debugger.enable replays scripts before sampling starts.
+                    None if async_trace::SCRIPT_EVENTS.contains(&name) => 0.0,
+                    None => return Ok(()),
                 };
                 let entered = Instant::now();
                 handler(&sample, start, args);
@@ -4070,7 +4073,21 @@ pub(crate) fn observe(
     if sample.done.borrow().is_none() {
         return;
     }
-    if async_capture.enabled {
+    if async_capture != crate::ZeusAsyncCapture::default() {
+        for method in async_trace::SCRIPT_EVENTS {
+            sample.listen(method, move |sample, _, args| {
+                if let Some(params) = network::event(args) {
+                    let mut trace = sample.network_trace.borrow_mut();
+                    let nav_id = trace.nav_id().to_owned();
+                    trace.async_evidence.record_cdp_script(
+                        method,
+                        params,
+                        &nav_id,
+                        &sample.target.core,
+                    );
+                }
+            });
+        }
         let url = view.url().ok().and_then(|url| http_url(&url));
         if let Some(url) = url {
             let target = sample.target.clone();
@@ -4088,12 +4105,13 @@ pub(crate) fn observe(
                 async_trace::enable(
                     &target,
                     sample.cleanup.clone(),
+                    async_capture.enabled,
                     move |lease, status, diagnostics| {
                         if sample.done.borrow().is_none() {
                             return;
                         }
                         sample.network_trace.borrow_mut().async_setup(
-                            lease.is_some(),
+                            async_capture.enabled && status == "available",
                             (status, diagnostics),
                             frame,
                             false,
@@ -4186,18 +4204,9 @@ fn start_observation(pending: Rc<Observation>, duration_ms: u64, is_youtube: boo
                                     if let Some(sha256_prefix) = digest {
                                         let mut trace = sample.network_trace.borrow_mut();
                                         let nav_id = trace.nav_id().to_owned();
-                                        trace.async_evidence.record_script_provenance(
-                                            async_trace::ScriptProvenance {
-                                                name: "page_capture_configuration".into(),
-                                                sha256_prefix,
-                                                registration_source: "Runtime.evaluate".into(),
-                                                nav_id,
-                                                script_id: None,
-                                                execution_context_id: None,
-                                                line: None,
-                                                col: None,
-                                            },
-                                        );
+                                        trace
+                                            .async_evidence
+                                            .record_capture_configuration(nav_id, sha256_prefix);
                                     }
                                     sample.start(context, duration_ms, is_youtube);
                                 }
