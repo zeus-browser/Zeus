@@ -9,6 +9,7 @@ mod storage;
 
 pub use durable::ObserveJob;
 use durable::{checksum, PendingWrites};
+pub use graph::{DivergenceFilter, MAX_DIVERGENCE_SUB_KINDS, MAX_SEMANTIC_EVENTS};
 pub use research::{EVIDENCE_KINDS, EVIDENCE_STANCES, HYPOTHESIS_STATUSES};
 
 use std::path::{Path, PathBuf};
@@ -3520,6 +3521,87 @@ mod tests {
             "missing_in_right"
         );
         assert!(compare("r1", "r4", "signature").is_none());
+    }
+
+    #[test]
+    fn first_divergence_filters_long_runs_before_limiting_and_aligns_at_anchor() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let mut events: Vec<_> = (0..1000)
+            .map(|index| {
+                let kind = match index {
+                    595 => "media_play",
+                    600 => "media_stall",
+                    _ => "media_sample",
+                };
+                json!({
+                    "layer":"media","sub_kind":kind,"event_id":format!("event-{index}"),
+                    "epoch_ms":index,"t_ms":index,"spa_nav_seq":1,"status":"ok",
+                    "media_session_id":if (590..610).contains(&index) { "s2" } else { "s1" }
+                })
+            })
+            .collect();
+        db.upsert_run(
+            "scope", "left", "observe", 0, None, None, None, "{}", &events,
+        )
+        .unwrap();
+        events[600]["status"] = json!("failed");
+        db.upsert_run(
+            "scope", "right", "observe", 0, None, None, None, "{}", &events,
+        )
+        .unwrap();
+
+        let mut filter = DivergenceFilter {
+            media_session_id: Some("s2".into()),
+            ..Default::default()
+        };
+        let compare = |align, filter: &DivergenceFilter| {
+            db.find_first_divergence_filtered("scope", "left", "right", align, filter)
+                .unwrap()
+                .unwrap()
+        };
+        let result = compare("semantic", &filter);
+        assert_eq!(result["left_total_events"], 20);
+        assert_eq!(result["right_total_events"], 20);
+        assert_eq!(result["condition_warnings"], json!([]));
+        assert_eq!(result["first_divergence"]["index"], 10);
+        assert_eq!(
+            result["first_divergence"]["left_event"]["node_id"],
+            "event-600"
+        );
+        assert_eq!(
+            result["first_divergence"]["right_event"]["node_id"],
+            "event-600"
+        );
+
+        filter.anchor_sub_kind = Some("media_play".into());
+        for align in ["semantic", "signature"] {
+            let anchored = compare(align, &filter);
+            assert_eq!(anchored["anchor_offset_left"], 5);
+            assert_eq!(anchored["anchor_offset_right"], 5);
+            assert_eq!(anchored["matched_prefix_len"], 5);
+            assert_eq!(
+                anchored["first_divergence"]["left_event"]["node_id"],
+                "event-600"
+            );
+        }
+
+        filter.sub_kinds = vec!["media_stall".into(), "media_sample".into()];
+        filter.spa_nav_seq = Some(1);
+        filter.after_t_ms = Some(600.0);
+        filter.max_events = Some(1);
+        let limited = compare("semantic", &filter);
+        assert_eq!(limited["left_total_events"], 10);
+        assert_eq!(limited["right_total_events"], 10);
+        assert_eq!(limited["anchor_offset_left"], Value::Null);
+        assert_eq!(limited["anchor_offset_right"], Value::Null);
+        assert_eq!(
+            limited["condition_warnings"],
+            json!(["left_sequence_truncated", "right_sequence_truncated"])
+        );
+        assert_eq!(
+            limited["first_divergence"]["left_event"]["node_id"],
+            "event-600"
+        );
     }
 
     #[test]

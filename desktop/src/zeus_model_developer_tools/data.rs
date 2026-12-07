@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 use zephium_core::work::model::WorkModelTool;
 use zephium_engine::WebviewEngine;
 use zephium_store::zeus_research_db::{
-    ZeusResearchDb, EVIDENCE_KINDS, EVIDENCE_STANCES, HYPOTHESIS_STATUSES,
+    DivergenceFilter, ZeusResearchDb, EVIDENCE_KINDS, EVIDENCE_STANCES, HYPOTHESIS_STATUSES,
+    MAX_DIVERGENCE_SUB_KINDS, MAX_SEMANTIC_EVENTS,
 };
 
 use super::jobs::{Jobs, Owner};
@@ -231,6 +232,12 @@ pub(super) enum ResearchRequest {
         right_run_id: String,
         #[serde(default = "default_divergence_alignment")]
         align_by: String,
+        sub_kinds: Option<Vec<String>>,
+        media_session_id: Option<String>,
+        spa_nav_seq: Option<u64>,
+        after_t_ms: Option<f64>,
+        anchor_sub_kind: Option<String>,
+        max_events: Option<usize>,
     },
     #[serde(alias = "upsert_hypothesis")]
     SaveHypothesis {
@@ -713,7 +720,28 @@ pub(super) fn definition() -> WorkModelTool {
         ),
         (
             "align_by",
-            json!({"type":"string","enum":DIVERGENCE_ALIGNMENTS,"default":"signature","description":"Alignment for first_divergence. Semantic uses longest common subsequence over the first 256 events per run."}),
+            json!({"type":"string","enum":DIVERGENCE_ALIGNMENTS,"default":"signature","description":"Alignment for first_divergence. Semantic uses longest common subsequence over a bounded sequence of filtered events per run."}),
+        ),
+        (
+            "sub_kinds",
+            json!({"type":"array","items":{"type":"string"},"maxItems":MAX_DIVERGENCE_SUB_KINDS}),
+        ),
+        ("media_session_id", json!({"type":"string"})),
+        (
+            "spa_nav_seq",
+            json!({"type":"integer","minimum":0,"maximum":i64::MAX}),
+        ),
+        (
+            "after_t_ms",
+            json!({"type":"number","description":"Inclusive lower bound on event t_ms."}),
+        ),
+        (
+            "anchor_sub_kind",
+            json!({"type":"string","description":"Start comparison at the first matching event in each selected sequence when present."}),
+        ),
+        (
+            "max_events",
+            json!({"type":"integer","minimum":1,"maximum":MAX_SEMANTIC_EVENTS,"default":256,"description":"Maximum filtered events per run for semantic alignment."}),
         ),
         (
             "hypothesis_id",
@@ -1128,11 +1156,33 @@ fn parse_research(op: &str, args: &Value) -> Result<ResearchRequest, String> {
             left_run_id,
             right_run_id,
             align_by,
+            sub_kinds,
+            spa_nav_seq,
+            after_t_ms,
+            max_events,
+            ..
         } => {
             validate_id("left_run_id", left_run_id, 'r')?;
             validate_id("right_run_id", right_run_id, 'r')?;
             if !DIVERGENCE_ALIGNMENTS.contains(&align_by.as_str()) {
                 return Err("Invalid align_by: expected signature, sub_kind or semantic.".into());
+            }
+            if sub_kinds
+                .as_ref()
+                .is_some_and(|kinds| kinds.len() > MAX_DIVERGENCE_SUB_KINDS)
+            {
+                return Err("Invalid sub_kinds: expected at most 32 items.".into());
+            }
+            if spa_nav_seq.is_some_and(|sequence| i64::try_from(sequence).is_err()) {
+                return Err(
+                    "Invalid spa_nav_seq: expected an integer in the signed 64-bit range.".into(),
+                );
+            }
+            if after_t_ms.is_some_and(|time| !time.is_finite()) {
+                return Err("Invalid after_t_ms: expected a finite number.".into());
+            }
+            if max_events.is_some_and(|limit| !(1..=MAX_SEMANTIC_EVENTS).contains(&limit)) {
+                return Err("Invalid max_events: expected 1 to 2048.".into());
             }
         }
         ResearchRequest::Sql {
@@ -1595,8 +1645,30 @@ fn execute_research(
             left_run_id,
             right_run_id,
             align_by,
+            sub_kinds,
+            media_session_id,
+            spa_nav_seq,
+            after_t_ms,
+            anchor_sub_kind,
+            max_events,
         } => db
-            .find_first_divergence(key, &left_run_id, &right_run_id, &align_by)?
+            .find_first_divergence_filtered(
+                key,
+                &left_run_id,
+                &right_run_id,
+                &align_by,
+                &DivergenceFilter {
+                    sub_kinds: sub_kinds.unwrap_or_default(),
+                    media_session_id,
+                    spa_nav_seq: spa_nav_seq
+                        .map(i64::try_from)
+                        .transpose()
+                        .map_err(|error| format!("Invalid spa_nav_seq: {error}"))?,
+                    after_t_ms,
+                    anchor_sub_kind,
+                    max_events,
+                },
+            )?
             .ok_or_else(|| "One or both runs are unavailable in this scope.".into()),
         ResearchRequest::SaveHypothesis {
             hypothesis_id,
@@ -2096,6 +2168,18 @@ mod tests {
             assert!(parse(&request).is_err(), "{request}");
         }
         assert!(parse(&json!({"op":"get_run","run_id":long_run_id})).is_ok());
+    }
+
+    #[test]
+    fn first_divergence_parses_filters_and_rejects_oversized_limits() {
+        let mut request = json!({
+            "op":"first_divergence","left_run_id":"r1","right_run_id":"r2","align_by":"semantic",
+            "sub_kinds":["media_stall"],"media_session_id":"s2","spa_nav_seq":2,
+            "after_t_ms":600.5,"anchor_sub_kind":"media_stall","max_events":2048
+        });
+        assert!(parse(&request).is_ok());
+        request["max_events"] = json!(2049);
+        assert!(parse(&request).err().unwrap().contains("max_events"));
     }
 
     #[test]

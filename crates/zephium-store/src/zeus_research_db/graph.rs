@@ -2,7 +2,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use rusqlite::{params, Connection, OptionalExtension, Row};
+use rusqlite::{
+    params, params_from_iter, types::Value as SqlValue, Connection, OptionalExtension, Row,
+};
 use serde_json::{json, Map, Value};
 use url::Url;
 use zephium_core::time::json_u64_ms;
@@ -13,7 +15,19 @@ const EVENT_COLUMNS: &str = "e.id,e.event_id,e.parent_event_id,e.run_id,e.layer,
     e.epoch_ms,e.nav_id,e.request_id,e.media_session_id,e.tab_id,e.context_id,e.payload_json,
     e.event_epoch_ms,e.collected_epoch_ms";
 const MAX_NEIGHBORHOOD: usize = 4096;
-const MAX_SEMANTIC_EVENTS: usize = 256;
+const DEFAULT_SEMANTIC_EVENTS: usize = 256;
+pub const MAX_SEMANTIC_EVENTS: usize = 2048;
+pub const MAX_DIVERGENCE_SUB_KINDS: usize = 32;
+
+#[derive(Clone, Debug, Default)]
+pub struct DivergenceFilter {
+    pub sub_kinds: Vec<String>,
+    pub media_session_id: Option<String>,
+    pub spa_nav_seq: Option<i64>,
+    pub after_t_ms: Option<f64>,
+    pub anchor_sub_kind: Option<String>,
+    pub max_events: Option<usize>,
+}
 // Leave room for the owner bridge envelope and graph metadata.
 const MAX_GRAPH_BYTES: usize = 384 * 1024;
 const SIGNATURE_FIELDS: &[&str] = &[
@@ -1063,6 +1077,23 @@ impl ZeusResearchDb {
         right_run_id: &str,
         align_by: &str,
     ) -> Result<Option<Value>, String> {
+        self.find_first_divergence_filtered(
+            scope_key,
+            left_run_id,
+            right_run_id,
+            align_by,
+            &DivergenceFilter::default(),
+        )
+    }
+
+    pub fn find_first_divergence_filtered(
+        &self,
+        scope_key: &str,
+        left_run_id: &str,
+        right_run_id: &str,
+        align_by: &str,
+        filter: &DivergenceFilter,
+    ) -> Result<Option<Value>, String> {
         let align_by = if align_by.is_empty() {
             "signature"
         } else {
@@ -1071,35 +1102,75 @@ impl ZeusResearchDb {
         if !matches!(align_by, "signature" | "sub_kind" | "semantic") {
             return Err("Invalid first divergence alignment.".into());
         }
+        if filter.sub_kinds.len() > MAX_DIVERGENCE_SUB_KINDS {
+            return Err("Invalid sub_kinds: expected at most 32 items.".into());
+        }
+        if filter.after_t_ms.is_some_and(|time| !time.is_finite()) {
+            return Err("Invalid after_t_ms: expected a finite number.".into());
+        }
+        let max_events = filter
+            .max_events
+            .unwrap_or(DEFAULT_SEMANTIC_EVENTS)
+            .clamp(1, MAX_SEMANTIC_EVENTS);
+        let mut predicate = "e.scope_key=?1 AND e.run_id=?2".to_owned();
+        let mut bindings = vec![SqlValue::Text(scope_key.into()), SqlValue::Null];
+        if !filter.sub_kinds.is_empty() {
+            let placeholders = vec!["?"; filter.sub_kinds.len()].join(",");
+            predicate.push_str(&format!(" AND e.sub_kind IN ({placeholders})"));
+            bindings.extend(filter.sub_kinds.iter().cloned().map(SqlValue::Text));
+        }
+        if let Some(session) = &filter.media_session_id {
+            predicate.push_str(" AND e.media_session_id = ?");
+            bindings.push(SqlValue::Text(session.clone()));
+        }
+        if let Some(sequence) = filter.spa_nav_seq {
+            predicate.push_str(
+                " AND CAST(json_extract(e.payload_json, '$.spa_nav_seq') AS INTEGER) = ?",
+            );
+            bindings.push(SqlValue::Integer(sequence));
+        }
+        if let Some(time) = filter.after_t_ms {
+            predicate.push_str(
+                " AND json_type(e.payload_json, '$.t_ms') IN ('integer','real')
+                AND json_extract(e.payload_json, '$.t_ms') >= ?",
+            );
+            bindings.push(SqlValue::Real(time));
+        }
+        let run_bindings = |id: &str| {
+            let mut values = bindings.clone();
+            values[1] = SqlValue::Text(id.into());
+            values
+        };
+        let left_bindings = run_bindings(left_run_id);
+        let right_bindings = run_bindings(right_run_id);
         let conn = self.connection()?;
         let tx = conn.unchecked_transaction().map_err(db_error)?;
-        let metadata = |id| -> Result<Option<RunConditions>, String> {
-            tx.query_row(
-                "SELECT degraded,(SELECT count(*) FROM events e WHERE e.scope_key=r.scope_key
-                    AND e.run_id=r.run_id), build_id,navigation_kind,initial_visibility,
-                    visibility_confounded FROM runs r WHERE scope_key=?1 AND run_id=?2",
-                params![scope_key, id],
-                |r| {
-                    Ok(RunConditions {
-                        degraded: r.get(0)?,
-                        count: r.get(1)?,
-                        build: r.get(2)?,
-                        navigation: r.get(3)?,
-                        initial_visibility: r.get(4)?,
-                        visibility_confounded: r.get(5)?,
-                    })
-                },
-            )
+        let metadata_sql = format!(
+            "SELECT degraded,(SELECT count(*) FROM events e WHERE {predicate}),
+                build_id,navigation_kind,initial_visibility,visibility_confounded
+                FROM runs r WHERE scope_key=?1 AND run_id=?2"
+        );
+        let metadata = |values: &[SqlValue]| -> Result<Option<RunConditions>, String> {
+            tx.query_row(&metadata_sql, params_from_iter(values), |r| {
+                Ok(RunConditions {
+                    degraded: r.get(0)?,
+                    count: r.get(1)?,
+                    build: r.get(2)?,
+                    navigation: r.get(3)?,
+                    initial_visibility: r.get(4)?,
+                    visibility_confounded: r.get(5)?,
+                })
+            })
             .optional()
             .map_err(db_error)
         };
-        let (Some(left_run), Some(right_run)) = (metadata(left_run_id)?, metadata(right_run_id)?)
+        let (Some(left_run), Some(right_run)) =
+            (metadata(&left_bindings)?, metadata(&right_bindings)?)
         else {
             return Ok(None);
         };
         let sql = format!(
-            "SELECT {EVENT_COLUMNS} FROM events e WHERE e.scope_key=?1 AND e.run_id=?2
-            ORDER BY e.epoch_ms,e.id"
+            "SELECT {EVENT_COLUMNS} FROM events e WHERE {predicate} ORDER BY e.epoch_ms,e.id"
         );
         let build = super::build_comparison(left_run.build.as_deref(), right_run.build.as_deref());
         let mut warnings = Vec::new();
@@ -1129,11 +1200,11 @@ impl ZeusResearchDb {
                 "right_visibility_confounded",
             ),
             (
-                align_by == "semantic" && left_run.count > MAX_SEMANTIC_EVENTS,
+                align_by == "semantic" && left_run.count > max_events,
                 "left_sequence_truncated",
             ),
             (
-                align_by == "semantic" && right_run.count > MAX_SEMANTIC_EVENTS,
+                align_by == "semantic" && right_run.count > max_events,
                 "right_sequence_truncated",
             ),
         ] {
@@ -1149,22 +1220,70 @@ impl ZeusResearchDb {
                 "left_event_count":left_run.count,"right_event_count":right_run.count}
         });
         if align_by == "semantic" {
-            let mut stmt = tx.prepare(&format!("{sql} LIMIT ?3")).map_err(db_error)?;
-            let mut read = |id: &str| {
-                stmt.query_map(params![scope_key, id, MAX_SEMANTIC_EVENTS], event_row)
+            let mut stmt = tx.prepare(&format!("{sql} LIMIT ?")).map_err(db_error)?;
+            let mut read = |mut values: Vec<SqlValue>| {
+                values.push(SqlValue::Integer(max_events as i64));
+                stmt.query_map(params_from_iter(values), event_row)
                     .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
                     .map_err(db_error)
             };
-            semantic_comparison(&mut result, &read(left_run_id)?, &read(right_run_id)?);
+            let left = read(left_bindings)?;
+            let right = read(right_bindings)?;
+            let anchor_offset = |events: &[Event]| {
+                filter.anchor_sub_kind.as_ref().and_then(|anchor| {
+                    events
+                        .iter()
+                        .position(|event| event.sub_kind.as_ref() == Some(anchor))
+                })
+            };
+            let (left_offset, right_offset) = (anchor_offset(&left), anchor_offset(&right));
+            if filter.anchor_sub_kind.is_some() {
+                result["anchor_offset_left"] = json!(left_offset);
+                result["anchor_offset_right"] = json!(right_offset);
+            }
+            semantic_comparison(
+                &mut result,
+                &left[left_offset.unwrap_or(0)..],
+                &right[right_offset.unwrap_or(0)..],
+            );
             return Ok(Some(result));
         }
+        let mut left_bindings = left_bindings;
+        let mut right_bindings = right_bindings;
+        let sql = if let Some(anchor) = &filter.anchor_sub_kind {
+            let mut anchor_stmt = tx
+                .prepare(&format!(
+                    "SELECT position FROM (
+                    SELECT e.sub_kind, row_number() OVER (ORDER BY e.epoch_ms,e.id) - 1 AS position
+                    FROM events e WHERE {predicate}
+                ) WHERE sub_kind = ? ORDER BY position LIMIT 1"
+                ))
+                .map_err(db_error)?;
+            for (values, key) in [
+                (&mut left_bindings, "anchor_offset_left"),
+                (&mut right_bindings, "anchor_offset_right"),
+            ] {
+                values.push(SqlValue::Text(anchor.clone()));
+                let offset: Option<i64> = anchor_stmt
+                    .query_row(params_from_iter(values.iter()), |row| row.get(0))
+                    .optional()
+                    .map_err(db_error)?;
+                result[key] = json!(offset);
+                if let Some(last) = values.last_mut() {
+                    *last = SqlValue::Integer(offset.unwrap_or(0));
+                }
+            }
+            format!("{sql} LIMIT -1 OFFSET ?")
+        } else {
+            sql
+        };
         let mut left_stmt = tx.prepare(&sql).map_err(db_error)?;
         let mut right_stmt = tx.prepare(&sql).map_err(db_error)?;
         let mut left_rows = left_stmt
-            .query(params![scope_key, left_run_id])
+            .query(params_from_iter(left_bindings))
             .map_err(db_error)?;
         let mut right_rows = right_stmt
-            .query(params![scope_key, right_run_id])
+            .query(params_from_iter(right_bindings))
             .map_err(db_error)?;
         let mut prefix_tail = VecDeque::new();
         let mut index = 0;
