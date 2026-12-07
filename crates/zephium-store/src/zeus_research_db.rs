@@ -3163,6 +3163,45 @@ mod tests {
     }
 
     #[test]
+    fn event_graph_exact_reverse_ancestry_survives_neighborhood_cap() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let mut events: Vec<_> = (0..4097)
+            .map(|index| json!({"event_id":format!("unrelated-{index}"),"epoch_ms":index}))
+            .collect();
+        events.push(json!({"event_id":"ancestor-0","epoch_ms":4097}));
+        for index in 1..=5 {
+            events.push(json!({
+                "event_id":format!("ancestor-{index}"),
+                "parent_event_id":format!("ancestor-{}", index - 1),
+                "epoch_ms":4097 + index
+            }));
+        }
+        db.upsert_run("scope", "r1", "observe", 0, None, None, None, "{}", &events)
+            .unwrap();
+        let graph = db
+            .traverse_event_graph(
+                "scope",
+                Some("r1"),
+                Some("ancestor-5"),
+                None,
+                None,
+                "reverse",
+                5,
+                20,
+                false,
+            )
+            .unwrap();
+        let completeness = &graph["completeness"];
+        assert_eq!(completeness["returned_nodes"], 6);
+        assert_eq!(completeness["returned_edges"], 5);
+        assert_eq!(completeness["seed_ancestry_complete"], true);
+        assert_eq!(completeness["neighborhood_capped"], true);
+        assert_eq!(completeness["depth_capped"], false);
+        assert_eq!(completeness["node_limit_capped"], false);
+        assert_eq!(completeness["byte_budget_capped"], false);
+    }
+
+    #[test]
     fn event_graph_traverses_scoped_evidence_in_both_directions() {
         let db = ZeusResearchDb::open_in_memory().unwrap();
         let events = [

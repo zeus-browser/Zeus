@@ -735,7 +735,7 @@ impl ZeusResearchDb {
         // An exact seed and confirmed edges can be resolved entirely by indexes.
         // Correlated edges still use the existing bounded chronological neighborhood.
         let exact = seed_event_id.is_some() && !include_correlated;
-        let (mut events, seed_rows, total) = {
+        let (mut events, seed_rows, total, exact_neighborhood_capped) = {
             // Seed filters intersect. The indexed union expands the matched seeds
             // into their run, navigation and request neighborhoods within scope.
             let seed_source = match (seed_event_id, seed_request_id, seed_nav_id) {
@@ -752,19 +752,23 @@ impl ZeusResearchDb {
                       AND (?5 IS NULL OR nav_id=?5)
                 )"
             );
+            let neighborhood = "
+                    SELECT id FROM seeds
+                    UNION ALL SELECT e.id FROM (SELECT DISTINCT run_id FROM seeds) s
+                        JOIN events e ON e.scope_key=?1 AND e.run_id=s.run_id
+                    UNION ALL SELECT e.id FROM (SELECT DISTINCT nav_id FROM seeds) s
+                        JOIN events e ON e.scope_key=?1 AND e.nav_id=s.nav_id AND s.nav_id<>''
+                    UNION ALL SELECT e.id FROM (SELECT DISTINCT request_id FROM seeds) s
+                        JOIN events e ON e.scope_key=?1 AND e.request_id=s.request_id AND s.request_id<>''";
             let sql = if exact {
-                format!("{seeds} SELECT {EVENT_COLUMNS},1 AS is_seed,count(*) OVER () AS neighborhood_size
+                // Check the cap using IDs only. Exact traversal still loads only seed rows.
+                format!("{seeds} SELECT {EVENT_COLUMNS},1 AS is_seed,count(*) OVER () AS neighborhood_size,
+                    (SELECT count(*) > ?7 FROM (
+                        SELECT DISTINCT id FROM ({neighborhood}) LIMIT (?7 + 1)
+                    )) AS neighborhood_capped
                     FROM seeds s JOIN events e ON e.id=s.id ORDER BY e.epoch_ms,e.id LIMIT ?7")
             } else {
-                format!("{seeds}, neighborhood AS (
-                    SELECT id FROM seeds
-                    UNION SELECT e.id FROM (SELECT DISTINCT run_id FROM seeds) s
-                        JOIN events e ON e.scope_key=?1 AND e.run_id=s.run_id
-                    UNION SELECT e.id FROM (SELECT DISTINCT nav_id FROM seeds) s
-                        JOIN events e ON e.scope_key=?1 AND e.nav_id=s.nav_id AND s.nav_id<>''
-                    UNION SELECT e.id FROM (SELECT DISTINCT request_id FROM seeds) s
-                        JOIN events e ON e.scope_key=?1 AND e.request_id=s.request_id AND s.request_id<>''
-                )
+                format!("{seeds}, neighborhood AS (SELECT DISTINCT id FROM ({neighborhood}))
                 SELECT {EVENT_COLUMNS},s.id IS NOT NULL AS is_seed,count(*) OVER () AS neighborhood_size
                 FROM neighborhood n JOIN events e ON e.id=n.id LEFT JOIN seeds s ON s.id=e.id
                 ORDER BY is_seed DESC,e.epoch_ms,e.id LIMIT ?7")
@@ -783,8 +787,12 @@ impl ZeusResearchDb {
                 .map_err(db_error)?;
             let mut events = Vec::new();
             let mut total = 0;
+            let mut exact_neighborhood_capped = false;
             while let Some(row) = rows.next().map_err(db_error)? {
                 total = row.get("neighborhood_size").map_err(db_error)?;
+                if exact {
+                    exact_neighborhood_capped = row.get("neighborhood_capped").map_err(db_error)?;
+                }
                 events.push((
                     event_row(row).map_err(db_error)?,
                     row.get::<_, bool>("is_seed").map_err(db_error)?,
@@ -802,7 +810,7 @@ impl ZeusResearchDb {
                     event
                 })
                 .collect::<Vec<_>>();
-            (events, seed_rows, total)
+            (events, seed_rows, total, exact_neighborhood_capped)
         };
         let sparse = observed_edges(&events, total == events.len(), include_correlated);
         let mut reverse = vec![Vec::new(); events.len()];
@@ -821,9 +829,16 @@ impl ZeusResearchDb {
         let mut visited = HashSet::new();
         let mut nodes = Vec::new();
         let mut seed_node_ids = Vec::new();
-        let mut truncated = total > events.len();
+        let initial_rows_capped = total > neighborhood_len;
+        let neighborhood_capped = initial_rows_capped || exact_neighborhood_capped;
+        let mut node_limit_capped = false;
+        let mut byte_budget_capped = false;
         let mut bytes = 0;
-        let mut add_node = |event: &Event, seed: bool, has_parent: bool| -> Result<bool, String> {
+        let mut add_node = |event: &Event,
+                            seed: bool,
+                            has_parent: bool,
+                            node_limit_capped: &mut bool|
+         -> Result<bool, String> {
             let mut summary = event.summary();
             if let Some(stack) = event.payload.get("caller_stack") {
                 summary["caller_stack"] = stack.clone();
@@ -851,7 +866,11 @@ impl ZeusResearchDb {
             let size = summary.to_string().len()
                 + seed_id.as_ref().map_or(0, |id| json!(id).to_string().len())
                 + 2;
-            if nodes.len() >= max_nodes || bytes + size > MAX_GRAPH_BYTES {
+            let node_limit = nodes.len() >= max_nodes;
+            let byte_budget = bytes + size > MAX_GRAPH_BYTES;
+            *node_limit_capped |= node_limit;
+            byte_budget_capped |= byte_budget;
+            if node_limit || byte_budget {
                 return Ok(false);
             }
             bytes += size;
@@ -879,8 +898,12 @@ impl ZeusResearchDb {
         };
         for index in seed_rows {
             let event = &events[index];
-            if !add_node(event, true, parent_status(index, event)?)? {
-                truncated = true;
+            if !add_node(
+                event,
+                true,
+                parent_status(index, event)?,
+                &mut node_limit_capped,
+            )? {
                 break;
             }
             visited.insert(index);
@@ -899,7 +922,7 @@ impl ZeusResearchDb {
                 let direct = if forward {
                     let children = direct_children(&tx, scope_key, event, max_nodes + 1)?;
                     if children.len() > max_nodes {
-                        truncated = true;
+                        node_limit_capped = true;
                     }
                     children
                 } else {
@@ -917,7 +940,7 @@ impl ZeusResearchDb {
                 }
                 if exact {
                     let related = directly_related(&tx, scope_key, event, forward, max_nodes + 1)?;
-                    truncated |= related.len() > max_nodes;
+                    node_limit_capped |= related.len() > max_nodes;
                     indexed.extend(related);
                 }
                 let mut links = Vec::new();
@@ -971,9 +994,8 @@ impl ZeusResearchDb {
                         let parent = (forward
                             && matches!(basis, Basis::Parent | Basis::AsyncRegistration))
                             || parent_status(other, event)?;
-                        if !add_node(event, false, parent)? {
+                        if !add_node(event, false, parent, &mut node_limit_capped)? {
                             omitted.insert(other);
-                            truncated = true;
                             continue;
                         }
                         visited.insert(other);
@@ -990,7 +1012,7 @@ impl ZeusResearchDb {
                 }
             }
         }
-        truncated |= depth_boundary
+        let depth_capped = depth_boundary
             .into_iter()
             .any(|index| !visited.contains(&index));
         let mut edges = Vec::new();
@@ -1008,15 +1030,29 @@ impl ZeusResearchDb {
             });
             bytes += edge.to_string().len() + 1;
             if bytes > MAX_GRAPH_BYTES {
-                truncated = true;
+                byte_budget_capped = true;
                 break;
             }
             edges.push(edge);
         }
+        let traversal_capped = depth_capped || node_limit_capped || byte_budget_capped;
+        let seed_ancestry_complete =
+            !traversal_capped && (!neighborhood_capped || exact && direction != "forward");
+        // Historically exact traversal reported only caps on the rows it used.
+        let truncated = initial_rows_capped || traversal_capped;
         Ok(json!({
             "ok":true,"direction":direction,"max_depth":max_depth,"include_correlated":include_correlated,
             "seed_node_ids":seed_node_ids,"nodes":nodes,"edges":edges,"truncated":truncated,
-            "completeness":{"total_nodes_in_scope":(!exact).then_some(total),"returned_nodes":nodes.len(),"returned_edges":edges.len()}
+            "completeness":{
+                "total_nodes_in_scope":(!exact).then_some(total),
+                "returned_nodes":nodes.len(),
+                "returned_edges":edges.len(),
+                "seed_ancestry_complete":seed_ancestry_complete,
+                "neighborhood_capped":neighborhood_capped,
+                "depth_capped":depth_capped,
+                "node_limit_capped":node_limit_capped,
+                "byte_budget_capped":byte_budget_capped
+            }
         }))
     }
 
