@@ -154,31 +154,37 @@ fn encode_image(
         area_rgba(bytes, actual, channels, (width, height))?
     };
     drop(decoded);
-    let mut encoded = OutputSink(Vec::new());
-    image::codecs::png::PngEncoder::new(&mut encoded)
-        .write_image(&small, width, height, image::ExtendedColorType::Rgba8)
-        .ok()?;
+    let mut encoded = OutputSink(Vec::with_capacity(64 * 1024));
+    image::codecs::png::PngEncoder::new_with_quality(
+        &mut encoded,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    )
+    .write_image(&small, width, height, image::ExtendedColorType::Rgba8)
+    .ok()?;
     Some((width, height, encoded.0))
 }
 
-/// Exact integer overlap in units of 1/target source pixels. Each axis has
-/// at most source+target entries, so the tables remain below 160KiB in total.
-fn axis_weights(source: u32, target: u32) -> Vec<Vec<(u32, u64)>> {
-    (0..target)
-        .map(|out| {
-            let left = u64::from(out) * u64::from(source);
-            let right = u64::from(out + 1) * u64::from(source);
-            let start = left / u64::from(target);
-            let end = right.div_ceil(u64::from(target));
-            (start..end)
-                .map(|pixel| {
-                    let pixel_left = pixel * u64::from(target);
-                    let pixel_right = (pixel + 1) * u64::from(target);
-                    (pixel as u32, right.min(pixel_right) - left.max(pixel_left))
-                })
-                .collect()
-        })
-        .collect()
+/// Exact integer overlap in units of 1/target source pixels.
+fn axis_weights(source: u32, target: u32) -> (Vec<(usize, u64)>, Vec<usize>) {
+    let mut weights = Vec::with_capacity(source as usize + target as usize);
+    let mut offsets = Vec::with_capacity(target as usize + 1);
+    let target = u64::from(target);
+    for out in 0..target {
+        offsets.push(weights.len());
+        let left = out * u64::from(source);
+        let right = (out + 1) * u64::from(source);
+        for pixel in left / target..right.div_ceil(target) {
+            let pixel_left = pixel * target;
+            let pixel_right = pixel_left + target;
+            weights.push((
+                pixel as usize,
+                right.min(pixel_right) - left.max(pixel_left),
+            ));
+        }
+    }
+    offsets.push(weights.len());
+    (weights, offsets)
 }
 
 fn area_rgba(
@@ -204,31 +210,45 @@ fn area_rgba_region(
     {
         return None;
     }
-    let horizontal = axis_weights(width, target.0);
-    let vertical = axis_weights(height, target.1);
-    let mut small = vec![0_u8; target.0 as usize * target.1 as usize * 4];
+    let (horizontal, column_offsets) = axis_weights(width, target.0);
+    let (vertical, row_offsets) = axis_weights(height, target.1);
+    let output_width = target.0 as usize;
+    let mut intermediate = vec![[0_u64; 4]; height as usize * output_width];
+    // Keep premultiplied sums unnormalized until both axes have been applied.
+    for sy in top..top + height {
+        let start = (sy as usize * source.0 as usize + left as usize) * channels;
+        let row = bytes.get(start..start + width as usize * channels)?;
+        for (x, offsets) in column_offsets.windows(2).enumerate() {
+            let sums = &mut intermediate[(sy - top) as usize * output_width + x];
+            for &(sx, weight) in &horizontal[offsets[0]..offsets[1]] {
+                let start = sx * channels;
+                let alpha = if channels == 4 {
+                    u64::from(row[start + 3])
+                } else {
+                    255
+                };
+                let weighted_alpha = alpha * weight;
+                sums[0] += u64::from(row[start]) * weighted_alpha;
+                sums[1] += u64::from(row[start + 1]) * weighted_alpha;
+                sums[2] += u64::from(row[start + 2]) * weighted_alpha;
+                sums[3] += weighted_alpha;
+            }
+        }
+    }
+
+    let mut small = vec![0_u8; output_width * target.1 as usize * 4];
     let total = u64::from(width) * u64::from(height);
-    for (y, rows) in vertical.iter().enumerate() {
-        for (x, columns) in horizontal.iter().enumerate() {
+    for (y, offsets) in row_offsets.windows(2).enumerate() {
+        let rows = &vertical[offsets[0]..offsets[1]];
+        for x in 0..output_width {
             let mut sums = [0_u64; 4];
-            for &(sy, weight_y) in rows {
-                for &(sx, weight_x) in columns {
-                    let start =
-                        ((sy + top) as usize * source.0 as usize + (sx + left) as usize) * channels;
-                    let pixel = bytes.get(start..start + channels)?;
-                    let alpha = if channels == 4 {
-                        u64::from(pixel[3])
-                    } else {
-                        255
-                    };
-                    let weighted_alpha = alpha * weight_x * weight_y;
-                    sums[0] += u64::from(pixel[0]) * weighted_alpha;
-                    sums[1] += u64::from(pixel[1]) * weighted_alpha;
-                    sums[2] += u64::from(pixel[2]) * weighted_alpha;
-                    sums[3] += weighted_alpha;
+            for &(sy, weight) in rows {
+                let pixel = intermediate[sy * output_width + x];
+                for channel in 0..4 {
+                    sums[channel] += pixel[channel] * weight;
                 }
             }
-            let out = (y * target.0 as usize + x) * 4;
+            let out = (y * output_width + x) * 4;
             for channel in 0..3 {
                 small[out + channel] = (sums[channel] + sums[3] / 2)
                     .checked_div(sums[3])
@@ -263,3 +283,33 @@ impl Write for OutputSink {
 #[cfg(test)]
 #[path = "work_frame_image_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn fractional_rgba_region_encodes_exact_pixels() {
+    use crate::platform::{record_media::Crop, semantic_pixel_privacy::PixelPrivacyProof};
+
+    let proof =
+        PixelPrivacyProof::decode(br#"{"v":1,"r":1,"c":true,"w":6,"h":6,"x":0,"y":0}"#).unwrap();
+    let crop = Crop {
+        proof,
+        rect: [0.75, 0.75, 2.25, 2.25],
+    };
+    let mut source = image::RgbaImage::from_pixel(8, 8, image::Rgba([0, 255, 0, 0]));
+    source.put_pixel(1, 1, image::Rgba([0, 0, 255, 255]));
+    source.put_pixel(2, 2, image::Rgba([255, 0, 0, 128]));
+    source.put_pixel(4, 4, image::Rgba([0, 255, 0, 255]));
+    let mut png = Cursor::new(Vec::new());
+    source.write_to(&mut png, ImageFormat::Png).unwrap();
+
+    let (width, height, bytes) = region(png.into_inner(), (8, 8), crop).unwrap();
+    assert_eq!((width, height), (2, 2));
+    let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(decoded.dimensions(), (2, 2));
+    assert_eq!(
+        decoded.as_raw().as_slice(),
+        [28, 0, 227, 128, 255, 0, 0, 14, 255, 0, 0, 14, 255, 0, 0, 14]
+    );
+}

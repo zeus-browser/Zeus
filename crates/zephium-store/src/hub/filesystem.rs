@@ -285,7 +285,9 @@ pub(super) fn configure(conn: &Connection) -> rusqlite::Result<()> {
          PRAGMA temp_store=MEMORY;
          PRAGMA journal_size_limit=4194304;
          PRAGMA wal_autocheckpoint=1000;
-         PRAGMA busy_timeout=5000;",
+         PRAGMA busy_timeout=5000;
+         PRAGMA cache_size=-8192;
+         PRAGMA mmap_size=16777216;",
     )
 }
 
@@ -295,7 +297,11 @@ pub(super) fn configure(conn: &Connection) -> rusqlite::Result<()> {
 /// the session, keeps FULL.
 pub(super) fn configure_profile(conn: &Connection) -> rusqlite::Result<()> {
     configure(conn)?;
-    conn.execute_batch("PRAGMA synchronous=NORMAL;")
+    conn.execute_batch(
+        "PRAGMA synchronous=NORMAL;
+         PRAGMA cache_size=-16384;
+         PRAGMA mmap_size=67108864;",
+    )
 }
 
 pub(super) fn configure_validation(conn: &Connection) -> rusqlite::Result<()> {
@@ -447,6 +453,16 @@ mod tests {
             .query_row("PRAGMA synchronous", [], |row| row.get(0))
             .unwrap();
         assert_eq!(synchronous, 1);
+        for (pragma, expected) in [
+            ("cache_size", -16384_i64),
+            ("secure_delete", 1),
+            ("cell_size_check", 1),
+        ] {
+            let actual: i64 = connection
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
     }
 
     #[test]
