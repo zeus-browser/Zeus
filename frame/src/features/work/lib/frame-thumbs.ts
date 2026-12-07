@@ -41,7 +41,6 @@ async function decode(url: string, width: number): Promise<ImageBitmap | null> {
   const image = new Image();
   image.decoding = "async";
   image.src = thumbSrc(url, width);
-  let scratch: HTMLCanvasElement | null = null;
   try {
     await image.decode();
     if (!image.naturalWidth) return null;
@@ -49,19 +48,20 @@ async function decode(url: string, width: number): Promise<ImageBitmap | null> {
     // once per generation, without a second resize or a lossy JPEG round trip.
     if (FRAME.test(url)) return await createImageBitmap(image);
     const scale = Math.min(1, pixelsOf(width) / image.naturalWidth);
-    scratch = document.createElement("canvas");
-    scratch.width = Math.max(1, Math.round(image.naturalWidth * scale));
-    scratch.height = Math.max(1, Math.round(image.naturalHeight * scale));
-    const context = scratch.getContext("2d", SOFT);
-    if (!context) return null;
-    context.imageSmoothingQuality = "high";
-    context.drawImage(image, 0, 0, scratch.width, scratch.height);
-    return await createImageBitmap(scratch);
+    const resizeWidth = Math.max(1, Math.round(image.naturalWidth * scale));
+    const resizeHeight = Math.max(1, Math.round(image.naturalHeight * scale));
+    if (resizeWidth === image.naturalWidth && resizeHeight === image.naturalHeight) {
+      return await createImageBitmap(image);
+    }
+    return await createImageBitmap(image, {
+      resizeWidth,
+      resizeHeight,
+      resizeQuality: "high",
+    });
   } catch {
     return null;
   } finally {
     image.src = "";
-    if (scratch) drop(scratch);
   }
 }
 
@@ -128,6 +128,8 @@ function evict() {
   }
 }
 
+let lastHitRefresh = 0;
+
 /** The frame's thumbnail at a width, made once and kept among the most recently used. */
 function frameThumbnail(url: string, width: number): Promise<ImageBitmap | null> {
   const key = FRAME.test(url) ? url : `${width}|${url}`;
@@ -135,6 +137,11 @@ function frameThumbnail(url: string, width: number): Promise<ImageBitmap | null>
   if (hit) {
     kept.delete(key);
     kept.set(key, hit);
+    const now = Date.now();
+    if (shown > 0 && now - lastHitRefresh >= 5000) {
+      lastHitRefresh = now;
+      releaseLater(STILL_MS);
+    }
     return hit.bitmap;
   }
   releaseLater(shown ? STILL_MS : LEFT_MS);
@@ -175,12 +182,14 @@ export function thumbnail(canvas: HTMLCanvasElement, frame: Thumb) {
         // Keep DOM canvas pixels at their display size too: the shared bitmap
         // budget does not include each card's software backing store.
         const scale = FRAME.test(url) ? Math.min(1, pixelsOf(width) / bitmap.width) : 1;
-        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        const nextW = Math.max(1, Math.round(bitmap.width * scale));
+        const nextH = Math.max(1, Math.round(bitmap.height * scale));
+        if (canvas.width !== nextW) canvas.width = nextW;
+        if (canvas.height !== nextH) canvas.height = nextH;
         const context = canvas.getContext("2d", SOFT);
         if (context) {
           context.imageSmoothingQuality = "high";
-          context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+          context.drawImage(bitmap, 0, 0, nextW, nextH);
         }
       } catch {
         // A copy let go before it was drawn: the window keeps its sheet.
