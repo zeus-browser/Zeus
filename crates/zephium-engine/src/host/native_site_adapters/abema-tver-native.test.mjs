@@ -288,6 +288,45 @@ test('ABEMA CM overlay retargets a separate short video and protects the long-fo
   assert.equal(content.style.visibility, '');
 });
 
+test('ABEMA idle probes share media geometry and find player-local CM without scanning the document', () => {
+  const h = host('abema.tv', '/video/episode/abc');
+  const queries = new Map();
+  const body = { tagName: 'BODY' };
+  let overlays = [], mediaRects = 0, overlayRects = 0;
+  const player = {
+    id: 'fluffy-video-view', parentElement: body,
+    querySelectorAll: selector => selector === '*' ? overlays : [],
+  };
+  const content = video(player, 1400);
+  content.getBoundingClientRect = () => { mediaRects++; return bounds(); };
+  h.document.querySelectorAll = selector => {
+    queries.set(selector, (queries.get(selector) || 0) + 1);
+    return selector === 'video' ? [content] : [];
+  };
+  vm.runInContext(abema, h.ctx, { timeout: 1000 });
+  assert.equal(h.intervals.length, 0);
+  assert.equal(h.timers.size, 1);
+  queries.clear();
+  mediaRects = 0;
+  h.fireTimer(1000);
+  assert.equal(queries.get('video'), 1);
+  assert.equal(queries.has('*'), false);
+  assert.equal(mediaRects, 1);
+  assert.equal(h.intervals.length, 0);
+
+  overlays = [
+    { textContent: 'CM', getBoundingClientRect() { overlayRects++; return bounds(130, 560, 30, 30); } },
+    { textContent: '0:15', getBoundingClientRect() { overlayRects++; return bounds(170, 560, 60, 30); } },
+  ];
+  h.mediaEvent('canplay', content);
+  assert.equal(queries.has('*'), false);
+  assert.equal(overlayRects, 2);
+  assert.equal(h.documentElement.getAttribute('data-zeus-abema-ad'), '1');
+  assert.equal(h.intervals.length, 1);
+  assert.equal(h.timers.size, 0);
+  assert.equal(content.muted, false);
+});
+
 test('ABEMA fails closed on an unrelated host and inside a subframe', () => {
   for (const h of [host('abema.tv.attacker.test', '/video/episode/abc'),
                    host('abema.tv', '/video/episode/abc')]) {
