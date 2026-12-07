@@ -1409,6 +1409,175 @@ mod tests {
     }
 
     #[test]
+    fn zeus_research_db_acceptance_100k_scale_chunked_and_reopen_graph_reconstruction() {
+        const EVENT_COUNT: usize = 100_000;
+        const CHAIN_DEPTH: usize = 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("research.sqlite");
+        let stacks: Vec<_> = (0..64)
+            .map(|stack| {
+                let frames: Vec<_> = (0..16)
+                    .map(|frame| {
+                        json!({
+                            "fn_name": format!("capture_{stack}_frame_{frame}"),
+                            "url": "https://fixture.test/capture.js",
+                            "line": stack * 16 + frame,
+                            "column": frame + 1
+                        })
+                    })
+                    .collect();
+                json!({"stack_hash":format!("stk_{stack}"),"frames":frames,"frame_count":16})
+            })
+            .collect();
+        let refs = [
+            json!({"kind":"cdp_async_stack_continuation","reference_id":"closed",
+                "category":"impl_loss","reason":"document_unavailable",
+                "child_event_id":"20","nav_id":"nav-full","attempts":0}),
+            json!({"kind":"cdp_async_stack_continuation","reference_id":"expired",
+                "category":"cdp_boundary_limit","reason":"evicted",
+                "child_event_id":"10","nav_id":"nav-spa","attempts":1}),
+        ];
+        {
+            let db = ZeusResearchDb::open(&path).unwrap();
+            assert_eq!(
+                db.upsert_caller_stacks("owner", &stacks, 1).unwrap(),
+                stacks.len()
+            );
+            assert_eq!(db.upsert_caller_stacks("owner", &stacks, 2).unwrap(), 0);
+            let events: Vec<_> = (0..EVENT_COUNT)
+                .map(|index| {
+                    let (nav, session) = match index {
+                        0..10 => ("nav-initial", "media-initial"),
+                        10..20 => ("nav-spa", "media-spa"),
+                        _ => ("nav-full", "media-full"),
+                    };
+                    let (layer, kind) = match index {
+                        0 => ("async_lifecycle", "init"),
+                        10 => ("media_pipeline", "spa_transition"),
+                        20 => ("async_lifecycle", "document_init"),
+                        n if n % 2 == 0 => ("async_lifecycle", "callback"),
+                        _ => ("media_pipeline", "buffer_append"),
+                    };
+                    let mut event = json!({
+                        "event_id":index,"epoch_ms":index.min(21) + 1,
+                        "tab_id":"tab","nav_id":nav,"media_session_id":session,
+                        "layer":layer,"sub_kind":kind,
+                        "caller_stack_hash":stacks[index % stacks.len()]["stack_hash"]
+                    });
+                    if (1..=CHAIN_DEPTH).contains(&index) {
+                        event["parent_event_id"] = json!(index - 1);
+                        event["causal_certainty"] = json!("confirmed");
+                    }
+                    event
+                })
+                .collect();
+            assert_eq!(
+                db.append_events_chunked("owner", Some("run"), &events, 1024)
+                    .unwrap(),
+                EVENT_COUNT
+            );
+            assert_eq!(
+                db.record_unresolved_references("owner", Some("run"), &refs, 1)
+                    .unwrap(),
+                refs.len()
+            );
+        }
+
+        let db = ZeusResearchDb::open(&path).unwrap();
+        let conn = db.connection().unwrap();
+        let coverage: (usize, usize, usize) = conn
+            .query_row(
+                "SELECT count(*), count(DISTINCT event_id),
+                    count(CASE WHEN CAST(event_id AS INTEGER) BETWEEN 0 AND 99999
+                               AND event_id = CAST(CAST(event_id AS INTEGER) AS TEXT)
+                               AND json_type(payload_json, '$.caller_stack') IS NULL
+                               THEN 1 END)
+             FROM events WHERE scope_key='owner' AND run_id='run'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(coverage, (EVENT_COUNT, EVENT_COUNT, EVENT_COUNT));
+        let (unique_stacks, stack_bytes): (usize, usize) = conn
+            .query_row(
+                "SELECT count(*), sum(length(CAST(frames_json AS BLOB)))
+             FROM caller_stacks WHERE scope_key='owner'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(unique_stacks, stacks.len());
+        assert!(stack_bytes > 48 * 1024);
+        drop(conn);
+        for stack in &stacks {
+            let hash = stack["stack_hash"].as_str().unwrap();
+            assert_eq!(
+                db.get_caller_stack("owner", hash).unwrap().as_ref(),
+                Some(stack)
+            );
+        }
+
+        let graph = db
+            .traverse_event_graph(
+                "owner",
+                Some("run"),
+                Some("0"),
+                None,
+                None,
+                "forward",
+                CHAIN_DEPTH,
+                CHAIN_DEPTH + 1,
+                false,
+            )
+            .unwrap();
+        assert_eq!(graph["truncated"], false);
+        let nodes = graph["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), CHAIN_DEPTH + 1);
+        for (index, node) in nodes.iter().enumerate() {
+            assert_eq!(node["event_id"], index.to_string());
+            assert_eq!(node["caller_stack_hash"], stacks[index]["stack_hash"]);
+            assert_eq!(node["caller_stack"], stacks[index]["frames"]);
+        }
+        for (index, nav, session) in [
+            (0, "nav-initial", "media-initial"),
+            (10, "nav-spa", "media-spa"),
+            (20, "nav-full", "media-full"),
+        ] {
+            assert_eq!(nodes[index]["nav_id"], nav);
+            assert_eq!(nodes[index]["media_session_id"], session);
+        }
+        let edges = graph["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), CHAIN_DEPTH);
+        for index in 0..CHAIN_DEPTH {
+            assert!(edges.iter().any(|edge| {
+                edge["from"] == index.to_string()
+                    && edge["to"] == (index + 1).to_string()
+                    && edge["edge_kind"] == "direct"
+            }));
+        }
+
+        let unresolved = db
+            .list_unresolved_references("owner", Some("run"), true, 10)
+            .unwrap();
+        assert_eq!(unresolved.len(), refs.len());
+        for (row, expected) in unresolved.iter().zip(refs.iter().rev()) {
+            for key in [
+                "kind",
+                "reference_id",
+                "category",
+                "reason",
+                "child_event_id",
+                "nav_id",
+                "attempts",
+            ] {
+                assert_eq!(row[key], expected[key], "{key}");
+            }
+            assert_eq!(row["resolved"], false);
+            assert_eq!(row["detail"], *expected);
+        }
+    }
+
+    #[test]
     fn zeus_research_db_chunked_persistence_and_deduplicated_caller_stacks() {
         let legacy = Connection::open_in_memory().unwrap();
         legacy.execute_batch(BASE_SCHEMA).unwrap();
