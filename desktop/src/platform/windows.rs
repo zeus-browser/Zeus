@@ -152,6 +152,7 @@ pub fn init(
     on_runtime_update: RuntimeUpdateCallback,
 ) -> Result<(), StartupFailure> {
     round_corners(window);
+    apply_native_window_icons(window);
     if !menus::install(window) {
         crate::write_diagnostic(format_args!("chrome: using system menu rendering"));
     }
@@ -546,6 +547,74 @@ pub fn set_caption_suppressed(window: &WebviewWindow, suppressed: bool) {
 /// Keeps the caption out of a window the person made fullscreen themselves.
 pub fn set_caption_window_fullscreen(window: &WebviewWindow, fullscreen: bool) {
     caption::set_suppressed(window, caption::Suppression::Window, fullscreen);
+}
+
+fn apply_native_window_icons(window: &WebviewWindow) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let hwnd = HWND(hwnd.0);
+
+    // SAFETY: The HWND comes from the live Tauri window.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let metric = |index, fallback| {
+        // SAFETY: The indices are Win32 icon metrics and dpi is nonzero.
+        let size = unsafe { GetSystemMetricsForDpi(index, dpi) };
+        if size > 0 {
+            size
+        } else {
+            fallback
+        }
+    };
+    let (big_w, big_h) = (metric(SM_CXICON, 32), metric(SM_CYICON, 32));
+    let (small_w, small_h) = (metric(SM_CXSMICON, 16), metric(SM_CYSMICON, 16));
+
+    // SAFETY: None requests the current executable module.
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
+    let load_resource_icon = |w, h| {
+        [32512usize, 1usize].into_iter().find_map(|id| {
+            // SAFETY: Win32 accepts integer resource IDs encoded as PCWSTR.
+            // LR_SHARED keeps ownership of the returned icon with Windows.
+            unsafe {
+                LoadImageW(
+                    Some(module.into()),
+                    PCWSTR(id as *const u16),
+                    IMAGE_ICON,
+                    w,
+                    h,
+                    LR_DEFAULTCOLOR | LR_SHARED,
+                )
+            }
+            .ok()
+            .filter(|icon| !icon.is_invalid())
+        })
+    };
+
+    for (kind, w, h) in [(ICON_BIG, big_w, big_h), (ICON_SMALL, small_w, small_h)] {
+        if let Some(icon) = load_resource_icon(w, h) {
+            // SAFETY: The HWND is live and WM_SETICON expects a shared icon handle.
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                )
+            };
+        }
+    }
 }
 
 // Undecorated windows lose DWM rounding unless asked for explicitly.
