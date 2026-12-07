@@ -491,18 +491,69 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             __arraySort(loss.omitted_fields);
         }
     };
-    const __traceBudgetCallers = (rows, remaining, loss) => {
+    const __traceStackPool = (() => {
+        const stackByKey = new __Map();
+        const stackById = new __Map();
+        const charCodeAt = __uncurry(String.prototype.charCodeAt);
+        const bigint = BigInt;
+        const asUintN = BigInt.asUintN;
+        const hex = __uncurry(BigInt.prototype.toString);
+        const zeros = "0000000000000000";
+        const intern = (frames, key) => {
+            const existing = __traceMapGet(stackByKey, key);
+            if (existing !== undefined) return existing;
+            // FNV-1a over the serialized UTF-16 code units.
+            let hash = 0xcbf29ce484222325n;
+            for (let i = 0; i < key.length; i++) {
+                hash = asUintN(64, (hash ^ bigint(charCodeAt(key, i))) * 0x100000001b3n);
+            }
+            let stack_hash;
+            do {
+                stack_hash = "stk_" + __slice(zeros + hex(hash, 16), -16);
+                hash = asUintN(64, hash + 1n);
+            } while (__traceMapHas(stackById, stack_hash));
+            __traceMapSet(stackByKey, key, stack_hash);
+            __traceMapSet(stackById, stack_hash, __traceFreeze({
+                stack_hash, frames: __traceFreeze(__arraySlice(frames)), frame_count: frames.length
+            }));
+            return stack_hash;
+        };
+        const count = () => __mapSize(stackById);
+        const snapshot = () => {
+            const stacks = [];
+            __mapForEach(stackById, entry => __arrayPush(stacks, entry));
+            return __traceFreeze({ stacks: __traceFreeze(stacks), total_unique_stacks: count() });
+        };
+        const forRows = rows => {
+            const seen = new __Map();
+            const stacks = [];
+            for (let i = 0; i < rows.length; i++) {
+                const id = rows[i].caller_stack_hash;
+                const entry = __traceMapGet(stackById, id);
+                if (!entry || __traceMapHas(seen, id)) continue;
+                __traceMapSet(seen, id, true);
+                __arrayPush(stacks, entry);
+            }
+            return stacks;
+        };
+        return __traceFreeze({ intern, snapshot, count, forRows });
+    })();
+    if (!__traceHasOwn(window, "__zeusQaCallerStacks")) {
+        __traceDefine(window, "__zeusQaCallerStacks", {
+            value: __traceFreeze({ snapshot: __traceStackPool.snapshot, count: __traceStackPool.count })
+        });
+    }
+    const __traceInternStack = (frames, key = __stringify(frames)) => __traceStackPool.intern(frames, key);
+    const __traceBudgetCallers = (rows, remaining) => {
         for (let i = rows.length - 1; i >= 0; i--) {
             const row = rows[i];
-            if (!row.caller_stack) continue;
-            const bytes = __stringify(row.caller_stack).length + (__stringify(row.primary_caller)?.length ?? 0) + 35;
-            if (bytes <= remaining) remaining -= bytes;
-            else {
-                if (row.triggered_requests_truncated !== true) loss.truncated_fields_count++;
-                __traceOmit(loss, "caller_stack");
-                if (row.primary_caller != null) __traceOmit(loss, "primary_caller");
-                rows[i] = __traceFreeze({ ...row, caller_stack: null, primary_caller: null });
-            }
+            if (!row.caller_stack?.length) continue;
+            const key = __stringify(row.caller_stack);
+            const caller_stack_hash = __traceInternStack(row.caller_stack, key);
+            const bytes = key.length + 16;
+            const fits = bytes <= remaining;
+            if (fits) remaining -= bytes;
+            rows[i] = __traceFreeze({ ...row, caller_stack_hash, caller_stack: fits ? row.caller_stack : null });
         }
         return rows;
     };
@@ -560,12 +611,12 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             enforceBudget(tier);
         };
         const byOccurrence = (a, b) => a.epoch_ms - b.epoch_ms || a.execution_order - b.execution_order;
-        const exportTiers = (tiers, callerBytes, loss) => __traceBudgetCallers(
+        const exportTiers = (tiers, callerBytes) => __traceBudgetCallers(
             __arraySort(__arrayMap(__arrayFlatMap(tiers, tier => __mapRows(tier.rows, item => item)), ({ row, repeat_count, first_epoch_ms, last_epoch_ms }) => repeat_count > 1
-                    ? __traceFreeze({ ...row, repeat_count, first_epoch_ms, last_epoch_ms }) : row), byOccurrence), callerBytes, loss);
+                    ? __traceFreeze({ ...row, repeat_count, first_epoch_ms, last_epoch_ms }) : row), byOccurrence), callerBytes);
         const events = loss => __arraySort(__concat(
-            exportTiers([init], 8 * 1024, loss), exportTiers([change], 16 * 1024, loss),
-            exportTiers([error], 8 * 1024, loss), exportTiers([routine, tail], 16 * 1024, loss)
+            exportTiers([init], 8 * 1024), exportTiers([change], 16 * 1024),
+            exportTiers([error], 8 * 1024), exportTiers([routine, tail], 16 * 1024)
         ), byOccurrence);
         const integer = (value, min = 0) => __safeInteger(value) && value >= min ? value : null;
         const boolean = value => typeof value === "boolean" ? value : null;
@@ -1243,8 +1294,9 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             });
             if (drain) capture.drained += count;
             const loss = __traceLoss(capture.snapshotDropped, 0);
+            __traceBudgetCallers(events, 8 * 1024);
             return {
-                events:__traceBudgetCallers(events, 8 * 1024, loss),
+                events, caller_stacks:__traceStackPool.forRows(events),
                 ...loss,
                 total_events:capture.total, dropped_count:capture.snapshotDropped, truncated:capture.snapshotDropped > 0,
                 first_index, next_index:first_index + count,
@@ -1424,7 +1476,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                             __arrayPush((row.triggered_requests ??= []), { ...request });
                         }
                         return row;
-                    }), 32 * 1024, loss);
+                    }), 32 * 1024);
                     return { events, dropped_count: droppedLongTimers, ...loss };
                 },
                 get total_long_timers() { return totalLongTimers; },
@@ -1844,7 +1896,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
                         const row = mediaRing[(oldest + i) % mediaRing.length];
                         if (!__arrayIncludes(mediaInit, row)) __arrayPush(rows, row);
                     }
-                    return { events: __traceBudgetCallers(rows, 48 * 1024, loss), ...loss };
+                    return { events: __traceBudgetCallers(rows, 48 * 1024), ...loss };
                 }
             })
         });
@@ -2537,6 +2589,7 @@ const EXPRESSION: &str = r#"(() => {
             dropped_range: window.__zeusQaMediaPipeline?.dropped_range,
             buffer_appends_dropped: window.__zeusQaMediaPipeline?.buffer_appends_dropped,
             buffer_appends: window.__zeusQaMediaPipeline?.buffer_appends, append_summary: window.__zeusQaMediaPipeline?.append_summary},
+        caller_stacks: window.__zeusQaCallerStacks?.snapshot().stacks,
         clock_origin_epoch_ms: Math.round(timeOrigin),
         epoch_ms: Math.round(timeOrigin + sampled),
         origin_path: (location.origin + location.pathname).slice(0, 512),
@@ -3044,16 +3097,64 @@ fn sanitized_caller_stack(value: &Value) -> Option<Vec<Value>> {
     (!frames.is_empty()).then_some(frames)
 }
 
+fn caller_stack_hash(value: &Value) -> Option<&str> {
+    let id = value.as_str()?;
+    let hex = id.strip_prefix("stk_")?;
+    (hex.len() == 16 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
+}
+
+fn sanitized_caller_stacks(value: &Value) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let hash = caller_stack_hash(&entry["stack_hash"])?;
+            let frames = sanitized_caller_stack(&entry["frames"])?;
+            let frame_count = frames.len();
+            if entry["frames"].as_array()?.len() != frame_count
+                || entry["frame_count"].as_u64()? != frame_count as u64
+                || !seen.insert(hash)
+            {
+                return None;
+            }
+            Some(json!({"stack_hash":hash, "frames":frames, "frame_count":frame_count}))
+        })
+        .collect()
+}
+
+fn preserve_caller_stack_hash(row: &mut Value, item: &Value) {
+    if let Some(hash) = caller_stack_hash(&item["caller_stack_hash"]) {
+        row["caller_stack_hash"] = json!(hash);
+    }
+}
+
+fn preserve_caller_stacks(result: &mut Value, raw: &Value) {
+    if raw["caller_stacks"].is_array() {
+        result["caller_stacks"] = json!(sanitized_caller_stacks(&raw["caller_stacks"]));
+    }
+}
+
 fn sanitized_caller_attribution(item: &Value) -> (Option<Vec<Value>>, Option<Value>) {
     let stack = sanitized_caller_stack(&item["caller_stack"]);
-    let primary = stack.as_ref().and_then(|frames| {
-        let mut primary = frames
+    let primary = if let Some(frames) = &stack {
+        frames
             .iter()
-            .find(|frame| frame["role"] == "subject")?
-            .as_object()?
-            .clone();
-        primary.remove("role");
-        Some(Value::Object(primary))
+            .find(|frame| frame["role"] == "subject")
+            .cloned()
+    } else if caller_stack_hash(&item["caller_stack_hash"]).is_some() {
+        item["primary_caller"].as_object().and_then(|fields| {
+            let mut candidate = Value::Object(fields.clone());
+            candidate["role"] = json!("subject");
+            sanitized_caller_frame(&candidate)
+        })
+    } else {
+        None
+    }
+    .and_then(|mut frame| {
+        frame.as_object_mut()?.remove("role");
+        Some(frame)
     });
     (stack, primary)
 }
@@ -3234,6 +3335,7 @@ pub fn scriptlet_trace_event(item: &Value) -> Option<Value> {
         "correlation_status": correlation_status,
         "candidate_request_ids": Value::Null,
     });
+    preserve_caller_stack_hash(&mut event, item);
     #[cfg(feature = "zeus-qa-trace")]
     if !aggregated {
         add_async_context(item, &mut event);
@@ -3574,6 +3676,7 @@ fn media_lifecycle_event(item: &Value, t_ms: u64, epoch_ms: u64) -> Option<Value
         "causal_certainty":certainty,"causal_basis":basis,"caller":caller,"caller_source":caller_source,
         "caller_stack":caller_stack,"primary_caller":primary_caller
     });
+    preserve_caller_stack_hash(&mut event, item);
     if op == "remove_source_buffer" {
         event["source_buffer_id"] = json!(telemetry_id(&item["source_buffer_id"], "sb_"));
     }
@@ -3945,6 +4048,7 @@ pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Valu
     let projection_drops = dropped
         .saturating_add(appends_dropped)
         .saturating_sub(collector_drops);
+    preserve_caller_stacks(&mut result, raw);
     result
         .as_object_mut()
         .expect("media pipeline object")
@@ -4106,13 +4210,17 @@ pub(super) fn sanitize_async_lifecycle(
                 if item["causal_certainty"] != "direct" {
                     return None;
                 }
-                let (stack, _) = sanitized_caller_attribution(item);
+                let (stack, primary) = sanitized_caller_attribution(item);
                 let mut row = json!({
                     "event_id":id,"parent_event_id":parent,"async_id":async_id,
                     "async_kind":kind,"phase":phase,"delay_ms":delay,
                     "epoch_ms":opt_u64(item, "epoch_ms")?,"t_ms":opt_u64(item, "t_ms")?,
                     "causal_certainty":"direct","async_stack_source":"page_observer","caller_stack":stack
                 });
+                preserve_caller_stack_hash(&mut row, item);
+                if row.get("caller_stack_hash").is_some() {
+                    row["primary_caller"] = json!(primary);
+                }
                 if phase == "invoked" {
                     let op = item["op"].as_str();
                     let valid_op = match kind {
@@ -4179,6 +4287,7 @@ pub(super) fn sanitize_async_lifecycle(
         "truncated":dropped_count > 0 || raw["truncated"] == true,"unobserved_reasons":unobserved_reasons,
         "dropped_range":sanitized_dropped_range(&raw["dropped_range"])
     });
+    preserve_caller_stacks(&mut result, raw);
     result
         .as_object_mut()
         .expect("async lifecycle object")
@@ -4256,6 +4365,7 @@ pub(super) fn capture_runtime_diagnostics(
                 "status":status, "fired_epoch_ms":fired,
                 "actual_delay_ms":actual_delay, "cleared_epoch_ms":cleared
             });
+            preserve_caller_stack_hash(&mut row, item);
             if item["timer_kind"] == "interval" {
                 row["timer_kind"] = json!("interval");
             }
@@ -4364,6 +4474,7 @@ pub(super) fn capture_runtime_diagnostics(
             window_ms,
         );
     }
+    preserve_caller_stacks(&mut result, raw);
     result
 }
 
@@ -4602,7 +4713,7 @@ fn read_reply(reply: &str) -> Option<Value> {
     }
     let mut pipeline = media_pipeline(&raw["media_pipeline"], None);
     loop {
-        let telemetry = json!({
+        let mut telemetry = json!({
             "origin_path": origin,
             "clock_origin_epoch_ms": opt_u64(raw, "clock_origin_epoch_ms"),
             "epoch_ms": opt_u64(raw, "epoch_ms"),
@@ -4615,6 +4726,7 @@ fn read_reply(reply: &str) -> Option<Value> {
             "slow_resources": slow_resources,
         });
         if serde_json::to_vec_pretty(&telemetry).ok()?.len() <= MAX_PRETTY_TELEMETRY_BYTES {
+            preserve_caller_stacks(&mut telemetry, raw);
             return Some(telemetry);
         }
         // Preserve the startup sequence ahead of unrelated resource snapshots.
@@ -4728,6 +4840,56 @@ mod tests {
                 "prev_error_code":null,"elapsed_since_prev_ms":null,"spa_nav_seq":1
             })
         );
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn pooled_caller_stacks_survive_native_projection() {
+        let hash = "stk_0123456789abcdef";
+        let primary = json!({
+            "fn_name":"tick", "origin":"https://example.test", "path":"/app.js",
+            "line":42, "col":7, "script_origin_kind":"same_origin_page"
+        });
+        let mut frame = primary.clone();
+        frame["role"] = json!("subject");
+        let entry = json!({"stack_hash":hash, "frames":[frame], "frame_count":1});
+        let mut invalid_entry = entry.clone();
+        invalid_entry["stack_hash"] = json!("stk_ffffffffffffffff");
+        invalid_entry["frame_count"] = json!(2);
+        let mut timer = json!({
+            "epoch_ms":102, "scheduled_epoch_ms":102, "timer_id":1,
+            "t_ms":2, "delay_ms":1000, "status":"pending",
+            "caller_stack":null, "caller_stack_hash":hash, "primary_caller":primary
+        });
+        let mut invalid_timer = timer.clone();
+        invalid_timer["caller_stack_hash"] = json!("stk_not_hex");
+        let result = runtime_diagnostics(
+            &json!({"long_timers":[timer, invalid_timer],"caller_stacks":[entry, invalid_entry]}),
+            None,
+        );
+        assert_eq!(result["caller_stacks"], json!([entry]));
+        assert_eq!(result["long_timers"][0]["caller_stack_hash"], hash);
+        assert_eq!(result["long_timers"][0]["caller_stack"], Value::Null);
+        assert_eq!(result["long_timers"][0]["primary_caller"], primary);
+        assert!(result["long_timers"][1].get("caller_stack_hash").is_none());
+        assert_eq!(result["long_timers"][1]["primary_caller"], Value::Null);
+
+        timer["scriptlet"] = json!("fixture");
+        timer["phase"] = json!("invoked");
+        let scriptlet = scriptlet_trace_event(&timer).unwrap();
+        assert_eq!(scriptlet["caller_stack_hash"], hash);
+        assert_eq!(scriptlet["primary_caller"], primary);
+
+        let sample = read_reply(
+            &json!({"result":{"value":{
+                "origin_path":"https://example.test/", "epoch_ms":102, "title":"fixture",
+                "navigation":{}, "media":[], "slow_resources":[],
+                "caller_stacks":[entry]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(sample["caller_stacks"], json!([entry]));
     }
 
     #[test]

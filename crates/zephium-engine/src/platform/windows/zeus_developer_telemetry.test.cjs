@@ -124,9 +124,10 @@ test("scriptlet trace pins important events, coalesces routine hits and reports 
     assert.equal(JSON.stringify(trace.summary.events), JSON.stringify(trace.events));
     const routineAndTail = events.filter(row => row.status === "no_change" ||
         (row.phase === "started" && row.epoch_ms >= 1534));
-    const baseRows = routineAndTail.map(({ caller_stack, primary_caller, ...base }) => base);
+    const baseRows = routineAndTail.map(({ caller_stack, caller_stack_hash, primary_caller, ...base }) => base);
     assert.ok(Buffer.byteLength(JSON.stringify(baseRows)) <= 64 * 1024);
-    assert.ok(Buffer.byteLength(JSON.stringify(routineAndTail)) <= 84 * 1024);
+    const inlineRows = routineAndTail.map(({ caller_stack_hash, primary_caller, ...row }) => row);
+    assert.ok(Buffer.byteLength(JSON.stringify(inlineRows)) <= 84 * 1024);
     assert.ok(events.every(row => row.caller_source === "page_or_scriptlet" && /^pageCaller:/.test(row.caller)), JSON.stringify(events[0]));
 });
 
@@ -145,7 +146,7 @@ test("routine bucket eviction counts occurrences and spans out-of-order events",
     assert.deepEqual({ ...trace.droppedRange }, { from_epoch_ms: 1200, to_epoch_ms: 1400 });
 });
 
-test("scriptlet init survives overflow independently of caller field truncation", () => {
+test("scriptlet init survives overflow with lossless caller stack references", () => {
     const { page } = installProbe();
     runInNewContext(`
         const trace = window.__zeusQaScriptletTrace;
@@ -163,10 +164,20 @@ test("scriptlet init survives overflow independently of caller field truncation"
     assert.equal(summary.init_events_preserved, 32);
     assert.equal(summary.dropped_events_count, 242 - rows.length);
     assert.ok(summary.dropped_events_count > 0);
-    assert.ok(summary.truncated_fields_count > 0);
-    assert.equal(summary.truncated_fields_count,
-        rows.filter(row => row.caller_source === "page_or_scriptlet" && row.caller_stack === null).length);
-    assert.deepEqual(Array.from(summary.omitted_fields), ["caller_stack", "primary_caller"]);
+    assert.equal(summary.truncated_fields_count, 0);
+    assert.deepEqual(Array.from(summary.omitted_fields), []);
+    const pool = page.__zeusQaCallerStacks.snapshot();
+    const stacks = new Map(Array.from(pool.stacks, entry => [entry.stack_hash, entry]));
+    const attributed = rows.filter(row => row.caller_source === "page_or_scriptlet");
+    assert.ok(attributed.some(row => row.caller_stack === null));
+    for (const row of attributed) {
+        assert.match(row.caller_stack_hash, /^stk_[0-9a-f]{16}$/);
+        assert.ok(row.primary_caller);
+        const entry = stacks.get(row.caller_stack_hash);
+        assert.ok(entry);
+        assert.equal(entry.frame_count, entry.frames.length);
+        if (row.caller_stack) assert.equal(JSON.stringify(row.caller_stack), JSON.stringify(entry.frames));
+    }
 });
 
 test("uncertain floods leave all protected scriptlet slots intact and report observer overhead", () => {
@@ -1452,7 +1463,7 @@ test("media drop range spans evicted lifecycle events and append samples", () =>
     assert.deepEqual({ ...pipeline.dropped_range }, { from_epoch_ms: 1000, to_epoch_ms: 1102 });
 });
 
-test("media init survives a later burst independently of caller field truncation", () => {
+test("media init survives a later burst with lossless caller stack references", () => {
     const listeners = new Map();
     const { page } = installMediaProbe(true, undefined, {
         document: {
@@ -1460,7 +1471,8 @@ test("media init survives a later burst independently of caller field truncation
             addEventListener(name, fn) { listeners.set(name, fn); },
         },
     });
-    const video = runInNewContext("document.createElement('video')", page);
+    const video = runInNewContext("document.createElement('video')", page,
+        { filename: "https://example.test/media-init.js" });
     listeners.get("loadedmetadata")({ isTrusted: true, target: video });
     page.video = video;
     runInNewContext(`
@@ -1468,7 +1480,7 @@ test("media init survives a later burst independently of caller field truncation
             if (depth) return loadFromPage(depth - 1);
             video.load();
         }
-        for (let i = 0; i < 250; i++) loadFromPage(5);
+        ${Array.from({ length: 250 }, () => "loadFromPage(5);").join("\n")}
     `, page, { filename: "https://example.test/media-fixture.js" });
     const summary = page.__zeusQaMediaPipeline.summary;
     const rows = Array.from(summary.events);
@@ -1476,10 +1488,26 @@ test("media init survives a later burst independently of caller field truncation
     assert.equal(summary.init_events_preserved, 24);
     assert.equal(rows.length, 144);
     assert.equal(summary.dropped_events_count, 252 - rows.length);
-    assert.ok(summary.truncated_fields_count > 0);
-    assert.equal(summary.truncated_fields_count,
-        rows.filter(row => row.caller_source === "page_or_scriptlet" && row.caller_stack === null).length);
-    assert.deepEqual(Array.from(summary.omitted_fields), ["caller_stack", "primary_caller"]);
+    assert.equal(summary.truncated_fields_count, 0);
+    assert.deepEqual(Array.from(summary.omitted_fields), []);
+    const pool = page.__zeusQaCallerStacks.snapshot();
+    const stacks = new Map(Array.from(pool.stacks, entry => [entry.stack_hash, entry]));
+    const attributed = rows.filter(row => row.caller_source === "page_or_scriptlet");
+    assert.ok(attributed.some(row => row.caller_stack === null));
+    // The first two init rows are browser observations without caller attribution.
+    assert.deepEqual(attributed, rows.slice(2));
+    assert.ok(rows.indexOf(attributed[0]) < summary.init_events_preserved);
+    assert.equal(pool.total_unique_stacks, attributed.length);
+    assert.equal(page.__zeusQaCallerStacks.count(), stacks.size);
+    assert.ok(Buffer.byteLength(JSON.stringify(pool.stacks)) > 64 * 1024);
+    for (const row of attributed) {
+        assert.match(row.caller_stack_hash, /^stk_[0-9a-f]{16}$/);
+        assert.ok(row.primary_caller);
+        const entry = stacks.get(row.caller_stack_hash);
+        assert.ok(entry);
+        assert.equal(entry.frame_count, entry.frames.length);
+        if (row.caller_stack) assert.equal(JSON.stringify(row.caller_stack), JSON.stringify(entry.frames));
+    }
 });
 
 // Install page hooks only after the optional document-start observer. Exercise
@@ -1770,9 +1798,10 @@ test("request output limits keep timer rows even when every timer starts eight r
     assert.equal(summary.dropped_events_count, 0);
     assert.equal(summary.init_events_preserved, 128);
     assert.equal(summary.truncated_fields_count,
-        rows.filter(row => row.triggered_requests_truncated || row.caller_stack === null).length);
+        rows.filter(row => row.triggered_requests_truncated).length);
     assert.ok(summary.omitted_fields.includes("triggered_requests"));
-    assert.ok(JSON.stringify(rows).length < 192 * 1024);
+    const budgetedRows = rows.map(({ caller_stack_hash, primary_caller, ...row }) => row);
+    assert.ok(JSON.stringify(budgetedRows).length < 192 * 1024);
 });
 
 
