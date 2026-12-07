@@ -73,7 +73,25 @@ pub const KEYS: &[&str] = &[
     "work.favourite-models",
     "zoom.default",
     "privacy.smartscreen",
+    "autofill.passwords-enabled",
+    "autofill.contact-enabled",
+    "autofill.contact-auto-on-focus",
 ];
+
+/// Resolves a stored autofill preference using its default when absent or invalid.
+/// Returns `None` for keys outside the autofill preferences.
+pub fn autofill_preference(key: &str, stored: Option<&str>) -> Option<bool> {
+    let default = match key {
+        "autofill.passwords-enabled" | "autofill.contact-enabled" => true,
+        "autofill.contact-auto-on-focus" => false,
+        _ => return None,
+    };
+    Some(match stored {
+        Some("true") => true,
+        Some("false") => false,
+        _ => default,
+    })
+}
 
 /// SmartScreen ships on. Only an explicit persisted false disables the
 /// Windows controller requirement; malformed or missing settings keep it on.
@@ -361,6 +379,9 @@ pub fn value_allowed(key: &str, value: &str) -> bool {
         | "performance.sleep"
         | "updates.auto-check"
         | "privacy.smartscreen"
+        | "autofill.passwords-enabled"
+        | "autofill.contact-enabled"
+        | "autofill.contact-auto-on-focus"
         | "focus.breaks" => {
             matches!(value, "true" | "false")
         }
@@ -388,6 +409,27 @@ pub fn work_parallel_workers(raw: Option<&str>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autofill_preferences_validate_booleans_and_resolve_defaults() {
+        for (key, default) in [
+            ("autofill.passwords-enabled", true),
+            ("autofill.contact-enabled", true),
+            ("autofill.contact-auto-on-focus", false),
+        ] {
+            assert!(KEYS.contains(&key));
+            assert!(value_allowed(key, "true"));
+            assert!(value_allowed(key, "false"));
+            assert_eq!(autofill_preference(key, Some("true")), Some(true));
+            assert_eq!(autofill_preference(key, Some("false")), Some(false));
+            assert_eq!(autofill_preference(key, None), Some(default));
+            for invalid in ["", "1", "TRUE", "on", " false"] {
+                assert!(!value_allowed(key, invalid));
+                assert_eq!(autofill_preference(key, Some(invalid)), Some(default));
+            }
+        }
+    }
+
     #[test]
     fn native_diagnostic_default_is_ask_and_auto_share_requires_always_or_full() {
         assert!(!native_diagnostics_auto_share(None));

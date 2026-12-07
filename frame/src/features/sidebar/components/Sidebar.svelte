@@ -91,13 +91,13 @@
     tools.close();
   }
   // A tool in full keeps the column as Work does, as the rail beside it;
-  // put away, the column stays put away.
-  let railed = $derived(inWork || (browserPage.toolPage() && !isHidden()));
+  // put away, the column stays put away. In Zeus top-only mode, Work owns its full-bleed layout.
+  let railed = $derived((!zeusTopOnly() && inWork) || (browserPage.toolPage() && !isHidden()));
   let compact = $derived(railed || tool !== null || isCompact());
   // Work's rail and Settings' sections want the column in view; a tool opened
   // while the column is put away comes out on the card instead.
   $effect(() => {
-    holdShown(navigating || inWork);
+    holdShown(navigating || (!zeusTopOnly() && inWork));
   });
 
   // Hidden, the column waits off to the side, beneath the page, and comes

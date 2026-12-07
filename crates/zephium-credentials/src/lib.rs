@@ -6,6 +6,9 @@
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+#[cfg(any(windows, target_os = "macos"))]
+pub mod zeus_autofill;
+
 /// Content-free native vault failures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VaultError {
