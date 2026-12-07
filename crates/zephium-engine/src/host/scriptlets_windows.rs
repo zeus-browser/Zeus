@@ -120,9 +120,37 @@ fn unchanged_install(slot: Option<&Installed>) -> InstallResult {
 #[derive(Default)]
 pub(super) struct Scriptlets {
     adds: u64,
+    #[cfg(any(test, not(feature = "zeus-qa-trace")))]
+    cached_sources: HashMap<ProfileId, CachedScriptletProgram>,
     #[cfg(feature = "zeus-qa-trace")]
     override_expiries: HashMap<ProfileId, crate::platform::imp::ContentPolicyTimeout>,
     waits: HashMap<ProfileId, Wait>,
+}
+
+#[cfg(any(test, not(feature = "zeus-qa-trace")))]
+#[derive(PartialEq, Eq)]
+struct CacheKey {
+    generation: u64,
+    paused_sites_digest: [u8; 32],
+    qa_override_digest: [u8; 32],
+}
+
+type CompiledProgram = ([u8; 32], HSTRING);
+
+#[cfg(any(test, not(feature = "zeus-qa-trace")))]
+struct CachedScriptletProgram {
+    key: CacheKey,
+    program: Option<CompiledProgram>,
+}
+
+#[cfg(any(test, not(feature = "zeus-qa-trace")))]
+impl CachedScriptletProgram {
+    fn new(key: CacheKey, source: Option<String>) -> Self {
+        Self {
+            key,
+            program: source.map(|source| (digest(&source), HSTRING::from(source))),
+        }
+    }
 }
 
 /// A policy's settlement and site changes waiting for the profile's views to
@@ -175,7 +203,21 @@ struct Installed {
 }
 
 impl Scriptlets {
+    #[cfg(any(test, not(feature = "zeus-qa-trace")))]
+    fn cached_program(
+        &self,
+        profile: ProfileId,
+        key: &CacheKey,
+    ) -> Option<&Option<CompiledProgram>> {
+        self.cached_sources
+            .get(&profile)
+            .filter(|cached| cached.key == *key)
+            .map(|cached| &cached.program)
+    }
+
     pub(super) fn forget(&mut self, profile: ProfileId) {
+        #[cfg(any(test, not(feature = "zeus-qa-trace")))]
+        self.cached_sources.remove(&profile);
         #[cfg(feature = "zeus-qa-trace")]
         self.override_expiries.remove(&profile);
         self.waits.remove(&profile);
@@ -184,6 +226,18 @@ impl Scriptlets {
 
 fn digest(source: &str) -> [u8; 32] {
     Sha256::digest(source.as_bytes()).into()
+}
+
+#[cfg(any(test, not(feature = "zeus-qa-trace")))]
+fn digest_names(present: bool, names: impl IntoIterator<Item = impl AsRef<str>>) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update([u8::from(present)]);
+    for name in names {
+        let bytes = name.as_ref().as_bytes();
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+    hash.finalize().into()
 }
 
 impl RegistrationState {
@@ -329,6 +383,41 @@ impl EngineHost {
             .map_or(0, |policy| policy.generation.get())
     }
 
+    #[cfg(not(feature = "zeus-qa-trace"))]
+    fn compiled_scriptlet_program(&mut self, profile: ProfileId) -> Option<CompiledProgram> {
+        let sites = self.blocker_sites.get(&profile).map(|slot| slot.borrow());
+        // Paused sites are already sorted by the preferences' BTreeSet.
+        let paused_sites = sites.as_deref().and_then(Option::as_ref);
+        let key = CacheKey {
+            generation: self.scriptlet_generation(profile),
+            paused_sites_digest: digest_names(
+                paused_sites.is_some(),
+                paused_sites.into_iter().flat_map(|sites| {
+                    sites
+                        .paused_sites()
+                        .map(zephium_core::blocker::BlockerSite::as_str)
+                }),
+            ),
+            qa_override_digest: [0; 32],
+        };
+        drop(sites);
+        if let Some(program) = self.scriptlets.cached_program(profile, &key) {
+            return program.clone();
+        }
+        let cached = CachedScriptletProgram::new(key, self.scriptlet_source(profile));
+        let program = cached.program.clone();
+        self.scriptlets.cached_sources.insert(profile, cached);
+        program
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    fn compiled_scriptlet_program(&self, profile: ProfileId) -> Option<CompiledProgram> {
+        // The QA override can change off the host thread. Cache keys and
+        // source generation must consume the same snapshot before caching here.
+        self.scriptlet_source(profile)
+            .map(|source| (digest(&source), HSTRING::from(source)))
+    }
+
     #[cfg(feature = "zeus-qa-trace")]
     fn scriptlet_install_trace(&self, profile: ProfileId, phase: InstallPhase) -> InstallTrace {
         InstallTrace {
@@ -357,8 +446,8 @@ impl EngineHost {
         #[cfg(feature = "zeus-qa-trace")]
         let trace = self.scriptlet_install_trace(profile, InstallPhase::BeforeLoad);
         let generation = self.scriptlet_generation(profile);
-        let source = self.scriptlet_source(profile);
-        let wanted = source.as_deref().map(digest);
+        let program = self.compiled_scriptlet_program(profile);
+        let wanted = program.as_ref().map(|(digest, _)| *digest);
         {
             let mut state = slot.0.borrow_mut();
             let unchanged = wanted == state.installed.as_ref().map(|installed| installed.digest);
@@ -378,7 +467,7 @@ impl EngineHost {
                 return;
             }
         }
-        let (Some(source), Some(digest)) = (source, wanted) else {
+        let Some((digest, wide)) = program else {
             #[cfg(feature = "zeus-qa-trace")]
             trace.record(InstallResult::NoSource);
             return;
@@ -409,8 +498,7 @@ impl EngineHost {
             }
         }));
         // SAFETY: the view's core stays on its creating STA, where this runs.
-        let started =
-            unsafe { core.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(source), &handler) };
+        let started = unsafe { core.AddScriptToExecuteOnDocumentCreated(&wide, &handler) };
         if started.is_ok() {
             let deadline = Instant::now() + READY_WITHIN;
             while outcome.borrow().is_none() && Instant::now() < deadline {
@@ -509,8 +597,8 @@ impl EngineHost {
         #[cfg(feature = "zeus-qa-trace")]
         let trace = self.scriptlet_install_trace(profile, InstallPhase::Refresh);
         let generation = self.scriptlet_generation(profile);
-        let source = self.scriptlet_source(profile);
-        let wanted = source.as_deref().map(digest);
+        let program = self.compiled_scriptlet_program(profile);
+        let wanted = program.as_ref().map(|(digest, _)| *digest);
         let ids: Vec<ItemId> = self
             .partitions
             .iter()
@@ -542,7 +630,7 @@ impl EngineHost {
                     continue;
                 }
             }
-            let (Some(source), Some(digest)) = (source.as_ref(), wanted) else {
+            let Some((digest, wide)) = program.as_ref() else {
                 #[cfg(feature = "zeus-qa-trace")]
                 trace.record(InstallResult::NoSource);
                 continue;
@@ -585,14 +673,12 @@ impl EngineHost {
                 }
             }));
             slot.0.borrow_mut().installed = Some(Installed {
-                digest,
+                digest: *digest,
                 add,
                 id: None,
             });
             // SAFETY: the view's core stays on its creating STA, where this runs.
-            let started = unsafe {
-                core.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(source.as_str()), &handler)
-            };
+            let started = unsafe { core.AddScriptToExecuteOnDocumentCreated(wide, &handler) };
             if started.is_ok() {
                 pending.push(add);
             } else {
@@ -697,6 +783,57 @@ impl EngineHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scriptlet_program_cache_reuses_buffer_and_invalidates_inputs() {
+        let mut scriptlets = Scriptlets::default();
+        let profile = ProfileId::generate();
+        let key = |generation| CacheKey {
+            generation,
+            paused_sites_digest: digest_names(true, std::iter::empty::<&str>()),
+            qa_override_digest: digest_names(false, std::iter::empty::<&str>()),
+        };
+        let source = "globalThis.scriptlet = true;";
+        scriptlets.cached_sources.insert(
+            profile,
+            CachedScriptletProgram::new(key(1), Some(source.to_owned())),
+        );
+        let original = scriptlets.cached_sources[&profile]
+            .program
+            .as_ref()
+            .unwrap();
+        let (cached_digest, wide) = scriptlets
+            .cached_program(profile, &key(1))
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(cached_digest, digest(source));
+        assert_eq!(wide.as_ptr(), original.1.as_ptr());
+        assert!(scriptlets.cached_program(profile, &key(2)).is_none());
+        assert!(scriptlets
+            .cached_program(
+                profile,
+                &CacheKey {
+                    paused_sites_digest: digest_names(true, ["example.com"]),
+                    ..key(1)
+                }
+            )
+            .is_none());
+        assert!(scriptlets
+            .cached_program(
+                profile,
+                &CacheKey {
+                    qa_override_digest: digest_names(false, ["spotify"]),
+                    ..key(1)
+                }
+            )
+            .is_none());
+        assert!(scriptlets
+            .cached_program(ProfileId::generate(), &key(1))
+            .is_none());
+        scriptlets.forget(profile);
+        assert!(!scriptlets.cached_sources.contains_key(&profile));
+    }
 
     fn installed(add: u64) -> Option<Installed> {
         Some(Installed {

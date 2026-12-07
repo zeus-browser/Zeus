@@ -1373,16 +1373,14 @@ mod tests {
                 .len(),
             2
         );
-        assert!(
-            db.list_unresolved_references("owner", Some("other"), false, 10)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            db.list_unresolved_references("other", None, false, 10)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db
+            .list_unresolved_references("owner", Some("other"), false, 10)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .list_unresolved_references("other", None, false, 10)
+            .unwrap()
+            .is_empty());
 
         db.record_async_loss(
             "owner",
@@ -1401,11 +1399,10 @@ mod tests {
         db.clear_all_research_data().unwrap();
         assert_eq!(loss_count(), 0);
         assert!(db.get_caller_stack("owner", "stk_pool").unwrap().is_none());
-        assert!(
-            db.list_unresolved_references("owner", None, false, 10)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db
+            .list_unresolved_references("owner", None, false, 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
