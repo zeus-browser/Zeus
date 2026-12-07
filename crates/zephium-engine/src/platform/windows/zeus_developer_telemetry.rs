@@ -2853,6 +2853,7 @@ pub(super) fn classify_diagnostic_query(url: &url::Url) -> Value {
     } else {
         ("unknown", "insufficient_signals", "undetermined", "low")
     };
+    class.insert("classification_basis".into(), json!("url_query_heuristic"));
     class.insert("classification_status".into(), json!(status));
     class.insert("confidence".into(), json!(confidence));
     class.insert("media_role".into(), json!(role));
@@ -5428,7 +5429,7 @@ mod tests {
     }
 
     #[test]
-    fn diagnostic_query_keeps_only_structural_media_values() {
+    fn classify_media_query_keeps_only_structural_media_values() {
         let parse = |query: &str| {
             classify_diagnostic_query(
                 &url::Url::parse(&format!("https://r1.googlevideo.com/videoplayback?{query}"))
@@ -5443,8 +5444,12 @@ mod tests {
             json!({
                 "mime":"video/mp4","itag":"137","oad":"1","ctier":"L","source":"youtube",
                 "c":"WEB","dur":"10.52","cpn_present":true,"media_role":"ad",
-                "media_role_reason":"ad_query_signals","classification_status":"confirmed","confidence":"high","ad_signals":["oad","ctier=L"]
+                "media_role_reason":"ad_query_signals","classification_basis":"url_query_heuristic","classification_status":"confirmed","confidence":"high","ad_signals":["oad","ctier=L"]
             })
+        );
+        assert_eq!(
+            parse("mime=audio%2Fwebm&ctier=A")["classification_basis"],
+            "url_query_heuristic"
         );
         assert_eq!(
             parse("mime=audio%2Fwebm&ctier=A")["media_role"],
@@ -5455,7 +5460,7 @@ mod tests {
         assert_eq!(parse("ctier=L")["media_role"], "ad");
         assert_eq!(
             parse("oad=secret"),
-            json!({"oad":null,"media_role":"ad","media_role_reason":"ad_query_signals","classification_status":"confirmed","confidence":"high","ad_signals":["oad"]})
+            json!({"oad":null,"media_role":"ad","media_role_reason":"ad_query_signals","classification_basis":"url_query_heuristic","classification_status":"confirmed","confidence":"high","ad_signals":["oad"]})
         );
         assert_eq!(
             parse("mime=video%2Fwebm&ump=1")["media_role_reason"],
@@ -5464,11 +5469,11 @@ mod tests {
         assert_eq!(
             parse("ump=1&adformat=secret&ad_type=&source=yt_promo"),
             json!({"ump":"1","adformat":true,"ad_type":true,"media_role":"ad",
-                "media_role_reason":"ad_query_signals","classification_status":"confirmed","confidence":"high","ad_signals":["adformat","ad_type","source_ad"]})
+                "media_role_reason":"ad_query_signals","classification_basis":"url_query_heuristic","classification_status":"confirmed","confidence":"high","ad_signals":["adformat","ad_type","source_ad"]})
         );
         assert_eq!(
             parse("mime=video%2Funlisted"),
-            json!({"media_role":"main_video","media_role_reason":"video_mime_no_ad_signals","classification_status":"inferred","confidence":"medium","ad_signals":[]})
+            json!({"media_role":"main_video","media_role_reason":"video_mime_no_ad_signals","classification_basis":"url_query_heuristic","classification_status":"inferred","confidence":"medium","ad_signals":[]})
         );
         assert_eq!(parse("itag=140")["media_role"], "unknown");
         assert_eq!(
@@ -5476,7 +5481,7 @@ mod tests {
                 "cpn_present=1&sig=secret&mime=secret%2Fvideo&source=1.2.3.4&itag=1.2.3.4&c=secret"
             ),
             json!({"media_role":"unknown","media_role_reason":"insufficient_signals",
-                "classification_status":"undetermined","confidence":"low","ad_signals":[]})
+                "classification_basis":"url_query_heuristic","classification_status":"undetermined","confidence":"low","ad_signals":[]})
         );
     }
 

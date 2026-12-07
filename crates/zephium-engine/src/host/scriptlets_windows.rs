@@ -137,6 +137,17 @@ struct CacheKey {
 
 type CompiledProgram = ([u8; 32], HSTRING);
 
+#[cfg(feature = "zeus-qa-trace")]
+fn annotate_scriptlet_source_for_qa(source: &str, digest: &[u8; 32]) -> String {
+    if source.contains("//# sourceURL=") {
+        return source.to_owned();
+    }
+    let [a, b, c, d, ..] = *digest;
+    format!(
+        "{source}\n//# sourceURL=zeus-scriptlet://profile-program@{a:02x}{b:02x}{c:02x}{d:02x}.js"
+    )
+}
+
 #[cfg(any(test, not(feature = "zeus-qa-trace")))]
 struct CachedScriptletProgram {
     key: CacheKey,
@@ -414,8 +425,11 @@ impl EngineHost {
     fn compiled_scriptlet_program(&self, profile: ProfileId) -> Option<CompiledProgram> {
         // The QA override can change off the host thread. Cache keys and
         // source generation must consume the same snapshot before caching here.
-        self.scriptlet_source(profile)
-            .map(|source| (digest(&source), HSTRING::from(source)))
+        self.scriptlet_source(profile).map(|source| {
+            let digest = digest(&source);
+            let source = annotate_scriptlet_source_for_qa(&source, &digest);
+            (digest, HSTRING::from(source))
+        })
     }
 
     #[cfg(feature = "zeus-qa-trace")]
@@ -783,6 +797,28 @@ impl EngineHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn qa_scriptlet_source_url_uses_digest_prefix_and_preserves_existing_directive() {
+        let source = "globalThis.scriptlet = true;";
+        let mut digest = [0xff; 32];
+        digest[..4].copy_from_slice(&[0x00, 0x0a, 0xbc, 0xde]);
+        let annotated = annotate_scriptlet_source_for_qa(source, &digest);
+        assert_eq!(
+            annotated,
+            "globalThis.scriptlet = true;\n//# sourceURL=zeus-scriptlet://profile-program@000abcde.js"
+        );
+        assert_eq!(
+            annotate_scriptlet_source_for_qa(&annotated, &digest),
+            annotated
+        );
+        let existing = "globalThis.scriptlet = true;\n//# sourceURL=existing.js";
+        assert_eq!(
+            annotate_scriptlet_source_for_qa(existing, &digest),
+            existing
+        );
+    }
 
     #[test]
     fn scriptlet_program_cache_reuses_buffer_and_invalidates_inputs() {
