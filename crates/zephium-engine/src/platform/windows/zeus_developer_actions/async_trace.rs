@@ -1392,9 +1392,52 @@ enum CorrelationBasis<'a> {
     Timestamp,
 }
 
+type ScriptProvenanceIndex<'a> = HashMap<&'a str, Vec<&'a str>>;
+
+fn normalized_script_url(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or_default()
+}
+
+fn script_basename(url: &str) -> Option<&str> {
+    let path = match url.split_once("://") {
+        Some(("http" | "https", rest)) => rest.split_once('/')?.1,
+        Some(_) => return None,
+        None => url,
+    };
+    path.rsplit('/').next().filter(|name| !name.is_empty())
+}
+
+fn script_provenance_index(payload: &Value) -> ScriptProvenanceIndex<'_> {
+    let mut index: ScriptProvenanceIndex<'_> = HashMap::new();
+    for row in payload["async_causality"]["script_provenance"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(id) = row["script_id"].as_str().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        for url in [row["url"].as_str(), row["script_url"].as_str()]
+            .into_iter()
+            .flatten()
+            .map(normalized_script_url)
+            .filter(|url| !url.is_empty())
+        {
+            for key in std::iter::once(url).chain(script_basename(url)) {
+                let ids = index.entry(key).or_default();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+    }
+    index
+}
+
 fn correlation_bases<'a>(
     row: &'a Value,
     stacks: &HashMap<&str, &'a Vec<Value>>,
+    provenance: Option<&'a ScriptProvenanceIndex<'a>>,
 ) -> impl Iterator<Item = CorrelationBasis<'a>> {
     let pooled = row["caller_stack_hash"]
         .as_str()
@@ -1407,35 +1450,48 @@ fn correlation_bases<'a>(
         .into_iter()
         .filter_map(|key| row[key].as_str().filter(|id| !id.is_empty()))
         .map(CorrelationBasis::Identifier)
-        .chain(frames.flat_map(|frame| {
+        .chain(frames.flat_map(move |frame| {
+            let native = row["sub_kind"] == "native_async_stack_segment";
             let line = frame["line"].as_u64();
-            let location = frame["script_id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
+            let col = frame["col"].as_u64();
+            let script = frame["script_id"].as_str().filter(|id| !id.is_empty());
+            let location = script
                 .zip(line)
-                .zip(frame["col"].as_u64())
+                .zip(col)
                 .map(|((script, line), col)| CorrelationBasis::ScriptLocation(script, line, col));
             // V8 Error.stack locations use one-based lines, while CDP call frames use zero-based lines.
-            let source_line = if row["sub_kind"] == "native_async_stack_segment" {
+            let source_line = if native {
                 line.and_then(|line| line.checked_add(1))
             } else {
                 line
             };
-            let filename = ["script_url", "url", "filename", "path"]
+            let urls = ["script_url", "url", "filename", "path"]
                 .into_iter()
-                .filter_map(|key| frame[key].as_str())
-                .find_map(|url| {
-                    let path = url.split(['?', '#']).next()?;
-                    let path = match path.split_once("://") {
-                        Some(("http" | "https", rest)) => rest.split_once('/')?.1,
-                        Some(_) => return None,
-                        None => path,
-                    };
-                    path.rsplit('/').next().filter(|name| !name.is_empty())
-                })
+                .filter_map(move |key| frame[key].as_str())
+                .map(normalized_script_url);
+            let filename = urls
+                .clone()
+                .find_map(script_basename)
                 .zip(source_line)
                 .map(|(file, line)| CorrelationBasis::ScriptFilename(file, line));
-            [location, filename].into_iter().flatten()
+            let mapped = provenance
+                .filter(|_| !native && script.is_none())
+                .zip(line.and_then(|line| line.checked_sub(1)))
+                .zip(col)
+                .into_iter()
+                .flat_map(move |((index, line), col)| {
+                    let ids = urls.clone().find_map(|url| index.get(url)).or_else(|| {
+                        urls.clone()
+                            .filter_map(script_basename)
+                            .find_map(|name| index.get(name))
+                    });
+                    ids.into_iter().flatten().flat_map(move |&id| {
+                        std::iter::once(col)
+                            .chain(col.checked_sub(1))
+                            .map(move |col| CorrelationBasis::ScriptLocation(id, line, col))
+                    })
+                });
+            [location, filename].into_iter().flatten().chain(mapped)
         }))
         .chain(std::iter::once(CorrelationBasis::Timestamp))
 }
@@ -1447,11 +1503,36 @@ fn event_epoch(row: &Value) -> Option<u64> {
 
 fn pooled_stacks(payload: &Value) -> impl Iterator<Item = &Value> {
     [
-        &payload["caller_stacks"],
-        &payload["media_pipeline"]["caller_stacks"],
+        "/caller_stacks",
+        "/media_pipeline/caller_stacks",
+        "/runtime_diagnostics/async_lifecycle/caller_stacks",
+        "/scriptlet_trace/caller_stacks",
     ]
     .into_iter()
-    .filter_map(Value::as_array)
+    .filter_map(|path| payload.pointer(path).and_then(Value::as_array))
+    .flatten()
+}
+
+fn nearest_cdp_rows(
+    rows: &BTreeSet<(Option<u64>, usize)>,
+    epoch: Option<i128>,
+    bounds: (u64, u64),
+) -> impl Iterator<Item = &(Option<u64>, usize)> {
+    let (start, end) = bounds;
+    let pivot = epoch
+        .map(|epoch| epoch.max(i128::from(start)).min(i128::from(end.max(start))) as u64)
+        .unwrap_or(start);
+    [
+        rows.range((Some(start), 0)..(Some(pivot), 0)).next_back(),
+        (start <= end)
+            .then(|| {
+                rows.range((Some(pivot), 0)..=(Some(end), usize::MAX))
+                    .next()
+            })
+            .flatten(),
+        rows.first().filter(|(time, _)| time.is_none()),
+    ]
+    .into_iter()
     .flatten()
 }
 
@@ -1484,12 +1565,41 @@ pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
         .filter_map(|entry| Some((entry["stack_hash"].as_str()?, entry["frames"].as_array()?)))
         .collect();
     let skew = payload["clock_skew_ms"].as_i64();
+    let provenance = script_provenance_index(payload);
+    let mut session_windows = HashMap::new();
+    for row in &page {
+        if let (Some(session), Some(epoch)) = (row["media_session_id"].as_str(), event_epoch(row)) {
+            let (start, end) = session_windows.entry(session).or_insert((epoch, epoch));
+            *start = (*start).min(epoch);
+            *end = (*end).max(epoch);
+        }
+    }
+    for row in payload["media_pipeline"]["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let Some(session) = row["media_session_id"].as_str() else {
+            continue;
+        };
+        let start = zephium_core::time::json_u64_ms(&row["start_epoch_ms"]);
+        let end = zephium_core::time::json_u64_ms(&row["end_epoch_ms"]);
+        let bounds = session_windows.entry(session).or_insert((0, u64::MAX));
+        *bounds = (start.unwrap_or(bounds.0), end.unwrap_or(bounds.1));
+    }
+    let mut nav_sessions: HashMap<_, HashSet<_>> = HashMap::new();
+    let mut filename_navs: HashMap<_, HashSet<_>> = HashMap::new();
     let mut candidates: HashMap<_, BTreeSet<_>> = HashMap::new();
     for (index, row) in cdp.iter().enumerate() {
         if let Some(nav) = row["nav_id"].as_str().filter(|id| !id.is_empty()) {
-            for basis in correlation_bases(row, &stacks) {
+            let session = row["media_session_id"].as_str();
+            nav_sessions.entry(nav).or_default().insert(session);
+            for basis in correlation_bases(row, &stacks, None) {
+                if matches!(basis, ScriptFilename(..)) {
+                    filename_navs.entry(basis).or_default().insert(nav);
+                }
                 candidates
-                    .entry((nav, row["media_session_id"].as_str(), basis))
+                    .entry((nav, session, basis))
                     .or_default()
                     .insert((event_epoch(row), index));
             }
@@ -1498,7 +1608,8 @@ pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
 
     let mut used_page = vec![false; page.len()];
 
-    let mut counts = [0; 4];
+    let mut outside_window = vec![false; page.len()];
+    let mut counts = [0; 5];
     let mut max_delta = None;
     let mut links = Vec::new();
     // Reserve stronger evidence across all rows before allowing weaker links.
@@ -1506,6 +1617,11 @@ pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
         ("confirmed", "event_or_request_id", None),
         ("confirmed", "script_id_line_col", None),
         ("inferred", "script_filename_line", Some(250)),
+        (
+            "inferred",
+            "script_filename_line_cross_nav",
+            (nav_sessions.len() > 1).then_some(250),
+        ),
         ("temporal_only", "timestamp", Some(50)),
     ]
     .into_iter()
@@ -1521,44 +1637,76 @@ pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
             let session = row["media_session_id"].as_str();
             let epoch =
                 event_epoch(row).map(|time| i128::from(time) + i128::from(skew.unwrap_or(0)));
-            let best = correlation_bases(row, &stacks)
-                .filter(|basis| match basis {
+            let sessions = std::iter::once(session).chain(session.map(|_| None));
+            let session_bounds = session
+                .and_then(|id| session_windows.get(id))
+                .filter(|_| epoch.is_some())
+                .map(|&(start, end)| {
+                    let tolerance = if skew.is_some() { 25 } else { 0 };
+                    let shift = |time| {
+                        (i128::from(time) + i128::from(skew.unwrap_or(0)))
+                            .clamp(0, i128::from(u64::MAX)) as u64
+                    };
+                    (
+                        shift(start).saturating_sub(tolerance),
+                        shift(end).saturating_add(tolerance),
+                    )
+                });
+            let mut best = None;
+            for basis in
+                correlation_bases(row, &stacks, Some(&provenance)).filter(|basis| match basis {
                     Identifier(_) => tier == 0,
                     ScriptLocation(..) => tier == 1,
-                    ScriptFilename(..) => tier == 2,
-                    Timestamp => tier == 3,
+                    ScriptFilename(..) => tier == 2 || tier == 3,
+                    Timestamp => tier == 4,
                 })
-                .filter_map(|basis| candidates.get(&(nav, session, basis)))
-                .flat_map(|rows| match epoch {
-                    Some(epoch) => {
-                        let pivot = Some(
-                            u64::try_from(epoch.clamp(0, i128::from(u64::MAX)))
-                                .expect("clamped epoch"),
-                        );
-                        [
-                            rows.range(..(pivot, 0)).next_back(),
-                            rows.range((pivot, 0)..).next(),
-                        ]
+            {
+                let navs = std::iter::once(nav).filter(|_| tier != 3).chain(
+                    filename_navs
+                        .get(&basis)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&cdp_nav| tier == 3 && cdp_nav != nav),
+                );
+                for (cdp_nav, cdp_session) in
+                    navs.flat_map(|nav| sessions.clone().map(move |session| (nav, session)))
+                {
+                    let Some(rows) = candidates
+                        .get(&(cdp_nav, cdp_session, basis))
+                        .filter(|rows| !rows.is_empty())
+                    else {
+                        continue;
+                    };
+                    let bounds = session_bounds
+                        .filter(|_| cdp_session.is_none())
+                        .unwrap_or((0, u64::MAX));
+                    let mut eligible = false;
+                    for &(time, index) in nearest_cdp_rows(rows, epoch, bounds) {
+                        let delta = epoch.zip(time).map(|(page, cdp)| {
+                            page.abs_diff(i128::from(cdp)).min(u128::from(u64::MAX)) as u64
+                        });
+                        if window.is_some_and(|limit| delta.is_none_or(|delta| delta > limit)) {
+                            continue;
+                        }
+                        eligible = true;
+                        let rank = (delta.unwrap_or(u64::MAX), index, delta);
+                        best = Some(best.map_or(rank, |previous| rank.min(previous)));
                     }
-                    None => [rows.first(), None],
-                })
-                .flatten()
-                .filter_map(|&(time, index)| {
-                    let delta = epoch.zip(time).map(|(page, cdp)| {
-                        page.abs_diff(i128::from(cdp)).min(u128::from(u64::MAX)) as u64
-                    });
-                    if window.is_some_and(|limit| delta.is_none_or(|delta| delta > limit)) {
-                        return None;
-                    }
-                    Some((delta.unwrap_or(u64::MAX), index, delta))
-                })
-                .min();
+                    outside_window[page_index] |= !eligible
+                        && epoch.is_some()
+                        && rows.last().is_some_and(|(time, _)| time.is_some());
+                }
+            }
             if let Some((_, index, delta)) = best {
                 counts[tier] += 1;
                 used_page[page_index] = true;
-                for basis in correlation_bases(&cdp[index], &stacks) {
-                    if let Some(rows) = candidates.get_mut(&(nav, session, basis)) {
-                        rows.remove(&(event_epoch(&cdp[index]), index));
+                let cdp_row = &cdp[index];
+                let cdp_nav = cdp_row["nav_id"].as_str().expect("indexed CDP navigation");
+                let cdp_session = cdp_row["media_session_id"].as_str();
+                for basis in correlation_bases(cdp_row, &stacks, None) {
+                    if let Some(rows) = candidates.get_mut(&(cdp_nav, cdp_session, basis)) {
+                        rows.remove(&(event_epoch(cdp_row), index));
                     }
                 }
                 max_delta = max_delta.max(delta);
@@ -1578,12 +1726,36 @@ pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
             }
         }
     }
+    let mut unmatched_reasons = json!({
+        "missing_nav_id":0,"nav_id_mismatch":0,"session_mismatch":0,
+        "no_shared_basis":0,"outside_window":0
+    });
+    for (index, row) in page
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !used_page[*index])
+    {
+        let session = row["media_session_id"].as_str();
+        let reason = match row["nav_id"].as_str().filter(|nav| !nav.is_empty()) {
+            None => "missing_nav_id",
+            Some(nav) => match nav_sessions.get(nav) {
+                None if !cdp.is_empty() => "nav_id_mismatch",
+                Some(sessions) if !sessions.contains(&None) && !sessions.contains(&session) => {
+                    "session_mismatch"
+                }
+                _ if outside_window[index] => "outside_window",
+                _ => "no_shared_basis",
+            },
+        };
+        unmatched_reasons[reason] = json!(unmatched_reasons[reason].as_u64().unwrap_or(0) + 1);
+    }
     let confirmed = counts[0] + counts[1];
-    let matched = confirmed + counts[2];
+    let inferred = counts[2] + counts[3];
+    let matched = confirmed + inferred;
     json!({
-        "matched_count":matched,"confirmed_count":confirmed,"inferred_count":counts[2],
-        "temporal_only_count":counts[3],"unmatched_page_count":page.len()-matched-counts[3],
-        "unmatched_cdp_count":cdp.len()-matched-counts[3],
+        "matched_count":matched,"confirmed_count":confirmed,"inferred_count":inferred,
+        "temporal_only_count":counts[4],"unmatched_page_count":page.len()-matched-counts[4],
+        "unmatched_cdp_count":cdp.len()-matched-counts[4],"unmatched_reasons":unmatched_reasons,
         "clock_skew_ms":skew,"max_observed_delta_ms":max_delta,"links":links
     })
 }
@@ -1912,6 +2084,67 @@ mod tests {
         assert_eq!(links[2]["certainty"], "inferred");
         assert_eq!(links[3]["certainty"], "temporal_only");
         assert_eq!(links[3]["cdp_event_id"], "time");
+    }
+
+    #[test]
+    fn page_cdp_resolves_pooled_v8_locations_and_fences_media_sessions() {
+        let mut payload = json!({
+            "media_pipeline": {
+                "events":[{"event_id":"media","nav_id":"page","media_session_id":"s1",
+                           "epoch_ms":1000,"caller_stack_hash":"stack"}],
+                "sessions":[{"media_session_id":"s1","start_epoch_ms":990,"end_epoch_ms":1020}]
+            },
+            "runtime_diagnostics":{"async_lifecycle":{"caller_stacks":[
+                {"stack_hash":"stack","frames":[
+                    {"url":"https://example.test/player.js?variant=1","line":8,"col":10}
+                ]}
+            ]}},
+            "async_causality":{"script_provenance":[
+                {"script_id":"7","url":"https://example.test/player.js#source"}
+            ]},
+            "_async_cdp_segments":[
+                {"event_id":"cdp","nav_id":"page","epoch_ms":1010,
+                 "sub_kind":"native_async_stack_segment",
+                 "caller_stack":[{"script_id":"7","url":"https://example.test/player.js","line":7,"col":9}]}
+            ]
+        });
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["matched_count"], 1);
+        assert_eq!(report["confirmed_count"], 1);
+        assert_eq!(
+            report["unmatched_reasons"],
+            json!({
+                "missing_nav_id":0,"nav_id_mismatch":0,"session_mismatch":0,
+                "no_shared_basis":0,"outside_window":0
+            })
+        );
+
+        payload["_async_cdp_segments"][0]["epoch_ms"] = json!(1021);
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["matched_count"], 0);
+        assert_eq!(report["unmatched_reasons"]["outside_window"], 1);
+
+        payload["_async_cdp_segments"][0]["epoch_ms"] = json!(1010);
+        payload["_async_cdp_segments"][0]["media_session_id"] = json!("s2");
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["matched_count"], 0);
+        assert_eq!(report["temporal_only_count"], 0);
+        assert_eq!(report["unmatched_reasons"]["session_mismatch"], 1);
+
+        payload["_async_cdp_segments"][0]["nav_id"] = json!("native");
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["matched_count"], 0);
+        assert_eq!(report["unmatched_reasons"]["nav_id_mismatch"], 1);
+
+        payload["_async_cdp_segments"][0]["media_session_id"] = Value::Null;
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["matched_count"], 1);
+        assert_eq!(report["inferred_count"], 1);
+        assert_eq!(
+            report["links"][0]["match_basis"],
+            "script_filename_line_cross_nav"
+        );
+        assert_eq!(report["links"][0]["certainty"], "inferred");
     }
 
     #[test]
