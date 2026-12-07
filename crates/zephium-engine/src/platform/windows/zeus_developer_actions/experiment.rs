@@ -2,9 +2,9 @@
 
 use super::super::zeus_developer_telemetry::{
     capture_runtime_diagnostics, clock_skew_ms, correlate_data_consumptions_with_network,
-    correlate_scriptlet_trace_with_network, media_pipeline, navigation_transitions, next_event_id,
-    next_nav_id, page_capture_script, page_session_id, scriptlet_observer_overhead,
-    scriptlet_trace_dropped_range, MAX_SCRIPTLET_TRACE_EVENTS,
+    correlate_scriptlet_trace_with_network, event_loss, media_pipeline, navigation_transitions,
+    next_event_id, next_nav_id, page_capture_script, page_session_id, preserve_caller_stacks,
+    scriptlet_observer_overhead, scriptlet_trace_dropped_range, MAX_SCRIPTLET_TRACE_EVENTS,
 };
 use super::async_trace;
 use super::timeline_expression;
@@ -835,6 +835,10 @@ impl ReloadNetwork {
             collectors
                 .retain(|collector| collector.as_ptr() != self && collector.strong_count() != 0);
         });
+        self.stop_receivers();
+    }
+
+    fn stop_receivers(&self) {
         drop(self.navigation_listener.take());
         drop(self.receivers.take());
     }
@@ -866,8 +870,18 @@ impl ReloadNetwork {
                     }
                 });
                 if done {
-                    self.stop();
-                    return true;
+                    // Freeze network events while keeping the debugger available to the sampler.
+                    let awaiting_sample = Instant::now() < deadline
+                        && self.async_lease.borrow().is_some()
+                        && self
+                            .trace
+                            .lock()
+                            .is_ok_and(|trace| trace.async_evidence.has_pending_continuations());
+                    if !awaiting_sample {
+                        self.stop();
+                        return true;
+                    }
+                    self.stop_receivers();
                 }
             }
         } else if Instant::now() >= deadline {
@@ -1082,12 +1096,24 @@ pub(super) const STARTUP_TIMELINE: &str = r#"((captureId) => {
     const nav = window.__zeusQaNavTransitions;
     const runtime = window.__zeusQaRuntimeDiag;
     const configured = captureId !== null && runtime?.capture_id === captureId;
+    const scriptlet = st?.summary;
+    const media = pipeline?.summary;
+    const timers = runtime?.long_timers_summary;
+    const loss = summary => ({
+        dropped_events_count:summary?.dropped_events_count ?? null,
+        truncated_fields_count:summary?.truncated_fields_count ?? null,
+        omitted_fields:summary?.omitted_fields ?? null,
+        init_events_preserved:summary?.init_events_preserved ?? null
+    });
     return {
+        caller_stacks:window.__zeusQaCallerStacks?.snapshot()?.stacks ?? null,
+        caller_stacks_total:window.__zeusQaCallerStacks?.count?.() ?? null,
         events: qa?.events,
         startup: qa?.startup,
         navigation: {page_session_id:nav?.page_session_id, spa_nav_seq:nav?.spa_nav_seq,
                      events:nav?.events},
-        runtime_diagnostics: {long_timers:runtime?.long_timers, total_long_timers:runtime?.total_long_timers,
+        runtime_diagnostics: {long_timers:timers?.events ?? runtime?.long_timers,
+                              long_timers_summary:loss(timers), total_long_timers:runtime?.total_long_timers,
                               capture_id:configured ? captureId : null,
                               min_timer_ms:configured ? runtime.min_timer_ms : null,
                               async_lifecycle:null,
@@ -1095,10 +1121,11 @@ pub(super) const STARTUP_TIMELINE: &str = r#"((captureId) => {
                               dropped_long_timers:runtime?.dropped_long_timers,
                               dropped_long_timers_range:runtime?.dropped_long_timers_range,
                               data_consumptions:runtime?.data_consumptions},
-        media_pipeline: {events:pipeline?.events, dropped:pipeline?.dropped,
+        media_pipeline: {...loss(media), events:media?.events ?? pipeline?.events, dropped:pipeline?.dropped,
                          dropped_range:pipeline?.dropped_range, buffer_appends_dropped:pipeline?.buffer_appends_dropped,
                          buffer_appends:pipeline?.buffer_appends, append_summary:pipeline?.append_summary},
-        scriptlet: st?.events,
+        scriptlet: scriptlet?.events ?? st?.events,
+        scriptlet_loss:loss(scriptlet),
         scriptlet_dropped: st?.dropped,
         scriptlet_dropped_range: st?.droppedRange,
         scriptlet_observer_overhead: st?.overhead
@@ -1239,7 +1266,7 @@ fn payload(
     let media_dropped = pipeline["dropped"].as_u64().unwrap_or(0);
     let yt_len = timeline.len();
     let st_len = scriptlet_trace.len();
-    Some(json!({
+    let mut result = json!({
         "ok":true,"runner_ok":true,"mode":if reload.is_some() {"reload_benchmark"} else {"measure_now"},
         "observe_ms":reload.map(|(_, window)| window.as_millis() as u64),
         "ignore_cache":reload.map(|(ignore_cache, _)| ignore_cache),
@@ -1283,7 +1310,19 @@ fn payload(
             "truncated":media_dropped > 0 || raw["resources_truncated"] == true,
             "stop_reason":"completed"
         }
-    }))
+    });
+    let scriptlet_projection_drops = qa["scriptlet"].as_array().map_or(0, |rows| {
+        rows.len().saturating_sub(MAX_SCRIPTLET_TRACE_EVENTS)
+    });
+    result["scriptlet_trace_loss"] = Value::Object(event_loss(
+        &qa["scriptlet_loss"],
+        scriptlet_projection_drops as u64,
+        &["caller_stack", "primary_caller"],
+    ));
+    result["caller_stacks"] = Value::Null;
+    result["caller_stacks_total"] = Value::Null;
+    preserve_caller_stacks(&mut result, &qa);
+    Some(result)
 }
 
 fn finish_sample(
@@ -2124,15 +2163,18 @@ fn collect_sample(
         return;
     }
     let sampling_started = Instant::now();
+    let mut async_lease = None;
     let trace = match &trial {
         Trial::Measure => None,
         Trial::Reload(witness) => {
             if let Some(collector) = ReloadNetwork::for_witness(witness) {
+                async_lease = collector.async_lease.take();
                 collector.stop();
             }
             Some(&witness.network)
         }
         Trial::Spa(spa) => {
+            async_lease = spa.network.async_lease.take();
             spa.network.stop();
             Some(&spa.network.trace)
         }
@@ -2185,6 +2227,7 @@ fn collect_sample(
     let deadline = target.deadline;
     let current = target.clone();
     let done: super::Done = Box::new(move |result| {
+        let async_lease = async_lease;
         if !current.active() {
             done(sample_failure(
                 &current,
@@ -2347,11 +2390,45 @@ fn collect_sample(
             super::MAX_CAPTURE_BYTES - super::CLEANUP_REPORT_RESERVE,
         );
         if let Some(payload) = &mut result {
-            if experiment.async_capture != crate::ZeusAsyncCapture::default() {
-                async_evidence.attach(experiment.async_capture, payload);
+            if let Some(dropped) = payload
+                .pointer("/completeness/output_dropped_counts/scriptlet_trace")
+                .and_then(Value::as_u64)
+                .filter(|count| *count > 0)
+            {
+                let loss = &mut payload["scriptlet_trace_loss"];
+                loss["dropped_events_count"] = json!(loss["dropped_events_count"]
+                    .as_u64()
+                    .map(|count| count.saturating_add(dropped)));
+                loss["events_complete"] = json!(false);
+                loss["lossless"] = json!(false);
             }
         }
-        done(result);
+        let capture = experiment.async_capture;
+        let target = current.clone();
+        let finish = move |evidence: async_trace::Evidence| {
+            drop(async_lease);
+            if !(current.current)() {
+                done(failure("scope_changed", "document_or_permission_changed"));
+                return;
+            }
+            if let Some(payload) = &mut result {
+                if capture != crate::ZeusAsyncCapture::default() {
+                    evidence.attach(capture, payload);
+                }
+            }
+            done(result);
+        };
+        if capture != crate::ZeusAsyncCapture::default()
+            && async_evidence.has_pending_continuations()
+            && (target.current)()
+        {
+            let evidence = Rc::new(RefCell::new(async_evidence));
+            async_trace::drain_continuations(target, evidence.clone(), move || {
+                finish(evidence.take());
+            });
+        } else {
+            finish(async_evidence);
+        }
     });
     let (since, cutoff) = window;
     let expression = format!("({SNAPSHOT})({since},{cutoff},{is_youtube})");
@@ -2804,6 +2881,51 @@ mod cleanup_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_payload_preserves_loss_metadata_and_caller_pool() {
+        let experiment = ZeusPageExperiment::parse(&json!({"mode":"measure_now"})).unwrap();
+        let raw = json!({"sampled_at_ms":10,"media":[],"slow_resources":[]});
+        let stack = json!({
+            "stack_hash":"stk_0123456789abcdef","frame_count":1,
+            "frames":[{
+                "fn_name":"tick","origin":"https://example.test","path":"/app.js",
+                "line":42,"col":7,"script_origin_kind":"same_origin_page","role":"subject"
+            }]
+        });
+        let loss = json!({
+            "dropped_events_count":3,"truncated_fields_count":2,
+            "omitted_fields":["caller_stack"],"init_events_preserved":1
+        });
+        for observed in [true, false] {
+            let loss = if observed { loss.clone() } else { json!({}) };
+            let stacks = observed.then(|| vec![stack.clone()]);
+            let total = observed.then_some(1);
+            let qa = json!({
+                "caller_stacks":stacks,"caller_stacks_total":total,
+                "media_pipeline":loss,"scriptlet_loss":loss,
+                "runtime_diagnostics":{"long_timers_summary":loss}
+            });
+            let result = payload(raw.clone(), qa, None, &experiment, false, (0.0, 10.0)).unwrap();
+            assert_eq!(result["caller_stacks"], json!(stacks));
+            assert_eq!(result["caller_stacks_total"], json!(total));
+            for report in [
+                &result["media_pipeline"],
+                &result["scriptlet_trace_loss"],
+                &result["runtime_diagnostics"]["timers"],
+            ] {
+                for field in [
+                    "dropped_events_count",
+                    "truncated_fields_count",
+                    "omitted_fields",
+                    "init_events_preserved",
+                ] {
+                    assert_eq!(report.get(field), Some(&loss[field]), "{field}");
+                }
+                assert_eq!(report["lossless"], false);
+            }
+        }
+    }
 
     #[test]
     fn spa_trial_requires_a_guarded_trigger_and_uses_the_script_authorized_path() {

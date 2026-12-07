@@ -1352,6 +1352,7 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             const dropped = session.nativeDropped;
             return {
                 events, first_index:ack, next_index:cursor, skipped, remaining, pending_count:remaining,
+                ...__traceLoss(dropped, 0),
                 total_events:session.total, dropped_count:dropped, truncated:dropped > 0,
                 capture_completed:stop && remaining === 0,
                 lossless:remaining === 0 && dropped === 0,
@@ -3130,9 +3131,14 @@ fn preserve_caller_stack_hash(row: &mut Value, item: &Value) {
     }
 }
 
-fn preserve_caller_stacks(result: &mut Value, raw: &Value) {
+pub(super) fn preserve_caller_stacks(result: &mut Value, raw: &Value) {
+    if raw.get("caller_stacks_total").is_some() {
+        result["caller_stacks_total"] = json!(raw["caller_stacks_total"].as_u64());
+    }
     if raw["caller_stacks"].is_array() {
         result["caller_stacks"] = json!(sanitized_caller_stacks(&raw["caller_stacks"]));
+    } else if raw.get("caller_stacks").is_some() {
+        result["caller_stacks"] = Value::Null;
     }
 }
 
@@ -3951,9 +3957,9 @@ pub(super) fn include_dropped_epoch(range: &mut Value, epoch: u64) {
     *range = json!({"from_epoch_ms":from, "to_epoch_ms":to});
 }
 
-fn event_loss(
+pub(super) fn event_loss(
     raw: &Value,
-    dropped_events_count: u64,
+    projection_drops: u64,
     fields: &[&str],
 ) -> serde_json::Map<String, Value> {
     let omitted_fields: std::collections::BTreeSet<_> = fields
@@ -3965,16 +3971,35 @@ fn event_loss(
                 .is_some_and(|values| values.iter().any(|value| value == *field))
         })
         .collect();
+    let dropped_events_count = raw["dropped_events_count"]
+        .as_u64()
+        .map(|count| count.saturating_add(projection_drops));
+    let truncated_fields_count = raw["truncated_fields_count"].as_u64();
+    let events_complete = dropped_events_count == Some(0);
+    let fields_complete = truncated_fields_count == Some(0);
     serde_json::Map::from_iter([
+        ("events_complete".into(), json!(events_complete)),
+        ("fields_complete".into(), json!(fields_complete)),
+        (
+            "lossless".into(),
+            json!(
+                events_complete
+                    && fields_complete
+                    && raw.get("truncated").is_none_or(|value| value == false)
+            ),
+        ),
         ("dropped_events_count".into(), json!(dropped_events_count)),
         (
             "truncated_fields_count".into(),
-            json!(opt_u64(raw, "truncated_fields_count").unwrap_or(0)),
+            json!(truncated_fields_count),
         ),
-        ("omitted_fields".into(), json!(omitted_fields)),
+        (
+            "omitted_fields".into(),
+            json!(raw["omitted_fields"].is_array().then_some(omitted_fields)),
+        ),
         (
             "init_events_preserved".into(),
-            json!(opt_u64(raw, "init_events_preserved").unwrap_or(0)),
+            json!(raw["init_events_preserved"].as_u64()),
         ),
     ])
 }
@@ -4054,9 +4079,7 @@ pub(super) fn media_pipeline(raw: &Value, window_ms: Option<(f64, f64)>) -> Valu
         .expect("media pipeline object")
         .extend(event_loss(
             raw,
-            opt_u64(raw, "dropped_events_count")
-                .unwrap_or(collector_drops)
-                .saturating_add(projection_drops),
+            projection_drops,
             &["caller_stack", "primary_caller"],
         ));
     result
@@ -4091,13 +4114,15 @@ pub(super) fn drop_media_pipeline_event(pipeline: &mut Value) -> bool {
         .unwrap_or_default()
         .saturating_add(1);
     pipeline[counter] = json!(dropped);
-    pipeline["dropped_events_count"] = json!(opt_u64(pipeline, "dropped_events_count")
-        .unwrap_or(0)
-        .saturating_add(1));
+    pipeline["dropped_events_count"] = json!(pipeline["dropped_events_count"]
+        .as_u64()
+        .map(|count| count.saturating_add(1)));
+    pipeline["events_complete"] = json!(false);
+    pipeline["lossless"] = json!(false);
     if field == "events" {
-        let init = opt_u64(pipeline, "init_events_preserved").unwrap_or(0);
+        let init = pipeline["init_events_preserved"].as_u64();
         let remaining = pipeline[field].as_array().map_or(0, Vec::len) as u64;
-        pipeline["init_events_preserved"] = json!(init.min(remaining));
+        pipeline["init_events_preserved"] = json!(init.map(|count| count.min(remaining)));
     }
     true
 }
@@ -4172,10 +4197,6 @@ pub(super) fn sanitize_async_lifecycle(
         "abort_signal_listener_removal_unobserved",
         "message_port_cross_realm_or_unwrapped_sends_unobserved",
     ];
-    if !raw.is_object() {
-        return json!({"events":[], "total_events":null, "dropped_count":null, "truncated":null,
-            "unobserved_reasons":["page_observer_unavailable","native_promise_then_unpatched_use_cdp_async_stack"]});
-    }
     let mut rejected = 0u64;
     let mut seen = std::collections::HashSet::new();
     let events: Vec<_> = recent_rows(&raw["events"], cap, window_ms)
@@ -4268,8 +4289,14 @@ pub(super) fn sanitize_async_lifecycle(
             .as_array()
             .map_or(0, |rows| rows.len().saturating_sub(cap)) as u64,
     );
-    let collector_drops = opt_u64(raw, "dropped_count").unwrap_or_default();
-    let dropped_count = collector_drops.saturating_add(projection_drops);
+    let dropped_count = raw["dropped_count"]
+        .as_u64()
+        .map(|count| count.saturating_add(projection_drops));
+    let truncated = if projection_drops > 0 || dropped_count.is_some_and(|count| count > 0) {
+        Some(true)
+    } else {
+        raw["truncated"].as_bool()
+    };
     let unobserved_reasons: Vec<_> = REASONS
         .iter()
         .copied()
@@ -4284,7 +4311,9 @@ pub(super) fn sanitize_async_lifecycle(
         .collect();
     let mut result = json!({
         "events":events,"total_events":opt_u64(raw, "total_events"),"dropped_count":dropped_count,
-        "truncated":dropped_count > 0 || raw["truncated"] == true,"unobserved_reasons":unobserved_reasons,
+        "truncated":truncated,"unobserved_reasons":if raw.is_object() { json!(unobserved_reasons) } else {
+            json!(["page_observer_unavailable","native_promise_then_unpatched_use_cdp_async_stack"])
+        },
         "dropped_range":sanitized_dropped_range(&raw["dropped_range"])
     });
     preserve_caller_stacks(&mut result, raw);
@@ -4293,11 +4322,16 @@ pub(super) fn sanitize_async_lifecycle(
         .expect("async lifecycle object")
         .extend(event_loss(
             raw,
-            opt_u64(raw, "dropped_events_count")
-                .unwrap_or(collector_drops)
-                .saturating_add(projection_drops),
+            projection_drops,
             &["caller_stack", "primary_caller"],
         ));
+    result["events_complete"] =
+        json!(result["events_complete"] == true && dropped_count == Some(0));
+    result["lossless"] = json!(
+        result["events_complete"] == true
+            && result["fields_complete"] == true
+            && truncated == Some(false)
+    );
     result
 }
 
@@ -4459,11 +4493,11 @@ pub(super) fn capture_runtime_diagnostics(
         .expect("timer summary object")
         .extend(event_loss(
             timer_loss,
-            opt_u64(timer_loss, "dropped_events_count")
-                .or(dropped)
-                .unwrap_or(0),
+            0,
             &["caller_stack", "primary_caller", "triggered_requests"],
         ));
+    let timers = &mut result["timers"];
+    timers["lossless"] = json!(timers["lossless"] == true && timers["truncated"] == false);
     if options.enabled {
         result["async_lifecycle"] = async_lifecycle(
             if configured {

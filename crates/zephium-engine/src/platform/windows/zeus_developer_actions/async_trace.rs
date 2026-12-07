@@ -261,6 +261,8 @@ struct PageStream {
     bytes: usize,
     cursor: u64,
     total: Option<u64>,
+    page_drops: Option<u64>,
+    truncated_fields: Option<u64>,
     drop_range: Value,
     unknown_drop_range: bool,
     reasons: Value,
@@ -331,6 +333,18 @@ impl PageStream {
             }
         }
         self.reasons = sanitized["unobserved_reasons"].take();
+        let page_drops = batch["dropped_events_count"].as_u64();
+        let truncated_fields = batch["truncated_fields_count"].as_u64();
+        if self.total.is_none() {
+            self.page_drops = page_drops;
+            self.truncated_fields = truncated_fields;
+        } else {
+            self.page_drops = self.page_drops.zip(page_drops).map(|(a, b)| a.max(b));
+            self.truncated_fields = self
+                .truncated_fields
+                .zip(truncated_fields)
+                .map(|(a, b)| a.saturating_add(b));
+        }
         self.total = Some(total);
         self.cursor = next;
         self.metrics = json!({
@@ -350,6 +364,8 @@ impl PageStream {
         let known_range = !self.unknown_drop_range && self.total == Some(self.cursor);
         let mut report = json!({
             "total_events":self.total,"dropped_count":dropped,
+            "dropped_events_count":self.page_drops.zip(dropped).map(|(page, native)| page.max(native)),
+            "truncated_fields_count":self.truncated_fields,
             "dropped_range":if known_range {self.drop_range} else {Value::Null},
             "truncated":!complete || dropped.is_some_and(|count| count > 0),
             "capture_completed":complete,
@@ -1312,30 +1328,113 @@ pub(super) fn finalize_status(payload: &mut Value) {
     let completed = payload["ok"] == true
         && payload["runtime_diagnostics"]["async_lifecycle"]["capture_completed"] == true;
     let cdp_dropped = payload["async_causality"]["cdp_segments_dropped"].as_u64();
-    let cdp_truncated = payload["async_causality"]["cdp_segments_truncated"] == true;
+    let cdp_truncated = payload["async_causality"]["cdp_segments_truncated"].as_bool();
+    let frames_complete = payload["async_causality"]["unresolved_stack_continuations"].as_u64()
+        == Some(0)
+        && payload["async_causality"]["omitted_frame_count"].as_u64() == Some(0)
+        && payload["async_causality"]["impl_loss"]["depth_cap_hit"].as_u64() == Some(0);
     let lifecycle = &mut payload["runtime_diagnostics"]["async_lifecycle"];
     let native_cap_dropped = lifecycle["native_cap_dropped"] == true;
-    let lossless = lifecycle["dropped_count"].as_u64() == Some(0)
-        && lifecycle["truncated"] == false
+    let dropped_events = lifecycle["dropped_events_count"].as_u64();
+    let truncated_fields = lifecycle["truncated_fields_count"].as_u64();
+    let events_complete = lifecycle["dropped_count"].as_u64() == Some(0)
+        && dropped_events == Some(0)
         && cdp_dropped == Some(0)
-        && !cdp_truncated
         && !native_cap_dropped;
-    let truncated = lifecycle["truncated"] != false || cdp_truncated;
+    let fields_complete = truncated_fields == Some(0);
+    let truncated = lifecycle["truncated"] != false || cdp_truncated != Some(false);
+    let lossless = events_complete && fields_complete && frames_complete && !truncated;
+    lifecycle["dropped_events_count"] = json!(dropped_events);
+    lifecycle["truncated_fields_count"] = json!(truncated_fields);
     lifecycle["capture_completed"] = json!(completed);
-    lifecycle["lossless"] = json!(lossless);
     lifecycle["cdp_segments_dropped"] = json!(cdp_dropped);
     lifecycle["cdp_segments_truncated"] = json!(cdp_truncated);
+    let set_completeness = |report: &mut Value| {
+        report["events_complete"] = json!(events_complete);
+        report["fields_complete"] = json!(fields_complete);
+        report["frames_complete"] = json!(frames_complete);
+        report["lossless"] = json!(lossless);
+    };
+    set_completeness(lifecycle);
     let evidence = &mut payload["async_causality"];
     evidence["page_cdp_correlation"] = correlation;
     evidence["capture_completed"] = json!(completed);
-    evidence["lossless"] = json!(lossless);
     evidence["truncated"] = json!(truncated);
     evidence["native_cap_dropped"] = json!(native_cap_dropped);
+    set_completeness(evidence);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finalize_status_requires_explicit_zero_loss() {
+        let complete = json!({
+            "ok":true,
+            "runtime_diagnostics":{"async_lifecycle":{
+                "capture_completed":true,"dropped_count":0,"dropped_events_count":0,
+                "truncated_fields_count":0,"truncated":false
+            }},
+            "async_causality":{
+                "cdp_segments_dropped":0,"cdp_segments_truncated":false,
+                "unresolved_stack_continuations":0,"omitted_frame_count":0,
+                "impl_loss":{"depth_cap_hit":0}
+            }
+        });
+        let mut payload = complete.clone();
+        finalize_status(&mut payload);
+        assert_eq!(payload["async_causality"]["lossless"], true);
+        for (path, loss, flag) in [
+            (
+                "/runtime_diagnostics/async_lifecycle/dropped_count",
+                Value::Null,
+                "events_complete",
+            ),
+            (
+                "/runtime_diagnostics/async_lifecycle/dropped_events_count",
+                Value::Null,
+                "events_complete",
+            ),
+            (
+                "/runtime_diagnostics/async_lifecycle/truncated_fields_count",
+                Value::Null,
+                "fields_complete",
+            ),
+            (
+                "/runtime_diagnostics/async_lifecycle/truncated_fields_count",
+                json!(1),
+                "fields_complete",
+            ),
+            (
+                "/async_causality/cdp_segments_dropped",
+                Value::Null,
+                "events_complete",
+            ),
+            (
+                "/async_causality/unresolved_stack_continuations",
+                json!(1),
+                "frames_complete",
+            ),
+            (
+                "/async_causality/omitted_frame_count",
+                json!(1),
+                "frames_complete",
+            ),
+        ] {
+            let mut payload = complete.clone();
+            *payload.pointer_mut(path).unwrap() = loss;
+            finalize_status(&mut payload);
+            assert_eq!(payload["async_causality"][flag], false, "{path}");
+            assert_eq!(payload["async_causality"]["lossless"], false, "{path}");
+        }
+        for truncated in [json!(true), Value::Null] {
+            let mut payload = complete.clone();
+            payload["runtime_diagnostics"]["async_lifecycle"]["truncated"] = truncated;
+            finalize_status(&mut payload);
+            assert_eq!(payload["async_causality"]["lossless"], false);
+        }
+    }
 
     #[test]
     fn zeus_developer_async_get_stack_trace_reply_classification() {
@@ -1536,7 +1635,8 @@ mod tests {
                 .collect();
             assert_eq!(stream.ingest(&json!({
                 "first_index":first,"next_index":next,"remaining":total - next,"total_events":total,
-                "max_batch_size":DRAIN_ROWS,"drain_batches_count":next / DRAIN_ROWS,"events":events
+                "max_batch_size":DRAIN_ROWS,"drain_batches_count":next / DRAIN_ROWS,"events":events,
+                "dropped_events_count":0,"truncated_fields_count":0
             })), Some(next != total));
         }
         let mut payload = json!({"ok":true});
