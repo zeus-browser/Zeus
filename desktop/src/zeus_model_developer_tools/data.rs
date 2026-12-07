@@ -101,6 +101,8 @@ const WRITE_OPS: &[&str] = &[
     "record_evidence",
 ];
 pub(super) const MAX_PAGE_BYTES: usize = 64 * 1024;
+const MAX_RUN_PATHS: usize = 16;
+const MAX_RUN_SUMMARY_BYTES: usize = 2048;
 const MAX_JSONL_BYTES: usize = 120 * 1024;
 const MAX_ITEM_LIMIT: usize = 200;
 const MAX_TIMELINE_PAGE_BYTES: usize = 384 * 1024;
@@ -145,6 +147,10 @@ pub(super) enum Request {
     GetRun {
         run_id: String,
         json_path: Option<String>,
+        #[serde(default)]
+        summary_only: bool,
+        #[serde(default)]
+        paths: Option<Vec<String>>,
         #[serde(default)]
         offset: usize,
         #[serde(default = "default_text_limit")]
@@ -292,6 +298,7 @@ pub(super) enum ResearchRequest {
     },
     Sql {
         sql: Option<String>,
+        format: Option<String>,
         query_name: Option<String>,
         #[serde(default = "default_sql_limit")]
         limit: usize,
@@ -699,6 +706,18 @@ pub(super) fn definition() -> WorkModelTool {
     });
     for (key, property) in [
         (
+            "summary_only",
+            json!({"type":"boolean","default":false,"description":"Get_run only. Return a digest of up to 2048 bytes. Incompatible with non-empty paths."}),
+        ),
+        (
+            "paths",
+            json!({"type":"array","maxItems":MAX_RUN_PATHS,"items":{"type":"string","maxLength":512},"description":"Get_run only. Dot paths or RFC 6901 JSON pointers relative to the run payload. An empty path selects the whole run."}),
+        ),
+        (
+            "format",
+            json!({"type":"string","enum":["compact_rows","objects"],"default":"compact_rows","description":"SQL only. Object rows require unique column names."}),
+        ),
+        (
             "event_id",
             json!({"type":"string","minLength":1,"maxLength":128,"description":"Event ID for record_evidence, or event_graph seed. For event_graph supply at least one of run_id, event_id, request_id or nav_id."}),
         ),
@@ -968,7 +987,24 @@ pub(super) fn parse(args: &Value) -> Result<Request, String> {
             validate_id("left_id", left_id, 'b')?;
             validate_id("right_id", right_id, 'b')?;
         }
-        Request::GetRun { run_id, .. } => validate_id("run_id", run_id, 'r')?,
+        Request::GetRun {
+            run_id,
+            summary_only,
+            paths,
+            ..
+        } => {
+            validate_id("run_id", run_id, 'r')?;
+            if let Some(paths) = paths {
+                if paths.len() > MAX_RUN_PATHS || paths.iter().any(|path| path.len() > 512) {
+                    return Err(
+                        "paths accepts up to 16 paths of at most 512 UTF-8 bytes each.".into(),
+                    );
+                }
+                if *summary_only && !paths.is_empty() {
+                    return Err("summary_only and non-empty paths are mutually exclusive.".into());
+                }
+            }
+        }
         Request::DiffRuns {
             left_run_id,
             right_run_id,
@@ -1186,9 +1222,20 @@ fn parse_research(op: &str, args: &Value) -> Result<ResearchRequest, String> {
             }
         }
         ResearchRequest::Sql {
-            sql, query_name, ..
-        } if sql.is_some() == query_name.is_some() => {
-            return Err("sql requires exactly one of sql or query_name.".into());
+            sql,
+            query_name,
+            format,
+            ..
+        } => {
+            if sql.is_some() == query_name.is_some() {
+                return Err("sql requires exactly one of sql or query_name.".into());
+            }
+            if format
+                .as_deref()
+                .is_some_and(|format| !matches!(format, "compact_rows" | "objects"))
+            {
+                return Err("Invalid format: expected compact_rows or objects.".into());
+            }
         }
         ResearchRequest::SaveSnapshot {
             state_json, run_id, ..
@@ -1275,6 +1322,97 @@ fn get_run(
         "returned_bytes":end-start,"has_more":end < text.len(),
         "next_offset":(end < text.len()).then_some(end),"text":&text[start..end]
     }))
+}
+
+fn summarize_run(run: &Value) -> Value {
+    let details = &run["summary"];
+    let media = &details["media_pipeline"];
+    let first_event = |key, milliseconds| {
+        [&details["startup"], &details["summary"], media]
+            .into_iter()
+            .flat_map(|source| [source.get(key), source.get(milliseconds)])
+            .flatten()
+            .find(|value| !value.is_null())
+    };
+    let mut summary = json!({
+        "ok": true,
+        "run_id": run["run_id"],
+        "kind": run["kind"],
+        "build_id": run["build_id"],
+        "run_ok": details["ok"].as_bool(),
+        "document_visibility": details["document_visibility"].as_str(),
+        "initial_visibility": details["initial_visibility"].as_str(),
+        "visibility_confounded": details["visibility_confounded"].as_bool(),
+        "first_playing": first_event("first_playing", "first_playing_ms"),
+        "first_detach": first_event("first_detach", "first_detach_ms"),
+        "media_sessions_count": array_count(media, "sessions"),
+        "completeness": details.get("completeness").filter(|value| value.is_object()).map(|_| run_completeness(details)),
+        "lossless": details["lossless"].as_bool(),
+        "summary_only": true
+    });
+    for field in [
+        "completeness",
+        "first_playing",
+        "first_detach",
+        "document_visibility",
+        "initial_visibility",
+        "build_id",
+    ] {
+        if summary.to_string().len() <= MAX_RUN_SUMMARY_BYTES {
+            break;
+        }
+        summary[field] = Value::Null;
+    }
+    summary
+}
+
+fn project_run_paths(run: &Value, paths: &[String]) -> Value {
+    let mut missing = Vec::new();
+    let mut values = serde_json::Map::new();
+    let mut found = Vec::new();
+    let mut response = json!({
+        "ok":true,"run_id":run["run_id"],"values":{},"missing_paths":[],"truncated":true
+    });
+    let mut remaining = MAX_PAGE_BYTES - response.to_string().len();
+    let mut truncated = false;
+    for path in paths {
+        if values.contains_key(path) {
+            continue;
+        }
+        let value = if path.starts_with('/') {
+            run.pointer(path)
+        } else {
+            project(run, path)
+        };
+        let key_size = json!(path).to_string().len();
+        let entry_size = key_size + 6 + if value.is_none() { key_size + 1 } else { 0 };
+        if entry_size > remaining {
+            truncated = true;
+            continue;
+        }
+        remaining -= entry_size;
+        values.insert(path.clone(), Value::Null);
+        if let Some(value) = value {
+            found.push((path, value));
+        } else {
+            missing.push(path);
+        }
+    }
+    response["values"] = Value::Object(values);
+    response["missing_paths"] = json!(missing);
+    for (path, value) in found {
+        let extra = value.to_string().len().saturating_sub(4); // Replaces a null placeholder.
+        if extra <= remaining {
+            remaining -= extra;
+            response["values"][path.as_str()] = value.clone();
+        } else {
+            truncated = true;
+        }
+    }
+    if !truncated {
+        response.as_object_mut().unwrap().remove("truncated");
+    }
+    response
 }
 
 const MAX_RUN_DIFFS: usize = 96;
@@ -1744,6 +1882,7 @@ fn execute_research(
         ResearchRequest::Sql {
             sql,
             query_name,
+            format,
             limit,
             offset,
         } => {
@@ -1760,7 +1899,13 @@ fn execute_research(
                     .ok_or("Saved query is unavailable in this scope.")?
                     .to_owned()
             };
-            db.query_sql(key, &sql, limit, offset)
+            db.execute_sql_with_format(
+                key,
+                &sql,
+                limit,
+                offset,
+                format.as_deref().unwrap_or("compact_rows"),
+            )
         }
         ResearchRequest::SaveQuery {
             query_name,
@@ -1882,7 +2027,17 @@ fn execute_scoped(
             json_path,
             offset,
             limit,
-        } => get_run(runs, scope, &run_id, json_path.as_deref(), offset, limit),
+            summary_only,
+            paths,
+        } => {
+            if summary_only {
+                Some(summarize_run(&json!(runs.get(scope, &run_id)?)))
+            } else if let Some(paths) = paths.filter(|paths| !paths.is_empty()) {
+                Some(project_run_paths(&json!(runs.get(scope, &run_id)?), &paths))
+            } else {
+                get_run(runs, scope, &run_id, json_path.as_deref(), offset, limit)
+            }
+        }
         Request::DiffRuns {
             left_run_id,
             right_run_id,
@@ -2716,6 +2871,104 @@ mod tests {
     }
 
     #[test]
+    fn get_run_summary_only_bounds_large_details() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(1), None);
+        let detail = json!({
+            "ok":false,"document_visibility":"visible","initial_visibility":"hidden",
+            "visibility_confounded":true,"startup":{"first_playing_ms":31},
+            "summary":{"first_detach":{"t_ms":59}},
+            "media_pipeline":{"sessions":[{},{}]},
+            "completeness":{"network":{"dropped_events":2}},"lossless":false,
+            "padding":"x".repeat(110 * 1024)
+        });
+        assert!(detail.to_string().len() > 100 * 1024);
+        let run_id = runs.record(scope, Kind::Observe, &detail);
+        let args = json!({"op":"get_run","run_id":run_id,"summary_only":true});
+        let request = parse(&args).unwrap();
+        let response = execute_scoped(
+            &runs,
+            scope,
+            request,
+            &|_| unreachable!(),
+            &|_| unreachable!(),
+        )
+        .unwrap();
+        assert!(response.to_string().len() <= MAX_RUN_SUMMARY_BYTES);
+        assert_eq!(
+            response,
+            json!({
+                "ok":true,"run_id":run_id,"kind":"observe","build_id":env!("ZEUS_BUILD_ID"),
+                "run_ok":false,"document_visibility":"visible","initial_visibility":"hidden",
+                "visibility_confounded":true,"first_playing":31,"first_detach":{"t_ms":59},
+                "media_sessions_count":2,"summary_only":true,"lossless":false,
+                "completeness":{"degraded":null,"dropped":{"dropped_events":2},
+                    "body_capture_failures_count":null,"history_truncated":null}
+            })
+        );
+        let oversized = summarize_run(&json!({
+            "run_id":run_id,"kind":"observe",
+            "summary":{"document_visibility":"\0".repeat(3000),
+                "completeness":{"dropped_detail":"x".repeat(3000)}}
+        }));
+        assert!(oversized.to_string().len() <= MAX_RUN_SUMMARY_BYTES);
+        assert!(oversized["completeness"].is_null());
+    }
+
+    #[test]
+    fn get_run_paths_project_multiple_values_within_budget() {
+        let runs = RunsStore::default();
+        let scope = (ProfileId::from(1), None);
+        let run_id = runs.record(
+            scope,
+            Kind::Observe,
+            &json!({
+                "items":[{"a/b":9,"nullable":null}],"large":"x".repeat(MAX_PAGE_BYTES)
+            }),
+        );
+        let mut args = json!({"op":"get_run","run_id":run_id,"paths":[
+            "/summary/items/0/a~1b","summary.large","summary.items.0.nullable","summary.absent"
+        ]});
+        let response = execute_scoped(
+            &runs,
+            scope,
+            parse(&args).unwrap(),
+            &|_| unreachable!(),
+            &|_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(
+            response,
+            json!({
+                "ok":true,"run_id":run_id,"missing_paths":["summary.absent"],"truncated":true,
+                "values":{"/summary/items/0/a~1b":9,"summary.large":null,
+                    "summary.items.0.nullable":null,"summary.absent":null}
+            })
+        );
+        assert!(response.to_string().len() <= MAX_PAGE_BYTES);
+        args["summary_only"] = json!(true);
+        assert!(parse(&args).is_err());
+        args["summary_only"] = json!(false);
+        args["paths"] = json!(vec!["summary"; MAX_RUN_PATHS + 1]);
+        assert!(parse(&args).is_err());
+
+        let escaped_paths: Vec<_> = (0..MAX_RUN_PATHS)
+            .map(|index| format!("{}{:02}", "\0".repeat(510), index))
+            .collect();
+        args["paths"] = json!(escaped_paths);
+        let response = execute_scoped(
+            &runs,
+            scope,
+            parse(&args).unwrap(),
+            &|_| unreachable!(),
+            &|_| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(response["truncated"], true);
+        assert!(response.to_string().len() <= MAX_PAGE_BYTES);
+    }
+
+    #[test]
     fn zeus_model_data_lists_and_pages_scoped_runs() {
         let runs = RunsStore::default();
         let scope = (ProfileId::from(1), Some(WorkId::from(2)));
@@ -2769,6 +3022,7 @@ mod tests {
             json_path,
             offset,
             limit,
+            ..
         } = parse(&json!({
             "op":"get_run","run_id":"r2","json_path":"summary.items.0.label","limit":4
         }))
@@ -2916,6 +3170,7 @@ mod tests {
                 json_path,
                 offset,
                 limit,
+                ..
             } = request
             else {
                 panic!("expected a get_run request");

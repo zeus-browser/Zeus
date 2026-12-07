@@ -101,6 +101,23 @@ impl ZeusResearchDb {
         limit: usize,
         offset: usize,
     ) -> Result<Value, String> {
+        self.execute_sql_with_format(scope_key, sql, limit, offset, "compact_rows")
+    }
+
+    /// Query scoped research tables using positional arrays or named row objects.
+    pub fn execute_sql_with_format(
+        &self,
+        scope_key: &str,
+        sql: &str,
+        limit: usize,
+        offset: usize,
+        format: &str,
+    ) -> Result<Value, String> {
+        let objects = match format {
+            "compact_rows" => false,
+            "objects" => true,
+            _ => return Err("Invalid format: expected compact_rows or objects.".into()),
+        };
         validate_sql(sql)?;
         let limit = if limit == 0 { 100 } else { limit.min(500) };
         let started = Instant::now();
@@ -126,11 +143,22 @@ impl ZeusResearchDb {
         if !stmt.readonly() || stmt.column_count() == 0 {
             return Err("Research SQL must return rows and be read-only".into());
         }
-        let columns = stmt.column_names().collect::<Vec<_>>();
-        let count = columns.len();
+        let columns: Vec<_> = stmt.column_names().into_iter().map(str::to_owned).collect();
+        if objects
+            && columns
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                != columns.len()
+        {
+            return Err(
+                "Object rows require unique SQL column names. Use aliases or compact_rows.".into(),
+            );
+        }
         let mut response = json!({
             "ok": true,
             "columns": columns,
+            "format": format,
             "rows": [],
             "returned": limit,
             "offset": offset,
@@ -159,7 +187,8 @@ impl ZeusResearchDb {
                 break;
             }
             let separator = usize::from(!rows.is_empty());
-            let row_value = encode_row(row, count, remaining.saturating_sub(separator))?;
+            let row_value =
+                encode_row(row, &columns, objects, remaining.saturating_sub(separator))?;
             if let Some((row, size)) = row_value.filter(|(_, size)| size + separator <= remaining) {
                 remaining -= size + separator;
                 rows.push(row);
@@ -187,12 +216,13 @@ fn json_len(value: &Value) -> Result<usize, String> {
 
 fn encode_row(
     row: &Row<'_>,
-    count: usize,
+    columns: &[String],
+    objects: bool,
     budget: usize,
 ) -> Result<Option<(Value, usize)>, String> {
-    let mut encoded = Vec::with_capacity(count);
+    let mut encoded = Vec::with_capacity(columns.len());
     let mut raw_remaining = budget;
-    for index in 0..count {
+    for index in 0..columns.len() {
         let cell = row.get_ref(index).map_err(db_error)?;
         let value = match cell {
             ValueRef::Null => Value::Null,
@@ -220,7 +250,11 @@ fn encode_row(
         };
         encoded.push(value);
     }
-    let value = Value::Array(encoded);
+    let value = if objects {
+        Value::Object(columns.iter().cloned().zip(encoded).collect())
+    } else {
+        Value::Array(encoded)
+    };
     let size = json_len(&value)?;
     Ok(Some((value, size)))
 }
@@ -413,6 +447,50 @@ mod tests {
             }
         }
         db
+    }
+
+    #[test]
+    fn object_rows_preserve_values_and_cost_more_bytes() {
+        let db = seeded();
+        let sql = "SELECT run_id, epoch_ms, NULL AS optional FROM v_runs ORDER BY epoch_ms";
+        let compact = db.query_sql("scope'a", sql, 0, 0).unwrap();
+        let objects = db
+            .execute_sql_with_format("scope'a", sql, 0, 0, "objects")
+            .unwrap();
+        assert_eq!(compact["format"], "compact_rows");
+        assert_eq!(objects["format"], "objects");
+        assert_eq!(compact["columns"], objects["columns"]);
+        let object_rows: Vec<_> = objects["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                compact["columns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|column| row.get(column.as_str().unwrap()).unwrap().clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(compact["rows"], json!(object_rows));
+        assert!(json_len(&compact).unwrap() < json_len(&objects).unwrap());
+        assert!(db
+            .execute_sql_with_format("scope'a", "SELECT 1 AS a, 2 AS a", 0, 0, "objects")
+            .is_err());
+
+        let oversized = db
+            .execute_sql_with_format(
+                "scope'a",
+                "SELECT hex(zeroblob(32768)) AS payload",
+                0,
+                0,
+                "objects",
+            )
+            .unwrap();
+        assert_eq!(oversized["truncated_by_byte_budget"], true);
+        assert_eq!(oversized["returned"], 0);
+        assert!(json_len(&oversized).unwrap() <= RESPONSE_BYTE_LIMIT);
     }
 
     #[test]
