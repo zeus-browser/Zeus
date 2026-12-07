@@ -9,6 +9,7 @@ function zeusSite(){try {
 }catch{return false;}}
 function zeusPlaybackRoute(){return zeusSite()&&!/^\/live(?:\/|$)/.test(location.pathname);}
 if(!zeusSite())return;
+function zeusVodRoute(){return /^\/episodes\/[^/]+/.test(location.pathname);}
 const ANTI_FLICKER_STYLE="zeus-tver-antiflicker";
 function ensureAntiFlickerStyle(){
  if(!zeusPlaybackRoute())return;
@@ -29,7 +30,7 @@ if(!document.documentElement&&typeof MutationObserver==="function"){
  rootObserver.observe(document,{childList:true});
 }
 ensureAntiFlickerStyle();
-const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
+const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite()};
 // TVer v0.7.12 MAIN-world Google IMA lifecycle adapter.
 // IMA ownership remains unchanged; the isolated adapter now also handles the
 // evidence-backed direct short-media lane observed outside AdsManager.
@@ -46,34 +47,15 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
  const PATCHED_LOADED=Symbol.for("liminal.tver.v076.loaded.getAdsManager");
  const INSTRUMENTED=new WeakSet();
  const CAPTURED=new Set();
- const MANAGER_IDS=new WeakMap();
  const RESUME_STABLE_MS=180;
  const ALL_ADS_FALLBACK_MS=720;
  const BREAK_MAX_MS=1700;
- let active=true,timer=null,breakSeq=0,managerSeq=0,breakToken=null,sdkTraceDone=false;
- const nativeCounts={start:0,skip:0,stop:0};
+ const PATCH_WINDOW_MS=15000;
+ let active=true,timer=null,patchRoute=null,breakToken=null;
 
  const emit=(event,extra={})=>{
   try{window.dispatchEvent(new CustomEvent(EVENT,{detail:JSON.stringify({event,...extra})}));}catch{}
  };
- const trace=(event,extra={})=>{
-  try{window.dispatchEvent(new CustomEvent("liminal-blackbox-main",{detail:JSON.stringify({service:"tver",event,...extra})}));}catch{}
- };
- function managerId(manager){
-  if(!manager||typeof manager!=="object"&&typeof manager!=="function")return undefined;
-  if(!MANAGER_IDS.has(manager))MANAGER_IDS.set(manager,"mgr"+(++managerSeq).toString(36));
-  return MANAGER_IDS.get(manager);
- }
- function traceState(){
-  return {
-   managerCount:CAPTURED.size,nativeStartCount:nativeCounts.start,nativeSkipCount:nativeCounts.skip,nativeStopCount:nativeCounts.stop,
-   gateOwner:document.documentElement?.getAttribute?.("data-liminal-tver-gate")||"none",playerKind:"ima",
-   imaPresent:!!globalThis.google?.ima,adsManagerPresent:!!globalThis.google?.ima?.AdsManager,adsManagerLoadedEventPresent:!!globalThis.google?.ima?.AdsManagerLoadedEvent
-  };
- }
- function traceManager(event,manager,extra={}){
-  trace(event,{managerId:managerId(manager),breakId:breakToken?.traceId,state:traceState(),...extra});
- }
  function eventType(name){
   try{return globalThis.google?.ima?.AdEvent?.Type?.[name]||name.toLowerCase();}catch{return name.toLowerCase();}
  }
@@ -94,7 +76,6 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
    root.setAttribute("data-liminal-tver-gate","main");
    if(typeof __ztMutation==="function")__ztMutation("tver","data-liminal-tver-gate","gate_on","off","main");
    emit("tver_gate_on");
-   trace("tver_gate_state",{breakId:breakToken?.traceId,state:{...traceState(),gateOwner:"main"}});
   }catch{}
  }
  function gateOff(){
@@ -103,7 +84,6 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
    document.documentElement?.removeAttribute("data-liminal-tver-gate");
    if(typeof __ztMutation==="function")__ztMutation("tver","data-liminal-tver-gate","gate_off","main","off");
    emit("tver_gate_off");
-   trace("tver_gate_state",{breakId:breakToken?.traceId,state:{...traceState(),gateOwner:"none"}});
   }catch{}
  }
  function silence(manager){
@@ -119,14 +99,13 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
   if(!active||!zeusPlaybackRoute()||!manager)return null;
   if(!breakToken?.open){
    const token=breakToken={
-    id:++breakSeq,traceId:"b"+breakSeq.toString(36),open:true,completed:false,owner:manager,
+    open:true,completed:false,owner:manager,
     managers:new Set(),resumeTimer:null,fallbackTimer:null
    };
    gateOn();
    if(token!==breakToken)return null;
    token.deadlineTimer=setTimeout(()=>closeBreak("fallback"),BREAK_MAX_MS);
    emit("tver_break_owned");emit("tver_break_guard_created");
-   traceManager("tver_break_guard_acquire",manager);
   }
   cancelRelease(breakToken);
   breakToken.managers.add(manager);
@@ -143,14 +122,14 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
   let touched=false;
   try{
    if(typeof manager.skip==="function"){
-    nativeCounts.skip++;traceManager("tver_native_skip",manager);manager.skip();touched=true;
+    manager.skip();touched=true;
     if(typeof __ztMutation==="function")__ztMutation("tver","ima.AdsManager","ima_skip","active","skipped");
     emit("tver_ima_skip");
    }
   }catch{}
   try{
-   if(typeof manager.stop==="function"){nativeCounts.stop++;traceManager("tver_native_stop",manager);manager.stop();touched=true;emit("tver_ima_stop");}
-   else if(typeof manager.destroy==="function"){nativeCounts.stop++;traceManager("tver_native_stop",manager);manager.destroy();touched=true;emit("tver_ima_stop");}
+   if(typeof manager.stop==="function"){manager.stop();touched=true;emit("tver_ima_stop");}
+   else if(typeof manager.destroy==="function"){manager.destroy();touched=true;emit("tver_ima_stop");}
   }catch{}
   emit("tver_synthetic_complete");
   if(touched)emit("tver_controller_finish");
@@ -159,7 +138,6 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
  function closeBreak(reason){
   const token=breakToken;
   if(!token?.open)return;
-  trace("tver_break_guard_release",{breakId:token.traceId,managerId:managerId(token.owner),phase:reason==="content"?"resume":"fallback",state:traceState()});
   cancelRelease(token);clearTimer(token.deadlineTimer);token.deadlineTimer=null;token.open=false;
   gateOff();
   breakToken=null;
@@ -177,21 +155,20 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
  }
  function onAdSignal(manager){
   const token=acquireBreak(manager);if(!token)return;
-  if(token.completed){emit("tver_reentry_suppressed");traceManager("tver_reentry_suppressed",manager);return;}
+  if(token.completed){emit("tver_reentry_suppressed");return;}
   syntheticComplete(manager,token);
  }
  function instrument(manager){
   if(!manager||typeof manager!=="object"&&typeof manager!=="function")return manager;
   CAPTURED.add(manager);
   if(INSTRUMENTED.has(manager))return manager;
-  INSTRUMENTED.add(manager);emit("tver_ima_manager_captured");traceManager("tver_ima_manager",manager,{surface:"ima"});
+  INSTRUMENTED.add(manager);emit("tver_ima_manager_captured");
   if(typeof manager.addEventListener==="function"){
-   try{manager.addEventListener(eventType("CONTENT_PAUSE_REQUESTED"),()=>{traceManager("tver_content_pause",manager,{phase:"enter"});onAdSignal(manager);},false);}catch{}
-   try{manager.addEventListener(eventType("STARTED"),()=>{traceManager("tver_started",manager,{phase:"start"});onAdSignal(manager);},false);}catch{}
-   try{manager.addEventListener(eventType("SKIPPABLE_STATE_CHANGED"),()=>{traceManager("tver_skippable",manager);onAdSignal(manager);},false);}catch{}
-   try{manager.addEventListener(eventType("COMPLETE"),()=>traceManager("tver_complete",manager,{phase:"complete"}),false);}catch{}
-   try{manager.addEventListener(eventType("CONTENT_RESUME_REQUESTED"),()=>{traceManager("tver_content_resume",manager,{phase:"resume"});scheduleRelease(RESUME_STABLE_MS,"content");},false);}catch{}
-   try{manager.addEventListener(eventType("ALL_ADS_COMPLETED"),()=>{traceManager("tver_all_ads_completed",manager,{phase:"complete"});scheduleRelease(ALL_ADS_FALLBACK_MS,"fallback");},false);}catch{}
+   try{manager.addEventListener(eventType("CONTENT_PAUSE_REQUESTED"),()=>{onAdSignal(manager);},false);}catch{}
+   try{manager.addEventListener(eventType("STARTED"),()=>{onAdSignal(manager);},false);}catch{}
+   try{manager.addEventListener(eventType("SKIPPABLE_STATE_CHANGED"),()=>{onAdSignal(manager);},false);}catch{}
+   try{manager.addEventListener(eventType("CONTENT_RESUME_REQUESTED"),()=>{scheduleRelease(RESUME_STABLE_MS,"content");},false);}catch{}
+   try{manager.addEventListener(eventType("ALL_ADS_COMPLETED"),()=>{scheduleRelease(ALL_ADS_FALLBACK_MS,"fallback");},false);}catch{}
   }
   return manager;
  }
@@ -206,10 +183,9 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
     if(!active||!zeusPlaybackRoute())return Reflect.apply(nativeStart,this,args);
     const token=acquireBreak(this);emit("tver_pre_mask");
     if(token?.completed){
-     emit("tver_reentry_suppressed");traceManager("tver_reentry_suppressed",this);
+     emit("tver_reentry_suppressed");
      return undefined;
     }
-    nativeCounts.start++;traceManager("tver_native_start",this,{phase:"start"});
     const out=Reflect.apply(nativeStart,this,args);
     emit("tver_ima_start");
     syntheticComplete(this,token);
@@ -230,11 +206,24 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
  }
  function patchAll(){
   const manager=patchManager(),loaded=patchLoadedEvent();
-  if(!sdkTraceDone&&(manager||loaded||globalThis.google?.ima)){
-   sdkTraceDone=true;
-   trace("tver_sdk_fingerprint",{surface:"ima",fingerprint:{playerKind:"ima",imaPresent:!!globalThis.google?.ima,adsManagerPresent:!!globalThis.google?.ima?.AdsManager,adsManagerLoadedEventPresent:!!globalThis.google?.ima?.AdsManagerLoadedEvent}});
-  }
-  if(manager&&loaded&&timer){clearInterval(timer);timer=null;}
+  return manager&&loaded;
+ }
+ function stopPatching(){
+  if(timer!==null)clearInterval(timer);
+  timer=null;
+ }
+ function updatePatching(){
+  const route=active&&zeusVodRoute()?location.pathname:null;
+  if(route===patchRoute)return;
+  stopPatching();
+  patchRoute=route;
+  if(!route||patchAll())return;
+  const deadline=Date.now()+PATCH_WINDOW_MS;
+  const handle=setInterval(()=>{
+   if(timer!==handle)return;
+   if(Date.now()>=deadline||!active||location.pathname!==route||patchAll())stopPatching();
+  },100);
+  timer=handle;
  }
  function disable(){
   if(breakToken){cancelRelease(breakToken);clearTimer(breakToken.deadlineTimer);breakToken.open=false;breakToken=null;}
@@ -244,14 +233,14 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
   window.addEventListener("liminal-tver-config",event=>{
    let detail=event?.detail;
    if(typeof detail==="string"){try{detail=JSON.parse(detail);}catch{return;}}
-   if(typeof detail?.enabled==="boolean"){active=detail.enabled;if(!active)disable();}
+   if(typeof detail?.enabled==="boolean"){active=detail.enabled;if(!active)disable();updatePatching();}
   });
   window.addEventListener(CONTROL,event=>{
    let detail=event?.detail;
    if(typeof detail==="string"){try{detail=JSON.parse(detail);}catch{return;}}
    if(!active||!zeusPlaybackRoute()||detail?.action!=="finish-active")return;
    if(breakToken?.open){
-    if(breakToken.completed){emit("tver_reentry_suppressed");traceManager("tver_reentry_suppressed",breakToken.owner);return;}
+    if(breakToken.completed){emit("tver_reentry_suppressed");return;}
     syntheticComplete(breakToken.owner||[...breakToken.managers][0]);
     return;
    }
@@ -259,9 +248,8 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
    if(manager)syntheticComplete(manager);
   });
  }catch{}
- patchAll();
- if(!(globalThis.google?.ima?.AdsManager&&globalThis.google?.ima?.AdsManagerLoadedEvent))timer=setInterval(patchAll,100);
- try{window.addEventListener("pagehide",()=>{if(timer)clearInterval(timer);disable();CAPTURED.clear();},{once:true});}catch{}
+ updatePatching();
+ try{window.addEventListener("pagehide",()=>{stopPatching();disable();CAPTURED.clear();},{once:true});}catch{}
 })();
 
 (()=>{"use strict";
@@ -269,12 +257,9 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite(),report:()=>{}};
 // lane where 15/30s media can replace long-form content without IMA ownership.
 // MAIN owns a break with data-liminal-tver-gate="main". The fallback may use
 // "fallback", but it is never allowed to clear a MAIN-owned gate.
-const FAST_RATE=16,TICK_MS=50,CAPTURE_MS=500,MAIN_EVENT="liminal-tver-main",CONTROL_EVENT="liminal-tver-control";
+const FAST_RATE=16,TICK_MS=50,IDLE_MS=1000,MAIN_EVENT="liminal-tver-main",CONTROL_EVENT="liminal-tver-control";
 const MAIN_EVENTS=new Set([
- "tver_ima_start","tver_ima_skip","tver_ima_stop","tver_ima_manager_captured",
- "tver_controller_finish","tver_pre_mask","tver_manager_volume_zero","tver_content_resume",
- "tver_break_owned","tver_break_fallback_release","tver_break_guard_created",
- "tver_synthetic_complete","tver_reentry_suppressed"
+ "tver_gate_on","tver_pre_mask","tver_content_resume","tver_break_fallback_release"
 ]);
 const SKIP_TEXT=/(広告をスキップ|スキップ|skip(?:\s+ad)?)/i;
 const AD_TEXT=/(広告(?:終了まで|再生中|をスキップ)?|CM(?:中|再生中)?|スポンサー|advertisement)/i;
@@ -284,32 +269,11 @@ const AD_SELECTORS=".ima-ad-container,[class*='ima-ad' i],[data-testid*='ad' i],
 const SCAN_SELECTOR="div,span,p,button,time,small,strong,b,label,[role='button'],[aria-label]";
 const MAX_SCAN=800,MASK_ID="liminal-tver-v077-mask",STYLE_ID="liminal-tver-v077-gate-style";
 const DIRECT_SHORT_MAX=90,DIRECT_BASELINE_MS=12000,DIRECT_HOLD_MS=1600,DIRECT_STABLE_MS=250,DIRECT_CONSUMED_MS=2500;
-let latest=null,timer=null,adActive=false,adStartedAt=0,owned=null,skipState=null,sessionLogged=false;
-let signatureLogged=false,controllerRequested=false,mask=null,maskHasFrame=false,lastCapture=0;
-let baselineAudio=null,audioRestoreLogged=false,recoveryTimer=null;
-let gateFallbackLogged=false;
-let traceRoute=null,lastTraceMediaId=null;
-let directBaseline=null,directActive=false,directStableSince=0,directLastInterceptAt=0,directHoldLogged=false,directCandidateVideo=null,directCandidateToken="",directConsumed=null;
+let latest=null,timer=null,adActive=false,owned=null,skipState=null;
+let controllerRequested=false,mask=null,maskOpen=false,tickDelay=0;
+let baselineAudio=null,recoveryTimer=null;
+let directBaseline=null,directActive=false,directStableSince=0,directLastInterceptAt=0,directCandidateVideo=null,directCandidateToken="",directConsumed=null;
 
-function diag(event,details={}){
- const payload={type:"SERVICE_DIAG_EVENT",service:"tver",event};
- const ms=Number(details.durationMs);
- if(Number.isFinite(ms)&&ms>=0&&ms<=300000)payload.details={durationMs:Math.trunc(ms)};
- void payload;
-}
-function traceStart(force=false){
- if(!globalThis.LiminalTrace)return;
- const route=LiminalTrace.routeClass("tver");
- if(!force&&traceRoute===route&&LiminalTrace.current?.()?.service==="tver")return;
- traceRoute=route;
- LiminalTrace.start("tver",{force,routeClass:route,fingerprint:{routeFamily:route,playerKind:"unknown"}});
- LiminalTrace.event("route_fingerprint",{fingerprint:{routeFamily:route,playerKind:"unknown"}});
-}
-function traceMedia(video,event="media_state",extra={}){
- if(!globalThis.LiminalTrace)return;
- const id=video?LiminalTrace.mediaId(video):undefined;
- LiminalTrace.event(event,{mediaId:id,state:LiminalTrace.snapshot(video,{gateOwner:gateOwner()||"none"}),...extra});
-}
 function rect(el){
  try{const r=el?.getBoundingClientRect?.();return r&&Number.isFinite(r.width)&&Number.isFinite(r.height)?r:null;}catch{return null;}
 }
@@ -383,7 +347,7 @@ function nearVideo(el,video){
  return cx>=b.left-30&&cx<=b.right+30&&cy>=b.top-30&&cy<=b.bottom+80;
 }
 function nodeText(el){
- return (String(el?.getAttribute?.("aria-label")||"")+" "+String(el?.innerText||el?.textContent||"")).trim().replace(/\s+/g," ");
+ return (String(el?.getAttribute?.("aria-label")||"")+" "+String(el?.textContent||"")).trim().replace(/\s+/g," ");
 }
 function ensureGateStyle(){
  try{
@@ -396,18 +360,29 @@ function ensureGateStyle(){
   document.documentElement.append(style);
  }catch{}
 }
+function playerContainer(video){
+ const selector=".video-js,[id*='player' i],[class*='player' i]";
+ let parent=video.parentElement;
+ for(let depth=0;parent&&depth<5;depth++,parent=parent.parentElement){
+  if(parent===document.body||parent===document.documentElement)break;
+  if(parent.matches?.(selector))return parent;
+ }
+ return null;
+}
 function adEvidence(video){
  if(!video)return null;
- for(const el of document.querySelectorAll?.(AD_SELECTORS)||[]){
+ const player=playerContainer(video);
+ for(const el of (player||document).querySelectorAll?.(AD_SELECTORS)||[]){
   if(!visible(el)||!nearVideo(el,video))continue;
   const text=nodeText(el);
   if(el.matches?.(".ima-ad-container,[class*='ima-ad' i]")||AD_TEXT.test(text))return {kind:"dom",node:el};
  }
  let pr=false,timerSeen=false,scanned=0,carrier=null;
- for(const el of document.querySelectorAll?.(SCAN_SELECTOR)||[]){
+ for(const el of player?.querySelectorAll?.(SCAN_SELECTOR)||[]){
   if(++scanned>MAX_SCAN)break;
-  if(!visible(el)||!nearVideo(el,video))continue;
   const text=nodeText(el);if(!text||text.length>140)continue;
+  if(!PR_TEXT.test(text)&&!TIMER_TEXT.test(text))continue;
+  if(!visible(el))continue;
   if(PR_TEXT.test(text)){pr=true;carrier=carrier||el;}
   if(TIMER_TEXT.test(text)){timerSeen=true;carrier=carrier||el;}
   if(/\bPR\b/i.test(text)&&TIMER_TEXT.test(text)){pr=true;timerSeen=true;carrier=el;}
@@ -430,7 +405,7 @@ function unsupportedLiveRoute(){try{return /^\/live(?:\/|$)/.test(String(locatio
 function resetForUnsupportedLive(){
  if(!adActive&&!directActive&&gateOwner()!=="fallback")return;
  restoreMedia();localGateOff();hideMask();scheduleRecovery();
- adActive=false;directActive=false;directBaseline=null;directStableSince=0;directLastInterceptAt=0;directCandidateVideo=null;directCandidateToken="";directConsumed=null;sessionLogged=false;controllerRequested=false;signatureLogged=false;
+ adActive=false;directActive=false;directBaseline=null;directStableSince=0;directLastInterceptAt=0;directCandidateVideo=null;directCandidateToken="";directConsumed=null;controllerRequested=false;
 }
 function ensureMask(video){
  try{
@@ -450,16 +425,19 @@ function ensureMask(video){
  }catch{return null;}
 }
 function captureFrame(video){
- if(!video||Date.now()-lastCapture<CAPTURE_MS)return;
- lastCapture=Date.now();const c=ensureMask(video);if(!c)return;
- try{const ctx=c.getContext?.("2d");if(ctx){ctx.drawImage(video,0,0,c.width,c.height);maskHasFrame=true;}}catch{}
+ const c=mask;if(!c)return;
+ try{const ctx=c.getContext?.("2d");if(ctx){ctx.drawImage(video,0,0,c.width,c.height);}}catch{}
 }
 function showMask(video){
+ if(maskOpen&&mask?.parentElement===video?.parentElement)return;
  const m=ensureMask(video);if(!m)return;
- if(!maskHasFrame)captureFrame(video);
+ if(maskOpen)return;
+ maskOpen=true;
+ try{m.getContext?.("2d")?.clearRect(0,0,m.width,m.height);}catch{}
+ captureFrame(video);
  try{m.style.display="block";}catch{}
 }
-function hideMask(){try{if(mask)mask.style.display="none";}catch{}}
+function hideMask(){maskOpen=false;try{if(mask)mask.style.display="none";}catch{}}
 function gateIsOn(){
  try{return !!document.documentElement?.getAttribute?.("data-liminal-tver-gate");}catch{return false;}
 }
@@ -497,7 +475,6 @@ function restoreContentAudio(){
    video.volume=baselineAudio.volume;changed=true;
   }
  }catch{}
- if(changed&&!audioRestoreLogged){audioRestoreLogged=true;diag("tver_audio_restore");}
  return changed;
 }
 function scheduleRecovery(){
@@ -512,12 +489,13 @@ function scheduleRecovery(){
 }
 function preMask(){
  const video=activeVideo();if(!video)return;
- rememberContentAudio(video);captureFrame(video);showMask(video);
+ if(!maskOpen)rememberContentAudio(video);
+ showMask(video);
 }
 function own(video,direct=false){
  if(owned?.video===video)return;
  restoreMedia();
- owned={video,rate:Number.isFinite(video.playbackRate)?video.playbackRate:1,muted:video.muted===true,volume:Number.isFinite(Number(video.volume))?Number(video.volume):null,visibility:String(video.style?.visibility||""),direct,fastLogged:false,endedNudged:false,mediaLogged:false};
+ owned={video,rate:Number.isFinite(video.playbackRate)?video.playbackRate:1,muted:video.muted===true,volume:Number.isFinite(Number(video.volume))?Number(video.volume):null,visibility:String(video.style?.visibility||""),direct,endedNudged:false};
 }
 function restoreMedia(){
  if(!owned)return;
@@ -535,7 +513,6 @@ function recover({fromMain=false}={}){
  if(!fromMain&&gateOwner()==="main")return false;
  scheduleRecovery();localGateOff();
  if(!gateIsOn())hideMask();
- gateFallbackLogged=false;
  return true;
 }
 function suppress(video){
@@ -551,17 +528,15 @@ function suppress(video){
    finite=true;
    if(!Number.isFinite(c)||c<d-0.03)video.currentTime=Math.max(0,d-0.01);
    if(!owned.endedNudged&&typeof Event==="function"){owned.endedNudged=true;try{video.dispatchEvent?.(new Event("ended"));}catch{}}
-   if(!owned.mediaLogged){owned.mediaLogged=true;diag("tver_media_finish");}
   }
  }catch{}
  try{if(!finite)video.playbackRate=FAST_RATE;}catch{}
- if(owned&&!owned.fastLogged){owned.fastLogged=true;diag("tver_fast_complete");}
  try{video.play?.()?.catch?.(()=>{});}catch{}
 }
 function suppressDirectShort(video,baseline){
  if(!video)return;
  own(video,true);
- if(baseline){captureFrame(baseline);rememberContentAudio(baseline);}else captureFrame(video);
+ if(baseline)rememberContentAudio(baseline);
  showMask(baseline||video);localGateOn();
  try{video.muted=true;}catch{}
  try{if(video.style)video.style.visibility="hidden";}catch{}
@@ -576,37 +551,27 @@ function suppressDirectShort(video,baseline){
  try{video.playbackRate=FAST_RATE;video.play?.()?.catch?.(()=>{});}catch{}
  restoreDirectBaseline();
 }
-function activateDirectShort(video,evidence,{prepaint=false,phase=""}={}){
+function activateDirectShort(video,evidence){
  if(!video||!evidence||evidence.kind!=="direct_short")return false;
  const now=Date.now(),baseline=evidence.baseline||directBaseline?.video||null;
  if(!adActive){
-  adActive=true;adStartedAt=now;controllerRequested=false;signatureLogged=false;audioRestoreLogged=false;
-  directActive=true;directStableSince=0;directHoldLogged=false;
+  adActive=true;controllerRequested=false;
+  directActive=true;directStableSince=0;
   if(!baselineAudio)rememberContentAudio(baseline||video);
-  if(!gateIsOn()){
-   localGateOn();
-   if(!gateFallbackLogged){gateFallbackLogged=true;diag("tver_flash_fallback");}
-  }
-  showMask(baseline||video);diag("tver_ad_state_entered");LiminalShared.report("tver_ad");
+  showMask(baseline||video);localGateOn();
  }
- directActive=true;directStableSince=0;directLastInterceptAt=now;directHoldLogged=false;
+ directActive=true;directStableSince=0;directLastInterceptAt=now;
  if(baseline)rememberDirectBaseline(baseline);
  if(directCandidateVideo!==video){
   directCandidateVideo=video;directCandidateToken=mediaToken(video);
-  diag("tver_direct_candidate");traceMedia(video,"tver_direct_candidate",{surface:"media",phase:"candidate"});
-  diag("tver_direct_intercept");traceMedia(video,"tver_direct_intercept",{surface:"media",phase:"intercept"});
- }
- if(prepaint){
-  diag("tver_direct_prepaint");
-  traceMedia(video,"tver_direct_prepaint",{surface:"media",phase:phase||"metadata"});
  }
  suppressDirectShort(video,baseline);
  return true;
 }
-function prePaintDirectShort(video,phase){
+function prePaintDirectShort(video){
  if(!latest||!LiminalShared.enabled(latest,"tver")||!video||gateOwner()==="main")return false;
  const evidence=directShortEvidence(video);if(!evidence)return false;
- return activateDirectShort(video,evidence,{prepaint:true,phase});
+ return activateDirectShort(video,evidence);
 }
 function tick(){
  if(!latest||!LiminalShared.enabled(latest,"tver"))return;
@@ -616,28 +581,18 @@ function tick(){
   const candidate=directShortCandidate(video);
   if(candidate){
    video=candidate.video;directEvidence=candidate.evidence;semanticEvidence=null;
-   diag("tver_semantic_retarget_short");
   }
  }
  const evidence=semanticEvidence||directEvidence,ad=!!evidence,now=Date.now();
- const traceId=video&&globalThis.LiminalTrace?LiminalTrace.mediaId(video):null;
- if(traceId&&traceId!==lastTraceMediaId){
-  const previousMediaId=lastTraceMediaId||undefined;lastTraceMediaId=traceId;
-  LiminalTrace.event("tver_media_replacement",{mediaId:traceId,previousMediaId,state:LiminalTrace.snapshot(video,{gateOwner:gateOwner()||"none"})});
- }
  if(!ad&&!adActive){
-  if(!gateIsOn()){captureFrame(video);rememberContentAudio(video);rememberDirectBaseline(video);}
+  if(!gateIsOn()){rememberContentAudio(video);rememberDirectBaseline(video);}
   return;
  }
  if(ad&&!adActive){
-  adActive=true;adStartedAt=now;controllerRequested=false;signatureLogged=false;audioRestoreLogged=false;
-  directActive=evidence.kind==="direct_short";directStableSince=0;directHoldLogged=false;
+  adActive=true;controllerRequested=false;
+  directActive=evidence.kind==="direct_short";directStableSince=0;
   if(!baselineAudio)rememberContentAudio(video);
-  if(!gateIsOn()){
-   localGateOn();
-   if(!gateFallbackLogged){gateFallbackLogged=true;diag("tver_flash_fallback");}
-  }
-  showMask(evidence.kind==="direct_short"?(evidence.baseline||video):video);diag("tver_ad_state_entered");LiminalShared.report("tver_ad");
+  showMask(evidence.kind==="direct_short"?(evidence.baseline||video):video);localGateOn();
  }
  if(!ad&&adActive){
   if(gateOwner()==="main")return;
@@ -647,83 +602,94 @@ function tick(){
     if(!directStableSince)directStableSince=now;
     if(now-directStableSince<DIRECT_STABLE_MS){
      showMask(video);
-     if(!directHoldLogged){directHoldLogged=true;diag("tver_direct_hold");traceMedia(video,"tver_direct_hold",{surface:"media",phase:"hold"});}
      return;
     }
    }else{
     directStableSince=0;
     if(now-directLastInterceptAt<DIRECT_HOLD_MS){
      showMask(directBaseline?.video||video);
-     if(!directHoldLogged){directHoldLogged=true;diag("tver_direct_hold");traceMedia(video,"tver_direct_hold",{surface:"media",phase:"hold"});}
      return;
     }
    }
-   const durationMs=adStartedAt?Math.max(0,now-adStartedAt):0;
    if(directCandidateVideo)directConsumed={video:directCandidateVideo,token:directCandidateToken||mediaToken(directCandidateVideo),until:now+DIRECT_CONSUMED_MS};
-   directActive=false;directStableSince=0;directHoldLogged=false;directCandidateVideo=null;directCandidateToken="";
-   recover();skipState=null;controllerRequested=false;signatureLogged=false;
-   diag("tver_direct_recovered",{durationMs});traceMedia(video,"tver_direct_recover",{surface:"media",phase:"recover",durationMs});
-   diag("tver_recovered",{durationMs});adStartedAt=0;return;
+   adActive=false;directActive=false;directStableSince=0;directCandidateVideo=null;directCandidateToken="";
+   recover();skipState=null;controllerRequested=false;
+   return;
   }
-  adActive=false;recover();skipState=null;controllerRequested=false;signatureLogged=false;
-  diag("tver_recovered",{durationMs:Date.now()-adStartedAt});adStartedAt=0;return;
+  adActive=false;recover();skipState=null;controllerRequested=false;
+  return;
  }
  if(!ad)return;
  if(evidence.kind==="direct_short"){
   activateDirectShort(video,evidence);return;
  }
- if(evidence.kind==="pr_timer"&&!signatureLogged){signatureLogged=true;diag("tver_signature_pr_timer");}
  requestControllerFinish();
  const skip=findSkip(video);
- if(skip&&skip!==skipState){skipState=skip;try{skip.click();diag("tver_auto_skip");}catch{}}
+ if(skip&&skip!==skipState){skipState=skip;try{skip.click();}catch{}}
  if(longVideo(video)){
-  diag("tver_long_content_protected");
   showMask(video);
   return;
  }
  suppress(video);
 }
-LiminalShared.subscribe(s=>{
- latest=s;const enabled=LiminalShared.enabled(s,"tver");
- ensureGateStyle();
- try{window.dispatchEvent(new CustomEvent("liminal-tver-config",{detail:JSON.stringify({enabled})}));}catch{}
- if(!enabled){
-  if(timer){clearInterval(timer);timer=null;}
-  if(recoveryTimer){try{clearTimeout(recoveryTimer);}catch{}recoveryTimer=null;}
- restoreMedia();localGateOff();hideMask();scheduleRecovery();adActive=false;directActive=false;directBaseline=null;directStableSince=0;directLastInterceptAt=0;directCandidateVideo=null;directCandidateToken="";directConsumed=null;sessionLogged=false;controllerRequested=false;signatureLogged=false;return;
+function stopTick(){
+ if(timer!==null)clearInterval(timer);
+ timer=null;tickDelay=0;
+}
+function scheduleTick(){
+ if(!latest||!LiminalShared.enabled(latest,"tver")||unsupportedLiveRoute()){
+  stopTick();
+  return;
  }
- if(!sessionLogged){diag("tver_session");traceStart(false);sessionLogged=true;}
- if(!timer)timer=setInterval(tick,TICK_MS);tick();
-});
+ const delay=adActive||directActive||gateIsOn()?TICK_MS:IDLE_MS;
+ if(tickDelay===delay)return;
+ stopTick();
+ tickDelay=delay;
+ const handle=setInterval(()=>{
+  if(timer===handle)checkPlayback();
+ },delay);
+ timer=handle;
+}
+function checkPlayback(){
+ tick();
+ scheduleTick();
+}
 window.addEventListener(MAIN_EVENT,event=>{
  let d=event?.detail;if(typeof d==="string"){try{d=JSON.parse(d);}catch{return;}}
- if(!d||!MAIN_EVENTS.has(d.event))return;
- if(d.event==="tver_pre_mask")preMask();
- if(d.event==="tver_content_resume"||d.event==="tver_break_fallback_release"){
-  diag(d.event);
-  const hadAd=adActive,started=adStartedAt;
+ if(!d||!MAIN_EVENTS.has(d.event)||unsupportedLiveRoute())return;
+ if(d.event==="tver_gate_on"||d.event==="tver_pre_mask")preMask();
+ else{
   if(directActive&&directCandidateVideo)directConsumed={video:directCandidateVideo,token:directCandidateToken||mediaToken(directCandidateVideo),until:Date.now()+DIRECT_CONSUMED_MS};
-  adActive=false;directActive=false;directStableSince=0;directHoldLogged=false;directCandidateVideo=null;directCandidateToken="";skipState=null;controllerRequested=false;signatureLogged=false;
+  adActive=false;directActive=false;directStableSince=0;directCandidateVideo=null;directCandidateToken="";skipState=null;controllerRequested=false;
   recover({fromMain:true});
-  if(hadAd){diag("tver_recovered",{durationMs:started?Date.now()-started:0});adStartedAt=0;}
- }else diag(d.event);
+ }
+ scheduleTick();
 });
-window.addEventListener("liminal-blackbox-main",event=>{
- let d=event?.detail;if(typeof d==="string"){try{d=JSON.parse(d);}catch{return;}}
- if(d?.service!=="tver")return;
- traceStart(false);
+window.addEventListener("liminal-tver-config",()=>{
+ if(unsupportedLiveRoute())resetForUnsupportedLive();
+ scheduleTick();
 });
 try{
- for(const phase of ["loadedmetadata","durationchange","canplay"]){
+ for(const phase of ["loadedmetadata","durationchange","canplay","playing"]){
   document.addEventListener?.(phase,event=>{
    const video=event?.target;
-   if(String(video?.tagName||"").toUpperCase()!=="VIDEO")return;
-   prePaintDirectShort(video,phase);
+   if(String(video?.tagName||"").toUpperCase()!=="VIDEO"||unsupportedLiveRoute())return;
+   if(prePaintDirectShort(video))scheduleTick();
+   else if(!adActive&&!gateIsOn())checkPlayback();
   },true);
  }
 }catch{}
-window.addEventListener("popstate",()=>{traceStart(true);lastTraceMediaId=null;});
-window.addEventListener("pagehide",()=>{if(timer)clearInterval(timer);if(recoveryTimer)clearTimeout(recoveryTimer);restoreMedia();localGateOff();hideMask();directBaseline=null;directActive=false;directConsumed=null;},{once:true});
+LiminalShared.subscribe(s=>{
+ latest=s;
+ ensureGateStyle();
+ checkPlayback();
+});
+window.addEventListener("pagehide",()=>{
+ stopTick();
+ if(recoveryTimer)clearTimeout(recoveryTimer);
+ restoreMedia();localGateOff();hideMask();
+ directBaseline=null;directActive=false;directConsumed=null;
+},{once:true});
 })();
 
 // Route transitions must also disable the MAIN-world IMA hook on TVer Live.

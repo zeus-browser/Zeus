@@ -569,3 +569,72 @@ test('TVer explicit Skip Ad fallback works without IMA, but not on live or other
   assert.equal(manager.skips, 0);
   assert.equal(manager.stops, 0);
 });
+
+test('TVer bounds missing IMA discovery and restarts it on VOD entry', () => {
+  const h = host('tver.jp', '/');
+  const running = new Map();
+  let nextId = 0;
+  h.ctx.setInterval = (fn, delay) => { running.set(++nextId, { fn, delay }); return nextId; };
+  h.ctx.clearInterval = id => running.delete(id);
+  const discovery = () => [...running.values()].filter(row => row.delay === 100);
+  vm.runInContext(tver, h.ctx, { timeout: 1000 });
+  assert.equal(discovery().length, 0);
+  h.ctx.history.pushState({}, '', '/episodes/first');
+  assert.equal(discovery().length, 1);
+  h.advance(14_999);
+  discovery()[0].fn();
+  assert.equal(discovery().length, 1);
+  h.advance(1);
+  discovery()[0].fn();
+  assert.equal(discovery().length, 0);
+  h.ctx.history.replaceState({}, '', '/episodes/first');
+  assert.equal(discovery().length, 0);
+  for (const path of ['/search', '/live/channel', '/episodes/second', '/']) {
+    h.ctx.history.pushState({}, '', path);
+    assert.equal(discovery().length, path.startsWith('/episodes/') ? 1 : 0);
+  }
+});
+
+test('TVer scans player-local text and captures once per IMA mask', () => {
+  const h = imaHarness();
+  const running = new Map();
+  let nextId = 0, draws = 0, scans = 0;
+  const parent = {
+    matches: selector => selector.includes('.video-js'),
+    append(node) { node.parentElement = this; },
+    querySelectorAll(selector) {
+      if (!selector.startsWith('div,span')) return [];
+      scans++;
+      return [{ textContent: 'content', get innerText() { assert.fail('forced layout'); } }];
+    },
+  };
+  const content = video(parent, 1800);
+  h.document.querySelectorAll = selector => {
+    assert.ok(!selector.startsWith('div,span'), 'document-wide text scan');
+    return selector === 'video' ? [content] : [];
+  };
+  const create = h.document.createElement;
+  h.document.createElement = tag => {
+    const el = create(tag);
+    if (tag === 'canvas') el.getContext = () => ({ drawImage() { draws++; }, clearRect() {} });
+    return el;
+  };
+  h.ctx.setInterval = (fn, delay) => { running.set(++nextId, { fn, delay }); return nextId; };
+  h.ctx.clearInterval = id => running.delete(id);
+  vm.runInContext(tver, h.ctx, { timeout: 1000 });
+  assert.deepEqual([...running.values()].map(row => row.delay), [1000]);
+  h.advance(1000);
+  [...running.values()][0].fn();
+  assert.ok(scans >= 2);
+  assert.equal(draws, 0);
+  const manager = new h.AdsManager();
+  manager.start();
+  assert.deepEqual([...running.values()].map(row => row.delay), [50]);
+  [...running.values()][0].fn();
+  assert.equal(draws, 1);
+  manager.fire('resume');
+  h.fireTimer(180);
+  assert.deepEqual([...running.values()].map(row => row.delay), [1000]);
+  new h.AdsManager().start();
+  assert.equal(draws, 2);
+});
