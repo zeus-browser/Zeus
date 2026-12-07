@@ -1,7 +1,7 @@
-//! On-demand browser credential capability projection.
+//! Privileged browser credential capabilities and Zeus autofill settings.
 //!
 //! Password AutoFill remains owned by the native web engine. This module owns
-//! only the privileged-chrome visibility boundary for system credential
+//! the privileged-chrome visibility boundary for system credential
 //! integration and browser-level passkey authorization. Windows WebView2
 //! autosave is exposed separately by the focused-profile browsing-data IPC.
 
@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager as _, WebviewWindow};
 use tauri_specta::Event;
+use zephium_account::zeus_autofill;
+use zephium_app::Handle;
+use zephium_core::ids::ProfileId;
+use zephium_ipc::{ProfileKindView, ProfilesView};
 
 use crate::{authorize, shutdown_started, CallerPolicy};
 #[cfg(target_os = "macos")]
@@ -20,6 +24,227 @@ use crate::{emit_to_privileged, MAIN_LABEL};
 const EVENT_BROWSER_CREDENTIAL_CAPABILITY: &str = "zephium:browser-credential-capability";
 #[cfg(target_os = "macos")]
 static PASSKEY_AUTHORIZATION_REQUEST_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[derive(Serialize, Deserialize, specta::Type)]
+pub(crate) struct SavedLoginView {
+    pub id: String,
+    pub origin: String,
+    pub username: String,
+    #[specta(type = f64)]
+    pub updated_epoch_ms: u64,
+}
+
+impl From<zeus_autofill::SavedLoginSummary> for SavedLoginView {
+    fn from(login: zeus_autofill::SavedLoginSummary) -> Self {
+        Self {
+            id: login.id,
+            origin: login.origin,
+            username: login.username,
+            updated_epoch_ms: login.updated_epoch_ms,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, specta::Type)]
+pub(crate) struct QuickFillContactView {
+    pub email: String,
+    pub phone: String,
+    #[specta(type = f64)]
+    pub updated_epoch_ms: u64,
+}
+
+impl From<zeus_autofill::QuickFillContact> for QuickFillContactView {
+    fn from(contact: zeus_autofill::QuickFillContact) -> Self {
+        Self {
+            email: contact.email,
+            phone: contact.phone,
+            updated_epoch_ms: contact.updated_epoch_ms,
+        }
+    }
+}
+
+fn validate_autofill_profile(profile_id: &str, profiles: &ProfilesView) -> Result<(), String> {
+    if profiles.private
+        || !ProfileId::parse(profile_id).is_some_and(|id| id.to_string() == profile_id)
+        || !profiles.profiles.iter().any(|profile| {
+            profile.id == profile_id
+                && matches!(
+                    profile.kind,
+                    ProfileKindView::Default | ProfileKindView::Named
+                )
+        })
+    {
+        return Err("Invalid autofill profile".into());
+    }
+    Ok(())
+}
+
+async fn with_autofill_profile<T: Send + 'static>(
+    caller: WebviewWindow,
+    command: &'static str,
+    profile_id: String,
+    operation: impl FnOnce(&str) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    if !authorize(&caller, CallerPolicy::Main, command) || shutdown_started(caller.app_handle()) {
+        return Err("Autofill unavailable".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let app = caller.app_handle();
+        let profiles = app
+            .state::<Handle>()
+            .profiles()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .ok()
+            .flatten()
+            .ok_or("Autofill profiles unavailable")?;
+        validate_autofill_profile(&profile_id, &profiles)?;
+        if shutdown_started(app) {
+            return Err("Autofill unavailable".into());
+        }
+        operation(&profile_id)
+    })
+    .await
+    .map_err(|_| "Autofill operation unavailable".to_owned())?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn zeus_autofill_list_logins(
+    caller: WebviewWindow,
+    profile_id: String,
+) -> Result<Vec<SavedLoginView>, String> {
+    with_autofill_profile(
+        caller,
+        "zeus_autofill_list_logins",
+        profile_id,
+        move |profile| {
+            zeus_autofill::list_logins(profile)
+                .map(|logins| logins.into_iter().map(Into::into).collect())
+                .map_err(|error| format!("Autofill vault: {error:?}"))
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn zeus_autofill_save_login(
+    caller: WebviewWindow,
+    profile_id: String,
+    origin: String,
+    username: String,
+    password: String,
+) -> Result<SavedLoginView, String> {
+    with_autofill_profile(
+        caller,
+        "zeus_autofill_save_login",
+        profile_id,
+        move |profile| {
+            zeus_autofill::save_login(profile, &origin, &username, &password)
+                .map(Into::into)
+                .map_err(|error| format!("Autofill vault: {error:?}"))
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn zeus_autofill_delete_login(
+    caller: WebviewWindow,
+    profile_id: String,
+    entry_id: String,
+) -> Result<(), String> {
+    with_autofill_profile(
+        caller,
+        "zeus_autofill_delete_login",
+        profile_id,
+        move |profile| {
+            zeus_autofill::delete_login(profile, &entry_id)
+                .map_err(|error| format!("Autofill vault: {error:?}"))
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn zeus_autofill_clear_logins(
+    caller: WebviewWindow,
+    profile_id: String,
+) -> Result<u32, String> {
+    with_autofill_profile(
+        caller,
+        "zeus_autofill_clear_logins",
+        profile_id,
+        move |profile| {
+            zeus_autofill::clear_profile_logins(profile)
+                .map_err(|error| format!("Autofill vault: {error:?}"))
+                .and_then(|count| {
+                    u32::try_from(count).map_err(|_| "Too many saved logins".to_owned())
+                })
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn zeus_autofill_get_contact(
+    caller: WebviewWindow,
+    profile_id: String,
+) -> Result<Option<QuickFillContactView>, String> {
+    with_autofill_profile(
+        caller,
+        "zeus_autofill_get_contact",
+        profile_id,
+        move |profile| {
+            zeus_autofill::get_contact(profile)
+                .map(|contact| contact.map(Into::into))
+                .map_err(|error| format!("Autofill vault: {error:?}"))
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn zeus_autofill_save_contact(
+    caller: WebviewWindow,
+    profile_id: String,
+    email: String,
+    phone: String,
+) -> Result<QuickFillContactView, String> {
+    with_autofill_profile(
+        caller,
+        "zeus_autofill_save_contact",
+        profile_id,
+        move |profile| {
+            zeus_autofill::save_contact(profile, &email, &phone)
+                .map(Into::into)
+                .map_err(|error| format!("Autofill vault: {error:?}"))
+        },
+    )
+    .await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub(crate) async fn zeus_autofill_clear_contact(
+    caller: WebviewWindow,
+    profile_id: String,
+) -> Result<(), String> {
+    with_autofill_profile(
+        caller,
+        "zeus_autofill_clear_contact",
+        profile_id,
+        move |profile| {
+            zeus_autofill::clear_contact(profile)
+                .map_err(|error| format!("Autofill vault: {error:?}"))
+        },
+    )
+    .await
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, specta::Type, Event)]
 pub(crate) struct BrowserCredentialCapabilityChanged(BrowserCredentialCapabilityView);
@@ -183,6 +408,44 @@ pub(crate) fn browser_passkey_authorization_request(caller: WebviewWindow) -> bo
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn autofill_accepts_only_known_regular_profiles_outside_private_browsing() {
+        let regular = ProfileId::from(1).to_string();
+        let private = ProfileId::from(2).to_string();
+        let unknown = ProfileId::from(3).to_string();
+        let entry = |id, kind| zephium_ipc::ProfileEntryView {
+            id,
+            kind,
+            name: String::new(),
+            avatar: zephium_ipc::ProfileAvatarView {
+                style: zephium_ipc::ProfileAvatarStyleView::Initials,
+                color: 0,
+                symbol: 0,
+                revision: 0,
+            },
+        };
+        let mut profiles = ProfilesView {
+            current: Some(regular.clone()),
+            private: false,
+            private_tabs: None,
+            profiles: vec![
+                entry(regular.clone(), ProfileKindView::Default),
+                entry(private.clone(), ProfileKindView::Incognito),
+            ],
+        };
+
+        for rejected in ["", "../profile", "incognito", &private, &unknown] {
+            assert!(validate_autofill_profile(rejected, &profiles).is_err());
+        }
+        assert!(validate_autofill_profile(&regular, &profiles).is_ok());
+        profiles.profiles[0].kind = ProfileKindView::Named;
+        assert!(validate_autofill_profile(&regular, &profiles).is_ok());
+        profiles.private = true;
+        assert!(validate_autofill_profile(&regular, &profiles).is_err());
+    }
+
     #[test]
     fn commands_are_main_only_on_demand_and_single_flight() {
         let source = include_str!("browser_credentials.rs");

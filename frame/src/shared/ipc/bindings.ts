@@ -407,6 +407,17 @@ export const commands = {
 	 *  relying parties, or extension-owned vault data and never opens native UI.
 	 */
 	browserCredentialCapability: () => __TAURI_INVOKE<BrowserCredentialCapabilityView>("browser_credential_capability"),
+	zeusAutofillListLogins: (profileId: string) => typedError<SavedLoginView[], string>(__TAURI_INVOKE("zeus_autofill_list_logins", { profileId })),
+	zeusAutofillSaveLogin: (profileId: string, origin: string, username: string, password: string) => typedError<SavedLoginView, string>(__TAURI_INVOKE("zeus_autofill_save_login", { profileId, origin, username, password })),
+	zeusAutofillDeleteLogin: (profileId: string, entryId: string) => typedError<null, string>(__TAURI_INVOKE("zeus_autofill_delete_login", { profileId, entryId })),
+	zeusAutofillClearLogins: (profileId: string) => typedError<number, string>(__TAURI_INVOKE("zeus_autofill_clear_logins", { profileId })),
+	zeusAutofillGetContact: (profileId: string) => typedError<{
+	email: string,
+	phone: string,
+	updated_epoch_ms: number | null,
+} | null, string>(__TAURI_INVOKE("zeus_autofill_get_contact", { profileId })),
+	zeusAutofillSaveContact: (profileId: string, email: string, phone: string) => typedError<QuickFillContactView, string>(__TAURI_INVOKE("zeus_autofill_save_contact", { profileId, email, phone })),
+	zeusAutofillClearContact: (profileId: string) => typedError<null, string>(__TAURI_INVOKE("zeus_autofill_clear_contact", { profileId })),
 	/**
 	 *  Admits one user-initiated AuthenticationServices request. Native
 	 *  settlement is projected back only to privileged browser chrome, and a
@@ -2734,6 +2745,12 @@ export type ProfilesView = {
 	profiles: ProfileEntryView[],
 };
 
+export type QuickFillContactView = {
+	email: string,
+	phone: string,
+	updated_epoch_ms: number | null,
+};
+
 /**  Why a recorded shortcut was not taken. */
 export type Rejection = "invalid" |
 /**  Shift alone does not make a key global; it would type a capital. */
@@ -3044,6 +3061,13 @@ export type RuntimeStatus = {
 };
 
 export type RuntimeStatusChanged = RuntimeStatus;
+
+export type SavedLoginView = {
+	id: string,
+	origin: string,
+	username: string,
+	updated_epoch_ms: number | null,
+};
 
 export type SearchAction = { type: "OpenNote"; id: string } | { type: "ActivateTab"; id: string } | { type: "OpenUrl"; url: string } | { type: "RunCommand"; id: string };
 

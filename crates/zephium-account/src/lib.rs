@@ -21,6 +21,7 @@ pub use service::{AccountSettings, Service, View};
 pub use tasks::CallSource;
 pub use vault::{AccountVault, SystemVault, VaultFault};
 pub use version::older_than;
+pub use zephium_credentials::zeus_autofill;
 
 /// The production account service.
 pub const DEFAULT_ORIGIN: &str = "https://api.zephium.app";
