@@ -164,7 +164,7 @@ fn bundled_scriptlet_source<'a>(
         const YOUTUBE_MIDROLL: &str = include_str!("native_site_adapters/youtube-midroll.js");
         // WebView2 installs this on every document, including frames. Run the
         // adapters only in top-level HTTPS documents on the exact reviewed
-        // hosts; Amazon also requires its /gp/video route.
+        // hosts. Prime checks the current Amazon route at runtime.
         #[cfg(feature = "zeus-qa-trace")]
         let trace_fn = r#"const __qaTrace = window.__zeusQaScriptletTrace;
 const __qaMeasure = (fn) => __qaTrace ? __qaTrace.measure('wrapper', fn) : fn();
@@ -354,11 +354,8 @@ __zt('filter_scriptlets','applied');
   'use strict';
   if (window.top !== window || location.protocol !== 'https:') return;
   const host = location.hostname.toLowerCase().replace(/\\.$/, '');
-  const path = location.pathname;
   {runner}
-  if (host === 'www.primevideo.com' ||
-      ((host === 'www.amazon.co.jp' || host === 'www.amazon.com') &&
-       (path === '/gp/video' || path.startsWith('/gp/video/')))) {{
+  if (host === 'www.primevideo.com' || host === 'www.amazon.co.jp' || host === 'www.amazon.com') {{
     {prime}
   }} else if (host === 'zeta-ai.io') {{
     {zeta}
@@ -446,7 +443,10 @@ mod tests {
         assert!(source.contains("host.endsWith('.abema.tv')"));
         assert!(source.contains("host === 'tver.jp'"));
         assert!(source.contains("host === 'www.youtube.com'"));
-        assert!(source.contains("path.startsWith('/gp/video/')"));
+        assert!(source.contains(
+            "if (host === 'www.primevideo.com' || host === 'www.amazon.co.jp' || host === 'www.amazon.com')"
+        ));
+        assert!(source.contains(r#"path==="/gp/video"||path.startsWith("/gp/video/")"#));
         assert!(!source.contains("chrome.runtime"));
         assert!(!source.contains("chrome.storage"));
     }

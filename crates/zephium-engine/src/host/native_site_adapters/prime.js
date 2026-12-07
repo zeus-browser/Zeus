@@ -3,17 +3,19 @@
 // content/prime-main.js and content/prime.js; MIT, see LICENSE.
 (()=>{
 "use strict";
+if(globalThis.__LiminalPrimeMainV040)return;
+Object.defineProperty(globalThis, "__LiminalPrimeMainV040", { value: true });
 // Check the current route for every transformation. Amazon may use SPA
 // navigation to leave /gp/video without recreating the document.
 const traceMutation=typeof __ztMutation==="function"?__ztMutation:null;
+const host=location.hostname.toLowerCase().replace(/\.$/,"");
+const IS_PRIME_HOST=host==="www.primevideo.com";
+const IS_AMAZON_HOST=host==="www.amazon.com"||host==="www.amazon.co.jp";
 function isPrimeRoute(){
  try {
   if(window.top!==window||location.protocol!=="https:")return false;
-  const host=location.hostname.toLowerCase().replace(/\.$/,"");
   const path=location.pathname;
-  return host==="www.primevideo.com"||
-   ((host==="www.amazon.com"||host==="www.amazon.co.jp")&&
-    (path==="/gp/video"||path.startsWith("/gp/video/")));
+  return IS_PRIME_HOST||(IS_AMAZON_HOST&&(path==="/gp/video"||path.startsWith("/gp/video/")));
  }catch{return false;}
 }
 // Original, dependency-free Prime ad metadata sanitizer.
@@ -95,7 +97,9 @@ const sanitizer=(()=>{
  function sanitizeText(text){
   if(typeof text!=="string"||text.length<16)return {text,changed:false,kind:null};
   const trimmed=text.trimStart();
-  if(trimmed.startsWith("{")||trimmed.startsWith("[")){
+  // Escaped JSON keys can decode to one of the metadata keys below.
+  if((trimmed.startsWith("{")||trimmed.startsWith("["))&&
+     /cuepoint|"ads"|pauseBehavior|pauseAdsResolution|shouldShowOnScrubBar|\\u/.test(text)){
    try{
     const parsed=nativeJsonParse(text);
     if(pruneJson(parsed))return {text:nativeJsonStringify(parsed),changed:true,kind:"json"};
@@ -117,8 +121,6 @@ const sanitizer=(()=>{
 // Prime v0.4 correction: MAIN-world hooks modeled on the behavior needed by
 // contemporary community filters, but implemented locally and independently.
 (()=>{
- "use strict";
- if(globalThis.__LiminalPrimeMainV040)return;
  const core=sanitizer;
  if(!core)return;
 
@@ -169,22 +171,35 @@ const sanitizer=(()=>{
 
  if(typeof XMLHttpRequest==="function"){
   const NativeXHR=XMLHttpRequest;
+  const xhrCache=new WeakMap();
+  function sanitizeResponse(xhr,value){
+   if(!isPrimeRoute())return value;
+   const entry=xhrCache.get(xhr);
+   if(entry&&entry.raw===value)return entry.sanitized;
+
+   let sanitized=value;
+   let kind;
+   if(isPrimeJsonResponse(xhr,value)&&core.pruneJson(value))kind="json";
+   if(value&&typeof value==="object"&&value.documentElement&&core.pruneXmlDocument(value))kind="mpd";
+   if(typeof value==="string"){
+    const out=core.sanitizeText(value);
+    sanitized=out.text;
+    if(out.changed)kind=out.kind;
+   }
+   xhrCache.set(xhr,{raw:value,sanitized});
+   if(kind)emit(kind);
+   return sanitized;
+  }
   globalThis.XMLHttpRequest=class extends NativeXHR{
+   open(...args){
+    xhrCache.delete(this);
+    return super.open(...args);
+   }
    get response(){
-    const value=super.response;
-    if(isPrimeRoute()&&isPrimeJsonResponse(this,value)&&core.pruneJson(value))emit("json");
-    if(isPrimeRoute()&&value&&typeof value==="object"&&value.documentElement&&core.pruneXmlDocument(value))emit("mpd");
-    if(typeof value==="string"){
-     const out=isPrimeRoute()?core.sanitizeText(value):{text:value,changed:false};
-     if(out.changed){emit(out.kind);return out.text;}
-    }
-    return value;
+    return sanitizeResponse(this,super.response);
    }
    get responseText(){
-    const value=super.responseText;
-    const out=isPrimeRoute()?core.sanitizeText(value):{text:value,changed:false};
-    if(out.changed)emit(out.kind);
-    return out.text;
+    return sanitizeResponse(this,super.responseText);
    }
   };
  }
@@ -197,25 +212,71 @@ const sanitizer=(()=>{
 // Reviewed Prime DOM fallback; only clicks visible explicit Skip Ad controls.
 (()=>{
 "use strict";
+if(!isPrimeRoute()&&typeof __qaRecord==="function"){
+ __qaRecord({scriptlet:"prime",phase:"invoked",status:"not_executed",
+  reason:"host_or_route_guard",target:"skip_ad_observer"});
+}
+if(typeof MutationObserver!=="function"||typeof requestAnimationFrame!=="function")return;
 const BUTTONS=[
  'button[data-testid="skip-ad-button"]',
  'button[aria-label="Skip Ad"]',
  'button[aria-label="Skip Ads"]',
  'button[aria-label="広告をスキップ"]'
 ];
+const SKIP_SEL=BUTTONS.join(",");
+const PLAYER_SEL=".webPlayerContainer, .dv-web-player, .atvwebplayersdk-player-container";
 let lastSkip=0;
+let frame=null;
+let cooldown=null;
+let observing=false;
 function tick(){
+ frame=null;
  if(!isPrimeRoute())return;
  const now=Date.now();
- if(now-lastSkip<1800)return;
- const button=BUTTONS.map(s=>document.querySelector(s)).find(Boolean)
-   ||[...document.querySelectorAll("button")].find(b=>
+ const remaining=1800-(now-lastSkip);
+ if(remaining>0){
+  cooldown=setTimeout(()=>{
+   cooldown=null;
+   schedule();
+  },remaining);
+  return;
+ }
+ const button=document.querySelector(SKIP_SEL)
+   ||[...(document.querySelector(PLAYER_SEL)||document).querySelectorAll("button")].find(b=>
       /^(広告をスキップ|skip\s+ads?)$/i.test((b.getAttribute("aria-label")||b.textContent||"").trim()));
  if(button&&button.getClientRects?.().length>0){
   button.click();lastSkip=now;
  }
 }
-const timer=setInterval(tick,1100);
-window.addEventListener("pagehide",()=>clearInterval(timer),{once:true});
+function schedule(){
+ if(frame===null&&cooldown===null&&observing)frame=requestAnimationFrame(tick);
+}
+const observer=new MutationObserver(schedule);
+function stop(){
+ if(!observing)return;
+ observing=false;
+ observer.disconnect();
+ if(frame!==null)cancelAnimationFrame(frame);
+ if(cooldown!==null)clearTimeout(cooldown);
+ frame=null;
+ cooldown=null;
+}
+function syncRoute(){
+ if(!isPrimeRoute()){
+  stop();
+ }else if(!observing){
+  observer.observe(document,{subtree:true,childList:true,characterData:true,attributes:true,
+   attributeFilter:["aria-label","data-testid","class","style","hidden","disabled"]});
+  observing=true;
+  schedule();
+ }
+}
+if(IS_AMAZON_HOST){
+ // Navigation API also reports pushState and replaceState.
+ window.navigation?.addEventListener("currententrychange",syncRoute);
+}
+window.addEventListener("pageshow",syncRoute);
+window.addEventListener("pagehide",stop);
+syncRoute();
 })();
 })();

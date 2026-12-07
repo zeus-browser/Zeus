@@ -7,19 +7,28 @@ const prime = readFileSync(new URL('./prime.js', import.meta.url), 'utf8');
 const zeta = readFileSync(new URL('./zeta.js', import.meta.url), 'utf8');
 
 function documentContext(hostname, pathname = '/') {
-  const intervals = [];
+  const frames = new Map();
+  const navigationEvents = new Map();
+  const observers = [];
+  let nextFrame = 0;
   const context = vm.createContext({
     location: { protocol: 'https:', hostname, pathname },
     document: { querySelector: () => null, querySelectorAll: () => [] },
-    setInterval: fn => { intervals.push(fn); return intervals.length; },
-    clearInterval: () => {},
+    navigation: { addEventListener: (type, fn) => navigationEvents.set(type, fn) },
+    requestAnimationFrame: fn => { frames.set(++nextFrame, fn); return nextFrame; },
+    cancelAnimationFrame: id => frames.delete(id),
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; observers.push(this); }
+      observe() { this.active = true; }
+      disconnect() { this.active = false; }
+    },
     CustomEvent: class { constructor(type, options) { this.type = type; this.detail = options.detail; } },
   });
   context.window = context;
   context.top = context;
   context.addEventListener = () => {};
   context.dispatchEvent = () => {};
-  return { context, intervals };
+  return { context, frames, navigationEvents, observers };
 }
 
 test('Prime sanitizer applies on reviewed hosts, including exact Amazon video route', () => {
@@ -33,9 +42,9 @@ test('Prime sanitizer applies on reviewed hosts, including exact Amazon video ro
   context.location.pathname = '/gp/buy';
   assert.deepEqual(Array.from(parse({ ads: [1] }).ads), [1]);
   context.location.pathname = '/gp/video';
-  context.location.hostname = 'www.amazon.co.jp.attacker.test';
-  assert.deepEqual(Array.from(parse({ ads: [1] }).ads), [1]);
-  context.location.hostname = 'www.amazon.co.jp';
+  const unrelated = documentContext('www.amazon.co.jp.attacker.test', '/gp/video').context;
+  vm.runInContext(prime, unrelated, { timeout: 500 });
+  assert.equal(vm.runInContext('JSON.parse(\'{"ads":[1]}\').ads.length', unrelated), 1);
   context.location.protocol = 'http:';
   assert.deepEqual(Array.from(parse({ ads: [1] }).ads), [1]);
   context.location.protocol = 'https:';
@@ -43,18 +52,58 @@ test('Prime sanitizer applies on reviewed hosts, including exact Amazon video ro
   assert.deepEqual(Array.from(parse({ ads: [1] }).ads), [1]);
 });
 
-test('Prime direct host remains in scope, explicit Skip Ad fallback respects SPA route', () => {
-  const { context, intervals } = documentContext('www.primevideo.com', '/');
+test('Prime observes Amazon only on its video route and coalesces skip scans', () => {
+  const { context, frames, navigationEvents, observers } = documentContext('www.amazon.com');
   let clicked = 0;
   const skipButton = { getClientRects: () => [{}], click: () => { clicked++; } };
   context.document.querySelector = () => skipButton;
   vm.runInContext(prime, context, { timeout: 500 });
-  assert.equal(intervals.length, 1);
-  intervals[0]();
+  assert.equal(frames.size, 0);
+  assert.equal(vm.runInContext('JSON.parse(\'{"ads":[1]}\').ads.length', context), 1);
+  const navigate = pathname => {
+    context.location.pathname = pathname;
+    navigationEvents.get('currententrychange')();
+  };
+  navigate('/gp/video/detail');
+  assert.equal(vm.runInContext('JSON.parse(\'{"ads":[1]}\').ads', context), undefined);
+  assert.equal(observers[0].active, true);
+  observers[0].callback();
+  observers[0].callback();
+  assert.equal(frames.size, 1);
+  const [[id, frame]] = frames;
+  frames.delete(id);
+  frame();
   assert.equal(clicked, 1);
-  context.location.hostname = 'example.com';
-  intervals[0]();
-  assert.equal(clicked, 1);
+  observers[0].callback();
+  navigate('/gp/buy');
+  assert.equal(observers[0].active, false);
+  assert.equal(frames.size, 0);
+});
+
+test('Prime installs hooks once and shares the XHR cache across getters', () => {
+  const { context, observers } = documentContext('www.primevideo.com');
+  const events = [];
+  context.dispatchEvent = event => events.push(event.detail.kind);
+  context.XMLHttpRequest = class {
+    get response() { return this.raw; }
+    get responseText() { return this.raw; }
+  };
+  vm.runInContext(prime, context, { timeout: 500 });
+  const parse = vm.runInContext('JSON.parse', context);
+  const XHR = context.XMLHttpRequest;
+  vm.runInContext(prime, context, { timeout: 500 });
+  assert.equal(vm.runInContext('JSON.parse', context), parse);
+  assert.equal(context.XMLHttpRequest, XHR);
+  assert.equal(observers.length, 1);
+
+  const xhr = new XHR();
+  xhr.raw = String.raw`{"\u0061ds":[1],"content":"keep"}`;
+  assert.equal(xhr.responseText, '{"content":"keep"}');
+  assert.equal(xhr.response, xhr.responseText);
+  assert.deepEqual(events, ['json']);
+  xhr.raw = '{"ads":[2],"content":"next"}';
+  assert.equal(xhr.response, '{"content":"next"}');
+  assert.deepEqual(events, ['json', 'json']);
 });
 
 test('Zeta starts observer immediately without extension runtime and suppresses an explicit pass ad gate', () => {
