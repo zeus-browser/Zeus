@@ -1272,6 +1272,23 @@ mod tests {
     }
 
     #[test]
+    fn embedded_player_marker_excuses_ad_waits_and_holds_for_seven_seconds() {
+        let line = include_str!("zephium_rules.txt")
+            .lines()
+            .find(|line| line.starts_with("www.youtube.com##+js(zephium-player-marker,"))
+            .expect("embedded YouTube player-marker rule");
+        let program = build(&[ScriptletRule {
+            line: line.to_owned(),
+            trust: ScriptletTrust::Zephium,
+        }])
+        .unwrap()
+        .unwrap();
+        assert!(program.script.contains(
+            r#"zephiumPlayerMarker("lactmilli oaeb channel yahi inline", "buffer_health_seconds=0.00 s|resolution=0x0", "debug_info^=SSAP, AD|debug_info^=USDAI", "7000","#,
+        ));
+    }
+
+    #[test]
     fn a_marker_no_admitted_edit_both_keys_on_and_strips_is_never_sent() {
         let trusted = |line: &str| ScriptletRule {
             line: line.to_owned(),
