@@ -901,9 +901,9 @@ impl EngineHost {
             return;
         }
         #[cfg(all(target_os = "windows", feature = "zeus"))]
-        if let Some((view, (adopted_video_id, back_url))) =
+        if let Some((view, (adopted_epoch, adopted_video_id, back_url))) =
             self.views.get_mut(&id).and_then(|view| {
-                let (adopted_video_id, _) = view.prewarm_back_url.as_ref()?;
+                let (adopted_epoch, adopted_video_id, _) = view.prewarm_back_url.as_ref()?;
                 let can_back =
                     crate::platform::imp::history_state(view).is_some_and(|(can_back, _)| can_back);
                 let at_adopted_video = || {
@@ -913,7 +913,10 @@ impl EngineHost {
                         .as_deref()
                         == Some(adopted_video_id.as_str())
                 };
-                if !can_back || at_adopted_video() {
+                if !can_back
+                    || (at_adopted_video()
+                        && view.navigation.current_committed() == Some(*adopted_epoch))
+                {
                     let back_target = view.prewarm_back_url.take()?;
                     Some((view, back_target))
                 } else {
@@ -928,7 +931,7 @@ impl EngineHost {
                 }
                 view.navigation.fail_synchronous(epoch);
             }
-            view.prewarm_back_url = Some((adopted_video_id, back_url));
+            view.prewarm_back_url = Some((adopted_epoch, adopted_video_id, back_url));
             return;
         }
         self.invoke_navigation_action(id, NativeAction::GoBack);

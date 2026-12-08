@@ -99,7 +99,10 @@
         if (!target || target.key !== window.__zeusPrewarmReadyId) return;
         const webview = window.chrome?.webview;
         if (typeof webview?.postMessage !== "function") return;
-        const message = JSON.stringify({ type: "zeus_yt_prewarm_adopt", url: link.href });
+        const time = new URL(link.href).searchParams.get("t");
+        const canonicalUrl = target.url ?? location.origin + "/watch?v=" + target.videoId;
+        const url = time ? canonicalUrl + "&t=" + encodeURIComponent(time) : canonicalUrl;
+        const message = JSON.stringify({ type: "zeus_yt_prewarm_adopt", url });
         if (new TextEncoder().encode(message).length > 256) return;
         event.preventDefault();
         event.stopImmediatePropagation();

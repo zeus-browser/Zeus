@@ -623,6 +623,28 @@ impl EngineHost {
             );
             #[cfg(not(target_os = "macos"))]
             let restored: Option<bool> = None;
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            if !matches!(partition, Partition::Ephemeral(_)) {
+                spare.view.youtube_prewarm_receiver = install_youtube_prewarm_receiver(
+                    &spare.view.view,
+                    partition.profile(),
+                    spare.id.clone(),
+                    spare.view.event_permit.clone(),
+                    spare.view.navigation.clone(),
+                    self.native_open_authority.clone(),
+                )
+                .and_then(|receiver| {
+                    // SAFETY: the controller is live on its owning STA.
+                    let settings = unsafe {
+                        let settings = receiver.core.Settings()?;
+                        settings.SetIsWebMessageEnabled(is_youtube_web_message_origin(url))?;
+                        settings
+                    };
+                    let _ = spare.view.youtube_message_settings.set(settings);
+                    Ok(receiver)
+                })
+                .ok();
+            }
             if let Err(error) = match restored {
                 Some(true) => Ok(()),
                 #[cfg(target_os = "macos")]
@@ -988,8 +1010,10 @@ impl EngineHost {
     ) -> Option<ObservedView> {
         let report_failure = purpose.reports_failure();
         #[cfg(all(target_os = "windows", feature = "zeus"))]
-        let install_youtube_receiver = matches!(purpose, NativeViewPurpose::Tab)
-            && !matches!(partition, Partition::Ephemeral(_));
+        let install_youtube_receiver = matches!(
+            purpose,
+            NativeViewPurpose::Tab | NativeViewPurpose::NativeTab(_)
+        ) && !matches!(partition, Partition::Ephemeral(_));
         #[cfg(all(target_os = "windows", feature = "zeus"))]
         let prewarm = match &purpose {
             NativeViewPurpose::YouTubePrewarm(navigation) => Some(navigation.clone()),

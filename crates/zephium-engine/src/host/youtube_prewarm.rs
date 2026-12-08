@@ -103,12 +103,17 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
             if (video?.readyState >= 1) {
                 seek(video);
             } else {
+                const promotedId = new URLSearchParams(location.search).get('v');
                 const seekOnMetadata = (event) => {
                     if (!(event.target instanceof HTMLVideoElement)) return;
                     document.removeEventListener('loadedmetadata', seekOnMetadata, true);
+                    if (promotedId && new URLSearchParams(location.search).get('v') !== promotedId) return;
                     seek(event.target);
                 };
                 document.addEventListener('loadedmetadata', seekOnMetadata, true);
+                document.addEventListener('yt-navigate-start', () => {
+                    document.removeEventListener('loadedmetadata', seekOnMetadata, true);
+                }, { once: true });
             }
         }
         for (const video of muted) video.muted = false;
@@ -393,6 +398,7 @@ impl PrewarmControl {
         state.disabled = !enabled;
         if !enabled {
             state.pending_intent = None;
+            state.intent_scheduled = false;
             if let Some(activity) = state.activity.upgrade() {
                 activity.revoked.store(true, Ordering::Release);
             }
@@ -716,11 +722,14 @@ impl EngineHost {
             return false;
         };
         let now = Instant::now();
-        if let Some(prewarm) = self.spare.as_mut().and_then(|spare| {
-            (spare.partition == partition)
-                .then_some(spare.view.youtube_prewarm.as_mut())
-                .flatten()
-        }) {
+        let retargeting = if let Some((prewarm, navigation)) = self
+            .spare
+            .as_mut()
+            .filter(|spare| spare.partition == partition)
+            .and_then(|spare| {
+                let view = &mut spare.view;
+                Some((view.youtube_prewarm.as_mut()?, &view.navigation))
+            }) {
             if prewarm.activity.canonical_url == url && !prewarm.activity.expired() {
                 let Some(expiry) = expiry_timer() else {
                     return false;
@@ -731,6 +740,13 @@ impl EngineHost {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner()) = now;
                 prewarm.expiry = expiry;
+                if navigation
+                    .current_committed()
+                    .is_some_and(|epoch| navigation.matches_committed_snapshot(epoch, &url))
+                {
+                    let readiness_key = prewarm.activity.readiness_key.clone();
+                    self.broadcast_youtube_prewarm_ready(partition, Some(&readiness_key));
+                }
                 return true;
             }
             // Let the existing asynchronous registration settle before trying
@@ -738,6 +754,12 @@ impl EngineHost {
             if prewarm.shim_token.is_none() {
                 return false;
             }
+            true
+        } else {
+            false
+        };
+        if !retargeting && self.windows_view_admission_blocked(profile) {
+            return false;
         }
         if !control.begin_retarget(now) {
             return false;
@@ -747,9 +769,6 @@ impl EngineHost {
         };
         let activity = PrewarmActivity::new(target, url.clone(), now);
 
-        let retargeting = self.spare.as_ref().is_some_and(|spare| {
-            spare.partition == partition && spare.view.youtube_prewarm.is_some()
-        });
         if retargeting {
             self.broadcast_youtube_prewarm_ready(partition, None);
         }
@@ -916,31 +935,39 @@ impl EngineHost {
         let Spare {
             mut view, id: cell, ..
         } = self.take_spare_clearing_youtube_readiness()?;
-        self.transfer_youtube_prewarm_to_tab(&mut view)?;
-        let core = view.view.webview();
-        // SAFETY: remove the document-start registration from its original STA.
-        unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&token) }.ok()?;
-        self.collect_pending_windows_cleanup_debts();
-        let prewarm = view.youtube_prewarm.as_mut()?;
-        if self.windows_view_admission_blocked(partition.profile())
-            || !event_token.load(Ordering::Acquire)
-            || prewarm.activity.expired()
-        {
+        let prepared = (|| {
+            self.transfer_youtube_prewarm_to_tab(&mut view)?;
+            let core = view.view.webview();
+            // SAFETY: remove the document-start registration from its original STA.
+            unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&token) }.ok()?;
+            self.collect_pending_windows_cleanup_debts();
+            let prewarm = view.youtube_prewarm.as_mut()?;
+            if self.windows_view_admission_blocked(partition.profile())
+                || !event_token.load(Ordering::Acquire)
+                || prewarm.activity.expired()
+            {
+                return None;
+            }
+            prewarm.activity.revoked.store(true, Ordering::Release);
+            prewarm.pending_youtube_prewarm_promote = Some(start_seconds);
+            cell.set(id);
+            if !view.event_permit.bind_once(event_token) {
+                return None;
+            }
+            install_promoted_youtube_receiver(
+                &mut view,
+                partition,
+                cell,
+                self.native_open_authority.clone(),
+            )
+            .ok()?;
+            Some(())
+        })();
+        if prepared.is_none() {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
             return None;
         }
-        prewarm.activity.revoked.store(true, Ordering::Release);
-        prewarm.pending_youtube_prewarm_promote = Some(start_seconds);
-        cell.set(id);
-        if !view.event_permit.bind_once(event_token) {
-            return None;
-        }
-        install_promoted_youtube_receiver(
-            &mut view,
-            partition,
-            cell,
-            self.native_open_authority.clone(),
-        )
-        .ok()?;
         Some(view)
     }
 
@@ -986,6 +1013,9 @@ impl EngineHost {
             return false;
         };
 
+        if self.windows_view_admission_blocked(partition.profile()) {
+            return false;
+        }
         let Some(Spare {
             mut view, id: cell, ..
         }) = self.take_spare_clearing_youtube_readiness()
@@ -993,11 +1023,15 @@ impl EngineHost {
             return false;
         };
         let Some(epoch) = view.navigation.current_committed() else {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
             return false;
         };
         let core = view.view.webview();
         // SAFETY: remove the registration from its original STA.
         if unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&shim_token) }.is_err() {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
             return false;
         }
         cell.set(tab_id);
@@ -1010,21 +1044,32 @@ impl EngineHost {
             )
             .is_err()
         {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
             return false;
         }
         let Some(prewarm) = view.youtube_prewarm.as_mut() else {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
             return false;
         };
         if prewarm.activity.expired()
             || !event_token.load(Ordering::Acquire)
             || view.navigation.current_committed() != Some(epoch)
         {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
             return false;
         }
         prewarm.activity.revoked.store(true, Ordering::Release);
         prewarm.pending_youtube_prewarm_promote = Some(start_seconds);
-        view.prewarm_back_url = Some((adopted_video_id, old_url));
+        view.prewarm_back_url = Some((epoch, adopted_video_id, old_url));
 
+        if self.windows_view_admission_blocked(partition.profile()) {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
+            return false;
+        }
         for stage in self.stages.values() {
             if stage.contains_item(tab_id) || stage.has_view(tab_id) {
                 stage.remove_view(tab_id);
@@ -1049,7 +1094,6 @@ impl EngineHost {
         }
         queue_navigation_commit(tab_id, &permit, &navigation, epoch);
         queue_navigation_completion(tab_id, &permit, &navigation, epoch);
-        self.broadcast_youtube_prewarm_ready(partition, None);
         true
     }
 
@@ -1120,9 +1164,10 @@ mod tests {
 
         control.set_enabled(false);
         assert!(!control.queue_intent(intent("abcdefghijk", latest_tab)));
-        assert!(control.take_pending_intent().is_none());
+        assert!(control.0.lock().unwrap().pending_intent.is_none());
         control.set_enabled(true);
         assert!(control.queue_intent(intent("Y_I_NOHVwzI", tab)));
+        assert_eq!(control.take_pending_intent().unwrap().tab, tab);
     }
 
     #[test]
@@ -1252,6 +1297,18 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn shim_removes_metadata_seek_on_navigation_start() {
+        assert!(PREWARM_DOCUMENT_START_SHIM.contains(concat!(
+            "document.addEventListener('yt-navigate-start', () => {\n",
+            "                    document.removeEventListener('loadedmetadata', seekOnMetadata, true);\n",
+            "                }, { once: true });",
+        )));
+        assert!(PREWARM_DOCUMENT_START_SHIM.contains(
+            "if (promotedId && new URLSearchParams(location.search).get('v') !== promotedId) return;"
+        ));
     }
 
     #[test]
