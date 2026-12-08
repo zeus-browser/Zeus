@@ -34,6 +34,8 @@ const MAX_LIVE_ACTIONS_PER_RUN: usize = 36;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 const CONSENT_TIMEOUT: Duration = Duration::from_secs(30);
 const APPLY_TIMEOUT: Duration = Duration::from_secs(10);
+const ACTION_QUEUE_TIMEOUT: Duration =
+    Duration::from_millis(zephium_engine::ZEUS_MAX_OBSERVE_MS + 15_000);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -201,6 +203,8 @@ type ScrollRollback = dyn Fn(ZeusScrollTarget, Box<dyn FnOnce(bool) + Send>) + S
 pub(crate) struct WorkControlOwner {
     rollback: Box<ScrollRollback>,
     state: Arc<Mutex<ControlState>>,
+    action_gate: tokio::sync::Mutex<()>,
+    action_stop: tokio::sync::watch::Sender<()>,
 }
 
 impl WorkControlOwner {
@@ -210,6 +214,23 @@ impl WorkControlOwner {
                 engine.zeus_native_scroll_rollback(target, done)
             }),
             state: Arc::new(Mutex::new(ControlState::new(enabled))),
+            action_gate: tokio::sync::Mutex::new(()),
+            action_stop: tokio::sync::watch::Sender::new(()),
+        }
+    }
+
+    async fn wait_for_action(
+        &self,
+        cancelled: impl std::future::Future,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, &'static str> {
+        let mut stop = self.action_stop.subscribe();
+        tokio::select! {
+            biased;
+            _ = stop.changed() => Err("cancelled"),
+            _ = cancelled => Err("cancelled"),
+            guard = tokio::time::timeout(ACTION_QUEUE_TIMEOUT, self.action_gate.lock()) => {
+                guard.map_err(|_| "action_queue_timeout")
+            }
         }
     }
 
@@ -295,6 +316,7 @@ impl WorkControlOwner {
 
     pub(crate) fn stop(&self) {
         self.revoke(|_| true, RevocationKind::Stopped);
+        self.action_stop.send_replace(());
     }
 
     pub(crate) fn stop_run(&self, profile: ProfileId, work: WorkId, execution: WorkExecutionId) {
@@ -696,6 +718,15 @@ pub(crate) async fn live_page_action(
     observed_tab: &mut Option<ItemId>,
 ) -> LeadToolOutcome {
     let owner = &work.developer_control;
+    // Acquire before reserving the single pending slot. The call drops before
+    // the gate guard, so the next action can reserve the slot on wakeup.
+    let _action_guard = match owner
+        .wait_for_action(context.probe().wait_cancelled())
+        .await
+    {
+        Ok(guard) => guard,
+        Err(reason) => return denied(reason),
+    };
     let engine = work.developer_engine();
     let closing_tab = matches!(operation, LivePageOperation::CloseTab(_));
     if !owner.enabled() {
@@ -1636,7 +1667,49 @@ mod tests {
         WorkControlOwner {
             rollback: Box::new(|_, _| panic!("no scroll rollback should be needed")),
             state: Arc::new(Mutex::new(ControlState::new(enabled))),
+            action_gate: tokio::sync::Mutex::new(()),
+            action_stop: tokio::sync::watch::Sender::new(()),
         }
+    }
+
+    #[tokio::test]
+    async fn live_actions_admit_in_fifo_order() {
+        let owner = control_owner(true);
+        let run = scope();
+        let order = Mutex::new(Vec::new());
+        let action = |index| {
+            let (owner, order) = (&owner, &order);
+            async move {
+                let _guard = owner
+                    .wait_for_action(std::future::pending::<()>())
+                    .await
+                    .unwrap();
+                let call = owner.begin_live_action(run, 1).unwrap();
+                tokio::task::yield_now().await;
+                assert!(call.current());
+                order.lock().unwrap().push(index);
+            }
+        };
+        let initial_guard = owner.action_gate.lock().await;
+        tokio::join!(
+            biased;
+            action(1),
+            action(2),
+            async { drop(initial_guard) },
+        );
+        assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_queued_live_action() {
+        let owner = control_owner(true);
+        let _guard = owner.action_gate.lock().await;
+        let (result, ()) = tokio::join!(
+            biased;
+            owner.wait_for_action(std::future::pending::<()>()),
+            async { owner.stop() },
+        );
+        assert_eq!(result.err(), Some("cancelled"));
     }
 
     #[test]

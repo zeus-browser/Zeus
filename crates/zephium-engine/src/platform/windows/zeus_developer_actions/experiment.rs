@@ -45,10 +45,15 @@ impl ZeusPageExperiment {
 
     pub fn parse(args: &Value) -> Option<Self> {
         let mode = args.get("mode")?.as_str()?;
+        let observe_ms = match args.get("observe_ms") {
+            Some(value) => Some(value.as_u64()?),
+            None => None,
+        };
         let reload = match mode {
             "measure_now"
                 if args.get("ignore_cache").is_none()
-                    && args.get("observe_ms").is_none()
+                    && observe_ms
+                        .is_none_or(|ms| (1500..=crate::ZEUS_MAX_OBSERVE_MS).contains(&ms))
                     && args.get("preload_script").is_none() =>
             {
                 None
@@ -58,10 +63,9 @@ impl ZeusPageExperiment {
                     Some(value) => value.as_bool()?,
                     None => false,
                 };
-                let millis = match args.get("observe_ms") {
-                    Some(value) => value.as_u64()?.clamp(1500, crate::ZEUS_MAX_OBSERVE_MS),
-                    None => 6000,
-                };
+                let millis = observe_ms
+                    .unwrap_or(6000)
+                    .clamp(1500, crate::ZEUS_MAX_OBSERVE_MS);
                 Some((ignore_cache, Duration::from_millis(millis)))
             }
             _ => return None,
@@ -3030,6 +3034,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn measure_now_accepts_and_ignores_valid_observe_ms() {
+        let experiment = ZeusPageExperiment::parse(&json!({
+            "mode": "measure_now", "observe_ms": 1500
+        }))
+        .unwrap();
+        assert!(experiment.reload.is_none());
+        assert!(ZeusPageExperiment::parse(&json!({
+            "mode": "measure_now", "observe_ms": "bad"
+        }))
+        .is_none());
+    }
+
+    #[test]
     fn startup_payload_preserves_loss_metadata_and_caller_pool() {
         let experiment = ZeusPageExperiment::parse(&json!({"mode":"measure_now"})).unwrap();
         let raw = json!({"sampled_at_ms":10,"media":[],"slow_resources":[],
@@ -3133,7 +3150,9 @@ mod tests {
         for invalid in [
             json!({}),
             json!({"mode":"measure_now","ignore_cache":false}),
-            json!({"mode":"measure_now","observe_ms":5500}),
+            json!({"mode":"measure_now","observe_ms":-1}),
+            json!({"mode":"measure_now","observe_ms":1499}),
+            json!({"mode":"measure_now","observe_ms":60_001}),
             json!({"mode":"measure_now","preload_script":"console.log(1)"}),
             json!({"mode":"reload_benchmark","observe_ms":-1}),
             json!({"mode":"reload_benchmark","ignore_cache":"true"}),
