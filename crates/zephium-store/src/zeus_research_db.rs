@@ -180,10 +180,10 @@ fn page(rows: &mut Vec<Value>, key: &str, limit: usize, offset: usize) -> Value 
     json!({"ok":true, (key):rows, "returned": rows.len(), "offset":offset, "has_more":has_more})
 }
 
-fn select_rows<P, F>(conn: &Connection, sql: &str, params: P, row: F) -> Result<Vec<Value>, String>
+fn select_rows<P, F, T>(conn: &Connection, sql: &str, params: P, row: F) -> Result<Vec<T>, String>
 where
     P: rusqlite::Params,
-    F: FnMut(&Row<'_>) -> rusqlite::Result<Value>,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
 {
     let mut stmt = conn.prepare(sql).map_err(db_error)?;
     let rows = stmt.query_map(params, row).map_err(db_error)?;
@@ -906,17 +906,11 @@ impl ZeusResearchDb {
             AND (?4 IS NULL OR nav=?4)
             AND (?5 IS NULL OR (json_type(meta,'$.run_id')='text' AND json_extract(meta,'$.run_id')=?5)
                 OR (json_extract(meta,'$.run_id') IS NULL AND nav=?6))";
-        let total: u64 = conn
-            .query_row(
-                &format!("{source} SELECT count(*) {filter}"),
-                params![scope, query, ring, nav_id, run_id, run_nav_id],
-                |row| row.get(0),
-            )
-            .map_err(db_error)?;
-        let mut rows = select_rows(
+        let rows = select_rows(
             &conn,
             &format!(
-                "{source} SELECT meta {filter} ORDER BY epoch DESC,id DESC LIMIT ?7 OFFSET ?8"
+                "{source} SELECT meta, COUNT(*) OVER() AS total_matched, length(CAST(meta AS BLOB))
+                 {filter} ORDER BY epoch DESC, id DESC LIMIT ?7 OFFSET ?8"
             ),
             params![
                 scope,
@@ -928,23 +922,40 @@ impl ZeusResearchDb {
                 limit,
                 offset_i64(offset)
             ],
-            |row| read_text_json(row, 0),
+            |row| {
+                Ok((
+                    read_text_json(row, 0)?,
+                    row.get::<_, u64>(1)?,
+                    row.get::<_, i64>(2)? as usize,
+                ))
+            },
         )?;
+        let total = match rows.first() {
+            Some((_, total, _)) => *total,
+            None if offset == 0 => 0,
+            None => conn
+                .query_row(
+                    &format!("{source} SELECT count(*) {filter}"),
+                    params![scope, query, ring, nav_id, run_id, run_nav_id],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?,
+        };
         let mut bytes = 0;
         let kept = rows
             .iter()
-            .take_while(|row| {
-                bytes += row.to_string().len() + 1;
+            .take_while(|(_, _, byte_len)| {
+                bytes += byte_len + 1;
                 bytes <= 384 * 1024
             })
             .count();
         if kept == 0 && !rows.is_empty() {
             return Err("Captured-body metadata exceeds the page byte budget.".into());
         }
-        rows.truncate(kept);
+        let bodies: Vec<_> = rows.into_iter().take(kept).map(|(meta, _, _)| meta).collect();
         Ok(json!({
-            "ok":true,"op":"list","bodies":rows,"offset":offset,"limit":limit,"total_matched":total,
-            "has_more":(offset as u64).saturating_add(rows.len() as u64)<total
+            "ok":true,"op":"list","bodies":bodies,"offset":offset,"limit":limit,"total_matched":total,
+            "has_more":(offset as u64).saturating_add(bodies.len() as u64)<total
         }))
     }
 
@@ -1497,6 +1508,15 @@ mod tests {
         assert_eq!(page["total_matched"], 3);
         assert_eq!(page["bodies"][0]["body_id"], "b2");
         assert_eq!(page["has_more"], true);
+
+        for (nav, offset, total) in [("missing", 0, 0), ("nav1", 4, 4)] {
+            let page = db
+                .list_captured_bodies_filtered("scope", None, Some(nav), None, None, 1, offset, &ring)
+                .unwrap();
+            assert_eq!(page["bodies"], json!([]));
+            assert_eq!(page["total_matched"], total);
+            assert_eq!(page["has_more"], false);
+        }
     }
 
     #[test]
