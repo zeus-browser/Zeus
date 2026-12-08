@@ -119,7 +119,58 @@ fn restored_navigation_can_present(
     already_presentable || nonpresentable_bootstrap != Some(restored)
 }
 
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+pub(super) fn youtube_pp_eafg_enabled() -> bool {
+    std::env::var_os("ZEUS_DISABLE_YOUTUBE_PP_EAFG").is_none()
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+pub(super) fn maybe_append_youtube_cold_pp(url: &str, enabled: bool) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    if !enabled {
+        return Cow::Borrowed(url);
+    }
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return Cow::Borrowed(url);
+    };
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("www.youtube.com")
+        || parsed.port().is_some()
+        || parsed.path() != "/watch"
+    {
+        return Cow::Borrowed(url);
+    }
+    let mut ids = parsed.query_pairs().filter(|(key, _)| key == "v");
+    if !ids
+        .next()
+        .is_some_and(|(_, id)| super::youtube_prewarm::is_valid_youtube_video_id(&id))
+        || ids.next().is_some()
+        || parsed.query_pairs().any(|(key, _)| key == "pp")
+    {
+        return Cow::Borrowed(url);
+    }
+    parsed.query_pairs_mut().append_pair("pp", "eAFgAQ");
+    Cow::Owned(parsed.into())
+}
+
 impl EngineHost {
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    pub(super) fn youtube_protection_active(&self, profile: zephium_core::ids::ProfileId) -> bool {
+        use crate::platform::imp::NativeContentPolicy;
+        use zephium_core::blocker::BlockerSite;
+
+        self.applied_content_policy(profile)
+            .is_some_and(|policy| matches!(policy.as_ref(), NativeContentPolicy::Runtime { .. }))
+            && self.blocker_sites.get(&profile).is_some_and(|slot| {
+                slot.borrow().as_ref().is_some_and(|sites| {
+                    BlockerSite::from_url("https://www.youtube.com/")
+                        .and_then(|site| sites.get(&site))
+                        .is_none_or(|entry| !entry.paused)
+                })
+            })
+    }
+
     /// Re-arm the native presentation gate for one exact identity-bearing
     /// main-frame commit. Provisional loads leave the prior document visible;
     /// this transition runs only at commit, before the new document is allowed
@@ -842,6 +893,17 @@ impl EngineHost {
             return;
         }
         #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let rewritten = maybe_append_youtube_cold_pp(
+            url,
+            youtube_pp_eafg_enabled()
+                && self
+                    .partitions
+                    .get(&id)
+                    .is_some_and(|partition| self.youtube_protection_active(partition.profile())),
+        );
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let url = rewritten.as_ref();
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
         {
             if self.adopt_youtube_prewarm_into_tab(id, url) {
                 crate::lock_retirement_gate(&self.native_open_authority.retirement)
@@ -987,6 +1049,41 @@ impl EngineHost {
 mod tests {
     use super::*;
 
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    #[test]
+    fn youtube_cold_pp_preserves_watch_context() {
+        use std::borrow::Cow;
+
+        let watch = "https://www.youtube.com/watch?v=Y_I_NOHVwzI";
+        assert_eq!(
+            maybe_append_youtube_cold_pp(watch, true),
+            format!("{watch}&pp=eAFgAQ")
+        );
+        let context =
+            format!("{watch}&t=90s&list=RDY_I_NOHVwzI&index=2&start_radio=1&rv=ABCDEFGHIJK");
+        assert_eq!(
+            maybe_append_youtube_cold_pp(&format!("{context}#chapter"), true),
+            format!("{context}&pp=eAFgAQ#chapter")
+        );
+        let existing = format!("{watch}&pp=");
+        for url in [
+            existing.as_str(),
+            "https://www.youtube.com/shorts/Y_I_NOHVwzI",
+            "https://www.youtube.com/watch?v=invalid",
+            "https://www.youtube.com:8443/watch?v=Y_I_NOHVwzI",
+            "https://youtube.com/watch?v=Y_I_NOHVwzI",
+            "http://www.youtube.com/watch?v=Y_I_NOHVwzI",
+        ] {
+            assert!(matches!(
+                maybe_append_youtube_cold_pp(url, true),
+                Cow::Borrowed(_)
+            ));
+        }
+        assert!(matches!(
+            maybe_append_youtube_cold_pp(watch, false),
+            Cow::Borrowed(_)
+        ));
+    }
     #[test]
     fn native_navigation_observations_are_bounded_deduplicated_and_filtered() {
         let id = ItemId::from(7);

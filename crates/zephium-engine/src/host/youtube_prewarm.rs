@@ -181,7 +181,11 @@ impl YouTubeWatchTarget {
             url.push_str("&rv=");
             url.push_str(rv);
         }
-        url
+        super::navigation::maybe_append_youtube_cold_pp(
+            &url,
+            super::navigation::youtube_pp_eafg_enabled(),
+        )
+        .into_owned()
     }
 
     pub(super) fn readiness_key(&self) -> String {
@@ -708,7 +712,7 @@ impl EngineHost {
             || self.memory_pressure != MemoryPressure::Normal
             || self.erasure_tombstones.contains(&profile)
             || !self.has_live_profile_view(profile)
-            || self.applied_content_policy(profile).is_none()
+            || !self.youtube_protection_active(profile)
             || self.spare_serves_a_call()
         {
             return false;
@@ -1103,6 +1107,9 @@ impl EngineHost {
         url: &str,
         bounds: Rect,
     ) -> Option<(HSTRING, Option<u64>)> {
+        if !self.youtube_protection_active(partition.profile()) {
+            return None;
+        }
         let target = parse_youtube_watch_adoption_target(url)?;
         let spare = self
             .spare
@@ -1207,14 +1214,21 @@ mod tests {
     #[test]
     fn preserves_mix_and_radio_context_when_adopting() {
         let canonical = "https://www.youtube.com/watch?v=Y_I_NOHVwzI&list=RDY_I_NOHVwzI&start_radio=1&rv=ABCDEFGHIJK";
-        let target = parse_youtube_watch_adoption_target(&format!("{canonical}&t=90s")).unwrap();
-        assert_eq!(target.canonical_url(), canonical);
+        let target =
+            parse_youtube_watch_adoption_target(&format!("{canonical}&t=90s&pp=eAFgAQ")).unwrap();
+        let expected = |url| {
+            super::super::navigation::maybe_append_youtube_cold_pp(
+                url,
+                super::super::navigation::youtube_pp_eafg_enabled(),
+            )
+        };
+        assert_eq!(target.canonical_url(), expected(canonical));
         assert_eq!(target.readiness_key(), "Y_I_NOHVwzI|RDY_I_NOHVwzI");
         assert_eq!(target.start_seconds, Some(90));
 
         let radio = "https://www.youtube.com/watch?v=Y_I_NOHVwzI&start_radio=1";
         let target = parse_youtube_watch_adoption_target(radio).unwrap();
-        assert_eq!(target.canonical_url(), radio);
+        assert_eq!(target.canonical_url(), expected(radio));
         assert_eq!(target.readiness_key(), "Y_I_NOHVwzI");
     }
 

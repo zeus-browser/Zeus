@@ -44,6 +44,7 @@ const YOUTUBE_ONLY: &[&str] = &[
     "trusted-replace-xhr-response",
     "trusted-edit-inbound-object",
     PLAYER_MARKER,
+    "zephium-youtube-eafg",
 ];
 const YOUTUBE_SITES: &[&str] = &["youtube.com", "youtube-nocookie.com"];
 const EDIT_INBOUND_OBJECT: &str = "trusted-edit-inbound-object";
@@ -215,13 +216,22 @@ fn function_text(source: &str) -> String {
 }
 
 /// Zephium's own scriptlets, which only its built-in rules can call.
-const ZEPHIUM_SCRIPTLETS: &[Scriptlet] = &[Scriptlet {
-    name: "zephium-player-marker.js",
-    aliases: &[],
-    trusted: false,
-    dependencies: &[],
-    source: include_str!("scriptlets/zephium-player-marker.js"),
-}];
+const ZEPHIUM_SCRIPTLETS: &[Scriptlet] = &[
+    Scriptlet {
+        name: "zephium-youtube-eafg.js",
+        aliases: &[],
+        trusted: false,
+        dependencies: &[],
+        source: include_str!("scriptlets/zephium-youtube-eafg.js"),
+    },
+    Scriptlet {
+        name: "zephium-player-marker.js",
+        aliases: &[],
+        trusted: false,
+        dependencies: &[],
+        source: include_str!("scriptlets/zephium-player-marker.js"),
+    },
+];
 
 /// Every library function, with the permission a rule needs to call it.
 fn library() -> impl Iterator<Item = (&'static Scriptlet, PermissionMask)> {

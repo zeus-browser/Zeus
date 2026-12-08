@@ -78,6 +78,35 @@ fn a_catalog_with_scriptlets_and_no_hiding_rules_keeps_its_program() {
 
 #[cfg(feature = "runtime-exact")]
 #[test]
+fn youtube_eafg_is_called_only_by_the_builtin_list() {
+    let eafg_occurrences = |sources| {
+        Compiler::default()
+            .compile(CompileTarget::Runtime, sources)
+            .unwrap()
+            .cosmetic_policy()
+            .and_then(|policy| {
+                policy.scriptlet_program().map(|script| {
+                    // The library always includes the definition when any scriptlet runs.
+                    script.matches("zephiumYoutubeEafg(").count()
+                })
+            })
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        eafg_occurrences(vec![source("||ads.example^"), crate::builtin::source()]),
+        2
+    );
+    let external =
+        "||ads.example^\nwww.youtube.com##+js(set, a.b, true)\nwww.youtube.com##+js(zephium-youtube-eafg)";
+    assert_eq!(eafg_occurrences(vec![source(external)]), 1);
+    assert_eq!(
+        eafg_occurrences(vec![source(external).trusting_scriptlets()]),
+        1
+    );
+}
+
+#[cfg(feature = "runtime-exact")]
+#[test]
 fn the_official_canary_refuses_lists_that_stop_blocking() {
     let official = |easylist: &str| {
         Compiler::default()

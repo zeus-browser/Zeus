@@ -273,7 +273,10 @@ fn parse_youtube_prewarm_intent_message_accepts_only_the_bounded_youtube_intent(
     };
     assert_eq!(
         target.canonical_url(),
-        "https://www.youtube.com/watch?v=Y_I_NOHVwzI"
+        super::navigation::maybe_append_youtube_cold_pp(
+            "https://www.youtube.com/watch?v=Y_I_NOHVwzI",
+            super::navigation::youtube_pp_eafg_enabled()
+        )
     );
     for origin in [
         "http://www.youtube.com",
@@ -305,7 +308,13 @@ fn parse_youtube_prewarm_message_preserves_mix_context() {
     else {
         panic!("expected a Mix watch intent");
     };
-    assert_eq!(target.canonical_url(), WATCH);
+    assert_eq!(
+        target.canonical_url(),
+        super::navigation::maybe_append_youtube_cold_pp(
+            WATCH,
+            super::navigation::youtube_pp_eafg_enabled()
+        )
+    );
     assert_eq!(target.readiness_key(), "Y_I_NOHVwzI|RDY_I_NOHVwzI");
     assert!(parse_youtube_prewarm_message(ORIGIN, &format!("{intent:257}")).is_none());
 
@@ -493,6 +502,14 @@ impl EngineHost {
             }
             first
         };
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let rewritten = super::navigation::maybe_append_youtube_cold_pp(
+            url,
+            super::navigation::youtube_pp_eafg_enabled()
+                && self.youtube_protection_active(partition.profile()),
+        );
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let url = rewritten.as_ref();
         #[cfg(all(target_os = "windows", feature = "zeus"))]
         if let Some(view) = self.try_adopt_youtube_prewarm(id, partition, url, bounds, &event_token)
         {
