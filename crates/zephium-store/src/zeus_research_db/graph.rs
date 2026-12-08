@@ -461,6 +461,9 @@ fn add_sequence_edges(events: &[Event], edges: &mut [Vec<(usize, Basis)>]) {
         let Some((nav_id, _)) = event.nav_id.as_deref().zip(event.event_epoch_ms) else {
             continue;
         };
+        let Some(run_id) = event.run_id.as_deref() else {
+            continue;
+        };
         let stage = match event.kind() {
             "network_response" => Some(0),
             "data_consumption" => Some(1),
@@ -469,7 +472,9 @@ fn add_sequence_edges(events: &[Event], edges: &mut [Vec<(usize, Basis)>]) {
             _ => None,
         };
         if let Some((stage, session)) = stage.zip(event.media_session()) {
-            let stages = media.entry((nav_id, session)).or_default();
+            let stages = media
+                .entry((run_id, event.tab_id.as_deref(), nav_id, session))
+                .or_default();
             if stage > 0 {
                 if let Some(source) = stages[stage - 1] {
                     edges[source].push((target, Basis::Media));
@@ -477,9 +482,6 @@ fn add_sequence_edges(events: &[Event], edges: &mut [Vec<(usize, Basis)>]) {
             }
             stages[stage] = Some(target);
         }
-        let Some(run_id) = event.run_id.as_deref() else {
-            continue;
-        };
         let key = (run_id, nav_id);
         if event.kind() == "spa_transition" {
             navigation.insert(key, (target, [false; 2]));

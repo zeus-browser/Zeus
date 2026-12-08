@@ -3231,6 +3231,54 @@ mod tests {
     }
 
     #[test]
+    fn event_graph_does_not_link_media_sessions_across_runs() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        db.upsert_run(
+            "scope",
+            "run-a",
+            "observe",
+            1,
+            Some("nav1"),
+            Some("tab1"),
+            None,
+            "{}",
+            &[json!({"event_id":"append","sub_kind":"buffer_append","epoch_ms":1,"session_id":"s1"})],
+        )
+        .unwrap();
+        db.upsert_run(
+            "scope",
+            "run-b",
+            "observe",
+            172_800_001,
+            Some("nav1"),
+            Some("tab1"),
+            None,
+            "{}",
+            &[json!({"event_id":"play","sub_kind":"media_pipeline","epoch_ms":172_800_001,"playback_session_id":"s1"})],
+        )
+        .unwrap();
+
+        let graph = db
+            .traverse_event_graph(
+                "scope",
+                None,
+                Some("play"),
+                None,
+                None,
+                "reverse",
+                3,
+                20,
+                true,
+            )
+            .unwrap();
+        assert_eq!(graph["completeness"]["total_nodes_in_scope"], 2);
+        let nodes = graph["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["node_id"], "play");
+        assert_eq!(graph["edges"], json!([]));
+    }
+
+    #[test]
     fn event_graph_traverses_scoped_evidence_in_both_directions() {
         let db = ZeusResearchDb::open_in_memory().unwrap();
         let events = [
