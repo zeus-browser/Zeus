@@ -2408,7 +2408,7 @@ impl WebviewEngine {
         let control = lock_retirement_gate(&self.retirement)
             .youtube_prewarm
             .clone();
-        self.run(|| host::best_effort_with(host::EngineHost::evict_expired_youtube_prewarm));
+        // The host expiry timer owns eviction. Status already hides expired activity.
         control.status()
     }
 

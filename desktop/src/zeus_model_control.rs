@@ -709,6 +709,29 @@ pub(crate) enum LivePageOperation {
     OpenTab { url: String, background: bool },
 }
 
+fn is_mutating_page_operation(operation: &LivePageOperation) -> bool {
+    match operation {
+        LivePageOperation::OpenTab { .. }
+        | LivePageOperation::CloseTab(_)
+        | LivePageOperation::FocusTab(_)
+        | LivePageOperation::Benchmark(_) => true,
+        LivePageOperation::Action(args) => matches!(
+            args["action"].as_str(),
+            Some(
+                "navigate"
+                    | "reload"
+                    | "back"
+                    | "forward"
+                    | "click"
+                    | "type"
+                    | "press_key"
+                    | "batch"
+                    | "scroll"
+            )
+        ),
+    }
+}
+
 pub(crate) async fn live_page_action(
     work: &super::work_product::WorkProductState,
     shell: &Handle,
@@ -720,12 +743,16 @@ pub(crate) async fn live_page_action(
     let owner = &work.developer_control;
     // Acquire before reserving the single pending slot. The call drops before
     // the gate guard, so the next action can reserve the slot on wakeup.
-    let _action_guard = match owner
-        .wait_for_action(context.probe().wait_cancelled())
-        .await
-    {
-        Ok(guard) => guard,
-        Err(reason) => return denied(reason),
+    let _action_guard = if is_mutating_page_operation(&operation) {
+        match owner
+            .wait_for_action(context.probe().wait_cancelled())
+            .await
+        {
+            Ok(guard) => Some(guard),
+            Err(reason) => return denied(reason),
+        }
+    } else {
+        None
     };
     let engine = work.developer_engine();
     let closing_tab = matches!(operation, LivePageOperation::CloseTab(_));
@@ -755,7 +782,7 @@ pub(crate) async fn live_page_action(
         let result = tokio::select! {
             biased;
             _ = context.probe().wait_cancelled() => return denied("cancelled"),
-            result = dispatch_focus_tab(shell, run.profile, tab, &call) => result,
+            result = focus_tab_with_gate_held(shell, run.profile, tab, &call) => result,
         };
         if context.cancelled().await
             || !live_control_allowed(work)
@@ -1375,6 +1402,20 @@ pub(super) async fn dispatch_focus_tab(
     tab: ItemId,
     call: &ControlCall<'_>,
 ) -> Option<serde_json::Value> {
+    let _guard = call
+        .owner
+        .wait_for_action(std::future::pending::<()>())
+        .await
+        .ok()?;
+    focus_tab_with_gate_held(shell, profile, tab, call).await
+}
+
+async fn focus_tab_with_gate_held(
+    shell: &Handle,
+    profile: ProfileId,
+    tab: ItemId,
+    call: &ControlCall<'_>,
+) -> Option<serde_json::Value> {
     let deadline = Instant::now() + APPLY_TIMEOUT;
     tokio::time::timeout_at(
         deadline.into(),
@@ -1641,6 +1682,45 @@ impl NativeControlTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_mutating_page_operations_use_the_action_gate() {
+        assert!(is_mutating_page_operation(&LivePageOperation::OpenTab {
+            url: "https://example.com".into(),
+            background: false,
+        }));
+        for action in [
+            "navigate",
+            "reload",
+            "back",
+            "forward",
+            "click",
+            "type",
+            "press_key",
+            "batch",
+            "scroll",
+        ] {
+            assert!(
+                is_mutating_page_operation(&LivePageOperation::Action(json!({"action": action}),)),
+                "{action}"
+            );
+        }
+        for action in [
+            "list_tabs",
+            "eval_js",
+            "ax_snapshot",
+            "query_dom",
+            "adblock_log",
+            "screenshot",
+            "wait_for_selector",
+            "wait_for_condition",
+        ] {
+            assert!(
+                !is_mutating_page_operation(&LivePageOperation::Action(json!({"action": action}),)),
+                "{action}"
+            );
+        }
+    }
 
     #[test]
     fn open_tab_readiness_deadline_reports_the_admitted_tab_as_loading() {

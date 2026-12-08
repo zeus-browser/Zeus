@@ -1341,35 +1341,15 @@ fn stored_body_page(
     offset: usize,
     limit: usize,
 ) -> Result<Value, String> {
-    if filters.nav_id.is_none() && filters.run_id.is_none() {
-        return db.list_captured_bodies(key, filters.query, limit, offset, ring);
-    }
-    let mut bodies = Vec::new();
-    let mut scanned = 0;
-    let mut total_matched = 0usize;
-    let mut bytes = 0;
-    loop {
-        let page = db.list_captured_bodies(key, filters.query, 200, scanned, ring)?;
-        let rows = page["bodies"]
-            .as_array()
-            .ok_or("Invalid captured-body page.")?;
-        for body in rows.iter().filter(|body| filters.matches_ids(body)) {
-            if total_matched >= offset && bodies.len() < limit {
-                bytes += body.to_string().len() + 1;
-                if bytes <= 384 * 1024 {
-                    bodies.push(body.clone());
-                }
-            }
-            total_matched += 1;
-        }
-        if rows.is_empty() || page["has_more"] != true {
-            break;
-        }
-        scanned += rows.len();
-    }
-    Ok(
-        json!({"ok":true,"op":"list","bodies":bodies,"total_matched":total_matched,
-        "offset":offset,"limit":limit,"has_more":offset.saturating_add(bodies.len()) < total_matched}),
+    db.list_captured_bodies_filtered(
+        key,
+        filters.query,
+        filters.nav_id,
+        filters.run_id,
+        filters.run_nav_id,
+        limit,
+        offset,
+        ring,
     )
 }
 

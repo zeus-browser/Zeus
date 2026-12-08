@@ -865,6 +865,89 @@ impl ZeusResearchDb {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_captured_bodies_filtered(
+        &self,
+        scope: &str,
+        query: Option<&str>,
+        nav_id: Option<&str>,
+        run_id: Option<&str>,
+        run_nav_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+        ring: &[Value],
+    ) -> Result<Value, String> {
+        if nav_id.is_none() && run_id.is_none() {
+            return self.list_captured_bodies(scope, query, limit, offset, ring);
+        }
+
+        let conn = self.connection()?;
+        let ring = json!(ring).to_string();
+        let persisted_nav = if nav_id.is_some() {
+            "AND nav_id=?4"
+        } else {
+            ""
+        };
+        let source = format!(
+            "WITH bodies(id,epoch,meta,nav) AS (
+                SELECT blob_id,epoch_ms,json_set(meta_json,'$.storage_status','persisted_in_db'),nav_id
+                FROM blobs WHERE scope_key=?1 AND kind='captured_body' {persisted_nav}
+                UNION ALL
+                SELECT json_extract(value,'$.body_id'),json_extract(value,'$.epoch_ms'),
+                    json_set(value,'$.storage_status','in_memory'),json_extract(value,'$.nav_id')
+                FROM json_each(?3) WHERE NOT EXISTS (SELECT 1 FROM blobs
+                    WHERE scope_key=?1 AND blob_id=json_extract(json_each.value,'$.body_id')
+                    AND kind='captured_body')
+            )"
+        );
+        let filter = "FROM bodies
+            WHERE (?2 IS NULL OR instr(id,?2)>0 OR instr(json_extract(meta,'$.mime_type'),?2)>0
+                OR instr(json_extract(meta,'$.url'),?2)>0)
+            AND (?4 IS NULL OR nav=?4)
+            AND (?5 IS NULL OR (json_type(meta,'$.run_id')='text' AND json_extract(meta,'$.run_id')=?5)
+                OR (json_extract(meta,'$.run_id') IS NULL AND nav=?6))";
+        let total: u64 = conn
+            .query_row(
+                &format!("{source} SELECT count(*) {filter}"),
+                params![scope, query, ring, nav_id, run_id, run_nav_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        let mut rows = select_rows(
+            &conn,
+            &format!(
+                "{source} SELECT meta {filter} ORDER BY epoch DESC,id DESC LIMIT ?7 OFFSET ?8"
+            ),
+            params![
+                scope,
+                query,
+                ring,
+                nav_id,
+                run_id,
+                run_nav_id,
+                limit,
+                offset_i64(offset)
+            ],
+            |row| read_text_json(row, 0),
+        )?;
+        let mut bytes = 0;
+        let kept = rows
+            .iter()
+            .take_while(|row| {
+                bytes += row.to_string().len() + 1;
+                bytes <= 384 * 1024
+            })
+            .count();
+        if kept == 0 && !rows.is_empty() {
+            return Err("Captured-body metadata exceeds the page byte budget.".into());
+        }
+        rows.truncate(kept);
+        Ok(json!({
+            "ok":true,"op":"list","bodies":rows,"offset":offset,"limit":limit,"total_matched":total,
+            "has_more":(offset as u64).saturating_add(rows.len() as u64)<total
+        }))
+    }
+
     pub fn get_run_json(&self, scope_key: &str, run_id: &str) -> Result<Option<String>, String> {
         self.connection()?
             .query_row(
@@ -1361,6 +1444,61 @@ fn encode_base64(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn captured_body_id_filters_apply_before_pagination() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        for (id, epoch, nav, run) in [
+            ("b1", 1, "nav1", None),
+            ("b2", 2, "nav1", Some("r1")),
+            ("b3", 3, "nav1", Some("r2")),
+            ("b4", 4, "nav2", Some("r1")),
+        ] {
+            let meta = json!({"body_id":id,"epoch_ms":epoch,"nav_id":nav,"run_id":run});
+            db.put_captured_body("scope", id, &meta, b"body").unwrap();
+        }
+        let ring = [
+            json!({"body_id":"b4","epoch_ms":4,"nav_id":"nav1","run_id":"r1"}),
+            json!({"body_id":"b5","epoch_ms":5,"nav_id":"nav1","run_id":"r1"}),
+        ];
+        for (nav, run, run_nav, expected) in [
+            (Some("nav1"), None, None, &["b5", "b3", "b2", "b1"][..]),
+            (None, Some("r1"), None, &["b5", "b4", "b2"][..]),
+            (
+                Some("nav1"),
+                Some("r1"),
+                Some("nav1"),
+                &["b5", "b2", "b1"][..],
+            ),
+        ] {
+            let page = db
+                .list_captured_bodies_filtered("scope", None, nav, run, run_nav, 10, 0, &ring)
+                .unwrap();
+            assert_eq!(page["total_matched"], expected.len());
+            let ids: Vec<_> = page["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|body| body["body_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(ids, expected);
+        }
+        let page = db
+            .list_captured_bodies_filtered(
+                "scope",
+                None,
+                Some("nav1"),
+                Some("r1"),
+                Some("nav1"),
+                1,
+                1,
+                &ring,
+            )
+            .unwrap();
+        assert_eq!(page["total_matched"], 3);
+        assert_eq!(page["bodies"][0]["body_id"], "b2");
+        assert_eq!(page["has_more"], true);
+    }
+
     #[test]
     fn zeus_research_db_pooled_stacks_and_async_evidence_survive_legacy_open() {
         let legacy = Connection::open_in_memory().unwrap();
