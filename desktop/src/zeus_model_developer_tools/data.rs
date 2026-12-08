@@ -1,6 +1,6 @@
 //! Scoped Native QA diagnostics and research records.
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1324,7 +1324,10 @@ fn get_run(
     }))
 }
 
-fn summarize_run(run: &Value) -> Value {
+fn summarize_run(
+    run: &Value,
+    database: impl FnOnce() -> Option<(Option<f64>, Option<f64>, Option<usize>)>,
+) -> Value {
     let details = &run["summary"];
     let media = &details["media_pipeline"];
     let first_event = |key, milliseconds| {
@@ -1334,6 +1337,53 @@ fn summarize_run(run: &Value) -> Value {
             .flatten()
             .find(|value| !value.is_null())
     };
+    let mut detach = first_event("first_detach", "first_detach_ms").cloned();
+    let mut playing = first_event("first_playing", "first_playing_ms").cloned();
+    let mut sessions = array_count(media, "sessions");
+    if detach.is_none() || playing.is_none() || sessions.is_none() {
+        let mut inline_detach = None::<f64>;
+        let mut inline_playing = None::<f64>;
+        let mut session_ids = BTreeSet::new();
+        let events = media["events"].as_array();
+        let by_session = media["append_summary"]["by_session"].as_object();
+        for event in events.into_iter().flatten() {
+            session_ids.extend(
+                event["media_session_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty()),
+            );
+            let earliest = match event["sub_kind"].as_str() {
+                Some("detach" | "detach_src" | "media_detach") => &mut inline_detach,
+                Some("playing" | "first_playing") => &mut inline_playing,
+                _ => continue,
+            };
+            if let Some(time) = event["t_ms"]
+                .as_f64()
+                .or_else(|| event["epoch_ms"].as_f64())
+            {
+                *earliest = Some(earliest.map_or(time, |previous| previous.min(time)));
+            }
+        }
+        if let Some(by_session) = by_session {
+            session_ids.extend(
+                by_session
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|id| !id.is_empty()),
+            );
+        }
+        detach = detach.or_else(|| inline_detach.map(|time| json!(time)));
+        playing = playing.or_else(|| inline_playing.map(|time| json!(time)));
+        sessions = sessions
+            .or_else(|| (events.is_some() || by_session.is_some()).then_some(session_ids.len()));
+    }
+    if detach.is_none() || playing.is_none() || sessions.is_none() {
+        if let Some((db_detach, db_playing, db_sessions)) = database() {
+            detach = detach.or_else(|| db_detach.map(|time| json!(time)));
+            playing = playing.or_else(|| db_playing.map(|time| json!(time)));
+            sessions = sessions.or(db_sessions);
+        }
+    }
     let mut summary = json!({
         "ok": true,
         "run_id": run["run_id"],
@@ -1343,11 +1393,11 @@ fn summarize_run(run: &Value) -> Value {
         "document_visibility": details["document_visibility"].as_str(),
         "initial_visibility": details["initial_visibility"].as_str(),
         "visibility_confounded": details["visibility_confounded"].as_bool(),
-        "first_playing": first_event("first_playing", "first_playing_ms"),
-        "first_detach": first_event("first_detach", "first_detach_ms"),
-        "media_sessions_count": array_count(media, "sessions"),
+        "first_playing": playing,
+        "first_detach": detach,
+        "media_sessions_count": sessions,
         "completeness": details.get("completeness").filter(|value| value.is_object()).map(|_| run_completeness(details)),
-        "lossless": details["lossless"].as_bool(),
+        "lossless": details["lossless"].as_bool().or_else(|| details.pointer("/runtime_diagnostics/async_lifecycle/lossless").and_then(Value::as_bool)),
         "summary_only": true
     });
     for field in [
@@ -1357,6 +1407,8 @@ fn summarize_run(run: &Value) -> Value {
         "document_visibility",
         "initial_visibility",
         "build_id",
+        "kind",
+        "run_id",
     ] {
         if summary.to_string().len() <= MAX_RUN_SUMMARY_BYTES {
             break;
@@ -1380,9 +1432,9 @@ fn project_run_paths(run: &Value, paths: &[String]) -> Value {
             continue;
         }
         let value = if path.starts_with('/') {
-            run.pointer(path)
+            run.pointer(path).or_else(|| run["summary"].pointer(path))
         } else {
-            project(run, path)
+            project(run, path).or_else(|| project(&run["summary"], path))
         };
         let key_size = json!(path).to_string().len();
         let entry_size = key_size + 6 + if value.is_none() { key_size + 1 } else { 0 };
@@ -2031,7 +2083,12 @@ fn execute_scoped(
             paths,
         } => {
             if summary_only {
-                Some(summarize_run(&json!(runs.get(scope, &run_id)?)))
+                Some(summarize_run(&json!(runs.get(scope, &run_id)?), || {
+                    super::research_db()
+                        .ok()?
+                        .run_media_summary(&research_scope_key(scope), &run_id)
+                        .ok()
+                }))
             } else if let Some(paths) = paths.filter(|paths| !paths.is_empty()) {
                 Some(project_run_paths(&json!(runs.get(scope, &run_id)?), &paths))
             } else {
@@ -2906,13 +2963,76 @@ mod tests {
                     "body_capture_failures_count":null,"history_truncated":null}
             })
         );
-        let oversized = summarize_run(&json!({
-            "run_id":run_id,"kind":"observe",
-            "summary":{"document_visibility":"\0".repeat(3000),
-                "completeness":{"dropped_detail":"x".repeat(3000)}}
-        }));
+        let oversized = summarize_run(
+            &json!({
+                "run_id":run_id,"kind":"observe",
+                "summary":{"document_visibility":"\0".repeat(3000),
+                    "completeness":{"dropped_detail":"x".repeat(3000)}}
+            }),
+            || None,
+        );
         assert!(oversized.to_string().len() <= MAX_RUN_SUMMARY_BYTES);
         assert!(oversized["completeness"].is_null());
+    }
+
+    #[test]
+    fn get_run_recovers_media_summary_and_projects_detail_paths() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let scope = research_scope_key((ProfileId::from(1), None));
+        let events = vec![
+            json!({"sub_kind":"detach_src","t_ms":24,"media_session_id":"s1"}),
+            json!({"sub_kind":"playing","epoch_ms":31,"media_session_id":"s1"}),
+            json!({"sub_kind":"media_detach","t_ms":12,"media_session_id":"s2"}),
+            json!({"sub_kind":"first_playing","t_ms":19,"media_session_id":""}),
+        ];
+        let mut run = json!({
+            "run_id":"r1","kind":"observe",
+            "summary":{
+                "history_truncated":true,
+                "runtime_diagnostics":{"async_lifecycle":{"lossless":false}},
+                "script_result":{"ready":true},
+                "media_pipeline":{"events":events,"append_summary":{"by_session":{"s2":{},"s3":{}}}}
+            }
+        });
+        let inline = summarize_run(&run, || unreachable!());
+        assert_eq!(inline["media_sessions_count"], 3);
+
+        db.upsert_run(&scope, "r1", "observe", 0, None, None, None, "{}", &events)
+            .unwrap();
+        db.append_event(
+            "other-scope",
+            Some("r1"),
+            &json!({"layer":"media_pipeline","sub_kind":"detach","epoch_ms":1,"media_session_id":"foreign"}),
+        )
+        .unwrap();
+        run["summary"]["media_pipeline"] = Value::Null;
+        let archived = summarize_run(&run, || db.run_media_summary(&scope, "r1").ok());
+        assert_eq!(archived["media_sessions_count"], 2);
+        for summary in [inline, archived] {
+            assert_eq!(summary["first_detach"].as_f64(), Some(12.0));
+            assert_eq!(summary["first_playing"].as_f64(), Some(19.0));
+            assert_eq!(summary["lossless"], false);
+            assert!(summary.to_string().len() <= MAX_RUN_SUMMARY_BYTES);
+        }
+
+        let paths = [
+            "script_result",
+            "summary.script_result",
+            "runtime_diagnostics.async_lifecycle.lossless",
+            "/runtime_diagnostics/async_lifecycle/lossless",
+        ]
+        .map(str::to_owned);
+        let response = project_run_paths(&run, &paths);
+        assert_eq!(response["missing_paths"], json!([]));
+        assert_eq!(
+            response["values"],
+            json!({
+                "script_result":{"ready":true},
+                "summary.script_result":{"ready":true},
+                "runtime_diagnostics.async_lifecycle.lossless":false,
+                "/runtime_diagnostics/async_lifecycle/lossless":false
+            })
+        );
     }
 
     #[test]

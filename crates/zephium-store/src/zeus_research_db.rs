@@ -876,6 +876,34 @@ impl ZeusResearchDb {
             .map_err(db_error)
     }
 
+    /// Return the first detach, first playing, and distinct media session count.
+    pub fn run_media_summary(
+        &self,
+        scope_key: &str,
+        run_id: &str,
+    ) -> Result<(Option<f64>, Option<f64>, Option<usize>), String> {
+        self.connection()?
+            .query_row(
+                "SELECT
+                    MIN(CASE WHEN sub_kind IN ('detach', 'detach_src', 'media_detach')
+                        THEN event_time END),
+                    MIN(CASE WHEN sub_kind IN ('playing', 'first_playing') THEN event_time END),
+                    CASE WHEN COUNT(*) > 0 THEN COUNT(DISTINCT NULLIF(session_id, '')) END
+                 FROM (
+                    SELECT sub_kind,
+                        CASE WHEN json_type(payload_json, '$.t_ms') IN ('integer', 'real')
+                            THEN json_extract(payload_json, '$.t_ms') ELSE epoch_ms END AS event_time,
+                        COALESCE(media_session_id,
+                            CASE WHEN json_type(payload_json, '$.media_session_id') = 'text'
+                                THEN json_extract(payload_json, '$.media_session_id') END) AS session_id
+                    FROM events WHERE scope_key=?1 AND run_id=?2
+                 )",
+                params![scope_key, run_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(db_error)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn list_runs(
         &self,
