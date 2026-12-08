@@ -773,12 +773,21 @@ impl EngineHost {
     }
 
     pub(crate) fn navigate(
-        &self,
+        &mut self,
         id: ItemId,
         url: &str,
         request: NavigationRequestId,
         event_token: Arc<AtomicBool>,
     ) {
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        if self
+            .views
+            .get(&id)
+            .is_some_and(|view| view.event_permit.matches_token(&event_token))
+        {
+            // Replacing a live controller here would discard its native history.
+            self.evict_mismatched_youtube_prewarm(self.partitions.get(&id).copied(), url);
+        }
         if self
             .partitions
             .get(&id)

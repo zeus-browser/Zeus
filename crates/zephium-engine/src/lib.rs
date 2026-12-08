@@ -1040,6 +1040,8 @@ pub(crate) type EngineEventIngressSink = Arc<dyn Fn(EngineEventIngress) + Send +
 
 #[derive(Default)]
 struct RetirementGate {
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    youtube_prewarm: Arc<host::youtube_prewarm::PrewarmControl>,
     retired_profiles: HashSet<ProfileId>,
     tracked_items: HashMap<ItemId, ItemBinding>,
     closing_items: HashSet<ItemId>,
@@ -2363,6 +2365,51 @@ impl WebviewEngine {
             |done| done(false),
             move |host, done| host.zeus_refresh_profile_scriptlets(profile, Box::new(done)),
         );
+    }
+
+    /// Returns whether the optimization was scheduled. Query status for the
+    /// actual native slot, which may be refused on the host thread.
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    pub fn zeus_youtube_prewarm_request(&self, profile: ProfileId, video_id: &str) -> bool {
+        if !host::youtube_prewarm::is_valid_youtube_video_id(video_id) {
+            return false;
+        }
+        let control = {
+            let gate = lock_retirement_gate(&self.retirement);
+            if !gate.profile_is_active(profile) || !gate.youtube_prewarm.enabled() {
+                return false;
+            }
+            gate.youtube_prewarm.clone()
+        };
+        let video_id = video_id.to_owned();
+        let retirement = self.retirement.clone();
+        self.run(move || {
+            host::best_effort_with(move |host| {
+                host.zeus_prewarm_youtube(profile, &video_id, &control, move || {
+                    lock_retirement_gate(&retirement).profile_is_active(profile)
+                });
+            });
+        })
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    pub fn zeus_youtube_prewarm_set_enabled(&self, enabled: bool) {
+        let control = lock_retirement_gate(&self.retirement)
+            .youtube_prewarm
+            .clone();
+        control.set_enabled(enabled);
+        if !enabled {
+            self.run(|| host::best_effort_with(host::EngineHost::evict_expired_youtube_prewarm));
+        }
+    }
+
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    pub fn zeus_youtube_prewarm_status(&self) -> serde_json::Value {
+        let control = lock_retirement_gate(&self.retirement)
+            .youtube_prewarm
+            .clone();
+        self.run(|| host::best_effort_with(host::EngineHost::evict_expired_youtube_prewarm));
+        control.status()
     }
 
     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]

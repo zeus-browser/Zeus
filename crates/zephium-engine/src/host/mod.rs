@@ -86,6 +86,8 @@ pub(crate) mod work_frames;
     any(target_os = "macos", target_os = "windows")
 ))]
 mod work_resource;
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+pub(crate) mod youtube_prewarm;
 #[cfg(feature = "agentic-browser")]
 pub(crate) use work_resource::visual_store::{FreshNativeStore, FreshStoreLoss};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -187,6 +189,8 @@ struct Spare {
 // Keep native observer registrations adjacent to their WebView and drop them
 // first. Platform observers never strongly capture this wrapper or WebView.
 struct ObservedView {
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    youtube_prewarm: Option<youtube_prewarm::YouTubePrewarm>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     automatic_pip_sequence: Rc<Cell<u64>>,
     // A tab left while its page was still leaving element fullscreen offers

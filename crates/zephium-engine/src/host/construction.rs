@@ -46,6 +46,8 @@ pub(super) enum NativeViewPurpose {
     Tab,
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     WarmSpare,
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    YouTubePrewarm(super::youtube_prewarm::PrewarmNavigation),
 }
 
 impl NativeViewPurpose {
@@ -56,6 +58,8 @@ impl NativeViewPurpose {
             Self::NativeTab(_) => NativeResourceClass::Tab,
             #[cfg(not(all(unix, not(target_os = "macos"))))]
             Self::WarmSpare => NativeResourceClass::WarmSpare,
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            Self::YouTubePrewarm(_) => NativeResourceClass::WarmSpare,
         }
     }
 
@@ -183,6 +187,30 @@ impl EngineHost {
             }
             first
         };
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        if let Some(view) = self.try_adopt_youtube_prewarm(id, partition, url, bounds, &event_token)
+        {
+            let epoch = view.navigation.current_committed();
+            let permit = view.event_permit.clone();
+            let navigation = view.navigation.clone();
+            self.partitions.insert(id, partition);
+            self.views.insert(id, view);
+            self.finish_new_view_insertion(id, &event_token);
+            if let Some(epoch) = epoch {
+                queue_navigation_commit(id, &permit, &navigation, epoch);
+                queue_navigation_completion(id, &permit, &navigation, epoch);
+            }
+            return;
+        }
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        {
+            self.collect_pending_windows_cleanup_debts();
+            if self.windows_view_admission_blocked(partition.profile()) {
+                self.sink
+                    .emit_for(event_token, EngineEvent::ViewCreationFailed { id });
+                return;
+            }
+        }
         #[cfg(any(not(all(unix, not(target_os = "macos"))), test))]
         if let Some(mut spare) = self.spare.take_if(|s| s.partition == partition) {
             if let Err(error) = spare
@@ -644,6 +672,11 @@ impl EngineHost {
         purpose: NativeViewPurpose,
     ) -> Option<ObservedView> {
         let report_failure = purpose.reports_failure();
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let prewarm = match &purpose {
+            NativeViewPurpose::YouTubePrewarm(navigation) => Some(navigation.clone()),
+            _ => None,
+        };
         let popup_opener = match purpose {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             NativeViewPurpose::NativeTab(opener) => Some(opener),
@@ -1207,6 +1240,8 @@ impl EngineHost {
         };
         #[cfg(target_os = "windows")]
         let navigation_app_link = app_link.clone();
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let prewarm_admission = prewarm.clone();
         let mut builder = builder
             .with_bounds(to_wry(bounds))
             // Construction itself may enter a native message loop. On
@@ -1251,12 +1286,22 @@ impl EngineHost {
                 #[cfg(all(target_os = "windows", feature = "zeus"))]
                 policy_navigation.zeus_note_main_frame_policy_entry();
                 zephium_core::blocker::PageActivity::shared().note_navigation();
-                let admitted = navigation_permit.allows_navigation(&target)
-                    && policy_navigation.admits_target(&target);
+                let permitted = navigation_permit.allows_navigation(&target);
+                #[cfg(all(target_os = "windows", feature = "zeus"))]
+                let permitted = permitted
+                    || prewarm_admission
+                        .as_ref()
+                        .is_some_and(|prewarm| prewarm.admit_once(&target));
+                let admitted = permitted && policy_navigation.admits_target(&target);
                 // WebView2 may ask here before LaunchingExternalUriScheme; the
                 // shared one-per-second limit keeps that to one request.
                 #[cfg(target_os = "windows")]
-                if !admitted {
+                let forward_app_link = !admitted;
+                #[cfg(all(target_os = "windows", feature = "zeus"))]
+                let forward_app_link = forward_app_link
+                    && (prewarm_admission.is_none() || navigation_permit.active_token().is_some());
+                #[cfg(target_os = "windows")]
+                if forward_app_link {
                     navigation_app_link(
                         &target,
                         false,
@@ -1955,6 +2000,10 @@ impl EngineHost {
         // Held while this view's main frame loads; list updates wait for quiet.
         let page_load = Cell::new(None::<zephium_core::blocker::ActivePageLoad>);
         builder = builder.with_navigation_event_handler(move |event| {
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            if let Some(prewarm) = &prewarm {
+                prewarm.observe(&event);
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             if event.phase == wry::NavigationEventPhase::Committed && event.url != "about:blank" {
                 initial_download.set(false);
@@ -2868,6 +2917,8 @@ impl EngineHost {
             return None;
         }
         Some(ObservedView {
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            youtube_prewarm: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             automatic_pip_sequence: Rc::new(Cell::new(0)),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -3325,7 +3376,7 @@ fn wry_document_start_scripts(scripts: &[UserScript]) -> impl Iterator<Item = &U
         .filter(|script| script.world == World::Page && script.run_at == RunAt::DocumentStart)
 }
 
-fn to_wry(r: Rect) -> wry::Rect {
+pub(super) fn to_wry(r: Rect) -> wry::Rect {
     wry::Rect {
         position: Position::Logical(LogicalPosition::new(r.x, r.y)),
         size: Size::Logical(LogicalSize::new(r.width, r.height)),
