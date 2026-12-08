@@ -192,6 +192,12 @@ struct ObservedView {
     #[cfg(all(target_os = "windows", feature = "zeus"))]
     youtube_prewarm_receiver: Option<YouTubePrewarmReceiver>,
     #[cfg(all(target_os = "windows", feature = "zeus"))]
+    youtube_message_settings: Rc<
+        std::cell::OnceCell<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings>,
+    >,
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    pub(super) prewarm_back_url: Option<String>,
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     youtube_prewarm: Option<youtube_prewarm::YouTubePrewarm>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     automatic_pip_sequence: Rc<Cell<u64>>,

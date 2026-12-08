@@ -79,7 +79,7 @@ fn youtube_message_string(raw: windows::core::PWSTR, limit: usize) -> Option<Str
 }
 
 #[cfg(all(target_os = "windows", feature = "zeus"))]
-fn install_youtube_prewarm_receiver(
+pub(super) fn install_youtube_prewarm_receiver(
     view: &wry::WebView,
     profile: zephium_core::ids::ProfileId,
     id: Rc<Cell<ItemId>>,
@@ -2257,6 +2257,12 @@ impl EngineHost {
                     }
                 }
                 NavigationTransition::Committed(epoch) => {
+                    #[cfg(all(target_os = "windows", feature = "zeus"))]
+                    if prewarm.is_some() && load_permit.active_token().is_none() {
+                        super::dispatch::best_effort_with(move |host| {
+                            host.notify_youtube_prewarm_committed(id);
+                        });
+                    }
                     #[cfg(all(target_os = "windows", feature = "zeus-qa-trace"))]
                     load_navigation
                         .trace_search_stage(epoch, crate::navigation_epoch::SearchStage::Commit);
@@ -3132,6 +3138,10 @@ impl EngineHost {
         Some(ObservedView {
             #[cfg(all(target_os = "windows", feature = "zeus"))]
             youtube_prewarm_receiver,
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            youtube_message_settings,
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            prewarm_back_url: None,
             #[cfg(all(target_os = "windows", feature = "zeus"))]
             youtube_prewarm: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]

@@ -130,6 +130,16 @@ impl EngineHost {
         reconciled
     }
 
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    pub(super) fn replace_view_in_stages(&self, id: ItemId) -> bool {
+        for stage in self.stages.values() {
+            if stage.contains_item(id) || stage.has_view(id) {
+                stage.remove_view(id);
+            }
+        }
+        self.reconcile_new_view_with_stages(id)
+    }
+
     #[cfg(target_os = "windows")]
     fn reconcile_new_view_with_stages(&self, id: ItemId) -> bool {
         let expected = self

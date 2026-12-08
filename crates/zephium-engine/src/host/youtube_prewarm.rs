@@ -13,8 +13,10 @@ use zephium_core::geometry::Rect;
 use zephium_core::ids::{ItemId, ProfileId};
 use zephium_core::ports::engine::{MemoryPressure, Partition};
 
-use super::construction::{to_wry, NativeViewPurpose};
-use super::permits::EventPermit;
+use super::construction::{
+    install_youtube_prewarm_receiver, is_youtube_web_message_origin, to_wry, NativeViewPurpose,
+};
+use super::permits::{queue_navigation_commit, queue_navigation_completion, EventPermit};
 use super::resources::{NativeResourceAdmissionError, NativeResourceClass};
 use super::{EngineHost, ObservedView, Spare};
 
@@ -91,6 +93,7 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
         Object.defineProperty(prototype, 'visibilityState', visibility);
         Object.defineProperty(prototype, 'hidden', hidden);
         delete window.__zeusPrewarmPromote;
+        window.dispatchEvent(new Event("zeus-youtube-prewarm-promoted"));
         if (typeof startSeconds === "number" && Number.isFinite(startSeconds) && startSeconds > 0) {
             const seek = (video) => { video.currentTime = startSeconds; };
             const video = document.querySelector('video.html5-main-video')
@@ -148,7 +151,7 @@ pub(crate) fn canonical_youtube_watch_url(video_id: &str) -> Option<String> {
         .then(|| format!("https://www.youtube.com/watch?v={video_id}"))
 }
 
-fn parse_youtube_watch_adoption_target(url: &str) -> Option<(String, Option<u64>)> {
+pub(super) fn parse_youtube_watch_adoption_target(url: &str) -> Option<(String, Option<u64>)> {
     let video_id = parse_youtube_watch_video_id(url)?;
     let url = url::Url::parse(url).ok()?;
     let mut start_seconds = None;
@@ -323,6 +326,23 @@ pub(super) struct YouTubePrewarm {
     shim_token: Option<String>,
     expiry: crate::platform::imp::ContentPolicyTimeout,
     pending_youtube_prewarm_promote: Option<Option<u64>>,
+    readiness_partition: Option<Partition>,
+}
+
+impl Drop for YouTubePrewarm {
+    fn drop(&mut self) {
+        let Some(partition) = self.readiness_partition else {
+            return;
+        };
+        // The shared spare can also be dropped by profile and host lifecycle code.
+        super::dispatch::best_effort_with(move |host| {
+            if !host.spare.as_ref().is_some_and(|spare| {
+                spare.partition == partition && spare.view.youtube_prewarm.is_some()
+            }) {
+                host.broadcast_youtube_prewarm_ready(partition, None);
+            }
+        });
+    }
 }
 
 pub(super) fn promote_adopted_youtube_prewarm(view: &mut ObservedView) {
@@ -365,7 +385,106 @@ fn navigate_prewarm(view: &ObservedView, navigation: &PrewarmNavigation, url: &s
     false
 }
 
+fn install_promoted_youtube_receiver(
+    view: &mut ObservedView,
+    partition: Partition,
+    id: Rc<Cell<ItemId>>,
+    authority: Arc<crate::NativeOpenAuthority>,
+) -> windows::core::Result<()> {
+    let receiver = install_youtube_prewarm_receiver(
+        &view.view,
+        partition.profile(),
+        id,
+        view.event_permit.clone(),
+        view.navigation.clone(),
+        authority,
+    )?;
+    // SAFETY: this controller is live on its owning STA at a committed YouTube URL.
+    let settings = unsafe { view.view.webview().Settings()? };
+    unsafe { settings.SetIsWebMessageEnabled(true)? };
+    let _ = view.youtube_message_settings.set(settings);
+    view.youtube_prewarm_receiver = Some(receiver);
+    Ok(())
+}
+
+fn logical_view_bounds(view: &ObservedView) -> Option<Rect> {
+    let bounds = view.view.bounds().ok()?;
+    // SAFETY: the live WebView owns this window on the current STA.
+    let dpi = unsafe { GetDpiForWindow(view.view.hwnd()) };
+    if dpi == 0 {
+        return None;
+    }
+    let scale = f64::from(dpi) / 96.0;
+    let position = bounds.position.to_logical::<f64>(scale);
+    let size = bounds.size.to_logical::<f64>(scale);
+    (size.width > 0.0 && size.height > 0.0)
+        .then(|| Rect::new(position.x, position.y, size.width, size.height))
+}
+
 impl EngineHost {
+    pub(super) fn broadcast_youtube_prewarm_ready(
+        &self,
+        partition: Partition,
+        video_id: Option<&str>,
+    ) {
+        let script = match video_id {
+            Some(id) if is_valid_youtube_video_id(id) => {
+                format!("window.__zeusPrewarmReadyId = \"{id}\";")
+            }
+            Some(_) => return,
+            None => "window.__zeusPrewarmReadyId = null;".to_owned(),
+        };
+        for (id, view) in &self.views {
+            if self.partitions.get(id) == Some(&partition)
+                && view.event_permit.active_token().is_some()
+                && crate::platform::imp::current_url(view)
+                    .as_deref()
+                    .is_some_and(is_youtube_web_message_origin)
+            {
+                let _ = view.evaluate_script(&script);
+            }
+        }
+    }
+
+    pub(super) fn notify_youtube_prewarm_committed(&mut self, spare_id: ItemId) {
+        let Some(spare) = self
+            .spare
+            .as_ref()
+            .filter(|spare| spare.id.get() == spare_id)
+        else {
+            return;
+        };
+        let Some(prewarm) = spare.view.youtube_prewarm.as_ref() else {
+            return;
+        };
+        let target = prewarm.navigation.0.url.borrow();
+        if !prewarm.activity.expired()
+            && prewarm.navigation.0.started.get().is_some()
+            && spare
+                .view
+                .navigation
+                .current_committed()
+                .is_some_and(|epoch| {
+                    spare
+                        .view
+                        .navigation
+                        .matches_committed_snapshot(epoch, &target)
+                })
+            && crate::platform::imp::current_url(&spare.view).as_deref() == Some(target.as_str())
+        {
+            self.broadcast_youtube_prewarm_ready(spare.partition, Some(&prewarm.activity.video_id));
+        }
+    }
+
+    fn take_spare_clearing_youtube_readiness(&mut self) -> Option<Spare> {
+        let mut spare = self.spare.take()?;
+        if let Some(prewarm) = spare.view.youtube_prewarm.as_mut() {
+            prewarm.readiness_partition = None;
+            self.broadcast_youtube_prewarm_ready(spare.partition, None);
+        }
+        Some(spare)
+    }
+
     pub(crate) fn evict_expired_youtube_prewarm(&mut self) {
         if self.spare.as_ref().is_some_and(|spare| {
             spare.view.youtube_prewarm.as_ref().is_some_and(|prewarm| {
@@ -374,7 +493,7 @@ impl EngineHost {
                     || self.erasure_tombstones.contains(&spare.partition.profile())
             })
         }) {
-            self.spare = None;
+            drop(self.take_spare_clearing_youtube_readiness());
             self.collect_pending_windows_cleanup_debts();
         }
     }
@@ -392,7 +511,7 @@ impl EngineHost {
                         != Some(prewarm.activity.video_id.as_str())
             })
         }) {
-            self.spare = None;
+            drop(self.take_spare_clearing_youtube_readiness());
             self.collect_pending_windows_cleanup_debts();
         }
     }
@@ -458,6 +577,12 @@ impl EngineHost {
         };
         let activity = PrewarmActivity::new(video_id, now);
 
+        let retargeting = self.spare.as_ref().is_some_and(|spare| {
+            spare.partition == partition && spare.view.youtube_prewarm.is_some()
+        });
+        if retargeting {
+            self.broadcast_youtube_prewarm_ready(partition, None);
+        }
         if let Some(spare) = self
             .spare
             .as_mut()
@@ -478,13 +603,13 @@ impl EngineHost {
                 if navigate_prewarm(&spare.view, &navigation, &url) {
                     return true;
                 }
-                self.spare = None;
+                drop(self.take_spare_clearing_youtube_readiness());
                 self.collect_pending_windows_cleanup_debts();
                 return false;
             }
         }
 
-        drop(self.spare.take());
+        drop(self.take_spare_clearing_youtube_readiness());
         self.collect_pending_windows_cleanup_debts();
         if self.windows_view_admission_blocked(profile) {
             return false;
@@ -562,6 +687,7 @@ impl EngineHost {
             shim_token: None,
             expiry,
             pending_youtube_prewarm_promote: None,
+            readiness_partition: Some(partition),
         });
         self.spare = Some(Spare {
             partition,
@@ -592,7 +718,7 @@ impl EngineHost {
                 return;
             }
         }
-        self.spare = None;
+        drop(self.take_spare_clearing_youtube_readiness());
         self.collect_pending_windows_cleanup_debts();
     }
 
@@ -612,26 +738,15 @@ impl EngineHost {
             if self.spare.as_ref().is_some_and(|spare| {
                 spare.partition == partition && spare.view.youtube_prewarm.is_some()
             }) {
-                self.spare = None;
+                drop(self.take_spare_clearing_youtube_readiness());
                 self.collect_pending_windows_cleanup_debts();
             }
             return None;
         };
         let Spare {
             mut view, id: cell, ..
-        } = self.spare.take()?;
-        let transfer = view
-            .native_resource
-            .as_mut()
-            .ok_or(NativeResourceAdmissionError::AccountingInvariant)
-            .and_then(|lease| lease.reclassify(NativeResourceClass::Tab));
-        if let Err(error) = transfer {
-            if error == NativeResourceAdmissionError::AccountingInvariant {
-                self.native_resource_accounting_failed = true;
-            }
-            eprintln!("engine: rejected YouTube pre-warm resource transfer: {error:?}");
-            return None;
-        }
+        } = self.take_spare_clearing_youtube_readiness()?;
+        self.transfer_youtube_prewarm_to_tab(&mut view)?;
         let core = view.view.webview();
         // SAFETY: remove the document-start registration from its original STA.
         unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&token) }.ok()?;
@@ -646,7 +761,123 @@ impl EngineHost {
         prewarm.activity.revoked.store(true, Ordering::Release);
         prewarm.pending_youtube_prewarm_promote = Some(start_seconds);
         cell.set(id);
-        view.event_permit.bind_once(event_token).then_some(view)
+        if !view.event_permit.bind_once(event_token) {
+            return None;
+        }
+        install_promoted_youtube_receiver(
+            &mut view,
+            partition,
+            cell,
+            self.native_open_authority.clone(),
+        )
+        .ok()?;
+        Some(view)
+    }
+
+    fn transfer_youtube_prewarm_to_tab(&mut self, view: &mut ObservedView) -> Option<()> {
+        let transfer = view
+            .native_resource
+            .as_mut()
+            .ok_or(NativeResourceAdmissionError::AccountingInvariant)
+            .and_then(|lease| lease.reclassify(NativeResourceClass::Tab));
+        if let Err(error) = transfer {
+            if error == NativeResourceAdmissionError::AccountingInvariant {
+                self.native_resource_accounting_failed = true;
+            }
+            eprintln!("engine: rejected YouTube pre-warm resource transfer: {error:?}");
+            return None;
+        }
+        Some(())
+    }
+
+    pub(super) fn adopt_youtube_prewarm_into_tab(
+        &mut self,
+        tab_id: ItemId,
+        target_url: &str,
+    ) -> bool {
+        self.evict_expired_youtube_prewarm();
+        let Some((partition, event_token, old_url, shim_token, start_seconds)) = (|| {
+            let old_view = self.views.get(&tab_id)?;
+            let event_token = old_view.event_permit.active_token()?;
+            let partition = *self.partitions.get(&tab_id)?;
+            if matches!(partition, Partition::Ephemeral(_)) {
+                return None;
+            }
+            let old_url = crate::platform::imp::current_url(old_view)
+                .filter(|url| is_youtube_web_message_origin(url))?;
+            let bounds = logical_view_bounds(old_view).unwrap_or(PREWARM_FALLBACK_BOUNDS);
+            let (shim_token, start_seconds) =
+                self.youtube_prewarm_adoption(partition, target_url, bounds)?;
+            Some((partition, event_token, old_url, shim_token, start_seconds))
+        })() else {
+            return false;
+        };
+
+        let Some(Spare {
+            mut view, id: cell, ..
+        }) = self.take_spare_clearing_youtube_readiness()
+        else {
+            return false;
+        };
+        let Some(epoch) = view.navigation.current_committed() else {
+            return false;
+        };
+        let core = view.view.webview();
+        // SAFETY: remove the registration from its original STA.
+        if unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&shim_token) }.is_err() {
+            return false;
+        }
+        cell.set(tab_id);
+        if !view.event_permit.bind_once(&event_token)
+            || install_promoted_youtube_receiver(
+                &mut view,
+                partition,
+                cell,
+                self.native_open_authority.clone(),
+            )
+            .is_err()
+        {
+            return false;
+        }
+        let Some(prewarm) = view.youtube_prewarm.as_mut() else {
+            return false;
+        };
+        if prewarm.activity.expired()
+            || !event_token.load(Ordering::Acquire)
+            || view.navigation.current_committed() != Some(epoch)
+        {
+            return false;
+        }
+        prewarm.activity.revoked.store(true, Ordering::Release);
+        prewarm.pending_youtube_prewarm_promote = Some(start_seconds);
+        view.prewarm_back_url = Some(old_url);
+
+        for stage in self.stages.values() {
+            if stage.contains_item(tab_id) || stage.has_view(tab_id) {
+                stage.remove_view(tab_id);
+            }
+        }
+        drop(self.views.remove(&tab_id));
+        self.collect_pending_windows_cleanup_debts();
+        if self.transfer_youtube_prewarm_to_tab(&mut view).is_none()
+            || self.windows_view_admission_blocked(partition.profile())
+        {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
+            self.close(tab_id);
+            return false;
+        }
+        let permit = view.event_permit.clone();
+        let navigation = view.navigation.clone();
+        self.views.insert(tab_id, view);
+        if !self.replace_view_in_stages(tab_id) || !event_token.load(Ordering::Acquire) {
+            self.close(tab_id);
+            return false;
+        }
+        queue_navigation_commit(tab_id, &permit, &navigation, epoch);
+        queue_navigation_completion(tab_id, &permit, &navigation, epoch);
+        self.broadcast_youtube_prewarm_ready(partition, None);
+        true
     }
 
     fn youtube_prewarm_adoption(

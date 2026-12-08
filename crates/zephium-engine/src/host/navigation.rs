@@ -327,6 +327,12 @@ impl EngineHost {
             }
             let url = crate::platform::imp::current_url(view);
             let history = crate::platform::imp::history_state(view);
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            let history = if view.prewarm_back_url.is_some() {
+                history.map(|(_, can_forward)| (true, can_forward))
+            } else {
+                history
+            };
             (
                 view.event_permit.clone(),
                 view.navigation.clone(),
@@ -802,15 +808,6 @@ impl EngineHost {
         request: NavigationRequestId,
         event_token: Arc<AtomicBool>,
     ) {
-        #[cfg(all(target_os = "windows", feature = "zeus"))]
-        if self
-            .views
-            .get(&id)
-            .is_some_and(|view| view.event_permit.matches_token(&event_token))
-        {
-            // Replacing a live controller here would discard its native history.
-            self.evict_mismatched_youtube_prewarm(self.partitions.get(&id).copied(), url);
-        }
         if self
             .partitions
             .get(&id)
@@ -844,6 +841,19 @@ impl EngineHost {
                 .emit_for(event_token, EngineEvent::NavigationFailed { id, request });
             return;
         }
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        {
+            if self.adopt_youtube_prewarm_into_tab(id, url) {
+                return;
+            }
+            self.evict_mismatched_youtube_prewarm(self.partitions.get(&id).copied(), url);
+        }
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let Some(view) = self.views.get(&id) else {
+            self.sink
+                .emit_for(event_token, EngineEvent::ViewCreationFailed { id });
+            return;
+        };
         let Some(epoch) = view.navigation.begin_request(url, request) else {
             eprintln!("engine: could not establish navigation epoch");
             self.sink
@@ -886,6 +896,26 @@ impl EngineHost {
         #[cfg(target_os = "macos")]
         if self.webext.navigate_page(id, 1) {
             return;
+        }
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        if let Some((view, back_url)) = self.views.get_mut(&id).and_then(|view| {
+            if view.prewarm_back_url.is_some()
+                && !crate::platform::imp::history_state(view).is_some_and(|(can_back, _)| can_back)
+            {
+                let back_url = view.prewarm_back_url.take()?;
+                Some((view, back_url))
+            } else {
+                None
+            }
+        }) {
+            view.navigation.release_auth_cleanup();
+            if let Some(epoch) = view.navigation.begin(&back_url) {
+                if view.load_url(&back_url).is_ok() {
+                    return;
+                }
+                view.navigation.fail_synchronous(epoch);
+            }
+            view.prewarm_back_url = Some(back_url);
         }
         self.invoke_navigation_action(id, NativeAction::GoBack);
     }

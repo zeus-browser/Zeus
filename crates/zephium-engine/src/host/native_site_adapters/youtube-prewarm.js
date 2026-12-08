@@ -1,10 +1,14 @@
 (function install() {
     const origin = "https://www.youtube.com";
-    if (window !== window.top || location.origin !== origin
-        || typeof window.__zeusPrewarmPromote !== "undefined") return;
+    if (window !== window.top || location.origin !== origin) return;
     // WebView2 can run this adapter before the prewarm document-start shim.
     if (document.readyState === "loading") {
         document.addEventListener("DOMContentLoaded", install, { once: true });
+        return;
+    }
+
+    if (typeof window.__zeusPrewarmPromote !== "undefined") {
+        window.addEventListener("zeus-youtube-prewarm-promoted", install, { once: true });
         return;
     }
 
@@ -52,7 +56,7 @@
         if (link === hovered) return;
         cancelHover();
         hovered = link;
-        if (!link || !(event.ctrlKey || event.metaKey)) return;
+        if (!link) return;
         hoverTimer = setTimeout(() => {
             if (link.isConnected) sendIntent(linkVideoId(link));
         }, 500);
@@ -67,9 +71,6 @@
     document.addEventListener("click", cancelHover, listenerOptions);
     document.addEventListener("keydown", (event) => {
         if (event.key === "Enter") cancelHover();
-    }, listenerOptions);
-    document.addEventListener("keyup", (event) => {
-        if (!event.ctrlKey && !event.metaKey) cancelHover();
     }, listenerOptions);
     window.addEventListener("blur", cancelHover);
 
