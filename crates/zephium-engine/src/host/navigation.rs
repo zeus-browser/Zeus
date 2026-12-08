@@ -844,6 +844,9 @@ impl EngineHost {
         #[cfg(all(target_os = "windows", feature = "zeus"))]
         {
             if self.adopt_youtube_prewarm_into_tab(id, url) {
+                crate::lock_retirement_gate(&self.native_open_authority.retirement)
+                    .youtube_prewarm
+                    .record_in_tab_adoption();
                 return;
             }
             self.evict_mismatched_youtube_prewarm(self.partitions.get(&id).copied(), url);
@@ -898,16 +901,26 @@ impl EngineHost {
             return;
         }
         #[cfg(all(target_os = "windows", feature = "zeus"))]
-        if let Some((view, back_url)) = self.views.get_mut(&id).and_then(|view| {
-            if view.prewarm_back_url.is_some()
-                && !crate::platform::imp::history_state(view).is_some_and(|(can_back, _)| can_back)
-            {
-                let back_url = view.prewarm_back_url.take()?;
-                Some((view, back_url))
-            } else {
-                None
-            }
-        }) {
+        if let Some((view, (adopted_video_id, back_url))) =
+            self.views.get_mut(&id).and_then(|view| {
+                let (adopted_video_id, _) = view.prewarm_back_url.as_ref()?;
+                let can_back =
+                    crate::platform::imp::history_state(view).is_some_and(|(can_back, _)| can_back);
+                let at_adopted_video = || {
+                    crate::platform::imp::current_url(view)
+                        .as_deref()
+                        .and_then(super::youtube_prewarm::parse_youtube_watch_video_id)
+                        .as_deref()
+                        == Some(adopted_video_id.as_str())
+                };
+                if !can_back || at_adopted_video() {
+                    let back_target = view.prewarm_back_url.take()?;
+                    Some((view, back_target))
+                } else {
+                    None
+                }
+            })
+        {
             view.navigation.release_auth_cleanup();
             if let Some(epoch) = view.navigation.begin(&back_url) {
                 if view.load_url(&back_url).is_ok() {
@@ -915,7 +928,8 @@ impl EngineHost {
                 }
                 view.navigation.fail_synchronous(epoch);
             }
-            view.prewarm_back_url = Some(back_url);
+            view.prewarm_back_url = Some((adopted_video_id, back_url));
+            return;
         }
         self.invoke_navigation_action(id, NativeAction::GoBack);
     }

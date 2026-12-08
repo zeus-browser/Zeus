@@ -16,7 +16,8 @@
     if (window[installed]) return;
     Object.defineProperty(window, installed, { value: true });
 
-    const watchLink = 'a[href*="/watch?"]';
+    const watchLink = (target) =>
+        target instanceof Element ? target.closest('a[href*="/watch?"]') : null;
     const currentVideoId = () => new URLSearchParams(location.search).get("v");
     const linkVideoId = (link) => {
         if (!link) return null;
@@ -52,7 +53,7 @@
     const listenerOptions = { capture: true, passive: true };
     const cancelHover = () => clearTimeout(hoverTimer);
     document.addEventListener("pointerover", (event) => {
-        const link = event.target instanceof Element ? event.target.closest(watchLink) : null;
+        const link = watchLink(event.target);
         if (link === hovered) return;
         cancelHover();
         hovered = link;
@@ -69,6 +70,25 @@
     }, listenerOptions);
     document.addEventListener("pointerdown", cancelHover, listenerOptions);
     document.addEventListener("click", cancelHover, listenerOptions);
+    document.addEventListener("click", (event) => {
+        if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey
+            || event.altKey || event.defaultPrevented) return;
+        const link = watchLink(event.target);
+        const readyId = window.__zeusPrewarmReadyId;
+        if (typeof readyId !== "string" || !readyId || linkVideoId(link) !== readyId) return;
+        const href = link.href;
+        if (!href.startsWith(origin + "/watch?")) return;
+        const params = new URL(href).searchParams;
+        if (params.getAll("list").some(Boolean) || params.getAll("index").some(Boolean)) return;
+        const webview = window.chrome?.webview;
+        if (typeof webview?.postMessage !== "function") return;
+        const message = JSON.stringify({ type: "zeus_yt_prewarm_adopt", url: href });
+        if (new TextEncoder().encode(message).length > 256) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        window.__zeusPrewarmReadyId = null;
+        webview.postMessage(message);
+    }, { capture: true });
     document.addEventListener("keydown", (event) => {
         if (event.key === "Enter") cancelHover();
     }, listenerOptions);

@@ -50,17 +50,36 @@ pub(super) fn is_youtube_web_message_origin(url: &str) -> bool {
 }
 
 #[cfg(all(target_os = "windows", feature = "zeus"))]
-fn parse_youtube_prewarm_intent_message(origin: &str, body: &str) -> Option<String> {
-    if origin != "https://www.youtube.com" || body.len() > 128 {
+#[derive(Debug, PartialEq, Eq)]
+enum YouTubePrewarmMessage {
+    Intent(String),
+    Adopt(String),
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+fn parse_youtube_prewarm_message(origin: &str, body: &str) -> Option<YouTubePrewarmMessage> {
+    use super::youtube_prewarm::{is_valid_youtube_video_id, parse_youtube_watch_adoption_target};
+
+    if origin != "https://www.youtube.com" || body.len() > 256 {
         return None;
     }
-    let intent: serde_json::Value = serde_json::from_str(body).ok()?;
-    let object = intent.as_object()?;
-    if object.len() != 2 || object.get("type")?.as_str()? != "zeus_yt_prewarm_intent" {
+    let message: serde_json::Value = serde_json::from_str(body).ok()?;
+    let object = message.as_object()?;
+    if object.len() != 2 {
         return None;
     }
-    let id = object.get("video_id")?.as_str()?;
-    super::youtube_prewarm::is_valid_youtube_video_id(id).then(|| id.to_owned())
+    match object.get("type")?.as_str()? {
+        "zeus_yt_prewarm_intent" if body.len() <= 128 => {
+            let id = object.get("video_id")?.as_str()?;
+            is_valid_youtube_video_id(id).then(|| YouTubePrewarmMessage::Intent(id.to_owned()))
+        }
+        "zeus_yt_prewarm_adopt" => {
+            let url = object.get("url")?.as_str()?;
+            parse_youtube_watch_adoption_target(url)?;
+            Some(YouTubePrewarmMessage::Adopt(url.to_owned()))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(all(target_os = "windows", feature = "zeus"))]
@@ -119,8 +138,8 @@ pub(super) fn install_youtube_prewarm_receiver(
         if unsafe { args.TryGetWebMessageAsString(&mut body) }.is_err() {
             return Ok(());
         }
-        let Some(video_id) = youtube_message_string(body, 128)
-            .and_then(|body| parse_youtube_prewarm_intent_message(&origin, &body))
+        let Some(message) = youtube_message_string(body, 256)
+            .and_then(|body| parse_youtube_prewarm_message(&origin, &body))
         else {
             return Ok(());
         };
@@ -128,7 +147,7 @@ pub(super) fn install_youtube_prewarm_receiver(
         let control = crate::lock_retirement_gate(&retirement)
             .youtube_prewarm
             .clone();
-        if !control.enabled() {
+        if matches!(&message, YouTubePrewarmMessage::Intent(_)) && !control.enabled() {
             return Ok(());
         }
         let navigation = navigation.clone();
@@ -140,7 +159,29 @@ pub(super) fn install_youtube_prewarm_receiver(
                         && navigation.current_committed() == Some(epoch)
                         && crate::lock_retirement_gate(&retirement).allows_item_token(tab, &token)
                 };
-                host.zeus_prewarm_youtube(profile, &video_id, &control, can_load);
+                match message {
+                    YouTubePrewarmMessage::Intent(video_id) => {
+                        host.zeus_prewarm_youtube(profile, &video_id, &control, can_load);
+                    }
+                    YouTubePrewarmMessage::Adopt(url) => {
+                        if !can_load() {
+                            return;
+                        }
+                        if host.adopt_youtube_prewarm_into_tab(tab, &url) {
+                            control.record_in_tab_adoption();
+                            return;
+                        }
+                        control.record_adopt_fallback();
+                        if let Some(view) = host.views.get(&tab) {
+                            view.navigation.release_auth_cleanup();
+                            if let Some(epoch) = view.navigation.begin(&url) {
+                                if view.load_url(&url).is_err() {
+                                    view.navigation.fail_synchronous(epoch);
+                                }
+                            }
+                        }
+                    }
+                }
             });
         }));
         Ok(())
@@ -182,15 +223,15 @@ fn parse_youtube_prewarm_intent_message_accepts_only_the_bounded_youtube_intent(
     const ORIGIN: &str = "https://www.youtube.com";
     const BODY: &str = r#"{"type":"zeus_yt_prewarm_intent","video_id":"Y_I_NOHVwzI"}"#;
     assert_eq!(
-        parse_youtube_prewarm_intent_message(ORIGIN, BODY).as_deref(),
-        Some("Y_I_NOHVwzI")
+        parse_youtube_prewarm_message(ORIGIN, BODY),
+        Some(YouTubePrewarmMessage::Intent("Y_I_NOHVwzI".to_owned()))
     );
     for origin in [
         "http://www.youtube.com",
         "https://youtube.com",
         "https://www.youtube.com:444",
     ] {
-        assert!(parse_youtube_prewarm_intent_message(origin, BODY).is_none());
+        assert!(parse_youtube_prewarm_message(origin, BODY).is_none());
     }
     for body in [
         format!("{BODY:129}"),
@@ -200,7 +241,37 @@ fn parse_youtube_prewarm_intent_message_accepts_only_the_bounded_youtube_intent(
         BODY.replace('}', r#","url":"https://www.youtube.com"}"#),
         r#"["zeus_yt_prewarm_intent","Y_I_NOHVwzI"]"#.to_owned(),
     ] {
-        assert!(parse_youtube_prewarm_intent_message(ORIGIN, &body).is_none());
+        assert!(parse_youtube_prewarm_message(ORIGIN, &body).is_none());
+    }
+}
+
+#[cfg(all(test, target_os = "windows", feature = "zeus"))]
+#[test]
+fn parse_youtube_prewarm_message_accepts_only_bounded_watch_adoption_targets() {
+    const ORIGIN: &str = "https://www.youtube.com";
+    const WATCH: &str = "https://www.youtube.com/watch?v=Y_I_NOHVwzI";
+    let body_for =
+        |url: &str| serde_json::json!({"type": "zeus_yt_prewarm_adopt", "url": url}).to_string();
+    for suffix in ["", "&t=90s"] {
+        let url = format!("{WATCH}{suffix}");
+        assert_eq!(
+            parse_youtube_prewarm_message(ORIGIN, &body_for(&url)),
+            Some(YouTubePrewarmMessage::Adopt(url))
+        );
+    }
+    let body = body_for(WATCH);
+    assert!(parse_youtube_prewarm_message("https://example.com", &body).is_none());
+    for body in [
+        format!("{body:257}"),
+        body_for(&format!("{WATCH}&list=PL123")),
+        body_for(&format!("{WATCH}&index=2")),
+        body_for(&WATCH.replace("Y_I_NOHVwzI", "invalid")),
+        body.replace('}', r#","extra":true}"#),
+    ] {
+        assert!(
+            parse_youtube_prewarm_message(ORIGIN, &body).is_none(),
+            "{body}"
+        );
     }
 }
 
@@ -354,6 +425,9 @@ impl EngineHost {
         #[cfg(all(target_os = "windows", feature = "zeus"))]
         if let Some(view) = self.try_adopt_youtube_prewarm(id, partition, url, bounds, &event_token)
         {
+            crate::lock_retirement_gate(&self.native_open_authority.retirement)
+                .youtube_prewarm
+                .record_new_tab_adoption();
             let epoch = view.navigation.current_committed();
             let permit = view.event_permit.clone();
             let navigation = view.navigation.clone();

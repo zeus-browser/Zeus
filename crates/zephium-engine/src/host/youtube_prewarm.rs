@@ -232,6 +232,9 @@ struct PrewarmControlState {
     disabled: bool,
     activity: Weak<PrewarmActivity>,
     last_retarget_at: Option<Instant>,
+    adopted_new_tab_count: u64,
+    adopted_in_tab_count: u64,
+    adopt_fallback_count: u64,
 }
 
 struct PrewarmActivity {
@@ -304,6 +307,21 @@ impl PrewarmControl {
         true
     }
 
+    pub(super) fn record_new_tab_adoption(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        state.adopted_new_tab_count = state.adopted_new_tab_count.saturating_add(1);
+    }
+
+    pub(super) fn record_in_tab_adoption(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        state.adopted_in_tab_count = state.adopted_in_tab_count.saturating_add(1);
+    }
+
+    pub(super) fn record_adopt_fallback(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        state.adopt_fallback_count = state.adopt_fallback_count.saturating_add(1);
+    }
+
     pub(crate) fn status(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let activity = state
@@ -313,6 +331,9 @@ impl PrewarmControl {
         serde_json::json!({
             "enabled": !state.disabled,
             "active": activity.is_some(),
+            "adopted_new_tab_count": state.adopted_new_tab_count,
+            "adopted_in_tab_count": state.adopted_in_tab_count,
+            "adopt_fallback_count": state.adopt_fallback_count,
             "video_id": activity.as_ref().map(|activity| &activity.video_id),
             "age_ms": activity.map(|activity| u64::try_from(activity.created_at.elapsed().as_millis()).unwrap_or(u64::MAX)),
         })
@@ -795,6 +816,9 @@ impl EngineHost {
         tab_id: ItemId,
         target_url: &str,
     ) -> bool {
+        let Some(adopted_video_id) = parse_youtube_watch_video_id(target_url) else {
+            return false;
+        };
         self.evict_expired_youtube_prewarm();
         let Some((partition, event_token, old_url, shim_token, start_seconds)) = (|| {
             let old_view = self.views.get(&tab_id)?;
@@ -850,7 +874,7 @@ impl EngineHost {
         }
         prewarm.activity.revoked.store(true, Ordering::Release);
         prewarm.pending_youtube_prewarm_promote = Some(start_seconds);
-        view.prewarm_back_url = Some(old_url);
+        view.prewarm_back_url = Some((adopted_video_id, old_url));
 
         for stage in self.stages.values() {
             if stage.contains_item(tab_id) || stage.has_view(tab_id) {
@@ -913,6 +937,27 @@ impl EngineHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_counts_adoption_outcomes() {
+        let control = PrewarmControl::default();
+        let initial = control.status();
+        assert_eq!(initial["adopted_new_tab_count"], 0);
+        assert_eq!(initial["adopted_in_tab_count"], 0);
+        assert_eq!(initial["adopt_fallback_count"], 0);
+
+        control.record_new_tab_adoption();
+        control.record_in_tab_adoption();
+        control.record_in_tab_adoption();
+        control.record_adopt_fallback();
+        control.record_adopt_fallback();
+        control.record_adopt_fallback();
+
+        let status = control.status();
+        assert_eq!(status["adopted_new_tab_count"], 1);
+        assert_eq!(status["adopted_in_tab_count"], 2);
+        assert_eq!(status["adopt_fallback_count"], 3);
+    }
 
     #[test]
     fn preserves_watch_start_time_when_adopting() {
