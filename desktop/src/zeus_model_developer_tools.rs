@@ -210,7 +210,13 @@ const EXPERIMENT: &str = "zeus_page_experiment";
 const SPA_MODE: &str = "spa_navigate";
 const SPA_SAMPLE_BUDGET: Duration = Duration::from_secs(25);
 const NATIVE_CONTROL: &str = "zeus_native_control";
-const NATIVE_CONTROL_OPS: &[&str] = &["blocker_override", "reset", "diagnostics", "telemetry"];
+const NATIVE_CONTROL_OPS: &[&str] = &[
+    "blocker_override",
+    "reset",
+    "diagnostics",
+    "telemetry",
+    "youtube_prewarm",
+];
 const CDP: &str = "zeus_cdp";
 const CDP_OPS: &[&str] = &[
     "call",
@@ -513,6 +519,10 @@ enum NativeControl {
         #[serde(default = "default_telemetry_limit")]
         limit: usize,
     },
+    YoutubePrewarm {
+        enabled: Option<bool>,
+        video_id: Option<String>,
+    },
 }
 
 const fn default_telemetry_limit() -> usize {
@@ -524,6 +534,16 @@ fn parse_native_control(args: &Value) -> Option<NativeControl> {
     match request {
         NativeControl::Telemetry { limit }
             if !(1..=native_telemetry::MAX_LIMIT).contains(&limit) =>
+        {
+            None
+        }
+        NativeControl::YoutubePrewarm {
+            video_id: Some(ref id),
+            ..
+        } if id.len() != 11
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) =>
         {
             None
         }
@@ -1285,7 +1305,7 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
         tools.push(ab_experiment::definition());
         tools.push(WorkModelTool {
             name: NATIVE_CONTROL.into(),
-            description: "Inspect Native QA diagnostics or use telemetry for build provenance, process counters and scoped tool latency. Temporarily override native network blocking, document-start scriptlets and cosmetic CSS in the regular Browse profile. Set raw_mode to disable all three. Use blocker_override only when the person asks to change native blocking for QA. Host entries match the named host and its subdomains. Use reset to end the override immediately. Requires Developer full permission and browser control.".into(),
+            description: "Inspect Native QA diagnostics or use telemetry for build provenance, process counters and scoped tool latency. Temporarily override native network blocking, document-start scriptlets and cosmetic CSS in the regular Browse profile. Set raw_mode to disable all three. Use blocker_override only when the person asks to change native blocking for QA. Host entries match the named host and its subdomains. Use reset to end the override immediately. Use youtube_prewarm to inspect or toggle prewarming and optionally request it for a YouTube video ID. Requires Developer full permission and browser control.".into(),
             schema: json!({
                 "type":"object",
                 "properties":{
@@ -1294,10 +1314,12 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
                     "raw_mode":{"type":"boolean","default":false},
                     "disable_network_blocking":{"type":"boolean","default":false},
                     "disable_scriptlets":{"type":"boolean","default":false},
-                    "disabled_scriptlets":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"},"description":"Scriptlet blocks: filter_scriptlets, youtube-midroll, prime, zeta, twitch, abema, tver."},
+                    "disabled_scriptlets":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9_-]+$"},"description":"Scriptlet blocks include filter_scriptlets, youtube-midroll, youtube-prewarm, prime, zeta, twitch, abema, tver."},
                     "disable_cosmetics":{"type":"boolean","default":false},
                     "bypass_hosts":{"type":"array","maxItems":16,"items":{"type":"string","minLength":1,"maxLength":253}},
-                    "ttl_ms":{"type":"integer","minimum":1000,"maximum":120000,"default":default_blocker_override_ttl_ms()}
+                    "ttl_ms":{"type":"integer","minimum":1000,"maximum":120000,"default":default_blocker_override_ttl_ms()},
+                    "enabled":{"type":"boolean","description":"Set the youtube_prewarm toggle."},
+                    "video_id":{"type":"string","minLength":11,"maxLength":11,"pattern":"^[A-Za-z0-9_-]{11}$","description":"Request youtube_prewarm for this video."}
                 },
                 "required":["op"],"additionalProperties":false
             }),
@@ -2216,6 +2238,21 @@ fn prepare_native_control(
         NativeControl::Telemetry { limit } => {
             done(true);
             native_telemetry_reply(scope, limit)
+        }
+        NativeControl::YoutubePrewarm { enabled, video_id } => {
+            if let Some(enabled) = enabled {
+                engine.zeus_youtube_prewarm_set_enabled(enabled);
+            }
+            let requested = video_id
+                .as_deref()
+                .map(|id| engine.zeus_youtube_prewarm_request(profile, id));
+            let mut status = engine.zeus_youtube_prewarm_status();
+            status["ok"] = json!(true);
+            if let Some(requested) = requested {
+                status["requested"] = json!(requested);
+            }
+            done(true);
+            status
         }
     };
     Ok((value, *current_generation))
@@ -4894,6 +4931,43 @@ mod tests {
         assert!(parse(
             NATIVE_CONTROL,
             json!({"op":"blocker_override","ttl_ms":null})
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn zeus_model_native_control_youtube_prewarm_validates_arguments() {
+        assert!(matches!(
+            parse(NATIVE_CONTROL, json!({"op":"youtube_prewarm"})),
+            Some(Request::NativeControl(NativeControl::YoutubePrewarm {
+                enabled: None,
+                video_id: None
+            }))
+        ));
+        assert!(matches!(
+            parse(
+                NATIVE_CONTROL,
+                json!({"op":"youtube_prewarm","enabled":false})
+            ),
+            Some(Request::NativeControl(NativeControl::YoutubePrewarm {
+                enabled: Some(false),
+                video_id: None
+            }))
+        ));
+        assert!(matches!(
+            parse(NATIVE_CONTROL, json!({"op":"youtube_prewarm","video_id":"Y_I_NOHVwzI"})),
+            Some(Request::NativeControl(NativeControl::YoutubePrewarm {
+                enabled: None, video_id: Some(id)
+            })) if id == "Y_I_NOHVwzI"
+        ));
+        assert!(parse(
+            NATIVE_CONTROL,
+            json!({"op":"youtube_prewarm","video_id":"bad"})
+        )
+        .is_none());
+        assert!(parse(
+            NATIVE_CONTROL,
+            json!({"op":"youtube_prewarm","video_id":"Y/I_NOHVwzI"})
         )
         .is_none());
     }

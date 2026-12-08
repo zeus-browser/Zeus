@@ -182,6 +182,7 @@ fn bundled_scriptlet_source<'a>(
         const TVER: &str = include_str!("native_site_adapters/tver.js");
         const SPOTIFY: &str = include_str!("native_site_adapters/spotify.js");
         const YOUTUBE_MIDROLL: &str = include_str!("native_site_adapters/youtube-midroll.js");
+        const YOUTUBE_PREWARM: &str = include_str!("native_site_adapters/youtube-prewarm.js");
         // WebView2 installs this on every document, including frames. Run the
         // adapters only in top-level HTTPS documents on the exact reviewed
         // hosts. Prime checks the current Amazon route at runtime.
@@ -191,7 +192,7 @@ const __qaMeasure = (fn) => __qaTrace ? __qaTrace.measure('wrapper', fn) : fn();
 const __qaRecord = (entry) => {
     try { __qaTrace?.record(entry, __qaVersion); } catch {}
 };
-const __qaAdapters = ['prime', 'zeta', 'twitch', 'abema', 'tver', 'spotify', 'youtube-midroll'];
+const __qaAdapters = ['prime', 'zeta', 'twitch', 'abema', 'tver', 'spotify', 'youtube-midroll', 'youtube-prewarm'];
 const __qaVisited = { __proto__: null };
 let __qaPastPause = false;
 let __qaFilterEntered = false;
@@ -389,6 +390,7 @@ __zt('filter_scriptlets','applied');
     {spotify}
   }} else if (host === 'www.youtube.com') {{
     {youtube_midroll}
+    {youtube_prewarm}
   }}
 }})();
 ",
@@ -399,6 +401,7 @@ __zt('filter_scriptlets','applied');
             tver = adapter("tver", TVER),
             spotify = adapter("spotify", SPOTIFY),
             youtube_midroll = adapter("youtube-midroll", YOUTUBE_MIDROLL),
+            youtube_prewarm = adapter("youtube-prewarm", YOUTUBE_PREWARM),
         );
         let program = scriptlet_program_with_pauses(&program, paused_sites);
         #[cfg(feature = "zeus-qa-trace")]
@@ -479,6 +482,19 @@ mod tests {
         let route = source.find("host === 'open.spotify.com'").unwrap();
         let adapter = source.find("__run('spotify',").unwrap();
         assert!(pause < route && route < adapter);
+    }
+
+    #[test]
+    fn youtube_prewarm_is_bundled_under_youtube_and_can_be_disabled() {
+        let source = bundle(Some(""), [], &[]).unwrap();
+        let youtube = source.split_once("host === 'www.youtube.com'").unwrap().1;
+        assert!(youtube.contains("__run('youtube-midroll',"));
+        assert!(youtube.contains("__run('youtube-prewarm',"));
+        assert!(youtube.contains("zeus_yt_prewarm_intent"));
+
+        let disabled = bundle(Some(""), [], &["youtube-prewarm".into()]).unwrap();
+        assert!(!disabled.contains("zeus_yt_prewarm_intent"));
+        assert!(disabled.contains("__run('youtube-midroll',"));
     }
 
     #[cfg(feature = "zeus-qa-trace")]

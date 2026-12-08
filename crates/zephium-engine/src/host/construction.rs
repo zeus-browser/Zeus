@@ -40,6 +40,144 @@ use objc2::rc::Retained;
 #[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
 
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+fn parse_youtube_prewarm_intent_message(origin: &str, body: &str) -> Option<String> {
+    if origin != "https://www.youtube.com" || body.len() > 128 {
+        return None;
+    }
+    let intent: serde_json::Value = serde_json::from_str(body).ok()?;
+    let object = intent.as_object()?;
+    if object.len() != 2 || object.get("type")?.as_str()? != "zeus_yt_prewarm_intent" {
+        return None;
+    }
+    let id = object.get("video_id")?.as_str()?;
+    super::youtube_prewarm::is_valid_youtube_video_id(id).then(|| id.to_owned())
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+fn youtube_message_string(raw: windows::core::PWSTR, limit: usize) -> Option<String> {
+    let owned = webview2_com::CoTaskMemPWSTR::from(raw);
+    let ptr = owned.as_ref().as_pcwstr().as_ptr();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: WebView2 returns NUL-terminated CoTaskMem out-strings. Scan
+    // through at most the limit and its terminator before allocating.
+    unsafe {
+        let length = (0..=limit).find(|&index| ptr.add(index).read() == 0)?;
+        String::from_utf16(std::slice::from_raw_parts(ptr, length)).ok()
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+fn install_youtube_prewarm_receiver(
+    view: &wry::WebView,
+    profile: zephium_core::ids::ProfileId,
+    id: Rc<Cell<ItemId>>,
+    permit: EventPermit,
+    navigation: NavigationEpochTracker,
+    authority: Arc<crate::NativeOpenAuthority>,
+) -> windows::core::Result<()> {
+    use webview2_com::WebMessageReceivedEventHandler;
+    use windows::core::PWSTR;
+    use wry::WebViewExtWindows;
+
+    let core = view.webview();
+    // CoreWebView2 receives top-level messages. Frame messages are delivered
+    // through CoreWebView2Frame, where no listener is installed.
+    let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+        let (Some(args), Some(token), Some(epoch)) =
+            (args, permit.active_token(), navigation.current_committed())
+        else {
+            return Ok(());
+        };
+        let tab = id.get();
+        let mut source = PWSTR::null();
+        // SAFETY: the event arguments and out-pointer are live on this STA.
+        if unsafe { args.Source(&mut source) }.is_err() {
+            return Ok(());
+        }
+        let Some(origin) = youtube_message_string(source, 16 * 1024)
+            .and_then(|source| url::Url::parse(&source).ok())
+            .filter(|url| url.scheme() == "https")
+            .map(|url| url.origin().ascii_serialization())
+            .filter(|origin| origin == "https://www.youtube.com")
+        else {
+            return Ok(());
+        };
+        let mut body = PWSTR::null();
+        // SAFETY: only string messages are accepted and the out-pointer is live.
+        if unsafe { args.TryGetWebMessageAsString(&mut body) }.is_err() {
+            return Ok(());
+        }
+        let Some(video_id) = youtube_message_string(body, 128)
+            .and_then(|body| parse_youtube_prewarm_intent_message(&origin, &body))
+        else {
+            return Ok(());
+        };
+        let retirement = authority.retirement.clone();
+        let control = crate::lock_retirement_gate(&retirement)
+            .youtube_prewarm
+            .clone();
+        if !control.enabled() {
+            return Ok(());
+        }
+        let navigation = navigation.clone();
+        // WebView2 creation can pump messages. Leave the COM callback first.
+        (authority.dispatch)(Box::new(move || {
+            super::best_effort_with(move |host| {
+                let can_load = move || {
+                    navigation.current() == Some(epoch)
+                        && navigation.current_committed() == Some(epoch)
+                        && crate::lock_retirement_gate(&retirement).allows_item_token(tab, &token)
+                };
+                host.zeus_prewarm_youtube(profile, &video_id, &control, can_load);
+            });
+        }));
+        Ok(())
+    }));
+    // SAFETY: the controller is live on its owning STA. Register the dedicated
+    // receiver before enabling web messages, keeping host objects disabled.
+    unsafe {
+        let settings = core.Settings()?;
+        let mut token = 0;
+        core.add_WebMessageReceived(&handler, &mut token)?;
+        if let Err(error) = settings.SetIsWebMessageEnabled(true) {
+            let _ = core.remove_WebMessageReceived(token);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "windows", feature = "zeus"))]
+#[test]
+fn parse_youtube_prewarm_intent_message_accepts_only_the_bounded_youtube_intent() {
+    const ORIGIN: &str = "https://www.youtube.com";
+    const BODY: &str = r#"{"type":"zeus_yt_prewarm_intent","video_id":"Y_I_NOHVwzI"}"#;
+    assert_eq!(
+        parse_youtube_prewarm_intent_message(ORIGIN, BODY).as_deref(),
+        Some("Y_I_NOHVwzI")
+    );
+    for origin in [
+        "http://www.youtube.com",
+        "https://youtube.com",
+        "https://www.youtube.com:444",
+    ] {
+        assert!(parse_youtube_prewarm_intent_message(origin, BODY).is_none());
+    }
+    for body in [
+        format!("{BODY:129}"),
+        BODY.replace("Y_I_NOHVwzI", "too_short"),
+        BODY.replace("Y_I_NOHVwzI", "Y/I_NOHVwzI"),
+        BODY.replace("zeus_yt_prewarm_intent", "other"),
+        BODY.replace('}', r#","url":"https://www.youtube.com"}"#),
+        r#"["zeus_yt_prewarm_intent","Y_I_NOHVwzI"]"#.to_owned(),
+    ] {
+        assert!(parse_youtube_prewarm_intent_message(ORIGIN, &body).is_none());
+    }
+}
+
 pub(super) enum NativeViewPurpose {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     NativeTab(wry::NewWindowOpener),
@@ -2539,6 +2677,17 @@ impl EngineHost {
             !report_failure && !native_popup,
         )
         .ok();
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        if !matches!(partition, Partition::Ephemeral(_)) {
+            let _ = install_youtube_prewarm_receiver(
+                &view,
+                partition.profile(),
+                id.clone(),
+                event_permit.clone(),
+                navigation.clone(),
+                self.native_open_authority.clone(),
+            );
+        }
         // Private windows never get the Ask panel's reader.
         #[cfg(all(feature = "agentic-browser", target_os = "windows"))]
         if !matches!(partition, Partition::Ephemeral(_)) {
