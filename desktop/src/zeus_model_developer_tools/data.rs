@@ -115,6 +115,8 @@ const DIVERGENCE_ALIGNMENTS: &[&str] = &["signature", "sub_kind", "semantic"];
 pub(super) enum Request {
     List {
         query: Option<String>,
+        nav_id: Option<String>,
+        run_id: Option<String>,
         #[serde(default)]
         offset: usize,
         #[serde(default = "default_item_limit")]
@@ -673,10 +675,10 @@ pub(super) fn definition() -> WorkModelTool {
                 "items":{"type":"object","required":["op"],"properties":{"op":{"type":"string","enum":batch_ops}}},
                 "description":"Batch only. Read-only zeus_data requests executed in order in the same scope. Nested batch is forbidden."},
             "body_id":id,"left_id":id,"right_id":id,
-            "run_id":{"type":"string","minLength":1,"maxLength":128,"description":"Run ID, or job ID for cursor_events."},"left_run_id":run_id,"right_run_id":run_id,
+            "run_id":{"type":"string","minLength":1,"maxLength":128,"description":"Run ID, including for filtering captured bodies in list, or job ID for cursor_events."},"left_run_id":run_id,"right_run_id":run_id,
             "kind":{"type":"string","description":"Optional kind filter for list_runs (observe, experiment, ab_experiment, trial) or list_blobs (for example cdp_response)."},
             "parent_run_id":{"type":"string","pattern":"^r[1-9][0-9]*$","description":"Causal filter for list_runs, query_timeline and trace_chain."},
-            "nav_id":{"type":"string","pattern":"^nav[1-9][0-9]*$","description":"Navigation filter for list_runs, query_timeline and trace_chain. Also an event_graph seed."},
+            "nav_id":{"type":"string","pattern":"^nav[1-9][0-9]*$","description":"Navigation filter for list, list_runs, query_timeline and trace_chain. Also an event_graph seed."},
             "request_id":{"type":"string","minLength":1,"maxLength":128,"description":"Request filter for query_timeline and trace_chain. Also an event_graph seed."},
             "json_path":{"type":"string","maxLength":512,"description":"Dot path with numeric array indices for get, diff, get_run, diff_runs or diff_snapshots. Diff_snapshots also accepts an RFC 6901 JSON pointer."},
             "query":{"type":"string","maxLength":512,"description":"Case-sensitive substring. List searches URL, MIME type and body ID. Get searches body text. List_runs, query_timeline and aggregate search serialized row data."},
@@ -910,6 +912,18 @@ pub(super) fn parse(args: &Value) -> Result<Request, String> {
                         && matches!(field.as_str(), "since_epoch_ms" | "until_epoch_ms")) =>
             {
                 return Err(format!("Invalid {field}: expected a non-negative integer."));
+            }
+            "run_id" if op == "list" => {
+                if !value.is_null()
+                    && !value
+                        .as_str()
+                        .is_some_and(|id| (1..=128).contains(&id.chars().take(129).count()))
+                {
+                    return Err(
+                        "Invalid run_id: expected a non-empty string of at most 128 characters."
+                            .into(),
+                    );
+                }
             }
             "body_id" | "left_id" | "right_id" | "run_id" | "left_run_id" | "right_run_id"
                 if !value.is_string() =>
@@ -1279,19 +1293,84 @@ fn parse_research(op: &str, args: &Value) -> Result<ResearchRequest, String> {
     Ok(request)
 }
 
-fn body_page(mut bodies: Vec<Value>, query: Option<&str>, offset: usize, limit: usize) -> Value {
-    bodies.retain(|body| {
-        query.is_none_or(|query| {
-            ["url", "mime_type", "body_id"].iter().any(|field| {
-                body[field]
-                    .as_str()
-                    .is_some_and(|text| text.contains(query))
+#[derive(Default)]
+struct BodyFilters<'a> {
+    query: Option<&'a str>,
+    nav_id: Option<&'a str>,
+    run_id: Option<&'a str>,
+    run_nav_id: Option<&'a str>,
+}
+
+impl BodyFilters<'_> {
+    fn matches_ids(&self, body: &Value) -> bool {
+        let nav_id = body["nav_id"].as_str();
+        self.nav_id.is_none_or(|nav| nav_id == Some(nav))
+            && self.run_id.is_none_or(|run| match body.get("run_id") {
+                None | Some(Value::Null) => self.run_nav_id.is_some() && nav_id == self.run_nav_id,
+                Some(id) => id.as_str() == Some(run),
             })
-        })
+    }
+}
+
+fn body_page(
+    mut bodies: Vec<Value>,
+    filters: &BodyFilters<'_>,
+    offset: usize,
+    limit: usize,
+) -> Value {
+    bodies.retain(|body| {
+        filters.matches_ids(body)
+            && filters.query.is_none_or(|query| {
+                ["url", "mime_type", "body_id"].iter().any(|field| {
+                    body[field]
+                        .as_str()
+                        .is_some_and(|text| text.contains(query))
+                })
+            })
     });
     let total_matched = bodies.len();
     let bodies: Vec<_> = bodies.into_iter().skip(offset).take(limit).collect();
     json!({"bodies":bodies,"total_matched":total_matched,"offset":offset,"limit":limit})
+}
+
+fn stored_body_page(
+    db: &ZeusResearchDb,
+    key: &str,
+    ring: &[Value],
+    filters: &BodyFilters<'_>,
+    offset: usize,
+    limit: usize,
+) -> Result<Value, String> {
+    if filters.nav_id.is_none() && filters.run_id.is_none() {
+        return db.list_captured_bodies(key, filters.query, limit, offset, ring);
+    }
+    let mut bodies = Vec::new();
+    let mut scanned = 0;
+    let mut total_matched = 0usize;
+    let mut bytes = 0;
+    loop {
+        let page = db.list_captured_bodies(key, filters.query, 200, scanned, ring)?;
+        let rows = page["bodies"]
+            .as_array()
+            .ok_or("Invalid captured-body page.")?;
+        for body in rows.iter().filter(|body| filters.matches_ids(body)) {
+            if total_matched >= offset && bodies.len() < limit {
+                bytes += body.to_string().len() + 1;
+                if bytes <= 384 * 1024 {
+                    bodies.push(body.clone());
+                }
+            }
+            total_matched += 1;
+        }
+        if rows.is_empty() || page["has_more"] != true {
+            break;
+        }
+        scanned += rows.len();
+    }
+    Ok(
+        json!({"ok":true,"op":"list","bodies":bodies,"total_matched":total_matched,
+        "offset":offset,"limit":limit,"has_more":offset.saturating_add(bodies.len()) < total_matched}),
+    )
 }
 
 fn list_runs(
@@ -1333,7 +1412,9 @@ fn summarize_run(
     let history_truncated = details["history_truncated"].as_bool() == Some(true)
         || run["history_truncated"].as_bool() == Some(true);
     let append_summary = &media["append_summary"];
-    let has_appended_bytes = append_summary["total_bytes"].as_u64().unwrap_or(0) > 0;
+    let has_appended_bytes = ["total_bytes", "count"]
+        .into_iter()
+        .any(|key| append_summary[key].as_u64().is_some_and(|count| count > 0));
     let inline_count_is_complete = !history_truncated && !has_appended_bytes;
     let first_event = |key, milliseconds| {
         [&details["startup"], &details["summary"], media]
@@ -1350,9 +1431,23 @@ fn summarize_run(
                 .as_f64()
                 .map(|time| json!(time))
         });
-    let mut sessions =
-        array_count(media, "sessions").filter(|&count| count > 0 || inline_count_is_complete);
-    if detach.is_none() || playing.is_none() || sessions.is_none() {
+    let mut sessions = [media, append_summary]
+        .into_iter()
+        .filter_map(|source| {
+            let sessions = &source["sessions"];
+            sessions
+                .as_u64()
+                .and_then(|count| usize::try_from(count).ok())
+                .or_else(|| sessions.as_array().map(Vec::len))
+                .or_else(|| sessions.as_object().map(serde_json::Map::len))
+        })
+        .filter(|&count| count > 0 || inline_count_is_complete)
+        .max();
+    if detach.is_none()
+        || playing.is_none()
+        || sessions.is_none()
+        || append_summary["by_session"].is_object()
+    {
         let mut inline_detach = None::<f64>;
         let mut inline_playing = None::<f64>;
         let mut session_ids = BTreeSet::new();
@@ -1405,11 +1500,12 @@ fn summarize_run(
         }
         detach = detach.or_else(|| inline_detach.map(|time| json!(time)));
         playing = playing.or_else(|| inline_playing.map(|time| json!(time)));
-        sessions = sessions.or_else(|| {
+        let inline_sessions = {
             (!session_ids.is_empty()
                 || (inline_count_is_complete && (events.is_some() || by_session.is_some())))
             .then_some(session_ids.len())
-        });
+        };
+        sessions = sessions.max(inline_sessions);
     }
     if detach.is_none() || playing.is_none() || sessions.is_none() {
         if let Some((db_detach, db_playing, db_sessions)) = database() {
@@ -1419,14 +1515,28 @@ fn summarize_run(
         }
     }
     if has_appended_bytes && sessions.unwrap_or(0) == 0 {
-        let appended_sessions = &append_summary["sessions"];
-        let append_count = appended_sessions
-            .as_u64()
-            .and_then(|count| usize::try_from(count).ok())
-            .or_else(|| appended_sessions.as_array().map(Vec::len))
-            .or_else(|| appended_sessions.as_object().map(serde_json::Map::len));
-        sessions = append_count.filter(|&count| count > 0).or(sessions);
+        sessions = Some(1);
     }
+    playing = playing.or_else(|| {
+        details["media"]
+            .as_array()?
+            .iter()
+            .filter(|snapshot| {
+                (snapshot["paused"].as_bool() == Some(false)
+                    && snapshot["ready_state"]
+                        .as_u64()
+                        .is_some_and(|state| state >= 3))
+                    || snapshot["current_time"]
+                        .as_f64()
+                        .is_some_and(|time| time > 0.0)
+            })
+            .find_map(|snapshot| {
+                snapshot["t_ms"]
+                    .as_f64()
+                    .or_else(|| snapshot["epoch_ms"].as_f64())
+            })
+            .map(|time| json!(time))
+    });
     let mut summary = json!({
         "ok": true,
         "run_id": run["run_id"],
@@ -2080,18 +2190,32 @@ fn execute_scoped(
     match request {
         Request::List {
             query,
+            nav_id,
+            run_id,
             offset,
             limit,
         } => {
             let bodies = rows(Layer::Bodies);
             let key = research_scope_key(scope);
+            let run = run_id
+                .as_deref()
+                .and_then(|id| runs.get(scope, id))
+                .map(|run| json!(run));
+            let filters = BodyFilters {
+                query: query.as_deref(),
+                nav_id: nav_id.as_deref(),
+                run_id: run_id.as_deref(),
+                run_nav_id: run.as_ref().and_then(|run| {
+                    run["nav_id"]
+                        .as_str()
+                        .or_else(|| run["summary"]["nav_id"].as_str())
+                }),
+            };
             Some(
                 super::research_db()
-                    .and_then(|db| {
-                        db.list_captured_bodies(&key, query.as_deref(), limit, offset, &bodies)
-                    })
+                    .and_then(|db| stored_body_page(db, &key, &bodies, &filters, offset, limit))
                     .unwrap_or_else(|error| {
-                        let mut page = body_page(bodies, query.as_deref(), offset, limit);
+                        let mut page = body_page(bodies, &filters, offset, limit);
                         page["storage_error"] = json!(error);
                         page
                     }),
@@ -2877,6 +3001,7 @@ mod tests {
             query,
             offset,
             limit,
+            ..
         } = parse(&json!({
             "op":"list","query":"needle","offset":1,"limit":1
         }))
@@ -2884,10 +3009,18 @@ mod tests {
         else {
             panic!("expected a body list");
         };
-        let page = body_page(rows.clone(), query.as_deref(), offset, limit);
+        let filters = BodyFilters {
+            query: query.as_deref(),
+            ..Default::default()
+        };
+        let page = body_page(rows.clone(), &filters, offset, limit);
         assert_eq!(page["total_matched"], 2);
         assert_eq!(page["bodies"], json!([rows[1]]));
-        assert_eq!(body_page(rows, Some("b1"), 0, 50)["total_matched"], 1);
+        let filters = BodyFilters {
+            query: Some("b1"),
+            ..Default::default()
+        };
+        assert_eq!(body_page(rows, &filters, 0, 50)["total_matched"], 1);
         assert!(matches!(
             parse(&json!({"op":"list"})),
             Ok(Request::List {
@@ -2896,6 +3029,39 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn zeus_model_data_filters_durable_and_in_memory_bodies_by_nav_and_run() {
+        let Request::List { nav_id, run_id, .. } =
+            parse(&json!({"op":"list","nav_id":"nav3","run_id":"r1"})).unwrap()
+        else {
+            panic!("expected a body list");
+        };
+        let filters = BodyFilters {
+            nav_id: nav_id.as_deref(),
+            run_id: run_id.as_deref(),
+            run_nav_id: Some("nav3"),
+            ..Default::default()
+        };
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let archived = json!({"body_id":"b1","epoch_ms":10,"nav_id":"nav3"});
+        db.put_captured_body("scope", "b1", &archived, b"body")
+            .unwrap();
+        let ring = vec![
+            json!({"body_id":"b2","epoch_ms":20,"nav_id":"nav3","run_id":"r1"}),
+            json!({"body_id":"b3","epoch_ms":30,"nav_id":"nav3","run_id":"r2"}),
+            json!({"body_id":"b4","epoch_ms":40,"nav_id":"nav4","run_id":"r1"}),
+            json!({"body_id":"b5","epoch_ms":50}),
+        ];
+        let page = stored_body_page(&db, "scope", &ring, &filters, 1, 1).unwrap();
+        assert_eq!(page["total_matched"], 2);
+        assert_eq!(page["bodies"][0]["body_id"], "b1");
+        let page = body_page(ring, &filters, 0, 1);
+        assert_eq!(page["total_matched"], 1);
+        assert_eq!(page["bodies"][0]["body_id"], "b2");
+        assert!(parse(&json!({"op":"list","run_id":""})).is_err());
+        assert!(parse(&json!({"op":"list","nav_id":"invalid"})).is_err());
     }
 
     #[test]
@@ -3114,6 +3280,18 @@ mod tests {
         let inline = summarize_run(&run, || Some((None, None, Some(0))));
         assert_eq!(inline["media_sessions_count"], 2);
         assert_eq!(inline["first_playing"].as_f64(), Some(4800.0));
+    }
+
+    #[test]
+    fn get_run_summary_recovers_playing_with_appends_and_no_sqlite_session_ids() {
+        let run = json!({"summary":{
+            "history_truncated":true,
+            "media_pipeline":{"events":[],"append_summary":{"total_bytes":6030000,"count":91}},
+            "media":[{"paused":false,"ready_state":4,"current_time":1.2,"t_ms":5200.0}]
+        }});
+        let summary = summarize_run(&run, || Some((None, None, Some(0))));
+        assert_eq!(summary["media_sessions_count"], 1);
+        assert_eq!(summary["first_playing"].as_f64(), Some(5200.0));
     }
 
     #[test]

@@ -24,6 +24,31 @@ const RESPONSE_BYTE_LIMIT: usize = 64 * 1024;
 const QUERY_VALUE_LIMIT: c_int = 16 * 1024 * 1024;
 const QUERY_TIME_LIMIT: Duration = Duration::from_secs(2);
 
+fn sql_query_error(error: rusqlite::Error) -> String {
+    let (code, message) = match error {
+        rusqlite::Error::SqliteFailure(code, Some(message))
+        | rusqlite::Error::SqlInputError {
+            error: code,
+            msg: message,
+            ..
+        } => (code, message),
+        error => return db_error(error),
+    };
+    let sanitized: String = message
+        .split_whitespace()
+        .filter(|token| {
+            ![r":\", "/Users/", "/home/"]
+                .iter()
+                .any(|path| token.contains(path))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect();
+    format!("SQL error ({code}): {sanitized}")
+}
+
 pub(super) fn validate_sql(sql: &str) -> Result<(), String> {
     if sql.trim().is_empty() || sql.len() > SQL_BYTE_LIMIT || sql.contains('\0') {
         return Err("SQL must contain 1 to 8192 bytes and no NUL".into());
@@ -139,7 +164,7 @@ impl ZeusResearchDb {
         }
 
         let _guard = QueryGuard::install(&tx, &context)?;
-        let mut stmt = tx.prepare(sql).map_err(db_error)?;
+        let mut stmt = tx.prepare(sql).map_err(sql_query_error)?;
         if !stmt.readonly() || stmt.column_count() == 0 {
             return Err("Research SQL must return rows and be read-only".into());
         }
@@ -171,7 +196,7 @@ impl ZeusResearchDb {
         let mut remaining = RESPONSE_BYTE_LIMIT
             .checked_sub(json_len(&response)?)
             .ok_or_else(|| "SQL column metadata exceeds the 64 KiB result budget".to_owned())?;
-        let mut cursor = stmt.query([]).map_err(db_error)?;
+        let mut cursor = stmt.query([]).map_err(sql_query_error)?;
         for _ in 0..offset {
             if cursor.next().map_err(db_error)?.is_none() {
                 break;
@@ -447,6 +472,24 @@ mod tests {
             }
         }
         db
+    }
+
+    #[test]
+    fn sql_reports_missing_column_and_sanitizes_error_details() {
+        let error = seeded()
+            .query_sql("scope'a", "SELECT nonexistent_col FROM runs", 0, 0)
+            .unwrap_err();
+        assert!(error.contains("no such column: nonexistent_col"), "{error}");
+
+        let sanitized = sql_query_error(rusqlite::Error::SqliteFailure(
+            ffi::Error::new(ffi::SQLITE_ERROR),
+            Some(format!(
+                "bad\n C:\\secret.db /Users/user/private /home/user/private {}",
+                "水".repeat(300)
+            )),
+        ));
+        let (_, details) = sanitized.split_once("): ").unwrap();
+        assert_eq!(details, format!("bad {}", "水".repeat(236)));
     }
 
     #[test]
