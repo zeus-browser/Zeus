@@ -2428,12 +2428,20 @@ fn collect_sample(
         };
         let (truncated_bodies, drain_diagnostics) = bodies
             .and_then(|(scope, bodies)| {
+                let page_session_id = payload["page_session_id"].as_str();
+                let spa_nav_seq = payload["spa_nav_seq"].as_u64().or_else(|| {
+                    (matches!(trial, Trial::Reload(_)) && page_session_id.is_some()).then_some(0)
+                });
+                body_store::backfill_navigation(scope, &nav_id, page_session_id, spa_nav_seq);
                 let captures = std::mem::take(&mut *bodies.lock().ok()?);
-                Some(
-                    captures
-                        .store(scope, &nav_id, spa, 0, drain)
-                        .write(&mut payload),
-                )
+                let captures = body_store::with_capture_navigation(
+                    scope,
+                    &nav_id,
+                    page_session_id,
+                    spa_nav_seq,
+                    || captures.store(scope, &nav_id, spa, 0, drain),
+                );
+                Some(captures.write(&mut payload))
             })
             .unwrap_or_default();
         payload["nav_id"] = json!(nav_id);
@@ -3296,14 +3304,22 @@ mod tests {
         }
         bodies.fail_waiting("aborted");
         assert!(bodies.begin(&json!({"requestId":"pending"}), &trace));
-        let output = bodies.store(
+        let output = body_store::with_capture_navigation(
             scope,
             "nav_trial",
-            Some(&clock),
-            0,
-            super::super::BodyDrain {
-                waited: Duration::from_millis(1500),
-                reason: super::super::BodyFailure::CaptureDeadlineExceeded,
+            Some("ps_trial"),
+            Some(5),
+            || {
+                bodies.store(
+                    scope,
+                    "nav_trial",
+                    Some(&clock),
+                    0,
+                    super::super::BodyDrain {
+                        waited: Duration::from_millis(1500),
+                        reason: super::super::BodyFailure::CaptureDeadlineExceeded,
+                    },
+                )
             },
         );
         let mut payload = json!({});
@@ -3314,6 +3330,9 @@ mod tests {
         assert_eq!(payload["completeness"]["body_reads_pending_at_stop"], 1);
         let captured = payload["captured_bodies"].as_array().unwrap();
         assert_eq!(captured.len(), 2);
+        assert!(captured
+            .iter()
+            .all(|body| body["page_session_id"] == "ps_trial"));
         assert_eq!(captured[0]["nav_id"], "nav_trial");
         assert_eq!(captured[0]["url"], "https://example.test/player");
         assert_eq!(captured[0]["source"], "server_raw");

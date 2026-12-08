@@ -2,6 +2,7 @@
 use super::{redact_sensitive_json, TrackedResponse};
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::{LazyLock, Mutex, OnceLock};
 use zephium_core::ids::{ProfileId, WorkId};
@@ -26,6 +27,43 @@ pub(crate) fn install_archive(archive: Archive) {
 }
 
 static STORE: LazyLock<Mutex<Store>> = LazyLock::new(|| Mutex::new(Store::default()));
+
+struct CaptureNavigation {
+    scope: Scope,
+    nav_id: String,
+    page_session_id: Option<String>,
+    spa_nav_seq: Option<u64>,
+}
+
+thread_local! {
+    static CAPTURE_NAVIGATION: RefCell<Option<CaptureNavigation>> = const { RefCell::new(None) };
+}
+
+// Experiment captures are stored synchronously. Supply their navigation before the
+// first archive write because the durable archive ignores duplicate body IDs.
+pub(super) fn with_capture_navigation<T>(
+    scope: Scope,
+    nav_id: &str,
+    page_session_id: Option<&str>,
+    spa_nav_seq: Option<u64>,
+    capture: impl FnOnce() -> T,
+) -> T {
+    struct Restore(Option<CaptureNavigation>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CAPTURE_NAVIGATION.replace(self.0.take());
+        }
+    }
+
+    let _restore = Restore(CAPTURE_NAVIGATION.replace(Some(CaptureNavigation {
+        scope,
+        nav_id: nav_id.to_owned(),
+        page_session_id: page_session_id.map(str::to_owned),
+        spa_nav_seq,
+    })));
+    capture()
+}
 
 #[derive(Default)]
 struct Store {
@@ -57,6 +95,41 @@ impl BodyEvidence {
             "body_fetch_finished_epoch_ms":self.body_fetch_finished_epoch_ms,
         });
     }
+}
+
+fn fill_navigation(
+    body: &mut StoredBody,
+    page_session_id: Option<&str>,
+    spa_nav_seq: Option<u64>,
+) -> bool {
+    let updated = (body.page_session_id.is_none() && page_session_id.is_some())
+        || (body.spa_nav_seq.is_none() && spa_nav_seq.is_some());
+    if body.page_session_id.is_none() {
+        body.page_session_id = page_session_id.map(str::to_owned);
+    }
+    body.spa_nav_seq = body.spa_nav_seq.or(spa_nav_seq);
+    updated
+}
+
+pub(super) fn backfill_navigation(
+    scope: Scope,
+    nav_id: &str,
+    page_session_id: Option<&str>,
+    spa_nav_seq: Option<u64>,
+) -> usize {
+    let Ok(mut store) = STORE.lock() else {
+        return 0;
+    };
+    let mut updated = 0;
+    for body in &mut store.bodies {
+        if body.scope == scope
+            && body.nav_id.as_deref() == Some(nav_id)
+            && fill_navigation(body, page_session_id, spa_nav_seq)
+        {
+            updated += 1;
+        }
+    }
+    updated
 }
 
 struct StoredBody {
@@ -239,6 +312,18 @@ fn save(
 ) -> Option<Value> {
     body.transition_phase = phase;
     body.spa_nav_seq = seq;
+    CAPTURE_NAVIGATION.with_borrow(|navigation| {
+        if let Some(navigation) = navigation.as_ref().filter(|navigation| {
+            body.scope == navigation.scope
+                && body.nav_id.as_deref() == Some(navigation.nav_id.as_str())
+        }) {
+            fill_navigation(
+                &mut body,
+                navigation.page_session_id.as_deref(),
+                navigation.spa_nav_seq,
+            );
+        }
+    });
     // Only the existing redacted text or binary metadata may cross the archive boundary.
     let scope = body.scope;
     let content = ARCHIVE.get().map(|_| body.raw_text.as_bytes().to_vec());
@@ -790,6 +875,41 @@ pub(crate) fn diff(scope: Scope, left: &str, right: &str, path: Option<&str>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backfills_only_matching_scope_and_navigation() {
+        let scope = (ProfileId::from(116), None);
+        let other_scope = (ProfileId::from(117), None);
+        let save_body = |scope, nav_id: &str| {
+            let mut body = binary("application/octet-stream", false, b"body");
+            body.scope = scope;
+            body.nav_id = Some(nav_id.into());
+            save(body, (None, None), 0).unwrap()["body_id"].clone()
+        };
+        let matching = save_body(scope, "nav1");
+        let other_nav = save_body(scope, "nav2");
+        let other_owner = save_body(other_scope, "nav1");
+
+        assert_eq!(backfill_navigation(scope, "nav1", None, None), 0);
+        assert_eq!(
+            backfill_navigation(scope, "nav1", Some("ps_123"), Some(0)),
+            1
+        );
+        assert_eq!(backfill_navigation(scope, "nav1", Some("new"), Some(9)), 0);
+
+        for (owner, id, page_id, seq) in [
+            (scope, matching, json!("ps_123"), json!(0)),
+            (scope, other_nav, Value::Null, Value::Null),
+            (other_scope, other_owner, Value::Null, Value::Null),
+        ] {
+            let metadata = list(owner)
+                .into_iter()
+                .find(|metadata| metadata["body_id"] == id)
+                .unwrap();
+            assert_eq!(metadata["page_session_id"], page_id);
+            assert_eq!(metadata["spa_nav_seq"], seq);
+        }
+    }
 
     #[test]
     fn body_metadata_exposes_navigation_join_keys() {
