@@ -1037,7 +1037,7 @@ struct Experiment {
     plan_summary: Value,
     stop_after_consecutive_failures: Option<usize>,
     generation: u64,
-    cancelled: AtomicBool,
+    cancelled: Arc<AtomicBool>,
     wake: Notify,
     progress: Mutex<Progress>,
 }
@@ -1287,6 +1287,46 @@ impl Experiments {
             .ok_or(UNAVAILABLE)
     }
 
+    fn list(
+        &self,
+        runs: &RunsStore,
+        owner: Owner,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<Value>, usize) {
+        // Keep the active run from moving into the archive while paging both sources.
+        let entries = self.entries();
+        let active = entries
+            .back()
+            .filter(|experiment| experiment.owner == owner);
+        let progress = active.map(|experiment| experiment.progress());
+        let active_row = active
+            .zip(progress.as_deref())
+            .and_then(|(experiment, progress)| {
+                progress
+                    .status
+                    .active()
+                    .then(|| experiment.summarize_progress(progress, false))
+            });
+        let active_count = usize::from(active_row.is_some());
+        let mut rows = active_row
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .collect::<Vec<_>>();
+        let (archive, total) = runs.list_filtered(
+            (owner.profile, owner.work),
+            RunFilters {
+                kind: Some(Kind::AbExperiment),
+                ..Default::default()
+            },
+            offset.saturating_sub(active_count),
+            limit - rows.len(),
+        );
+        rows.extend(archive);
+        (rows, total.saturating_add(active_count))
+    }
+
     pub(crate) fn revoke(&self) {
         if let Some(experiment) = self.entries().back() {
             experiment.stop();
@@ -1310,17 +1350,12 @@ pub(super) async fn execute(
     match request {
         Request::Start(plan) => {
             let generation = work.native_control_generation().ok_or(UNAVAILABLE)?;
-            let scope = target
-                .query(shell)
+            let scope = tokio::time::timeout(Duration::from_secs(2), target.query_tab_scope(shell))
                 .await
+                .ok()
+                .flatten()
                 .filter(|scope| scope.profile == owner.profile)
                 .ok_or(SCOPE_CHANGED)?;
-            let document = witness(work.developer_engine(), scope)
-                .await
-                .ok_or(SCOPE_CHANGED)?;
-            if target.query(shell).await != Some(scope) {
-                return Err(SCOPE_CHANGED);
-            }
             let mut random = [0u8; 16];
             getrandom::fill(&mut random).map_err(|_| UNAVAILABLE)?;
             let id = random
@@ -1348,7 +1383,7 @@ pub(super) async fn execute(
             let experiment = Arc::new(Experiment {
                 id: id.clone(),
                 run_id: work.developer_runs.reserve_id(),
-                tab: document.tab,
+                tab: scope.tab,
                 owner,
                 runs: work.developer_runs.clone(),
                 arms: arms.clone(),
@@ -1359,7 +1394,7 @@ pub(super) async fn execute(
                 plan_summary,
                 stop_after_consecutive_failures: plan.stop_after_consecutive_failures,
                 generation,
-                cancelled: AtomicBool::new(false),
+                cancelled: Arc::new(AtomicBool::new(false)),
                 wake: Notify::new(),
                 progress: Mutex::new(Progress {
                     status: Status::Running,
@@ -1396,7 +1431,6 @@ pub(super) async fn execute(
                 experiment.clone(),
                 target,
                 scope,
-                document,
                 plan,
                 probe,
             ));
@@ -1422,15 +1456,9 @@ pub(super) async fn execute(
             .get(&id, owner)?
             .set_paused(false),
         Request::List { offset, limit } => {
-            let (experiments, total_matched) = work.developer_runs.list_filtered(
-                (owner.profile, owner.work),
-                RunFilters {
-                    kind: Some(Kind::AbExperiment),
-                    ..Default::default()
-                },
-                offset,
-                limit,
-            );
+            let (experiments, total_matched) =
+                work.developer_ab_experiments
+                    .list(&work.developer_runs, owner, offset, limit);
             allowed()
                 .then(|| {
                     json!({"ok":true,"experiments":experiments,
@@ -1514,7 +1542,6 @@ async fn run(
     experiment: Arc<Experiment>,
     target: BrowseTarget,
     scope: ZeusSelectedBrowseScope,
-    mut document: ZeusNativeDocumentWitness,
     plan: Plan,
     probe: Option<WorkAttemptProbe>,
 ) {
@@ -1523,11 +1550,6 @@ async fn run(
         return;
     };
     let engine = work.developer_engine();
-    let mut final_cleanup = FinalCleanup {
-        engine,
-        experiment: experiment.clone(),
-        armed: true,
-    };
     let permitted = || {
         !experiment.cancelled.load(Ordering::Acquire)
             && !super::super::shutdown_started(&app)
@@ -1535,6 +1557,69 @@ async fn run(
             && probe
                 .as_ref()
                 .is_none_or(|probe| probe.cached_cancellation().is_none())
+    };
+    let initial = async {
+        let shell = app.try_state::<Handle>().ok_or("scope_changed")?;
+        let check_scope = || async {
+            if tokio::time::timeout(Duration::from_secs(2), target.query_tab_scope(&shell))
+                .await
+                .ok()
+                .flatten()
+                == Some(scope)
+            {
+                Ok(())
+            } else {
+                Err("scope_changed")
+            }
+        };
+        check_scope().await?;
+        let resolve = || async {
+            tokio::time::timeout(Duration::from_secs(5), witness(engine, scope))
+                .await
+                .ok()
+                .flatten()
+        };
+        let mut document = resolve().await;
+        if document.is_none() && plan.ensure_visible && permitted() {
+            check_scope().await?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            if permitted()
+                && tokio::time::timeout_at(
+                    deadline.into(),
+                    shell.zeus_focus_browse_tab(
+                        scope.profile,
+                        scope.tab,
+                        experiment.cancelled.clone(),
+                        deadline,
+                    ),
+                )
+                .await
+                .ok()
+                .flatten()
+                    == Some(scope.tab)
+            {
+                document = resolve().await;
+            }
+        }
+        check_scope().await?;
+        document.ok_or("document_unavailable")
+    };
+    let mut document = match initial.await {
+        _ if !permitted() => {
+            experiment.finish(Status::Stopped, true);
+            return;
+        }
+        Ok(document) => document,
+        Err(reason) => {
+            experiment.progress().early_stop_reason = Some(reason);
+            experiment.finish(Status::Failed, true);
+            return;
+        }
+    };
+    let mut final_cleanup = FinalCleanup {
+        engine,
+        experiment: experiment.clone(),
+        armed: true,
     };
     let mut status = Status::Failed;
     let mut cdp_restored = true;
@@ -2421,7 +2506,7 @@ mod tests {
             plan_summary: json!({}),
             stop_after_consecutive_failures: Some(2),
             generation: 0,
-            cancelled: AtomicBool::new(false),
+            cancelled: Arc::new(AtomicBool::new(false)),
             wake: Notify::new(),
             progress: Mutex::new(Progress {
                 status: Status::Running,
@@ -2432,6 +2517,30 @@ mod tests {
                 early_stop_reason: None,
             }),
         })
+    }
+
+    #[test]
+    fn zeus_model_ab_experiment_list_includes_new_running_experiment() {
+        let registry = Experiments::default();
+        let runs = RunsStore::default();
+        let owner = Owner {
+            profile: ProfileId::from(1),
+            work: None,
+        };
+        let experiment = test_experiment(0, owner, &runs);
+        registry.insert(experiment.clone()).unwrap();
+
+        let (rows, total) = registry.list(&runs, owner, 0, 1);
+        assert_eq!(total, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["experiment_id"], experiment.id);
+        assert_eq!(rows[0]["run_id"], experiment.run_id);
+        assert_eq!(rows[0]["status"], "running");
+
+        experiment.finish(Status::Failed, true);
+        let (rows, total) = registry.list(&runs, owner, 0, 1);
+        assert_eq!(total, 1);
+        assert_eq!(rows[0]["run_id"], experiment.run_id);
     }
 
     #[test]
