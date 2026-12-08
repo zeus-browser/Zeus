@@ -225,6 +225,8 @@ const CDP_OPS: &[&str] = &[
     "inspect_targets",
     "runtime_metrics",
     "heap_gc_probe",
+    "input_latency_probe",
+    "dom_intervention_arm",
     "discover_domains",
     "list_contexts",
 ];
@@ -321,11 +323,15 @@ struct CdpSnapshotOptions {
 
 impl CdpSnapshotOptions {
     fn parse(args: &Value, persist_default: bool) -> Option<Self> {
+        Self::parse_with_fields(args, persist_default, &[])
+    }
+
+    fn parse_with_fields(args: &Value, persist_default: bool, extra: &[&str]) -> Option<Self> {
         if args.as_object()?.keys().any(|key| {
             !matches!(
                 key.as_str(),
                 "op" | "persist" | "run_id" | "nav_id" | "turn_count" | "arm_label"
-            )
+            ) && !extra.contains(&key.as_str())
         }) {
             return None;
         }
@@ -351,6 +357,20 @@ impl CdpSnapshotOptions {
     }
 }
 
+const DOM_ARMS: &[&str] = &[
+    "baseline_raw",
+    "css_content_visibility_auto_old_turns",
+    "dom_prune_old_turns_keep_last_k",
+];
+
+struct InputLatencyOptions {
+    selector: String,
+    keystrokes: u32,
+    character: char,
+    inter_key_delay_ms: u64,
+    snapshot: CdpSnapshotOptions,
+}
+
 enum CdpRequest {
     Call(CdpCommand),
     Subscribe {
@@ -366,6 +386,13 @@ enum CdpRequest {
     InspectTargets,
     RuntimeMetrics(CdpSnapshotOptions),
     HeapGcProbe(CdpSnapshotOptions),
+    InputLatencyProbe(InputLatencyOptions),
+    DomInterventionArm {
+        arm: String,
+        turn_selector: String,
+        keep_last_k: usize,
+        snapshot: CdpSnapshotOptions,
+    },
     DiscoverDomains {
         session_id: Option<String>,
     },
@@ -397,6 +424,29 @@ fn parse_cdp_command(args: &Value, session_id: Option<String>) -> Option<CdpComm
         params,
         session_id,
     })
+}
+
+impl CdpRequest {
+    fn budget(&self) -> Duration {
+        match self {
+            Self::InputLatencyProbe(options) => Duration::from_millis(
+                (5000 + u64::from(options.keystrokes) * (options.inter_key_delay_ms + 250))
+                    .min(45000),
+            ),
+            Self::Subscribe { duration_ms, .. } => Duration::from_millis(duration_ms + 5000),
+            _ => Duration::from_secs(10),
+        }
+    }
+}
+
+fn cdp_selector(args: &Value, key: &str) -> Option<String> {
+    let selector = args.get(key)?.as_str()?;
+    (!selector.trim().is_empty() && selector.chars().count() <= 256).then(|| selector.to_owned())
+}
+
+fn cdp_bounded_integer(args: &Value, key: &str, default: u64, min: u64, max: u64) -> Option<u64> {
+    let value = args.get(key).map_or(Some(default), Value::as_u64)?;
+    (min..=max).contains(&value).then_some(value)
 }
 
 fn parse_cdp(args: &Value) -> Option<CdpRequest> {
@@ -451,6 +501,44 @@ fn parse_cdp(args: &Value) -> Option<CdpRequest> {
         "inspect_targets" if fields.len() == 1 => Some(CdpRequest::InspectTargets),
         "runtime_metrics" => CdpSnapshotOptions::parse(args, false).map(CdpRequest::RuntimeMetrics),
         "heap_gc_probe" => CdpSnapshotOptions::parse(args, true).map(CdpRequest::HeapGcProbe),
+        "input_latency_probe" => {
+            let snapshot = CdpSnapshotOptions::parse_with_fields(
+                args,
+                true,
+                &["selector", "keystrokes", "char", "inter_key_delay_ms"],
+            )?;
+            let character = args.get("char").map_or(Some("a"), Value::as_str)?;
+            let [character] = character.as_bytes() else {
+                return None;
+            };
+            if !(b' '..=b'~').contains(character) {
+                return None;
+            }
+            Some(CdpRequest::InputLatencyProbe(InputLatencyOptions {
+                selector: cdp_selector(args, "selector")?,
+                keystrokes: cdp_bounded_integer(args, "keystrokes", 20, 1, 64)? as u32,
+                character: char::from(*character),
+                inter_key_delay_ms: cdp_bounded_integer(args, "inter_key_delay_ms", 20, 0, 500)?,
+                snapshot,
+            }))
+        }
+        "dom_intervention_arm" => {
+            let snapshot = CdpSnapshotOptions::parse_with_fields(
+                args,
+                true,
+                &["arm", "turn_selector", "keep_last_k"],
+            )?;
+            let arm = args.get("arm")?.as_str()?;
+            if !DOM_ARMS.contains(&arm) || snapshot.turn_count.is_some() {
+                return None;
+            }
+            Some(CdpRequest::DomInterventionArm {
+                arm: arm.to_owned(),
+                turn_selector: cdp_selector(args, "turn_selector")?,
+                keep_last_k: cdp_bounded_integer(args, "keep_last_k", 6, 1, 200)? as usize,
+                snapshot,
+            })
+        }
         "discover_domains"
             if fields
                 .keys()
@@ -1370,16 +1458,23 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
         });
         tools.push(WorkModelTool {
             name: CDP.into(),
-            description: "Chrome DevTools Protocol (CDP) diagnostics for ordinary Zeus QA Browse tabs. Use discover_domains to query the live runtime and list_contexts to find frames and linked targets. Use call, batch, or subscribe with an attached session ID for child targets. runtime_metrics samples renderer performance, heap and DOM counters. heap_gc_probe collects garbage and compares heap and DOM counters before and after collection. Requires Developer full permission and browser control.".into(),
+            description: "Chrome DevTools Protocol (CDP) diagnostics for ordinary Zeus QA Browse tabs. Use discover_domains to query the live runtime and list_contexts to find frames and linked targets. Use call, batch, or subscribe with an attached session ID for child targets. runtime_metrics samples renderer performance, heap and DOM counters. heap_gc_probe collects garbage and compares heap and DOM counters before and after collection. input_latency_probe samples synthetic composer input and long tasks. dom_intervention_arm applies a reversible turn treatment. Requires Developer full permission and browser control.".into(),
             schema: json!({
                 "type":"object",
                 "properties":{
                     "op":{"type":"string","enum":CDP_OPS},
-                    "persist":{"type":"boolean","description":"Store a research event. Defaults to false for runtime_metrics and true for heap_gc_probe."},
-                    "run_id":{"type":"string","maxLength":96,"description":"Optional run tag for runtime_metrics or heap_gc_probe."},
-                    "nav_id":{"type":"string","maxLength":96,"description":"Optional navigation tag for runtime_metrics or heap_gc_probe."},
-                    "turn_count":{"type":"integer","minimum":0,"description":"Optional turn count for runtime_metrics or heap_gc_probe."},
-                    "arm_label":{"type":"string","maxLength":64,"description":"Optional experiment arm for runtime_metrics or heap_gc_probe."},
+                    "persist":{"type":"boolean","description":"Store a research event. Defaults to false for runtime_metrics and true for heap_gc_probe, input_latency_probe and dom_intervention_arm."},
+                    "selector":{"type":"string","minLength":1,"maxLength":256,"description":"Target composer for input_latency_probe."},
+                    "keystrokes":{"type":"integer","minimum":1,"maximum":64,"default":20},
+                    "char":{"type":"string","minLength":1,"maxLength":1,"pattern":"^[ -~]$","default":"a"},
+                    "inter_key_delay_ms":{"type":"integer","minimum":0,"maximum":500,"default":20},
+                    "arm":{"type":"string","enum":DOM_ARMS},
+                    "turn_selector":{"type":"string","minLength":1,"maxLength":256},
+                    "keep_last_k":{"type":"integer","minimum":1,"maximum":200,"default":6},
+                    "run_id":{"type":"string","maxLength":96,"description":"Optional research run tag."},
+                    "nav_id":{"type":"string","maxLength":96,"description":"Optional research navigation tag."},
+                    "turn_count":{"type":"integer","minimum":0,"description":"Optional turn count for runtime_metrics, heap_gc_probe or input_latency_probe."},
+                    "arm_label":{"type":"string","maxLength":64,"description":"Optional research experiment arm label."},
                     "tab_id":{"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION},
                     "method":{"type":"string","maxLength":128,"description":"CDP method name (e.g. CSS.getComputedStyleForNode, Media.enable, DOM.getDocument)."},
                     "params":{"type":"object","description":"Optional CDP method parameters object."},
@@ -2402,7 +2497,7 @@ fn capabilities_report(
         health.unwrap_or_default();
     let (max_responses, max_failures) = WebviewEngine::ZEUS_NETWORK_CAPTURE_LIMITS;
     let hints = json!({
-        "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*","batch","inspect_targets","runtime_metrics","heap_gc_probe","discover_domains","list_contexts"],
+        "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*","batch","inspect_targets","runtime_metrics","heap_gc_probe","input_latency_probe","dom_intervention_arm","discover_domains","list_contexts"],
         "zeus_probes":probes::OPS,
         "zeus_ab_experiment":[
             "metric_script","stop_condition_script","target_ok_script","clear_cache","disable_cache",
@@ -2777,6 +2872,34 @@ where
         return Ok(reply.0);
     }
 
+    let request = match request {
+        CdpRequest::InputLatencyProbe(options) => {
+            return run_input_latency_probe(options, persistence, &mut dispatch).await;
+        }
+        CdpRequest::DomInterventionArm {
+            arm,
+            turn_selector,
+            keep_last_k,
+            snapshot,
+        } => {
+            let expression = format!(
+                "({DOM_ARM_SCRIPT})({}, {}, {keep_last_k})",
+                json!(arm),
+                json!(turn_selector),
+            );
+            let mut reply = cdp_evaluate(&mut dispatch, expression, false).await?;
+            if !reply.is_object() {
+                return Err("DOM intervention returned no report.");
+            }
+            reply["ok"] = json!(reply.get("error").is_none());
+            reply["op"] = json!("dom_intervention_arm");
+            reply["epoch_ms"] = json!(runs_store::epoch_ms());
+            persist_cdp_snapshot(&mut reply, &snapshot, persistence, "dom_intervention_arm");
+            return Ok(reply);
+        }
+        request => request,
+    };
+
     let mut call = |method: &str| {
         let reply = dispatch(CdpCommand {
             method: method.to_owned(),
@@ -2842,6 +2965,350 @@ where
     }
 }
 
+async fn cdp_evaluate<F>(
+    dispatch: &mut impl FnMut(CdpCommand) -> F,
+    expression: String,
+    await_promise: bool,
+) -> Result<Value, &'static str>
+where
+    F: std::future::Future<Output = Result<Option<Value>, &'static str>>,
+{
+    let response = dispatch(CdpCommand {
+        method: "Runtime.evaluate".into(),
+        params: json!({
+            "expression":expression,"returnByValue":true,"awaitPromise":await_promise
+        }),
+        session_id: None,
+    })
+    .await?
+    .ok_or("Page evaluation did not complete.")?;
+    if response["ok"] != true || response["result"].get("exceptionDetails").is_some() {
+        return Err("Page evaluation failed.");
+    }
+    response["result"]["result"]
+        .get("value")
+        .cloned()
+        .ok_or("Page evaluation returned no value.")
+}
+
+async fn cdp_input_key<F>(
+    dispatch: &mut impl FnMut(CdpCommand) -> F,
+    down: Value,
+    up: Value,
+) -> Result<(), &'static str>
+where
+    F: std::future::Future<Output = Result<Option<Value>, &'static str>>,
+{
+    for params in [down, up] {
+        let response = dispatch(CdpCommand {
+            method: "Input.dispatchKeyEvent".into(),
+            params,
+            session_id: None,
+        })
+        .await?;
+        if !response.is_some_and(|value| value["ok"] == true) {
+            return Err("Synthetic key dispatch failed.");
+        }
+    }
+    Ok(())
+}
+
+const INPUT_PROBE_SETUP: &str = r#" (selector, budget) => {
+    const target = document.querySelector(selector);
+    if (!target) return {status: 'missing'};
+    const editable = target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLInputElement && ['text', 'search'].includes(target.type));
+    if (target.closest('input[type=password]') ||
+        (editable ? target.disabled || target.readOnly : !target.isContentEditable)) {
+        return {status: 'unsafe'};
+    }
+    const key = '__zeusInputLatencyProbe';
+    if (window[key]) return {status: 'busy'};
+    const previousFocus = document.activeElement;
+    target.focus({preventScroll: true});
+    const visibility_state = document.visibilityState;
+    const state = {
+        target, visibility_state, visibility_confounded: visibility_state !== 'visible',
+        long_task_durations_ms: [], event_durations_ms: [], observer_errors: [], observers: [],
+        active() {
+            return target.isConnected && document.activeElement === target;
+        },
+        caret() {
+            if (editable) {
+                return target.selectionStart === target.selectionEnd
+                    ? target.selectionStart : null;
+            }
+            const selection = window.getSelection();
+            if (!selection?.isCollapsed || !target.contains(selection.anchorNode)) return null;
+            const prefix = document.createRange();
+            prefix.selectNodeContents(target);
+            prefix.setEnd(selection.anchorNode, selection.anchorOffset);
+            return prefix.toString().length;
+        },
+        content() { return editable ? target.value : target.textContent; },
+        finish() {
+            clearTimeout(state.timer);
+            document.removeEventListener('visibilitychange', visibilityChanged);
+            for (const [observer, collect] of state.observers) {
+                collect(observer.takeRecords());
+                observer.disconnect();
+            }
+            delete window[key];
+            if (state.active() && previousFocus !== target) {
+                if (previousFocus?.isConnected) previousFocus.focus({preventScroll: true});
+                if (state.active()) target.blur();
+            }
+            const {long_task_count, long_task_durations_ms, event_durations_ms,
+                visibility_state, visibility_confounded, observer_errors} = state;
+            return {long_task_count, long_task_durations_ms, event_durations_ms,
+                visibility_state, visibility_confounded, observer_errors};
+        },
+        long_task_count: 0
+    };
+    const visibilityChanged = () => { state.visibility_confounded = true; };
+    window[key] = state;
+    state.timer = setTimeout(() => state.finish(), budget);
+    document.addEventListener('visibilitychange', visibilityChanged);
+    for (const [type, durations] of [
+        ['longtask', state.long_task_durations_ms], ['event', state.event_durations_ms]
+    ]) {
+        if (!globalThis.PerformanceObserver?.supportedEntryTypes?.includes(type)) {
+            state.observer_errors.push(type + ' unavailable');
+            continue;
+        }
+        const collect = entries => {
+            for (const entry of entries) {
+                if (type === 'longtask') state.long_task_count++;
+                if (durations.length < 1024) durations.push(entry.duration);
+                else if (durations.length === 1024) {
+                    durations.push(entry.duration);
+                    state.observer_errors.push(type + ' sample limit reached');
+                }
+            }
+        };
+        try {
+            const observer = new PerformanceObserver(list => collect(list.getEntries()));
+            observer.observe({type, durationThreshold: 16});
+            state.observers.push([observer, collect]);
+        } catch {
+            state.observer_errors.push(type + ' observer setup failed');
+        }
+    }
+    return {status: 'ready', page_epoch_ms: Date.now()};
+}"#;
+
+async fn run_input_latency_probe<F>(
+    options: InputLatencyOptions,
+    persistence: Option<(runs_store::Scope, ZeusNativeDocumentWitness)>,
+    dispatch: &mut impl FnMut(CdpCommand) -> F,
+) -> Result<Value, &'static str>
+where
+    F: std::future::Future<Output = Result<Option<Value>, &'static str>>,
+{
+    let epoch_ms = runs_store::epoch_ms();
+    let budget_ms =
+        (5000 + u64::from(options.keystrokes) * (options.inter_key_delay_ms + 250)).min(45000);
+    let setup = cdp_evaluate(
+        dispatch,
+        format!(
+            "({INPUT_PROBE_SETUP})({}, {budget_ms})",
+            json!(options.selector)
+        ),
+        false,
+    )
+    .await?;
+    let error = match setup["status"].as_str() {
+        Some("ready") => None,
+        Some("missing") => Some("Target composer selector not found."),
+        Some("busy") => Some("An input latency probe is already running."),
+        _ => Some("Target composer is not an editable text element."),
+    };
+    if let Some(error) = error {
+        return Ok(json!({"ok":false,"op":"input_latency_probe","error":error}));
+    }
+    let mut samples = Vec::with_capacity(options.keystrokes as usize);
+    let character = options.character.to_string();
+    let measured = async {
+        for _ in 0..options.keystrokes {
+            let ready = cdp_evaluate(dispatch, r#"(() => {
+                const state = window.__zeusInputLatencyProbe;
+                if (!state?.active() || state.caret() === null) return false;
+                state.before = state.content();
+                state.position = state.caret();
+                state.t0 = performance.now();
+                return true;
+            })()"#.into(), false).await?;
+            if ready != true {
+                return Err("Target composer focus or collapsed caret was lost.");
+            }
+            cdp_input_key(dispatch,
+                json!({"type":"keyDown","text":character,"key":character}),
+                json!({"type":"keyUp","key":character}),
+            ).await?;
+            let paint = cdp_evaluate(dispatch, format!(r#"(() => {{
+                const state = window.__zeusInputLatencyProbe;
+                const frame = new Promise(resolve => {{
+                    requestAnimationFrame(() => requestAnimationFrame(() =>
+                        resolve(performance.now() - state.t0)));
+                }});
+                let timer;
+                const timeout = new Promise(resolve => {{ timer = setTimeout(() => resolve(null), 1000); }});
+                return Promise.race([frame, timeout]).then(latency => {{
+                    clearTimeout(timer);
+                    const after = state.content();
+                    const caret = state.caret();
+                    const inserted = state.active() && caret === state.position + 1 &&
+                        after.length === state.before.length + 1 &&
+                        after[caret - 1] === {} &&
+                        after.slice(0, caret - 1) + after.slice(caret) === state.before;
+                    return {{latency, inserted, unchanged: after === state.before}};
+                }});
+            }})()"#, json!(character)), true).await?;
+            if paint["inserted"] == true {
+                cdp_input_key(dispatch,
+                    json!({"type":"keyDown","key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8}),
+                    json!({"type":"keyUp","key":"Backspace","code":"Backspace","windowsVirtualKeyCode":8}),
+                ).await?;
+                let restored = cdp_evaluate(dispatch, r#"(() => {
+                    const state = window.__zeusInputLatencyProbe;
+                    return state?.content() === state?.before && !!state;
+                })()"#.into(), false).await?;
+                if restored != true {
+                    return Err("Composer text restoration could not be verified.");
+                }
+            } else {
+                return Err(if paint["unchanged"] == true {
+                    "Synthetic input did not insert the requested character."
+                } else {
+                    "Composer changed during synthetic input. Backspace was withheld."
+                });
+            }
+            samples.push(paint["latency"].as_f64().ok_or("Paint frames did not complete.")?);
+            if options.inter_key_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(options.inter_key_delay_ms)).await;
+            }
+        }
+        Ok(())
+    }.await;
+    let observation = cdp_evaluate(
+        dispatch,
+        "window.__zeusInputLatencyProbe?.finish() ?? null".into(),
+        false,
+    )
+    .await;
+    let mut reply = observation?;
+    if !reply.is_object() {
+        return Err("Input probe observations are unavailable.");
+    }
+    let durations = reply["long_task_durations_ms"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_f64)
+        .collect::<Vec<_>>();
+    let summary = input_latency_summary(&samples, &durations);
+    for field in ["median_ms", "p95_ms", "max_ms", "tbt_ms"] {
+        reply[field] = summary[field].clone();
+    }
+    reply["ok"] = json!(measured.is_ok());
+    if let Err(error) = measured {
+        reply["error"] = json!(error);
+    }
+    reply["op"] = json!("input_latency_probe");
+    reply["epoch_ms"] = json!(epoch_ms);
+    reply["clock_skew_ms"] = json!(
+        setup["page_epoch_ms"]
+            .as_i64()
+            .map(|page| page - epoch_ms as i64)
+    );
+    reply["samples_ms"] = json!(samples);
+    persist_cdp_snapshot(
+        &mut reply,
+        &options.snapshot,
+        persistence,
+        "input_latency_probe",
+    );
+    Ok(reply)
+}
+
+fn input_latency_summary(samples_ms: &[f64], long_task_durations_ms: &[f64]) -> Value {
+    let mut samples = samples_ms.to_vec();
+    samples.sort_by(f64::total_cmp);
+    let median = (!samples.is_empty()).then(|| {
+        let mid = samples.len() / 2;
+        if samples.len() % 2 == 0 {
+            (samples[mid - 1] + samples[mid]) / 2.0
+        } else {
+            samples[mid]
+        }
+    });
+    let p95 = (!samples.is_empty()).then(|| samples[(samples.len() * 95).div_ceil(100) - 1]);
+    json!({
+        "median_ms":median,"p95_ms":p95,"max_ms":samples.last(),
+        "long_task_count":long_task_durations_ms.len(),
+        "tbt_ms":long_task_durations_ms.iter().map(|d| (d - 50.0).max(0.0)).sum::<f64>()
+    })
+}
+
+const DOM_ARM_SCRIPT: &str = r#"(arm, selector, keep_last_k) => {
+    // Validate before restoring the previous arm, then query the restored tree.
+    document.querySelector(selector);
+    const attribute = 'data-zeus-old-turn';
+    const prior = window.__zeusDomArmState;
+    let restored_nodes = 0;
+    if (prior) {
+        while (prior.pruned.length) {
+            const {node, parent, nextSibling} = prior.pruned[prior.pruned.length - 1];
+            parent.insertBefore(node, nextSibling?.parentNode === parent ? nextSibling : null);
+            prior.pruned.pop();
+            restored_nodes++;
+        }
+        for (const {node, value} of prior.marked) {
+            if (value === null) node.removeAttribute(attribute);
+            else node.setAttribute(attribute, value);
+        }
+        prior.style?.remove();
+        delete window.__zeusDomArmState;
+    }
+    const turns = [...document.querySelectorAll(selector)];
+    const total_turns = turns.length;
+    const affected_turns = arm === 'baseline_raw' ? 0 : Math.max(0, total_turns - keep_last_k);
+    const affected = turns.slice(0, affected_turns);
+    if (affected.length) {
+        if (arm === 'css_content_visibility_auto_old_turns' &&
+            (document.getElementById('__zeus_dom_arm_style') ||
+                document.querySelector('[data-zeus-old-turn="1"]'))) {
+            return {arm, total_turns, affected_turns: 0, kept_turns: total_turns, restored_nodes,
+                keep_last_k, error: 'The DOM arm style or marker is already in use.'};
+        }
+        if (arm === 'dom_prune_old_turns_keep_last_k' &&
+            turns.slice(affected_turns).some(kept => affected.some(node => node.contains(kept)))) {
+            return {arm, total_turns, affected_turns: 0, kept_turns: total_turns, restored_nodes,
+                keep_last_k, error: 'A turn selected for pruning contains a turn selected to keep.'};
+        }
+        const state = {pruned: [], marked: [], style: null};
+        window.__zeusDomArmState = state;
+        if (arm === 'css_content_visibility_auto_old_turns') {
+            for (const node of affected) {
+                state.marked.push({node, value: node.getAttribute(attribute)});
+                node.setAttribute(attribute, '1');
+            }
+            const style = document.createElement('style');
+            style.id = '__zeus_dom_arm_style';
+            style.textContent = '[data-zeus-old-turn="1"]{content-visibility:auto!important;contain-intrinsic-size:auto 400px!important;}';
+            state.style = style;
+            document.head.append(style);
+        } else {
+            for (const node of affected) {
+                state.pruned.push({node, parent: node.parentNode, nextSibling: node.nextSibling});
+                node.remove();
+            }
+        }
+    }
+    return {arm, total_turns, affected_turns, kept_turns: total_turns - affected_turns,
+        restored_nodes, keep_last_k};
+}"#;
+
 fn inspect_target_summary(
     targets: &Value,
     current: Option<&Value>,
@@ -2906,6 +3373,9 @@ fn persist_cdp_snapshot(
             let mut event = reply.clone();
             event["layer"] = json!("cdp");
             event["sub_kind"] = json!(event_kind);
+            if matches!(event_kind, "input_latency_probe" | "dom_intervention_arm") {
+                event["kind"] = json!(event_kind);
+            }
             event["run_id"] = json!(options.run_id);
             event["nav_id"] = json!(options.nav_id);
             event["turn_count"] = json!(options.turn_count);
@@ -3038,10 +3508,7 @@ async fn observe(
         Request::ReadDom => page_action_budget(&args),
         Request::Experiment(experiment, _) => experiment_sample_budget(experiment),
         Request::Wait(duration) => *duration + Duration::from_secs(1),
-        Request::Cdp(CdpRequest::Subscribe { duration_ms, .. }) => {
-            Duration::from_millis(duration_ms + 5000)
-        }
-        Request::Cdp(_) => Duration::from_secs(10),
+        Request::Cdp(request) => request.budget(),
         _ => return None,
     };
     let expiry = work
@@ -3058,7 +3525,9 @@ async fn observe(
         request @ (CdpRequest::Batch { .. }
         | CdpRequest::InspectTargets
         | CdpRequest::RuntimeMetrics(_)
-        | CdpRequest::HeapGcProbe(_)),
+        | CdpRequest::HeapGcProbe(_)
+        | CdpRequest::InputLatencyProbe(_)
+        | CdpRequest::DomInterventionArm { .. }),
     ) = request
     {
         let cdp_scope = (scope.profile, Some(context.work()));
@@ -3612,12 +4081,14 @@ async fn dispatch_owner_bridge_tool(
                     | CdpRequest::InspectTargets
                     | CdpRequest::RuntimeMetrics(_)
                     | CdpRequest::HeapGcProbe(_)
+                    | CdpRequest::InputLatencyProbe(_)
+                    | CdpRequest::DomInterventionArm { .. }
             ) {
                 let permit = work
                     .developer_control
                     .begin_owner_batch(scope, target.explicit_tab())
                     .ok_or("A page action is unavailable or already running.")?;
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + cdp_req.budget();
                 let cdp_scope = (scope.profile, None);
                 let reply = cdp_sequence(cdp_req, Some((cdp_scope, identity)), |command| {
                     let permit = &permit;
@@ -4109,6 +4580,57 @@ fn store_capture_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cdp_input_latency_probe_parsing() {
+        let mut args = json!({"op":"input_latency_probe","selector":"textarea"});
+        let Some(CdpRequest::InputLatencyProbe(options)) = parse_cdp(&args) else {
+            panic!("expected input latency probe");
+        };
+        assert_eq!(options.selector, "textarea");
+        assert_eq!(options.keystrokes, 20);
+        assert_eq!(options.character, 'a');
+        assert_eq!(options.inter_key_delay_ms, 20);
+        assert!(options.snapshot.persist);
+        for invalid in [0, 65] {
+            args["keystrokes"] = json!(invalid);
+            assert!(parse_cdp(&args).is_none());
+        }
+        args["keystrokes"] = json!(64);
+        assert!(parse_cdp(&args).is_some());
+        args["selector"] = json!("");
+        assert!(parse_cdp(&args).is_none());
+    }
+
+    #[test]
+    fn cdp_dom_intervention_arm_parsing() {
+        for arm in DOM_ARMS {
+            let args = json!({"op":"dom_intervention_arm","turn_selector":"article","arm":arm});
+            assert!(matches!(parse_cdp(&args),
+                Some(CdpRequest::DomInterventionArm { arm: parsed, keep_last_k: 6, snapshot, .. })
+                    if parsed == *arm && snapshot.persist));
+        }
+        assert!(
+            parse_cdp(&json!({
+                "op":"dom_intervention_arm","turn_selector":"article","arm":"unknown"
+            }))
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn cdp_input_latency_summary() {
+        let summary = input_latency_summary(&[30.0, 10.0, 40.0, 20.0], &[40.0, 75.0, 120.0]);
+        assert_eq!(
+            summary,
+            json!({
+                "median_ms":25.0,"p95_ms":40.0,"max_ms":40.0,"long_task_count":3,"tbt_ms":95.0
+            })
+        );
+        let samples = (1..=20).map(f64::from).collect::<Vec<_>>();
+        assert_eq!(input_latency_summary(&samples, &[])["p95_ms"], json!(19.0));
+        assert!(input_latency_summary(&[], &[])["median_ms"].is_null());
+    }
 
     #[test]
     fn zeus_model_experiments_parse_probe_names_and_params() {
