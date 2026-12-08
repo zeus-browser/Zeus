@@ -52,7 +52,7 @@
         if (link === hovered) return;
         cancelHover();
         hovered = link;
-        if (!link) return;
+        if (!link || !(event.ctrlKey || event.metaKey)) return;
         hoverTimer = setTimeout(() => {
             if (link.isConnected) sendIntent(linkVideoId(link));
         }, 500);
@@ -68,6 +68,10 @@
     document.addEventListener("keydown", (event) => {
         if (event.key === "Enter") cancelHover();
     }, listenerOptions);
+    document.addEventListener("keyup", (event) => {
+        if (!event.ctrlKey && !event.metaKey) cancelHover();
+    }, listenerOptions);
+    window.addEventListener("blur", cancelHover);
 
     let activeId;
     let activeVideo;

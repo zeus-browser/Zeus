@@ -609,6 +609,12 @@ impl EngineHost {
                 epoch,
             );
         } else {
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            if self.navigation_is_attributed(id, source_permit, source_navigation, epoch) {
+                if let Some(view) = self.views.get_mut(&id) {
+                    super::youtube_prewarm::promote_adopted_youtube_prewarm(view);
+                }
+            }
             // Title KVO may have arrived while this exact document was still
             // behind the chrome acknowledgement barrier. Resample now rather
             // than trusting or replaying an earlier callback payload.

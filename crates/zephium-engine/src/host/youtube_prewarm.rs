@@ -91,12 +91,24 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
         Object.defineProperty(prototype, 'visibilityState', visibility);
         Object.defineProperty(prototype, 'hidden', hidden);
         delete window.__zeusPrewarmPromote;
+        if (typeof startSeconds === "number" && Number.isFinite(startSeconds) && startSeconds > 0) {
+            const seek = (video) => { video.currentTime = startSeconds; };
+            const video = document.querySelector('video.html5-main-video')
+                ?? document.querySelector('video');
+            if (video?.readyState >= 1) {
+                seek(video);
+            } else {
+                const seekOnMetadata = (event) => {
+                    if (!(event.target instanceof HTMLVideoElement)) return;
+                    document.removeEventListener('loadedmetadata', seekOnMetadata, true);
+                    seek(event.target);
+                };
+                document.addEventListener('loadedmetadata', seekOnMetadata, true);
+            }
+        }
         for (const video of muted) video.muted = false;
         for (const video of heldRefs) {
             if (!video.isConnected) continue;
-            if (typeof startSeconds === "number" && Number.isFinite(startSeconds) && startSeconds > 0) {
-                video.currentTime = startSeconds;
-            }
             if (video.paused) video.play().catch((error) => {
                 if (error?.name === 'NotAllowedError') {
                     video.muted = true;
@@ -109,7 +121,10 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
     };
 })();
 "#;
-pub(crate) const PREWARM_PROMOTE_SCRIPT: &str = "try { window.__zeusPrewarmPromote?.(); } catch {}";
+fn promote_script(start_seconds: Option<u64>) -> String {
+    let argument = start_seconds.map_or_else(String::new, |seconds| seconds.to_string());
+    format!("try {{ window.__zeusPrewarmPromote?.({argument}); }} catch {{}}")
+}
 
 pub(crate) fn is_valid_youtube_video_id(id: &str) -> bool {
     id.len() == 11
@@ -133,6 +148,39 @@ pub(crate) fn canonical_youtube_watch_url(video_id: &str) -> Option<String> {
         .then(|| format!("https://www.youtube.com/watch?v={video_id}"))
 }
 
+fn parse_youtube_watch_adoption_target(url: &str) -> Option<(String, Option<u64>)> {
+    let video_id = parse_youtube_watch_video_id(url)?;
+    let url = url::Url::parse(url).ok()?;
+    let mut start_seconds = None;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "list" | "index" if !value.is_empty() => return None,
+            "t" if start_seconds.is_none() => start_seconds = parse_youtube_start_seconds(&value),
+            _ => {}
+        }
+    }
+    Some((video_id, start_seconds))
+}
+
+fn parse_youtube_start_seconds(mut value: &str) -> Option<u64> {
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return value.parse().ok();
+    }
+    let original = value;
+    let mut seconds = 0_u64;
+    for (unit, multiplier) in [('h', 3600), ('m', 60), ('s', 1)] {
+        if let Some((digits, rest)) = value.split_once(unit) {
+            if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let amount = digits.parse::<u64>().ok()?.checked_mul(multiplier)?;
+            seconds = seconds.checked_add(amount)?;
+            value = rest;
+        }
+    }
+    (!original.is_empty() && value.is_empty()).then_some(seconds)
+}
+
 /// The native spare has no shell event permit. Admit exactly one explicit
 /// watch navigation through the ordinary top-level blocker and focus checks.
 #[derive(Clone)]
@@ -142,7 +190,6 @@ struct PrewarmNavigationState {
     url: RefCell<String>,
     armed: Cell<bool>,
     started: Cell<Option<wry::NavigationId>>,
-    finished: Cell<bool>,
 }
 
 impl PrewarmNavigation {
@@ -150,7 +197,6 @@ impl PrewarmNavigation {
         url.clone_into(&mut self.0.url.borrow_mut());
         self.0.armed.set(true);
         self.0.started.set(None);
-        self.0.finished.set(false);
     }
 
     pub(super) fn admit_once(&self, target: &str) -> bool {
@@ -164,15 +210,13 @@ impl PrewarmNavigation {
             && !self.0.armed.get()
         {
             self.0.started.set(Some(event.id));
-            self.0.finished.set(false);
-        } else if self.0.started.get() == Some(event.id) {
-            match event.phase {
-                NavigationEventPhase::Finished => self.0.finished.set(true),
-                NavigationEventPhase::Cancelled | NavigationEventPhase::Failed => {
-                    self.0.finished.set(false);
-                }
-                _ => {}
-            }
+        } else if self.0.started.get() == Some(event.id)
+            && matches!(
+                event.phase,
+                NavigationEventPhase::Cancelled | NavigationEventPhase::Failed
+            )
+        {
+            self.0.started.set(None);
         }
     }
 }
@@ -278,6 +322,20 @@ pub(super) struct YouTubePrewarm {
     navigation: PrewarmNavigation,
     shim_token: Option<String>,
     expiry: crate::platform::imp::ContentPolicyTimeout,
+    pending_youtube_prewarm_promote: Option<Option<u64>>,
+}
+
+pub(super) fn promote_adopted_youtube_prewarm(view: &mut ObservedView) {
+    let Some(start_seconds) = view
+        .youtube_prewarm
+        .as_mut()
+        .and_then(|prewarm| prewarm.pending_youtube_prewarm_promote.take())
+    else {
+        return;
+    };
+    let _ = set_muted(view, false);
+    let _ = view.evaluate_script(&promote_script(start_seconds));
+    view.youtube_prewarm = None;
 }
 
 fn expiry_timer() -> Option<crate::platform::imp::ContentPolicyTimeout> {
@@ -456,7 +514,6 @@ impl EngineHost {
             url: RefCell::new(url),
             armed: Cell::new(false),
             started: Cell::new(None),
-            finished: Cell::new(false),
         }));
         let Some(mut view) = self.build_view(
             cell.clone(),
@@ -504,6 +561,7 @@ impl EngineHost {
             navigation,
             shim_token: None,
             expiry,
+            pending_youtube_prewarm_promote: None,
         });
         self.spare = Some(Spare {
             partition,
@@ -546,24 +604,22 @@ impl EngineHost {
         bounds: Rect,
         event_token: &Arc<AtomicBool>,
     ) -> Option<ObservedView> {
-        self.evict_mismatched_youtube_prewarm(Some(partition), url);
+        self.evict_expired_youtube_prewarm();
+        let Some((token, start_seconds)) = self.youtube_prewarm_adoption(partition, url, bounds)
+        else {
+            // create_view's ordinary spare fallback accepts any same-partition
+            // spare. Keep it from reusing a muted, prewarm-registered WebView.
+            if self.spare.as_ref().is_some_and(|spare| {
+                spare.partition == partition && spare.view.youtube_prewarm.is_some()
+            }) {
+                self.spare = None;
+                self.collect_pending_windows_cleanup_debts();
+            }
+            return None;
+        };
         let Spare {
             mut view, id: cell, ..
-        } = self
-            .spare
-            .take_if(|spare| spare.view.youtube_prewarm.is_some())?;
-        let prewarm = view.youtube_prewarm.take()?;
-        let token = prewarm.shim_token?;
-        let epoch = view.navigation.current_committed()?;
-        let target = &*prewarm.navigation.0.url.borrow();
-        if prewarm.activity.expired()
-            || !prewarm.navigation.0.finished.get()
-            || !view.navigation.matches_committed_snapshot(epoch, target)
-            || crate::platform::imp::current_url(&view).as_ref() != Some(target)
-            || view.set_bounds(to_wry(bounds)).is_err()
-        {
-            return None;
-        }
+        } = self.spare.take()?;
         let transfer = view
             .native_resource
             .as_mut()
@@ -578,24 +634,79 @@ impl EngineHost {
         }
         let core = view.view.webview();
         // SAFETY: remove the document-start registration from its original STA.
-        unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&HSTRING::from(token)) }.ok()?;
-        view.evaluate_script(PREWARM_PROMOTE_SCRIPT).ok()?;
-        set_muted(&view, false)?;
+        unsafe { core.RemoveScriptToExecuteOnDocumentCreated(&token) }.ok()?;
         self.collect_pending_windows_cleanup_debts();
+        let prewarm = view.youtube_prewarm.as_mut()?;
         if self.windows_view_admission_blocked(partition.profile())
             || !event_token.load(Ordering::Acquire)
             || prewarm.activity.expired()
         {
             return None;
         }
+        prewarm.activity.revoked.store(true, Ordering::Release);
+        prewarm.pending_youtube_prewarm_promote = Some(start_seconds);
         cell.set(id);
         view.event_permit.bind_once(event_token).then_some(view)
+    }
+
+    fn youtube_prewarm_adoption(
+        &self,
+        partition: Partition,
+        url: &str,
+        bounds: Rect,
+    ) -> Option<(HSTRING, Option<u64>)> {
+        let (video_id, start_seconds) = parse_youtube_watch_adoption_target(url)?;
+        let spare = self
+            .spare
+            .as_ref()
+            .filter(|spare| spare.partition == partition)?;
+        let view = &spare.view;
+        let prewarm = view.youtube_prewarm.as_ref()?;
+        let token = prewarm.shim_token.as_ref()?;
+        let epoch = view.navigation.current_committed()?;
+        let target = prewarm.navigation.0.url.borrow();
+        if prewarm.activity.expired()
+            || prewarm.activity.video_id != video_id
+            || prewarm.navigation.0.started.get().is_none()
+            || !view.navigation.matches_committed_snapshot(epoch, &target)
+            || crate::platform::imp::current_url(view).as_deref() != Some(target.as_str())
+        {
+            return None;
+        }
+        drop(target);
+        view.set_bounds(to_wry(bounds)).ok()?;
+        Some((HSTRING::from(token), start_seconds))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_watch_start_time_when_adopting() {
+        for (query, seconds) in [("90", 90), ("90s", 90), ("1m30s", 90), ("1h2m3s", 3723)] {
+            let url = format!("https://www.youtube.com/watch?v=Y_I_NOHVwzI&t={query}");
+            assert_eq!(
+                parse_youtube_watch_adoption_target(&url),
+                Some(("Y_I_NOHVwzI".to_owned(), Some(seconds)))
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_playlist_context_when_adopting() {
+        for query in ["list=PL123", "index=2", "list=&list=PL123"] {
+            let url = format!("https://www.youtube.com/watch?v=Y_I_NOHVwzI&{query}");
+            assert_eq!(parse_youtube_watch_adoption_target(&url), None);
+        }
+    }
+
+    #[test]
+    fn promotion_passes_the_optional_start_time() {
+        assert!(promote_script(Some(90)).contains("__zeusPrewarmPromote?.(90)"));
+        assert!(promote_script(None).contains("__zeusPrewarmPromote?.()"));
+    }
 
     #[test]
     fn parses_only_unambiguous_youtube_watch_targets() {
@@ -682,7 +793,6 @@ mod tests {
             url: RefCell::new(url.clone()),
             armed: Cell::new(false),
             started: Cell::new(None),
-            finished: Cell::new(false),
         }));
         assert!(!navigation.admit_once(&url));
         navigation.0.armed.set(true);
@@ -691,9 +801,12 @@ mod tests {
         assert!(!navigation.admit_once(&url));
 
         let next = canonical_youtube_watch_url("ABCDEFGHIJK").unwrap();
-        navigation.0.finished.set(true);
+        navigation
+            .0
+            .started
+            .set(Some(wry::NavigationId::from_raw(1)));
         navigation.reset(&next);
-        assert!(!navigation.0.finished.get());
+        assert!(navigation.0.started.get().is_none());
         assert!(!navigation.admit_once(&url));
         assert!(navigation.admit_once(&next));
         assert!(!navigation.admit_once(&next));
