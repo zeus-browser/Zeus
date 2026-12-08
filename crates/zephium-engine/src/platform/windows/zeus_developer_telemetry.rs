@@ -386,6 +386,13 @@ pub(crate) const YOUTUBE_TIMELINE_PRELOAD: &str = r#"(() => {
             script_origin_kind = "extension_or_internal";
         } else if (__test(/^(?:eval\b|<anonymous>$|VM\d*\b|about:blank(?:[?#]|$)|evalmachine\.<anonymous>$|$)/i, location)) {
             script_origin_kind = "injected_or_eval";
+        } else if (__test(/^zeus-scriptlet:\/\//i, location)) {
+            const match = __exec(/^zeus-scriptlet:\/\/([a-z0-9._@-]{1,128})(?:\/([^?#\s]{1,128}))?/i, location);
+            if (match) {
+                script_origin_kind = "zeus_scriptlet";
+                origin = "zeus-scriptlet://" + match[1];
+                path = match[2] ? "/" + match[2] : "/";
+            }
         } else if (__test(/^(?:https?|chrome-extension|edge-extension):\/\//i, location)) {
             try {
                 const url = new __traceUrlConstructor(location);
@@ -3003,7 +3010,17 @@ fn scriptlet_url_hint(raw: &str) -> Option<String> {
 }
 
 fn sanitized_caller_origin(value: &Value, kind: &str) -> Option<String> {
-    let url = url::Url::parse(value.as_str()?).ok()?;
+    let origin = value.as_str()?;
+    if kind == "zeus_scriptlet" {
+        let authority = origin.strip_prefix("zeus-scriptlet://")?;
+        return (origin.len() <= 160
+            && !authority.is_empty()
+            && authority.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'@' | b'-')
+            }))
+        .then(|| origin.to_owned());
+    }
+    let url = url::Url::parse(origin).ok()?;
     match (kind, url.scheme()) {
         ("same_origin_page" | "third_party_script", "http" | "https")
         | ("extension_or_internal", "chrome-extension" | "edge-extension") => {}
@@ -3086,6 +3103,7 @@ fn sanitized_caller_frame(value: &Value) -> Option<Value> {
                 | "third_party_script"
                 | "injected_or_eval"
                 | "extension_or_internal"
+                | "zeus_scriptlet"
                 | "unknown"
         )
     })?;
@@ -4940,6 +4958,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sample["caller_stacks"], json!([entry]));
+    }
+
+    #[test]
+    fn scriptlet_caller_stack_preserves_current_and_legacy_source_urls() {
+        let frames = json!([
+            {
+                "fn_name": "scriptlet",
+                "origin": "zeus-scriptlet://scriptlets",
+                "path": "/profile-program-000abcde.js",
+                "line": 1, "col": 2, "script_origin_kind": "zeus_scriptlet", "role": "subject"
+            },
+            {
+                "fn_name": "scriptlet",
+                "origin": "zeus-scriptlet://profile-program@000abcde.js",
+                "path": "/",
+                "line": 1, "col": 2, "script_origin_kind": "zeus_scriptlet", "role": "subject"
+            }
+        ]);
+        assert_eq!(sanitized_caller_stack(&frames).as_ref(), frames.as_array());
+        for origin in [
+            "zeus-scriptlet://".to_owned(),
+            "zeus-scriptlet://scriptlets/path.js".to_owned(),
+            "https://scriptlets".to_owned(),
+            format!("zeus-scriptlet://{}", "x".repeat(144)),
+        ] {
+            assert_eq!(
+                sanitized_caller_origin(&json!(origin), "zeus_scriptlet"),
+                None
+            );
+        }
+        assert!(
+            YOUTUBE_TIMELINE_PRELOAD
+                .contains(r"else if (__test(/^zeus-scriptlet:\/\//i, location))")
+        );
     }
 
     #[test]

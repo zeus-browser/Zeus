@@ -144,7 +144,7 @@ fn annotate_scriptlet_source_for_qa(source: &str, digest: &[u8; 32]) -> String {
     }
     let [a, b, c, d, ..] = *digest;
     format!(
-        "{source}\n//# sourceURL=zeus-scriptlet://profile-program@{a:02x}{b:02x}{c:02x}{d:02x}.js"
+        "{source}\n//# sourceURL=zeus-scriptlet://scriptlets/profile-program-{a:02x}{b:02x}{c:02x}{d:02x}.js"
     )
 }
 
@@ -807,7 +807,7 @@ mod tests {
         let annotated = annotate_scriptlet_source_for_qa(source, &digest);
         assert_eq!(
             annotated,
-            "globalThis.scriptlet = true;\n//# sourceURL=zeus-scriptlet://profile-program@000abcde.js"
+            "globalThis.scriptlet = true;\n//# sourceURL=zeus-scriptlet://scriptlets/profile-program-000abcde.js"
         );
         assert_eq!(
             annotate_scriptlet_source_for_qa(&annotated, &digest),
