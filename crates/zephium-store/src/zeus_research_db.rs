@@ -887,7 +887,8 @@ impl ZeusResearchDb {
                 "SELECT
                     MIN(CASE WHEN sub_kind IN ('detach', 'detach_src', 'media_detach')
                         THEN event_time END),
-                    MIN(CASE WHEN sub_kind IN ('playing', 'first_playing') THEN event_time END),
+                    MIN(CASE WHEN sub_kind IN ('playing', 'first_playing', 'video_playing')
+                        THEN event_time END),
                     CASE WHEN COUNT(*) > 0 THEN COUNT(DISTINCT NULLIF(session_id, '')) END
                  FROM (
                     SELECT sub_kind,

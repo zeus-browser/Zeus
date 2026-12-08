@@ -1330,6 +1330,11 @@ fn summarize_run(
 ) -> Value {
     let details = &run["summary"];
     let media = &details["media_pipeline"];
+    let history_truncated = details["history_truncated"].as_bool() == Some(true)
+        || run["history_truncated"].as_bool() == Some(true);
+    let append_summary = &media["append_summary"];
+    let has_appended_bytes = append_summary["total_bytes"].as_u64().unwrap_or(0) > 0;
+    let inline_count_is_complete = !history_truncated && !has_appended_bytes;
     let first_event = |key, milliseconds| {
         [&details["startup"], &details["summary"], media]
             .into_iter()
@@ -1338,14 +1343,34 @@ fn summarize_run(
             .find(|value| !value.is_null())
     };
     let mut detach = first_event("first_detach", "first_detach_ms").cloned();
-    let mut playing = first_event("first_playing", "first_playing_ms").cloned();
-    let mut sessions = array_count(media, "sessions");
+    let mut playing = first_event("first_playing", "first_playing_ms")
+        .cloned()
+        .or_else(|| {
+            details["startup"]["playing_ms"]
+                .as_f64()
+                .map(|time| json!(time))
+        });
+    let mut sessions =
+        array_count(media, "sessions").filter(|&count| count > 0 || inline_count_is_complete);
     if detach.is_none() || playing.is_none() || sessions.is_none() {
         let mut inline_detach = None::<f64>;
         let mut inline_playing = None::<f64>;
         let mut session_ids = BTreeSet::new();
         let events = media["events"].as_array();
-        let by_session = media["append_summary"]["by_session"].as_object();
+        let by_session = append_summary["by_session"].as_object();
+        let is_playing = |event: &Value| {
+            ["sub_kind", "event"].into_iter().any(|key| {
+                matches!(
+                    event[key].as_str(),
+                    Some("playing" | "first_playing" | "video_playing")
+                )
+            })
+        };
+        let event_time = |event: &Value| {
+            event["t_ms"]
+                .as_f64()
+                .or_else(|| event["epoch_ms"].as_f64())
+        };
         for event in events.into_iter().flatten() {
             session_ids.extend(
                 event["media_session_id"]
@@ -1354,15 +1379,21 @@ fn summarize_run(
             );
             let earliest = match event["sub_kind"].as_str() {
                 Some("detach" | "detach_src" | "media_detach") => &mut inline_detach,
-                Some("playing" | "first_playing") => &mut inline_playing,
+                _ if is_playing(event) => &mut inline_playing,
                 _ => continue,
             };
-            if let Some(time) = event["t_ms"]
-                .as_f64()
-                .or_else(|| event["epoch_ms"].as_f64())
-            {
+            if let Some(time) = event_time(event) {
                 *earliest = Some(earliest.map_or(time, |previous| previous.min(time)));
             }
+        }
+        for time in details["events"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|event| is_playing(event))
+            .filter_map(event_time)
+        {
+            inline_playing = Some(inline_playing.map_or(time, |previous| previous.min(time)));
         }
         if let Some(by_session) = by_session {
             session_ids.extend(
@@ -1374,8 +1405,11 @@ fn summarize_run(
         }
         detach = detach.or_else(|| inline_detach.map(|time| json!(time)));
         playing = playing.or_else(|| inline_playing.map(|time| json!(time)));
-        sessions = sessions
-            .or_else(|| (events.is_some() || by_session.is_some()).then_some(session_ids.len()));
+        sessions = sessions.or_else(|| {
+            (!session_ids.is_empty()
+                || (inline_count_is_complete && (events.is_some() || by_session.is_some())))
+            .then_some(session_ids.len())
+        });
     }
     if detach.is_none() || playing.is_none() || sessions.is_none() {
         if let Some((db_detach, db_playing, db_sessions)) = database() {
@@ -1383,6 +1417,15 @@ fn summarize_run(
             playing = playing.or_else(|| db_playing.map(|time| json!(time)));
             sessions = sessions.or(db_sessions);
         }
+    }
+    if has_appended_bytes && sessions.unwrap_or(0) == 0 {
+        let appended_sessions = &append_summary["sessions"];
+        let append_count = appended_sessions
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .or_else(|| appended_sessions.as_array().map(Vec::len))
+            .or_else(|| appended_sessions.as_object().map(serde_json::Map::len));
+        sessions = append_count.filter(|&count| count > 0).or(sessions);
     }
     let mut summary = json!({
         "ok": true,
@@ -3033,6 +3076,51 @@ mod tests {
                 "/runtime_diagnostics/async_lifecycle/lossless":false
             })
         );
+    }
+
+    #[test]
+    fn get_run_summary_recovers_truncated_media_from_sqlite() {
+        let db = ZeusResearchDb::open_in_memory().unwrap();
+        let scope = research_scope_key((ProfileId::from(1), None));
+        db.upsert_run(
+            &scope,
+            "r1",
+            "observe",
+            0,
+            None,
+            None,
+            None,
+            "{}",
+            &[json!({"sub_kind":"video_playing","t_ms":4820.0,"media_session_id":"s1"})],
+        )
+        .unwrap();
+        let mut run = json!({
+            "run_id":"r1",
+            "summary":{
+                "history_truncated":true,
+                "media_pipeline":{"events":[],"append_summary":{"total_bytes":6030000}}
+            }
+        });
+        let summary = summarize_run(&run, || {
+            let archived = db.run_media_summary(&scope, "r1").unwrap();
+            assert_eq!(archived, (None, Some(4820.0), Some(1)));
+            Some(archived)
+        });
+        assert_eq!(summary["media_sessions_count"], 1);
+        assert_eq!(summary["first_playing"].as_f64(), Some(4820.0));
+
+        run["summary"]["media_pipeline"]["append_summary"]["sessions"] = json!(2);
+        run["summary"]["events"] = json!([{"event":"video_playing","t_ms":4800}]);
+        let inline = summarize_run(&run, || Some((None, None, Some(0))));
+        assert_eq!(inline["media_sessions_count"], 2);
+        assert_eq!(inline["first_playing"].as_f64(), Some(4800.0));
+    }
+
+    #[test]
+    fn get_run_summary_preserves_empty_media_count_for_complete_history() {
+        let run = json!({"summary":{"media_pipeline":{"events":[]}}});
+        let summary = summarize_run(&run, || None);
+        assert_eq!(summary["media_sessions_count"], 0);
     }
 
     #[test]
