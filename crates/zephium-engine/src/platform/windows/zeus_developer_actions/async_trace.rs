@@ -1539,6 +1539,19 @@ fn nearest_cdp_rows(
 pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
     use CorrelationBasis::{Identifier, ScriptFilename, ScriptLocation, Timestamp};
 
+    let cdp = payload["_async_cdp_segments"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let default_nav_id = payload["nav_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            let mut nav_ids = cdp
+                .iter()
+                .filter_map(|row| row["nav_id"].as_str().filter(|id| !id.is_empty()));
+            let first = nav_ids.next()?;
+            nav_ids.all(|id| id == first).then_some(first)
+        });
     let mut seen = HashSet::new();
     let page: Vec<_> = [
         "/_async_page_events",
@@ -1552,22 +1565,26 @@ pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
     .filter_map(|path| payload.pointer(path).and_then(Value::as_array))
     .flatten()
     .filter(|row| row.is_object())
-    .filter(|row| {
-        row["event_id"].as_str().is_none_or(|id| {
-            seen.insert((row["nav_id"].as_str(), row["media_session_id"].as_str(), id))
-        })
+    .map(|row| {
+        let nav = row["nav_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .or(default_nav_id);
+        (row, nav)
+    })
+    .filter(|(row, nav)| {
+        row["event_id"]
+            .as_str()
+            .is_none_or(|id| seen.insert((*nav, row["media_session_id"].as_str(), id)))
     })
     .collect();
-    let cdp = payload["_async_cdp_segments"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
     let stacks: HashMap<_, _> = pooled_stacks(payload)
         .filter_map(|entry| Some((entry["stack_hash"].as_str()?, entry["frames"].as_array()?)))
         .collect();
     let skew = payload["clock_skew_ms"].as_i64();
     let provenance = script_provenance_index(payload);
     let mut session_windows = HashMap::new();
-    for row in &page {
+    for &(row, _) in &page {
         if let (Some(session), Some(epoch)) = (row["media_session_id"].as_str(), event_epoch(row)) {
             let (start, end) = session_windows.entry(session).or_insert((epoch, epoch));
             *start = (*start).min(epoch);
@@ -1627,8 +1644,8 @@ pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
     .into_iter()
     .enumerate()
     {
-        for (page_index, row) in page.iter().enumerate() {
-            let Some(nav) = row["nav_id"].as_str().filter(|nav| !nav.is_empty()) else {
+        for (page_index, &(row, nav)) in page.iter().enumerate() {
+            let Some(nav) = nav else {
                 continue;
             };
             if used_page[page_index] {
@@ -1730,13 +1747,13 @@ pub(super) fn correlate_page_and_cdp_events(payload: &Value) -> Value {
         "missing_nav_id":0,"nav_id_mismatch":0,"session_mismatch":0,
         "no_shared_basis":0,"outside_window":0
     });
-    for (index, row) in page
+    for (index, &(row, nav)) in page
         .iter()
         .enumerate()
         .filter(|(index, _)| !used_page[*index])
     {
         let session = row["media_session_id"].as_str();
-        let reason = match row["nav_id"].as_str().filter(|nav| !nav.is_empty()) {
+        let reason = match nav {
             None => "missing_nav_id",
             Some(nav) => match nav_sessions.get(nav) {
                 None if !cdp.is_empty() => "nav_id_mismatch",
@@ -2145,6 +2162,44 @@ mod tests {
             "script_filename_line_cross_nav"
         );
         assert_eq!(report["links"][0]["certainty"], "inferred");
+    }
+
+    #[test]
+    fn page_cdp_backfills_lifecycle_navigation_when_resolvable() {
+        let mut payload = json!({
+            "nav_id":"nav1",
+            "_async_lifecycle_events":[
+                {"event_id":"shared","page_session_id":"page","spa_nav_seq":1},
+                {"event_id":"unmatched","nav_id":"","page_session_id":"page","spa_nav_seq":1}
+            ],
+            "_async_page_events":[{"event_id":"shared","nav_id":"nav1"}],
+            "_async_cdp_segments":[
+                {"event_id":"shared","nav_id":"nav1"},
+                {"event_id":"other","nav_id":"nav2"}
+            ]
+        });
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["links"][0]["nav_id"], "nav1");
+        assert_eq!(report["matched_count"], 1);
+        assert_eq!(report["unmatched_page_count"], 1);
+        assert_eq!(report["unmatched_reasons"]["missing_nav_id"], 0);
+        assert_eq!(report["unmatched_reasons"]["no_shared_basis"], 1);
+
+        payload["nav_id"] = json!("");
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["unmatched_reasons"]["missing_nav_id"], 2);
+
+        payload["_async_page_events"] = json!([]);
+        payload["_async_cdp_segments"][1]["nav_id"] = json!("nav1");
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["matched_count"], 1);
+        assert_eq!(report["unmatched_page_count"], 1);
+        assert_eq!(report["unmatched_reasons"]["missing_nav_id"], 0);
+
+        payload["_async_cdp_segments"] = json!([{"nav_id":""}, {}]);
+        let report = correlate_page_and_cdp_events(&payload);
+        assert_eq!(report["matched_count"], 0);
+        assert_eq!(report["unmatched_reasons"]["missing_nav_id"], 2);
     }
 
     #[test]
