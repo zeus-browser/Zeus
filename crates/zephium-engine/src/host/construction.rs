@@ -52,13 +52,15 @@ pub(super) fn is_youtube_web_message_origin(url: &str) -> bool {
 #[cfg(all(target_os = "windows", feature = "zeus"))]
 #[derive(Debug, PartialEq, Eq)]
 enum YouTubePrewarmMessage {
-    Intent(String),
+    Intent(super::youtube_prewarm::YouTubeWatchTarget),
     Adopt(String),
 }
 
 #[cfg(all(target_os = "windows", feature = "zeus"))]
 fn parse_youtube_prewarm_message(origin: &str, body: &str) -> Option<YouTubePrewarmMessage> {
-    use super::youtube_prewarm::{is_valid_youtube_video_id, parse_youtube_watch_adoption_target};
+    use super::youtube_prewarm::{
+        canonical_youtube_watch_url, parse_youtube_watch_adoption_target,
+    };
 
     if origin != "https://www.youtube.com" || body.len() > 256 {
         return None;
@@ -69,9 +71,17 @@ fn parse_youtube_prewarm_message(origin: &str, body: &str) -> Option<YouTubePrew
         return None;
     }
     match object.get("type")?.as_str()? {
-        "zeus_yt_prewarm_intent" if body.len() <= 128 => {
-            let id = object.get("video_id")?.as_str()?;
-            is_valid_youtube_video_id(id).then(|| YouTubePrewarmMessage::Intent(id.to_owned()))
+        "zeus_yt_prewarm_intent" => {
+            let target = if let Some(url) = object.get("url") {
+                parse_youtube_watch_adoption_target(url.as_str()?)?
+            } else {
+                if body.len() > 128 {
+                    return None;
+                }
+                let url = canonical_youtube_watch_url(object.get("video_id")?.as_str()?)?;
+                parse_youtube_watch_adoption_target(&url)?
+            };
+            Some(YouTubePrewarmMessage::Intent(target))
         }
         "zeus_yt_prewarm_adopt" => {
             let url = object.get("url")?.as_str()?;
@@ -157,10 +167,10 @@ pub(super) fn install_youtube_prewarm_receiver(
             .clone();
         let url = match message {
             YouTubePrewarmMessage::Adopt(url) => url,
-            YouTubePrewarmMessage::Intent(video_id) => {
+            YouTubePrewarmMessage::Intent(target) => {
                 if !control.queue_intent(PendingPrewarmIntent {
                     profile,
-                    video_id,
+                    target,
                     tab,
                     epoch,
                     token,
@@ -257,9 +267,13 @@ fn youtube_web_messages_require_the_exact_https_origin() {
 fn parse_youtube_prewarm_intent_message_accepts_only_the_bounded_youtube_intent() {
     const ORIGIN: &str = "https://www.youtube.com";
     const BODY: &str = r#"{"type":"zeus_yt_prewarm_intent","video_id":"Y_I_NOHVwzI"}"#;
+    let Some(YouTubePrewarmMessage::Intent(target)) = parse_youtube_prewarm_message(ORIGIN, BODY)
+    else {
+        panic!("expected a plain watch intent");
+    };
     assert_eq!(
-        parse_youtube_prewarm_message(ORIGIN, BODY),
-        Some(YouTubePrewarmMessage::Intent("Y_I_NOHVwzI".to_owned()))
+        target.canonical_url(),
+        "https://www.youtube.com/watch?v=Y_I_NOHVwzI"
     );
     for origin in [
         "http://www.youtube.com",
@@ -278,6 +292,28 @@ fn parse_youtube_prewarm_intent_message_accepts_only_the_bounded_youtube_intent(
     ] {
         assert!(parse_youtube_prewarm_message(ORIGIN, &body).is_none());
     }
+}
+
+#[cfg(all(test, target_os = "windows", feature = "zeus"))]
+#[test]
+fn parse_youtube_prewarm_message_preserves_mix_context() {
+    const ORIGIN: &str = "https://www.youtube.com";
+    const WATCH: &str = "https://www.youtube.com/watch?v=Y_I_NOHVwzI&list=RDY_I_NOHVwzI&start_radio=1&rv=ABCDEFGHIJK";
+    let intent = serde_json::json!({"type": "zeus_yt_prewarm_intent", "url": WATCH}).to_string();
+    let Some(YouTubePrewarmMessage::Intent(target)) =
+        parse_youtube_prewarm_message(ORIGIN, &intent)
+    else {
+        panic!("expected a Mix watch intent");
+    };
+    assert_eq!(target.canonical_url(), WATCH);
+    assert_eq!(target.readiness_key(), "Y_I_NOHVwzI|RDY_I_NOHVwzI");
+    assert!(parse_youtube_prewarm_message(ORIGIN, &format!("{intent:257}")).is_none());
+
+    let adopt = serde_json::json!({"type": "zeus_yt_prewarm_adopt", "url": WATCH}).to_string();
+    assert_eq!(
+        parse_youtube_prewarm_message(ORIGIN, &adopt),
+        Some(YouTubePrewarmMessage::Adopt(WATCH.to_owned()))
+    );
 }
 
 #[cfg(all(test, target_os = "windows", feature = "zeus"))]

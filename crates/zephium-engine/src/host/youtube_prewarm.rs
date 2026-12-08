@@ -153,18 +153,83 @@ pub(crate) fn canonical_youtube_watch_url(video_id: &str) -> Option<String> {
         .then(|| format!("https://www.youtube.com/watch?v={video_id}"))
 }
 
-pub(super) fn parse_youtube_watch_adoption_target(url: &str) -> Option<(String, Option<u64>)> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct YouTubeWatchTarget {
+    pub video_id: String,
+    pub mix_list: Option<String>,
+    pub start_radio: bool,
+    pub rv: Option<String>,
+    pub start_seconds: Option<u64>,
+}
+
+impl YouTubeWatchTarget {
+    pub(super) fn canonical_url(&self) -> String {
+        let mut url = format!("https://www.youtube.com/watch?v={}", self.video_id);
+        if let Some(list) = &self.mix_list {
+            url.push_str("&list=");
+            url.push_str(list);
+        }
+        if self.start_radio {
+            url.push_str("&start_radio=1");
+        }
+        if let Some(rv) = &self.rv {
+            url.push_str("&rv=");
+            url.push_str(rv);
+        }
+        url
+    }
+
+    pub(super) fn readiness_key(&self) -> String {
+        match &self.mix_list {
+            Some(list) => format!("{}|{list}", self.video_id),
+            None => self.video_id.clone(),
+        }
+    }
+}
+
+pub(super) fn parse_youtube_watch_adoption_target(url: &str) -> Option<YouTubeWatchTarget> {
     let video_id = parse_youtube_watch_video_id(url)?;
     let url = url::Url::parse(url).ok()?;
-    let mut start_seconds = None;
+    let mut target = YouTubeWatchTarget {
+        video_id,
+        mix_list: None,
+        start_radio: false,
+        rv: None,
+        start_seconds: None,
+    };
     for (key, value) in url.query_pairs() {
+        if value.is_empty() {
+            continue;
+        }
         match key.as_ref() {
-            "list" | "index" if !value.is_empty() => return None,
-            "t" if start_seconds.is_none() => start_seconds = parse_youtube_start_seconds(&value),
+            "index" => return None,
+            "list" => {
+                if target.mix_list.is_some()
+                    || !value.starts_with("RD")
+                    || !(4..=64).contains(&value.len())
+                    || !value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+                {
+                    return None;
+                }
+                target.mix_list = Some(value.into_owned());
+            }
+            "start_radio" if value == "1" => target.start_radio = true,
+            "start_radio" => return None,
+            "rv" => {
+                if target.rv.is_some() || !is_valid_youtube_video_id(&value) {
+                    return None;
+                }
+                target.rv = Some(value.into_owned());
+            }
+            "t" if target.start_seconds.is_none() => {
+                target.start_seconds = parse_youtube_start_seconds(&value);
+            }
             _ => {}
         }
     }
-    Some((video_id, start_seconds))
+    Some(target)
 }
 
 fn parse_youtube_start_seconds(mut value: &str) -> Option<u64> {
@@ -243,7 +308,7 @@ struct PrewarmControlState {
 
 pub(super) struct PendingPrewarmIntent {
     pub(super) profile: ProfileId,
-    pub(super) video_id: String,
+    pub(super) target: YouTubeWatchTarget,
     pub(super) tab: ItemId,
     pub(super) epoch: NavigationEpoch,
     pub(super) token: Arc<AtomicBool>,
@@ -252,15 +317,19 @@ pub(super) struct PendingPrewarmIntent {
 
 struct PrewarmActivity {
     video_id: String,
+    canonical_url: String,
+    readiness_key: String,
     created_at: Instant,
     last_touched: Mutex<Instant>,
     revoked: AtomicBool,
 }
 
 impl PrewarmActivity {
-    fn new(video_id: &str, now: Instant) -> Arc<Self> {
+    fn new(target: &YouTubeWatchTarget, canonical_url: String, now: Instant) -> Arc<Self> {
         Arc::new(Self {
-            video_id: video_id.to_owned(),
+            video_id: target.video_id.clone(),
+            canonical_url,
+            readiness_key: target.readiness_key(),
             created_at: now,
             last_touched: Mutex::new(now),
             revoked: AtomicBool::new(false),
@@ -486,10 +555,15 @@ impl EngineHost {
     pub(super) fn broadcast_youtube_prewarm_ready(
         &self,
         partition: Partition,
-        video_id: Option<&str>,
+        readiness_key: Option<&str>,
     ) {
-        let script = match video_id {
-            Some(id) if is_valid_youtube_video_id(id) => {
+        let script = match readiness_key {
+            Some(id)
+                if !id.is_empty()
+                    && id.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'|')
+                    }) =>
+            {
                 format!("window.__zeusPrewarmReadyId = \"{id}\";")
             }
             Some(_) => return,
@@ -533,7 +607,10 @@ impl EngineHost {
                 })
             && crate::platform::imp::current_url(&spare.view).as_deref() == Some(target.as_str())
         {
-            self.broadcast_youtube_prewarm_ready(spare.partition, Some(&prewarm.activity.video_id));
+            self.broadcast_youtube_prewarm_ready(
+                spare.partition,
+                Some(&prewarm.activity.readiness_key),
+            );
         }
     }
 
@@ -568,8 +645,9 @@ impl EngineHost {
         if self.spare.as_ref().is_some_and(|spare| {
             spare.view.youtube_prewarm.as_ref().is_some_and(|prewarm| {
                 Some(spare.partition) != partition
-                    || parse_youtube_watch_video_id(url).as_deref()
-                        != Some(prewarm.activity.video_id.as_str())
+                    || !parse_youtube_watch_adoption_target(url).is_some_and(|target| {
+                        target.canonical_url() == prewarm.activity.canonical_url
+                    })
             })
         }) {
             drop(self.take_spare_clearing_youtube_readiness());
@@ -592,7 +670,7 @@ impl EngineHost {
                 && crate::lock_retirement_gate(&retirement)
                     .allows_item_token(intent.tab, &intent.token)
         };
-        self.zeus_prewarm_youtube(intent.profile, &intent.video_id, control, can_load);
+        self.prewarm_youtube_target(intent.profile, &intent.target, control, can_load);
     }
 
     pub(crate) fn zeus_prewarm_youtube(
@@ -602,10 +680,23 @@ impl EngineHost {
         control: &PrewarmControl,
         can_load: impl Fn() -> bool + 'static,
     ) -> bool {
-        self.evict_expired_youtube_prewarm();
-        let Some(url) = canonical_youtube_watch_url(video_id) else {
+        let Some(target) = canonical_youtube_watch_url(video_id)
+            .and_then(|url| parse_youtube_watch_adoption_target(&url))
+        else {
             return false;
         };
+        self.prewarm_youtube_target(profile, &target, control, can_load)
+    }
+
+    fn prewarm_youtube_target(
+        &mut self,
+        profile: ProfileId,
+        target: &YouTubeWatchTarget,
+        control: &PrewarmControl,
+        can_load: impl Fn() -> bool + 'static,
+    ) -> bool {
+        self.evict_expired_youtube_prewarm();
+        let url = target.canonical_url();
         if !control.enabled()
             || !can_load()
             || self.memory_pressure != MemoryPressure::Normal
@@ -630,7 +721,7 @@ impl EngineHost {
                 .then_some(spare.view.youtube_prewarm.as_mut())
                 .flatten()
         }) {
-            if prewarm.activity.video_id == video_id && !prewarm.activity.expired() {
+            if prewarm.activity.canonical_url == url && !prewarm.activity.expired() {
                 let Some(expiry) = expiry_timer() else {
                     return false;
                 };
@@ -654,7 +745,7 @@ impl EngineHost {
         let Some(expiry) = expiry_timer() else {
             return false;
         };
-        let activity = PrewarmActivity::new(video_id, now);
+        let activity = PrewarmActivity::new(target, url.clone(), now);
 
         let retargeting = self.spare.as_ref().is_some_and(|spare| {
             spare.partition == partition && spare.view.youtube_prewarm.is_some()
@@ -968,7 +1059,7 @@ impl EngineHost {
         url: &str,
         bounds: Rect,
     ) -> Option<(HSTRING, Option<u64>)> {
-        let (video_id, start_seconds) = parse_youtube_watch_adoption_target(url)?;
+        let target = parse_youtube_watch_adoption_target(url)?;
         let spare = self
             .spare
             .as_ref()
@@ -977,18 +1068,20 @@ impl EngineHost {
         let prewarm = view.youtube_prewarm.as_ref()?;
         let token = prewarm.shim_token.as_ref()?;
         let epoch = view.navigation.current_committed()?;
-        let target = prewarm.navigation.0.url.borrow();
+        let canonical_url = &prewarm.activity.canonical_url;
         if prewarm.activity.expired()
-            || prewarm.activity.video_id != video_id
+            || prewarm.activity.readiness_key != target.readiness_key()
+            || *canonical_url != target.canonical_url()
             || prewarm.navigation.0.started.get().is_none()
-            || !view.navigation.matches_committed_snapshot(epoch, &target)
-            || crate::platform::imp::current_url(view).as_deref() != Some(target.as_str())
+            || !view
+                .navigation
+                .matches_committed_snapshot(epoch, canonical_url)
+            || crate::platform::imp::current_url(view).as_deref() != Some(canonical_url.as_str())
         {
             return None;
         }
-        drop(target);
         view.set_bounds(to_wry(bounds)).ok()?;
-        Some((HSTRING::from(token), start_seconds))
+        Some((HSTRING::from(token), target.start_seconds))
     }
 }
 
@@ -1006,7 +1099,10 @@ mod tests {
         let token = Arc::new(AtomicBool::new(true));
         let intent = |video_id: &str, tab| PendingPrewarmIntent {
             profile,
-            video_id: video_id.to_owned(),
+            target: parse_youtube_watch_adoption_target(
+                &canonical_youtube_watch_url(video_id).unwrap(),
+            )
+            .unwrap(),
             tab,
             epoch,
             token: token.clone(),
@@ -1018,7 +1114,7 @@ mod tests {
         assert!(!control.queue_intent(intent("Y_I_NOHVwzI", tab)));
         assert!(!control.queue_intent(intent("abcdefghijk", latest_tab)));
         let latest = control.take_pending_intent().unwrap();
-        assert_eq!(latest.video_id, "abcdefghijk");
+        assert_eq!(latest.target.video_id, "abcdefghijk");
         assert_eq!(latest.tab, latest_tab);
         assert!(control.queue_intent(intent("Y_I_NOHVwzI", tab)));
 
@@ -1055,15 +1151,41 @@ mod tests {
         for (query, seconds) in [("90", 90), ("90s", 90), ("1m30s", 90), ("1h2m3s", 3723)] {
             let url = format!("https://www.youtube.com/watch?v=Y_I_NOHVwzI&t={query}");
             assert_eq!(
-                parse_youtube_watch_adoption_target(&url),
-                Some(("Y_I_NOHVwzI".to_owned(), Some(seconds)))
+                parse_youtube_watch_adoption_target(&url)
+                    .unwrap()
+                    .start_seconds,
+                Some(seconds)
             );
         }
     }
 
     #[test]
+    fn preserves_mix_and_radio_context_when_adopting() {
+        let canonical = "https://www.youtube.com/watch?v=Y_I_NOHVwzI&list=RDY_I_NOHVwzI&start_radio=1&rv=ABCDEFGHIJK";
+        let target = parse_youtube_watch_adoption_target(&format!("{canonical}&t=90s")).unwrap();
+        assert_eq!(target.canonical_url(), canonical);
+        assert_eq!(target.readiness_key(), "Y_I_NOHVwzI|RDY_I_NOHVwzI");
+        assert_eq!(target.start_seconds, Some(90));
+
+        let radio = "https://www.youtube.com/watch?v=Y_I_NOHVwzI&start_radio=1";
+        let target = parse_youtube_watch_adoption_target(radio).unwrap();
+        assert_eq!(target.canonical_url(), radio);
+        assert_eq!(target.readiness_key(), "Y_I_NOHVwzI");
+    }
+
+    #[test]
     fn rejects_playlist_context_when_adopting() {
-        for query in ["list=PL123", "index=2", "list=&list=PL123"] {
+        for query in [
+            "list=PL123",
+            "index=2",
+            "list=&list=PL123",
+            "list=RD1",
+            "list=RD12%7C",
+            "list=RD12&index=1",
+            "list=PL123&start_radio=1",
+            "start_radio=0",
+            "rv=short",
+        ] {
             let url = format!("https://www.youtube.com/watch?v=Y_I_NOHVwzI&{query}");
             assert_eq!(parse_youtube_watch_adoption_target(&url), None);
         }

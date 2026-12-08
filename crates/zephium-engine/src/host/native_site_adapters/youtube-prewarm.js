@@ -19,31 +19,52 @@
     const watchLink = (target) =>
         target instanceof Element ? target.closest('a[href*="/watch?"]') : null;
     const currentVideoId = () => new URLSearchParams(location.search).get("v");
-    const linkVideoId = (link) => {
-        if (!link) return null;
-        const url = new URL(link.href, location.href);
-        const ids = url.searchParams.getAll("v");
-        const id = ids[0];
-        return url.origin === origin && url.pathname === "/watch"
-            && ids.length === 1 && id.length === 11 && /^[A-Za-z0-9_-]{11}$/.test(id)
-            ? id : null;
+    const videoIdPattern = /^[A-Za-z0-9_-]{11}$/;
+    const linkTarget = (link) => {
+        if (!link || !link.href.startsWith(origin + "/watch?")) return null;
+        const params = new URL(link.href).searchParams;
+        const ids = params.getAll("v");
+        const lists = params.getAll("list").filter(Boolean);
+        const radio = params.getAll("start_radio").filter(Boolean);
+        const related = params.getAll("rv").filter(Boolean);
+        if (ids.length !== 1 || !videoIdPattern.test(ids[0])
+            || params.getAll("index").some(Boolean)
+            || lists.length > 1 || lists.some((list) => !/^RD[A-Za-z0-9_-]{2,62}$/.test(list))
+            || radio.some((value) => value !== "1")
+            || related.length > 1 || related.some((id) => !videoIdPattern.test(id))) return null;
+
+        const [videoId] = ids;
+        const [list] = lists;
+        const [rv] = related;
+        const url = new URL(origin + "/watch");
+        url.searchParams.set("v", videoId);
+        if (list) url.searchParams.set("list", list);
+        if (radio.length) url.searchParams.set("start_radio", "1");
+        if (rv) url.searchParams.set("rv", rv);
+        return {
+            key: list ? videoId + "|" + list : videoId,
+            url: list || radio.length || rv ? url.href : null,
+            videoId,
+        };
     };
 
     const sent = new Map();
     let lastSent = -Infinity;
-    const sendIntent = (id) => {
-        if (!id || id === currentVideoId()) return false;
+    const sendIntent = (target) => {
+        if (!target || target.videoId === currentVideoId()) return false;
         const now = performance.now();
         if (now - lastSent < 1500) return false;
         for (const [key, time] of sent) {
             if (now - time >= 5000) sent.delete(key);
         }
-        if (sent.has(id)) return true;
-        window.chrome?.webview?.postMessage(JSON.stringify({
+        if (sent.has(target.key)) return true;
+        const message = JSON.stringify({
             type: "zeus_yt_prewarm_intent",
-            video_id: id,
-        }));
-        sent.set(id, now);
+            ...(target.url ? { url: target.url } : { video_id: target.videoId }),
+        });
+        if (new TextEncoder().encode(message).length > 256) return false;
+        window.chrome?.webview?.postMessage(message);
+        sent.set(target.key, now);
         lastSent = now;
         return true;
     };
@@ -59,8 +80,8 @@
         hovered = link;
         if (!link) return;
         hoverTimer = setTimeout(() => {
-            if (link.isConnected) sendIntent(linkVideoId(link));
-        }, 500);
+            if (link.isConnected) sendIntent(linkTarget(link));
+        }, 300);
     }, listenerOptions);
     document.addEventListener("pointerout", (event) => {
         if (!hovered || !(event.target instanceof Node) || !hovered.contains(event.target)) return;
@@ -74,15 +95,11 @@
         if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey
             || event.altKey || event.defaultPrevented) return;
         const link = watchLink(event.target);
-        const readyId = window.__zeusPrewarmReadyId;
-        if (typeof readyId !== "string" || !readyId || linkVideoId(link) !== readyId) return;
-        const href = link.href;
-        if (!href.startsWith(origin + "/watch?")) return;
-        const params = new URL(href).searchParams;
-        if (params.getAll("list").some(Boolean) || params.getAll("index").some(Boolean)) return;
+        const target = linkTarget(link);
+        if (!target || target.key !== window.__zeusPrewarmReadyId) return;
         const webview = window.chrome?.webview;
         if (typeof webview?.postMessage !== "function") return;
-        const message = JSON.stringify({ type: "zeus_yt_prewarm_adopt", url: href });
+        const message = JSON.stringify({ type: "zeus_yt_prewarm_adopt", url: link.href });
         if (new TextEncoder().encode(message).length > 256) return;
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -114,11 +131,11 @@
         }
         if (nextReported || video.paused || !Number.isFinite(video.duration)
             || video.duration <= 15 || video.duration - video.currentTime > 7) return;
-        const next = linkVideoId(document.querySelector('a.ytp-next-button[href*="/watch?"]'))
-            ?? linkVideoId(document.querySelector(
+        const next = linkTarget(document.querySelector('a.ytp-next-button[href*="/watch?"]'))
+            ?? linkTarget(document.querySelector(
                 'ytd-playlist-panel-video-renderer[selected] + ytd-playlist-panel-video-renderer a[href*="/watch?"]'
             ));
-        if (!next || next === id) return;
+        if (!next || next.videoId === id) return;
         nextReported = sendIntent(next);
     }, listenerOptions);
 })();
