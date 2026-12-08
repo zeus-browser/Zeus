@@ -1505,7 +1505,7 @@ impl Shell {
                 deadline,
                 done,
             } => {
-                let allow_uncommitted = cfg!(feature = "zeus-qa-trace");
+                let allow_uncommitted = cfg!(any(feature = "zeus-qa-trace", test));
                 let scope = if selected_source {
                     self.zeus_selected_browse_scope_with_readiness(false, allow_uncommitted)
                 } else {
@@ -1533,7 +1533,8 @@ impl Shell {
                 let space = if background {
                     Some(source.space)
                 } else {
-                    self.windows.focused().map(|window| window.space)
+                    self.zeus_preferred_main_window(Some(source.profile), true)
+                        .map(|window| window.space)
                 };
                 let tab = space.filter(|_| admitted).and_then(|space| {
                     self.open_page_tab(source.profile, space, Some(source.tab), &url, !background)

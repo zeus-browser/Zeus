@@ -7,6 +7,63 @@ use crate::BrowserPage;
 #[cfg(feature = "zeus")]
 use zephium_core::item::{BrowserOwnedTab, TabContent};
 
+#[cfg(all(feature = "zeus", test))]
+#[test]
+fn zeus_opens_and_renavigates_before_document_commit() {
+    use std::sync::{atomic::AtomicBool, mpsc::sync_channel, Arc};
+    use std::time::{Duration, Instant};
+
+    for background in [false, true] {
+        let (mut shell, _, _) = super::tests::setup_with(Arc::default());
+        shell.handle(Command::Bootstrap);
+        let source = shell
+            .zeus_selected_browse_scope_with_readiness(false, true)
+            .unwrap();
+        let state = shell.items.tab(source.tab).unwrap();
+        assert!(!state.has_view());
+        assert!(state.url.is_none());
+        assert_eq!(shell.zeus_selected_browse_scope(false), None);
+
+        let dispatch = |shell: &mut Shell, source, navigate_existing: bool, url: &str| {
+            let (send, receive) = sync_channel(1);
+            shell.handle(Command::ZeusOpenBrowseTab {
+                source,
+                selected_source: !navigate_existing,
+                url: url.into(),
+                background,
+                navigate_existing,
+                revoked: Arc::new(AtomicBool::new(false)),
+                deadline: Instant::now() + Duration::from_secs(1),
+                done: crate::TabCompletion::new(move |tab| send.send(tab).unwrap()),
+            });
+            receive.try_recv().unwrap()
+        };
+        let url = "https://example.test/open";
+        let tab = dispatch(&mut shell, source, false, url).unwrap();
+        assert_ne!(tab, source.tab);
+        assert_eq!(
+            shell.windows.focused().unwrap().active,
+            Some(if background { source.tab } else { tab })
+        );
+        assert!(shell.items.tab(tab).unwrap().has_view());
+        let request = shell.items.pending_navigation_request(tab).unwrap();
+        shell.handle(Command::Engine(EngineEvent::LoadingChanged {
+            id: tab,
+            loading: true,
+        }));
+        assert_eq!(shell.zeus_browse_scope_for_tab(source.profile, tab), None);
+        let pending = shell
+            .zeus_browse_scope_for_tab_with_readiness(source.profile, tab, true)
+            .unwrap();
+        assert_eq!(pending, crate::ZeusSelectedBrowseScope { tab, ..source });
+        assert_eq!(
+            dispatch(&mut shell, pending, true, "https://example.test/follow-up"),
+            Some(tab)
+        );
+        assert_ne!(shell.items.pending_navigation_request(tab), Some(request));
+    }
+}
+
 impl Shell {
     /// QA-only authoritative selected ordinary Browse scope, with no page
     /// bytes, URL, navigation identity, consent or model-visible output.
@@ -62,18 +119,19 @@ impl Shell {
                 }
                 self.zeus_browse_tab_scope(window, window.space, tab, allow_uncommitted)
             };
-            return self
-                .residency
-                .recent
-                .iter()
-                .rev()
-                .copied()
-                .find_map(candidate_scope)
-                .or_else(|| {
-                    self.keyboard_tabs(window.space)
-                        .into_iter()
-                        .find_map(candidate_scope)
-                });
+            return window.active.and_then(candidate_scope).or_else(|| {
+                self.residency
+                    .recent
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find_map(candidate_scope)
+                    .or_else(|| {
+                        self.keyboard_tabs(window.space)
+                            .into_iter()
+                            .find_map(candidate_scope)
+                    })
+            });
         }
         let tab = window.active?;
         if self
@@ -127,7 +185,7 @@ impl Shell {
     }
 
     #[cfg(feature = "zeus")]
-    fn zeus_preferred_main_window(
+    pub(super) fn zeus_preferred_main_window(
         &self,
         profile: Option<ProfileId>,
         require_focused: bool,
@@ -329,10 +387,21 @@ impl Shell {
             return None;
         }
         let state = self.items.tab(tab)?;
-        if state.content != zephium_core::item::TabContent::Web
-            || (!(allow_uncommitted && cfg!(feature = "zeus-qa-trace"))
-                && !self.zeus_has_committed_http_document(tab, state))
-        {
+        let eligible = if allow_uncommitted && cfg!(any(feature = "zeus-qa-trace", test)) {
+            !matches!(
+                state.content,
+                TabContent::ExtensionOwned
+                    | TabContent::BrowserOwned(
+                        BrowserOwnedTab::Work
+                            | BrowserOwnedTab::Settings
+                            | BrowserOwnedTab::History
+                            | BrowserOwnedTab::Downloads
+                    )
+            )
+        } else {
+            self.zeus_has_committed_http_document(tab, state)
+        };
+        if !eligible {
             return None;
         }
         Some(crate::ZeusSelectedBrowseScope {

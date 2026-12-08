@@ -441,6 +441,7 @@ impl ControlCall<'_> {
         let action = state.action(&self.revoked)?;
         action.selected = Some(scope);
         action.explicit_tab = explicit_tab;
+        action.page_navigation = false;
         Some(())
     }
 
@@ -912,6 +913,12 @@ fn navigation_receipt(
     }
 }
 
+fn pending_open_receipt(tab: ItemId, background: bool) -> PageValue {
+    let mut out = json!({"ok":true,"action":"open_tab","background":background,"loading":true});
+    navigation_receipt(&mut out, tab, None);
+    out
+}
+
 fn navigated_receipt(
     name: &str,
     out: PageValue,
@@ -1027,10 +1034,12 @@ pub(super) async fn dispatch_page_operation(
     );
     let incidental = matches!(name.as_str(), "click" | "type" | "press_key" | "batch");
     let can_navigate = lifecycle || incidental;
+    let wait_for_ready = target.explicit_tab()
+        && matches!(name.as_str(), "wait_for_selector" | "wait_for_condition");
     let capture_beyond_viewport = arguments["capture_beyond_viewport"]
         .as_bool()
         .unwrap_or(false);
-    if can_navigate {
+    if can_navigate || wait_for_ready {
         let _ = call.permit_page_navigation(scope, target.explicit_tab() || open.is_some());
     } else {
         let _ = call.select_target(scope, target.explicit_tab());
@@ -1040,11 +1049,33 @@ pub(super) async fn dispatch_page_operation(
     }
     *observed_tab = Some(scope.tab);
     let engine = work.developer_engine();
-    let before = if open.is_none() && target.query(shell).await == Some(scope) {
+    let readiness_deadline = wait_for_ready.then(|| {
+        Instant::now() + super::zeus_model_developer_tools::page_action_budget(&arguments)
+    });
+    let mut before = if open.is_none() && target.query(shell).await == Some(scope) {
         witness(engine, scope).await
     } else {
         None
     };
+    if let Some(readiness_deadline) = readiness_deadline {
+        while before.is_none() && Instant::now() < readiness_deadline {
+            tokio::time::sleep_until(
+                readiness_deadline
+                    .min(Instant::now() + Duration::from_millis(40))
+                    .into(),
+            )
+            .await;
+            if let Some(error) = page_scope_error_if_changed(work, shell, call, target, scope).await
+            {
+                return error;
+            }
+            before = committed_page(shell, engine, target, scope)
+                .await
+                .map(|(id, _)| id);
+        }
+        // Once there is a document, normal document-change revocation applies.
+        let _ = call.select_target(scope, true);
+    }
     let baseline_url = if (can_navigate || name == "wait_for_condition") && before.is_some() {
         tab_row(shell, profile, scope.tab)
             .await
@@ -1056,12 +1087,13 @@ pub(super) async fn dispatch_page_operation(
         return error;
     }
     let shell_navigation = open.is_some() || (name == "navigate" && before.is_none());
-    let deadline = Instant::now()
-        + if shell_navigation {
-            APPLY_TIMEOUT
-        } else {
-            super::zeus_model_developer_tools::page_action_budget(&arguments)
-        };
+    let deadline = if shell_navigation {
+        Instant::now() + APPLY_TIMEOUT
+    } else {
+        readiness_deadline.unwrap_or_else(|| {
+            Instant::now() + super::zeus_model_developer_tools::page_action_budget(&arguments)
+        })
+    };
     let mut result = None;
     let mut tab = scope.tab;
     let mut delivery_target = target;
@@ -1286,16 +1318,21 @@ pub(super) async fn dispatch_page_operation(
                     .await
                     .unwrap_or(out);
             }
-            let mut out = if name == "open_tab" {
-                result.unwrap_or_else(failure)
+            let out = if let Some(background) = open {
+                // The shell admitted the open. The native document is still
+                // awaiting readiness and can be targeted by tab ID.
+                pending_open_receipt(tab, background)
             } else {
-                page_failure(
+                let mut out = page_failure(
                     "readiness_timeout",
                     "Target tab did not reach a committed document before the readiness deadline.",
-                )
+                );
+                navigation_receipt(&mut out, tab, None);
+                out
             };
-            navigation_receipt(&mut out, tab, None);
-            return out;
+            return page_scope_error_if_changed(work, shell, call, delivery_target, delivery_scope)
+                .await
+                .unwrap_or(out);
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
@@ -1573,6 +1610,18 @@ impl NativeControlTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_tab_readiness_deadline_reports_the_admitted_tab_as_loading() {
+        let tab = ItemId::generate();
+        assert_eq!(
+            pending_open_receipt(tab, false),
+            json!({
+                "ok": true, "action": "open_tab", "background": false,
+                "tab_id": tab, "committed": false, "loading": true
+            })
+        );
+    }
 
     fn scope() -> WorkScope {
         WorkScope {
