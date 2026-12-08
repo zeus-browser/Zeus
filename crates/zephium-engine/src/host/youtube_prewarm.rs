@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler;
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_8;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_core::{Interface, HSTRING};
 use wry::WebViewExtWindows;
 use zephium_core::geometry::Rect;
@@ -18,6 +19,13 @@ use super::resources::{NativeResourceAdmissionError, NativeResourceClass};
 use super::{EngineHost, ObservedView, Spare};
 
 pub(crate) const PREWARM_IDLE_TTL: Duration = Duration::from_secs(30);
+pub(crate) const PREWARM_RETARGET_COOLDOWN: Duration = Duration::from_millis(1500);
+const PREWARM_FALLBACK_BOUNDS: Rect = Rect {
+    x: 0.0,
+    y: 0.0,
+    width: 1280.0,
+    height: 720.0,
+};
 pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
 (() => {
     if (location.origin !== "https://www.youtube.com" || window !== window.top) return;
@@ -31,37 +39,73 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
     Object.defineProperty(prototype, 'hidden', {...hidden, get: () => false});
 
     let prewarmActive = true;
-    const paused = new Set();
+    const held = new WeakSet();
+    const heldRefs = new Set();
+    const seekingGuard = new WeakSet();
     const muted = new Set();
-    const events = ['loadstart', 'loadeddata', 'canplay', 'timeupdate'];
-    const hold = (event) => {
+    const watched = new Set();
+    const watchEvents = ['canplay', 'timeupdate'];
+    const mediaEvents = ['loadstart', 'loadeddata', 'play'];
+    const unwatch = (video) => {
+        if (!watched.delete(video)) return;
+        for (const type of watchEvents) video.removeEventListener(type, onBuffer);
+    };
+    const hold = (video) => {
+        if (!prewarmActive || held.has(video)) return;
+        const buffered = video.buffered;
+        if (!(video.readyState >= 3 && buffered && buffered.length > 0
+            && buffered.end(0) >= 1.5)) return;
+        held.add(video);
+        heldRefs.add(video);
+        unwatch(video);
+        video.pause();
+        if (!seekingGuard.has(video) && !video.seeking && video.currentTime > 0.25) {
+            seekingGuard.add(video);
+            video.currentTime = 0;
+        }
+    };
+    const onBuffer = (event) => hold(event.currentTarget);
+    const onMedia = (event) => {
         const video = event.target;
         if (!prewarmActive || !(video instanceof HTMLVideoElement)) return;
-        if (!video.muted) {
+        if ((event.type === 'loadstart' || event.type === 'play') && !video.muted) {
             muted.add(video);
             video.muted = true;
         }
-        if (video.readyState >= 3 || (video.buffered && video.buffered.length > 0)) {
-            paused.add(video);
-            video.pause();
-            if (video.currentTime !== 0) video.currentTime = 0;
+        if (held.has(video)) {
+            if (event.type === 'play' && !video.paused) video.pause();
+            return;
         }
+        if (!watched.has(video)) {
+            watched.add(video);
+            for (const type of watchEvents) video.addEventListener(type, onBuffer);
+        }
+        hold(video);
     };
-    for (const type of events) document.addEventListener(type, hold, true);
+    for (const type of mediaEvents) document.addEventListener(type, onMedia, true);
 
-    window.__zeusPrewarmPromote = () => {
+    window.__zeusPrewarmPromote = (startSeconds) => {
         prewarmActive = false;
-        for (const type of events) document.removeEventListener(type, hold, true);
+        for (const type of mediaEvents) document.removeEventListener(type, onMedia, true);
+        for (const video of watched) unwatch(video);
         Object.defineProperty(prototype, 'visibilityState', visibility);
         Object.defineProperty(prototype, 'hidden', hidden);
         delete window.__zeusPrewarmPromote;
         for (const video of muted) video.muted = false;
-        for (const video of paused) {
+        for (const video of heldRefs) {
             if (!video.isConnected) continue;
-            if (video.paused && video.currentTime <= 1) video.play().catch(() => {});
+            if (typeof startSeconds === "number" && Number.isFinite(startSeconds) && startSeconds > 0) {
+                video.currentTime = startSeconds;
+            }
+            if (video.paused) video.play().catch((error) => {
+                if (error?.name === 'NotAllowedError') {
+                    video.muted = true;
+                    video.play().catch(() => {});
+                }
+            });
         }
         muted.clear();
-        paused.clear();
+        heldRefs.clear();
     };
 })();
 "#;
@@ -95,20 +139,30 @@ pub(crate) fn canonical_youtube_watch_url(video_id: &str) -> Option<String> {
 pub(super) struct PrewarmNavigation(Rc<PrewarmNavigationState>);
 
 struct PrewarmNavigationState {
-    url: String,
+    url: RefCell<String>,
     armed: Cell<bool>,
     started: Cell<Option<wry::NavigationId>>,
     finished: Cell<bool>,
 }
 
 impl PrewarmNavigation {
+    fn reset(&self, url: &str) {
+        url.clone_into(&mut self.0.url.borrow_mut());
+        self.0.armed.set(true);
+        self.0.started.set(None);
+        self.0.finished.set(false);
+    }
+
     pub(super) fn admit_once(&self, target: &str) -> bool {
-        target == self.0.url && self.0.armed.replace(false)
+        target == self.0.url.borrow().as_str() && self.0.armed.replace(false)
     }
 
     pub(super) fn observe(&self, event: &wry::NavigationEvent) {
         use wry::NavigationEventPhase;
-        if event.phase == NavigationEventPhase::Started && event.url == self.0.url {
+        if event.phase == NavigationEventPhase::Started
+            && event.url == self.0.url.borrow().as_str()
+            && !self.0.armed.get()
+        {
             self.0.started.set(Some(event.id));
             self.0.finished.set(false);
         } else if self.0.started.get() == Some(event.id) {
@@ -130,6 +184,7 @@ pub(crate) struct PrewarmControl(Mutex<PrewarmControlState>);
 struct PrewarmControlState {
     disabled: bool,
     activity: Weak<PrewarmActivity>,
+    last_retarget_at: Option<Instant>,
 }
 
 struct PrewarmActivity {
@@ -140,6 +195,15 @@ struct PrewarmActivity {
 }
 
 impl PrewarmActivity {
+    fn new(video_id: &str, now: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            video_id: video_id.to_owned(),
+            created_at: now,
+            last_touched: Mutex::new(now),
+            revoked: AtomicBool::new(false),
+        })
+    }
+
     fn expired(&self) -> bool {
         self.revoked.load(Ordering::Acquire)
             || self
@@ -152,6 +216,19 @@ impl PrewarmActivity {
 }
 
 impl PrewarmControl {
+    fn begin_retarget(&self, now: Instant) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if state.disabled
+            || state
+                .last_retarget_at
+                .is_some_and(|last| now.saturating_duration_since(last) < PREWARM_RETARGET_COOLDOWN)
+        {
+            return false;
+        }
+        state.last_retarget_at = Some(now);
+        true
+    }
+
     pub(crate) fn enabled(&self) -> bool {
         !self
             .0
@@ -195,8 +272,7 @@ impl PrewarmControl {
     }
 }
 
-/// Metadata lives on the existing warm controller so profile erasure, policy
-/// replacement, pressure release, and renderer retirement own it as a spare.
+/// Metadata for the hidden controller's current watch navigation.
 pub(super) struct YouTubePrewarm {
     activity: Arc<PrewarmActivity>,
     navigation: PrewarmNavigation,
@@ -217,6 +293,18 @@ fn set_muted(view: &ObservedView, muted: bool) -> Option<()> {
     observer.set_muted(muted);
     // SAFETY: the profile's controller is owned by the current WebView2 STA.
     unsafe { core.SetIsMuted(muted) }.ok()
+}
+
+fn navigate_prewarm(view: &ObservedView, navigation: &PrewarmNavigation, url: &str) -> bool {
+    navigation.reset(url);
+    let Some(epoch) = view.navigation.begin(url) else {
+        return false;
+    };
+    if view.load_url(url).is_ok() {
+        return true;
+    }
+    view.navigation.fail_synchronous(epoch);
+    false
 }
 
 impl EngineHost {
@@ -281,15 +369,15 @@ impl EngineHost {
             return false;
         };
         let now = Instant::now();
-        let Some(expiry) = expiry_timer() else {
-            return false;
-        };
         if let Some(prewarm) = self.spare.as_mut().and_then(|spare| {
             (spare.partition == partition)
                 .then_some(spare.view.youtube_prewarm.as_mut())
                 .flatten()
         }) {
             if prewarm.activity.video_id == video_id && !prewarm.activity.expired() {
+                let Some(expiry) = expiry_timer() else {
+                    return false;
+                };
                 *prewarm
                     .activity
                     .last_touched
@@ -298,13 +386,74 @@ impl EngineHost {
                 prewarm.expiry = expiry;
                 return true;
             }
+            // Let the existing asynchronous registration settle before trying
+            // to send this controller to a different watch page.
+            if prewarm.shim_token.is_none() {
+                return false;
+            }
+        }
+        if !control.begin_retarget(now) {
+            return false;
+        }
+        let Some(expiry) = expiry_timer() else {
+            return false;
+        };
+        let activity = PrewarmActivity::new(video_id, now);
+
+        if let Some(spare) = self
+            .spare
+            .as_mut()
+            .filter(|spare| spare.partition == partition)
+        {
+            if let Some(prewarm) = spare
+                .view
+                .youtube_prewarm
+                .as_mut()
+                .filter(|prewarm| prewarm.shim_token.is_some())
+            {
+                if !control.publish(&activity) {
+                    return false;
+                }
+                prewarm.activity = activity;
+                prewarm.expiry = expiry;
+                let navigation = prewarm.navigation.clone();
+                if navigate_prewarm(&spare.view, &navigation, &url) {
+                    return true;
+                }
+                self.spare = None;
+                self.collect_pending_windows_cleanup_debts();
+                return false;
+            }
         }
 
-        self.spare = None;
+        drop(self.spare.take());
+        self.collect_pending_windows_cleanup_debts();
+        if self.windows_view_admission_blocked(profile) {
+            return false;
+        }
+        let bounds = self
+            .views
+            .iter()
+            .filter(|(id, _)| {
+                self.partitions.get(id) == Some(&partition)
+                    && self.stages.values().any(|stage| stage.wants_visible(**id))
+            })
+            .find_map(|(_, view)| {
+                let bounds = view.view.bounds().ok()?;
+                // SAFETY: This live WebView owns the child window on this STA.
+                let dpi = unsafe { GetDpiForWindow(view.view.hwnd()) };
+                if dpi == 0 {
+                    return None;
+                }
+                let size = bounds.size.to_logical::<f64>(f64::from(dpi) / 96.0);
+                (size.width > 0.0 && size.height > 0.0)
+                    .then(|| Rect::new(0.0, 0.0, size.width, size.height))
+            })
+            .unwrap_or(PREWARM_FALLBACK_BOUNDS);
         let id = ItemId::generate();
         let cell = Rc::new(Cell::new(id));
         let navigation = PrewarmNavigation(Rc::new(PrewarmNavigationState {
-            url,
+            url: RefCell::new(url),
             armed: Cell::new(false),
             started: Cell::new(None),
             finished: Cell::new(false),
@@ -313,24 +462,20 @@ impl EngineHost {
             cell.clone(),
             partition,
             "about:blank",
-            Rect::default(),
+            bounds,
             EventPermit::inactive(),
             NativeViewPurpose::YouTubePrewarm(navigation.clone()),
         ) else {
             return false;
         };
         if !can_load() || set_muted(&view, true).is_none() {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
             return false;
         }
         // build_view installs the current native blocker and document-start
         // scriptlets before returning this hidden controller.
         let core = view.view.webview();
-        let activity = Arc::new(PrewarmActivity {
-            video_id: video_id.to_owned(),
-            created_at: now,
-            last_touched: Mutex::new(now),
-            revoked: AtomicBool::new(false),
-        });
         let callback = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
             move |error, token| {
                 let token = error.ok().map(|()| token).filter(|token| !token.is_empty());
@@ -350,6 +495,8 @@ impl EngineHost {
         .is_err()
             || !control.publish(&activity)
         {
+            drop(view);
+            self.collect_pending_windows_cleanup_debts();
             return false;
         }
         view.youtube_prewarm = Some(YouTubePrewarm {
@@ -379,15 +526,12 @@ impl EngineHost {
         let Some(prewarm) = spare.view.youtube_prewarm.as_mut() else {
             return;
         };
-        let url = &prewarm.navigation.0.url;
         if let Some(token) = token.filter(|_| can_load && !prewarm.activity.expired()) {
-            if let Some(epoch) = spare.view.navigation.begin(url) {
-                prewarm.shim_token = Some(token);
-                prewarm.navigation.0.armed.set(true);
-                if spare.view.view.load_url(url).is_ok() {
-                    return;
-                }
-                spare.view.navigation.fail_synchronous(epoch);
+            prewarm.shim_token = Some(token);
+            let navigation = prewarm.navigation.clone();
+            let url = navigation.0.url.borrow().clone();
+            if navigate_prewarm(&spare.view, &navigation, &url) {
+                return;
             }
         }
         self.spare = None;
@@ -411,7 +555,7 @@ impl EngineHost {
         let prewarm = view.youtube_prewarm.take()?;
         let token = prewarm.shim_token?;
         let epoch = view.navigation.current_committed()?;
-        let target = &prewarm.navigation.0.url;
+        let target = &*prewarm.navigation.0.url.borrow();
         if prewarm.activity.expired()
             || !prewarm.navigation.0.finished.get()
             || !view.navigation.matches_committed_snapshot(epoch, target)
@@ -485,11 +629,45 @@ mod tests {
             "window !== window.top",
             "visibilityState",
             "hidden",
+            "const held = new WeakSet()",
+            "const heldRefs = new Set()",
+            "const seekingGuard = new WeakSet()",
+            "held.has(video)",
+            "held.add(video)",
+            "buffered.end(0) >= 1.5",
+            "unwatch(video)",
+            "!video.seeking && video.currentTime > 0.25",
             "currentTime = 0",
-            "__zeusPrewarmPromote",
+            "__zeusPrewarmPromote = (startSeconds)",
+            "Number.isFinite(startSeconds) && startSeconds > 0",
+            "video.currentTime = startSeconds",
+            "error?.name === 'NotAllowedError'",
+            "video.muted = true;\n                    video.play().catch(() => {})",
         ] {
             assert!(PREWARM_DOCUMENT_START_SHIM.contains(marker), "{marker}");
         }
+        assert_eq!(
+            PREWARM_DOCUMENT_START_SHIM
+                .matches("currentTime = 0")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn retarget_cooldown_applies_across_requests() {
+        let control = PrewarmControl::default();
+        let now = Instant::now();
+        assert_eq!(PREWARM_RETARGET_COOLDOWN, Duration::from_millis(1500));
+        assert!(control.begin_retarget(now));
+        assert!(!control.begin_retarget(now + Duration::from_millis(1499)));
+        assert!(control.begin_retarget(now + PREWARM_RETARGET_COOLDOWN));
+        assert!(!control.begin_retarget(now + PREWARM_RETARGET_COOLDOWN));
+    }
+
+    #[test]
+    fn fallback_bounds_have_a_nonzero_viewport() {
+        assert_eq!(PREWARM_FALLBACK_BOUNDS, Rect::new(0.0, 0.0, 1280.0, 720.0));
     }
 
     #[test]
@@ -501,7 +679,7 @@ mod tests {
     fn inactive_navigation_grant_admits_only_the_requested_url_once() {
         let url = canonical_youtube_watch_url("Y_I_NOHVwzI").unwrap();
         let navigation = PrewarmNavigation(Rc::new(PrewarmNavigationState {
-            url: url.clone(),
+            url: RefCell::new(url.clone()),
             armed: Cell::new(false),
             started: Cell::new(None),
             finished: Cell::new(false),
@@ -511,5 +689,13 @@ mod tests {
         assert!(!navigation.admit_once("https://example.com/"));
         assert!(navigation.admit_once(&url));
         assert!(!navigation.admit_once(&url));
+
+        let next = canonical_youtube_watch_url("ABCDEFGHIJK").unwrap();
+        navigation.0.finished.set(true);
+        navigation.reset(&next);
+        assert!(!navigation.0.finished.get());
+        assert!(!navigation.admit_once(&url));
+        assert!(navigation.admit_once(&next));
+        assert!(!navigation.admit_once(&next));
     }
 }

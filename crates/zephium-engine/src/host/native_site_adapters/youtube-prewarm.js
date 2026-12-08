@@ -1,6 +1,12 @@
-(() => {
+(function install() {
     const origin = "https://www.youtube.com";
-    if (window !== window.top || location.origin !== origin) return;
+    if (window !== window.top || location.origin !== origin
+        || typeof window.__zeusPrewarmPromote !== "undefined") return;
+    // WebView2 can run this adapter before the prewarm document-start shim.
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", install, { once: true });
+        return;
+    }
 
     const installed = Symbol.for("zeus.youtube-prewarm");
     if (window[installed]) return;
@@ -19,39 +25,48 @@
     };
 
     const sent = new Map();
+    let lastSent = -Infinity;
     const sendIntent = (id) => {
-        if (!id || id === currentVideoId()) return;
+        if (!id || id === currentVideoId()) return false;
         const now = performance.now();
+        if (now - lastSent < 1500) return false;
         for (const [key, time] of sent) {
             if (now - time >= 5000) sent.delete(key);
         }
-        if (sent.has(id)) return;
+        if (sent.has(id)) return true;
         window.chrome?.webview?.postMessage(JSON.stringify({
             type: "zeus_yt_prewarm_intent",
             video_id: id,
         }));
         sent.set(id, now);
+        lastSent = now;
+        return true;
     };
 
     let hovered = null;
     let hoverTimer;
     const listenerOptions = { capture: true, passive: true };
+    const cancelHover = () => clearTimeout(hoverTimer);
     document.addEventListener("pointerover", (event) => {
         const link = event.target instanceof Element ? event.target.closest(watchLink) : null;
         if (link === hovered) return;
-        clearTimeout(hoverTimer);
+        cancelHover();
         hovered = link;
-        const id = linkVideoId(link);
-        if (!id || id === currentVideoId()) return;
+        if (!link) return;
         hoverTimer = setTimeout(() => {
-            if (link.isConnected && linkVideoId(link) === id) sendIntent(id);
-        }, 250);
+            if (link.isConnected) sendIntent(linkVideoId(link));
+        }, 500);
     }, listenerOptions);
     document.addEventListener("pointerout", (event) => {
         if (!hovered || !(event.target instanceof Node) || !hovered.contains(event.target)) return;
         if (event.relatedTarget instanceof Node && hovered.contains(event.relatedTarget)) return;
-        clearTimeout(hoverTimer);
+        cancelHover();
         hovered = null;
+    }, listenerOptions);
+    document.addEventListener("pointerdown", cancelHover, listenerOptions);
+    document.addEventListener("click", cancelHover, listenerOptions);
+    document.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") cancelHover();
     }, listenerOptions);
 
     let activeId;
@@ -79,7 +94,6 @@
                 'ytd-playlist-panel-video-renderer[selected] + ytd-playlist-panel-video-renderer a[href*="/watch?"]'
             ));
         if (!next || next === id) return;
-        sendIntent(next);
-        nextReported = true;
+        nextReported = sendIntent(next);
     }, listenerOptions);
 })();
