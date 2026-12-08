@@ -224,6 +224,7 @@ const CDP_OPS: &[&str] = &[
     "subscribe",
     "inspect_targets",
     "runtime_metrics",
+    "heap_gc_probe",
     "discover_domains",
     "list_contexts",
 ];
@@ -310,6 +311,46 @@ struct CdpCommand {
     session_id: Option<String>,
 }
 
+struct CdpSnapshotOptions {
+    persist: bool,
+    run_id: Option<String>,
+    nav_id: Option<String>,
+    turn_count: Option<u64>,
+    arm_label: Option<String>,
+}
+
+impl CdpSnapshotOptions {
+    fn parse(args: &Value, persist_default: bool) -> Option<Self> {
+        if args.as_object()?.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "op" | "persist" | "run_id" | "nav_id" | "turn_count" | "arm_label"
+            )
+        }) {
+            return None;
+        }
+        let tag = |key, max_chars| match args.get(key) {
+            None => Some(None),
+            Some(value) => {
+                let value = value.as_str()?;
+                (value.chars().count() <= max_chars).then(|| Some(value.to_owned()))
+            }
+        };
+        Some(Self {
+            persist: args
+                .get("persist")
+                .map_or(Some(persist_default), Value::as_bool)?,
+            run_id: tag("run_id", 96)?,
+            nav_id: tag("nav_id", 96)?,
+            turn_count: match args.get("turn_count") {
+                None => None,
+                Some(value) => Some(value.as_u64()?),
+            },
+            arm_label: tag("arm_label", 64)?,
+        })
+    }
+}
+
 enum CdpRequest {
     Call(CdpCommand),
     Subscribe {
@@ -323,7 +364,8 @@ enum CdpRequest {
         stop_on_error: bool,
     },
     InspectTargets,
-    RuntimeMetrics,
+    RuntimeMetrics(CdpSnapshotOptions),
+    HeapGcProbe(CdpSnapshotOptions),
     DiscoverDomains {
         session_id: Option<String>,
     },
@@ -407,7 +449,8 @@ fn parse_cdp(args: &Value) -> Option<CdpRequest> {
             })
         }
         "inspect_targets" if fields.len() == 1 => Some(CdpRequest::InspectTargets),
-        "runtime_metrics" if fields.len() == 1 => Some(CdpRequest::RuntimeMetrics),
+        "runtime_metrics" => CdpSnapshotOptions::parse(args, false).map(CdpRequest::RuntimeMetrics),
+        "heap_gc_probe" => CdpSnapshotOptions::parse(args, true).map(CdpRequest::HeapGcProbe),
         "discover_domains"
             if fields
                 .keys()
@@ -1327,11 +1370,16 @@ fn tool_definitions(browser_control: bool) -> Vec<WorkModelTool> {
         });
         tools.push(WorkModelTool {
             name: CDP.into(),
-            description: "Chrome DevTools Protocol (CDP) diagnostics for ordinary Zeus QA Browse tabs. Use discover_domains to query the live runtime and list_contexts to find frames and linked targets. Use call, batch, or subscribe with an attached session ID for child targets. inspect_targets and runtime_metrics provide diagnostic summaries. Requires Developer full permission and browser control.".into(),
+            description: "Chrome DevTools Protocol (CDP) diagnostics for ordinary Zeus QA Browse tabs. Use discover_domains to query the live runtime and list_contexts to find frames and linked targets. Use call, batch, or subscribe with an attached session ID for child targets. runtime_metrics samples renderer performance, heap and DOM counters. heap_gc_probe collects garbage and compares heap and DOM counters before and after collection. Requires Developer full permission and browser control.".into(),
             schema: json!({
                 "type":"object",
                 "properties":{
                     "op":{"type":"string","enum":CDP_OPS},
+                    "persist":{"type":"boolean","description":"Store a research event. Defaults to false for runtime_metrics and true for heap_gc_probe."},
+                    "run_id":{"type":"string","maxLength":96,"description":"Optional run tag for runtime_metrics or heap_gc_probe."},
+                    "nav_id":{"type":"string","maxLength":96,"description":"Optional navigation tag for runtime_metrics or heap_gc_probe."},
+                    "turn_count":{"type":"integer","minimum":0,"description":"Optional turn count for runtime_metrics or heap_gc_probe."},
+                    "arm_label":{"type":"string","maxLength":64,"description":"Optional experiment arm for runtime_metrics or heap_gc_probe."},
                     "tab_id":{"type":"string","maxLength":26,"description":TAB_ID_DESCRIPTION},
                     "method":{"type":"string","maxLength":128,"description":"CDP method name (e.g. CSS.getComputedStyleForNode, Media.enable, DOM.getDocument)."},
                     "params":{"type":"object","description":"Optional CDP method parameters object."},
@@ -2354,7 +2402,7 @@ fn capabilities_report(
         health.unwrap_or_default();
     let (max_responses, max_failures) = WebviewEngine::ZEUS_NETWORK_CAPTURE_LIMITS;
     let hints = json!({
-        "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*","batch","inspect_targets","runtime_metrics","discover_domains","list_contexts"],
+        "zeus_cdp":["Target.getTargets","Debugger.*","Profiler.*","Network.*","batch","inspect_targets","runtime_metrics","heap_gc_probe","discover_domains","list_contexts"],
         "zeus_probes":probes::OPS,
         "zeus_ab_experiment":[
             "metric_script","stop_condition_script","target_ok_script","clear_cache","disable_cache",
@@ -2468,7 +2516,7 @@ fn capabilities_report(
             "network_domain":"Root Network subscriptions use a scoped lease. The engine reserves Network enable, disable and buffer configuration on all sessions.",
             "recommended_domains":[
                 "Network","DOM","CSS","Accessibility","Runtime","Debugger","Profiler",
-                "HeapProfiler","Performance","Media","Emulation","Page","Target","Log"
+                "HeapProfiler","Memory","Performance","Media","Emulation","Page","Target","Log"
             ]
         },
         "native_controls":{
@@ -2754,7 +2802,7 @@ where
                 frames.as_ref(),
             ))
         }
-        CdpRequest::RuntimeMetrics => {
+        CdpRequest::RuntimeMetrics(options) => {
             call("Performance.enable")
                 .await?
                 .ok_or("Performance metrics could not be enabled.")?;
@@ -2762,7 +2810,33 @@ where
                 .await?
                 .ok_or("Performance metrics are unavailable.")?;
             let heap = call("Runtime.getHeapUsage").await?;
-            Ok(runtime_metrics_summary(&metrics, heap.as_ref()))
+            let dom = call("Memory.getDOMCounters").await?;
+            let mut reply = runtime_metrics_summary(
+                runs_store::epoch_ms(),
+                &metrics,
+                heap.as_ref(),
+                dom.as_ref(),
+            );
+            persist_cdp_snapshot(&mut reply, &options, persistence, "renderer_perf_snapshot");
+            Ok(reply)
+        }
+        CdpRequest::HeapGcProbe(options) => {
+            let heap_before = call("Runtime.getHeapUsage").await?;
+            let dom_before = call("Memory.getDOMCounters").await?;
+            call("HeapProfiler.enable").await?;
+            let gc_ok = call("HeapProfiler.collectGarbage").await?.is_some();
+            let heap_after = call("Runtime.getHeapUsage").await?;
+            let dom_after = call("Memory.getDOMCounters").await?;
+            let mut reply = heap_gc_probe_summary(
+                runs_store::epoch_ms(),
+                heap_before.as_ref(),
+                heap_after.as_ref(),
+                dom_before.as_ref(),
+                dom_after.as_ref(),
+                gc_ok,
+            );
+            persist_cdp_snapshot(&mut reply, &options, persistence, "heap_gc_probe");
+            Ok(reply)
         }
         _ => unreachable!("single calls and subscriptions use their existing dispatch"),
     }
@@ -2817,7 +2891,40 @@ fn inspect_target_summary(
     })
 }
 
-fn runtime_metrics_summary(metrics: &Value, heap: Option<&Value>) -> Value {
+fn persist_cdp_snapshot(
+    reply: &mut Value,
+    options: &CdpSnapshotOptions,
+    persistence: Option<(runs_store::Scope, ZeusNativeDocumentWitness)>,
+    event_kind: &str,
+) {
+    if !options.persist {
+        return;
+    }
+    let result = persistence
+        .ok_or_else(|| "Research scope is unavailable.".to_owned())
+        .and_then(|(scope, _)| {
+            let mut event = reply.clone();
+            event["layer"] = json!("cdp");
+            event["sub_kind"] = json!(event_kind);
+            event["run_id"] = json!(options.run_id);
+            event["nav_id"] = json!(options.nav_id);
+            event["turn_count"] = json!(options.turn_count);
+            event["arm_label"] = json!(options.arm_label);
+            let scope_key = runs_store::research_scope_key(scope);
+            research_db()?.append_event(&scope_key, options.run_id.as_deref(), &event)
+        });
+    reply["persisted"] = json!(result.is_ok());
+    if let Err(error) = result {
+        reply["persist_error"] = json!(error);
+    }
+}
+
+fn runtime_metrics_summary(
+    epoch_ms: u64,
+    metrics: &Value,
+    heap: Option<&Value>,
+    dom: Option<&Value>,
+) -> Value {
     let metrics: serde_json::Map<String, Value> = metrics["metrics"]
         .as_array()
         .into_iter()
@@ -2839,7 +2946,47 @@ fn runtime_metrics_summary(metrics: &Value, heap: Option<&Value>) -> Value {
         .filter_map(|key| Some((key.to_owned(), json!(heap[key].as_number()?))))
         .collect::<serde_json::Map<String, Value>>()
     });
-    json!({"ok":true,"op":"runtime_metrics","metrics":metrics,"heap":heap})
+    json!({
+        "ok":true,"op":"runtime_metrics","epoch_ms":epoch_ms,
+        "metrics":metrics,"heap":heap,"dom_counters":dom,
+    })
+}
+
+fn heap_gc_probe_summary(
+    epoch_ms: u64,
+    heap_before: Option<&Value>,
+    heap_after: Option<&Value>,
+    dom_before: Option<&Value>,
+    dom_after: Option<&Value>,
+    gc_ok: bool,
+) -> Value {
+    fn counter(reply: Option<&Value>, key: &str) -> Option<u64> {
+        let value = reply?.get(key)?;
+        value.as_u64().or_else(|| {
+            let number = value.as_f64()?;
+            (number >= 0.0 && number < u64::MAX as f64 && number.fract() == 0.0)
+                .then_some(number as u64)
+        })
+    }
+
+    let before = counter(heap_before, "usedSize");
+    let after = counter(heap_after, "usedSize");
+    let pair = before.zip(after);
+    json!({
+        "ok":true,"op":"heap_gc_probe","epoch_ms":epoch_ms,"gc_collected":gc_ok,
+        "heap_before_bytes":before,
+        "heap_after_bytes":after,
+        "gc_reclaimed_bytes":pair.map(|(before, after)| before.saturating_sub(after)),
+        "heap_delta_bytes":pair.and_then(|(before, after)| i64::try_from(i128::from(after) - i128::from(before)).ok()),
+        "heap_total_before_bytes":counter(heap_before, "totalSize"),
+        "heap_total_after_bytes":counter(heap_after, "totalSize"),
+        "dom_nodes_before":counter(dom_before, "nodes"),
+        "dom_nodes_after":counter(dom_after, "nodes"),
+        "js_event_listeners_before":counter(dom_before, "jsEventListeners"),
+        "js_event_listeners_after":counter(dom_after, "jsEventListeners"),
+        "documents_before":counter(dom_before, "documents"),
+        "documents_after":counter(dom_after, "documents"),
+    })
 }
 
 async fn observe(
@@ -2910,7 +3057,8 @@ async fn observe(
     if let Request::Cdp(
         request @ (CdpRequest::Batch { .. }
         | CdpRequest::InspectTargets
-        | CdpRequest::RuntimeMetrics),
+        | CdpRequest::RuntimeMetrics(_)
+        | CdpRequest::HeapGcProbe(_)),
     ) = request
     {
         let cdp_scope = (scope.profile, Some(context.work()));
@@ -3460,7 +3608,10 @@ async fn dispatch_owner_bridge_tool(
             }
             if matches!(
                 cdp_req,
-                CdpRequest::Batch { .. } | CdpRequest::InspectTargets | CdpRequest::RuntimeMetrics
+                CdpRequest::Batch { .. }
+                    | CdpRequest::InspectTargets
+                    | CdpRequest::RuntimeMetrics(_)
+                    | CdpRequest::HeapGcProbe(_)
             ) {
                 let permit = work
                     .developer_control
@@ -4548,9 +4699,127 @@ mod tests {
         ));
         assert!(matches!(
             parse_cdp(&json!({"op":"runtime_metrics"})),
-            Some(CdpRequest::RuntimeMetrics)
+            Some(CdpRequest::RuntimeMetrics(CdpSnapshotOptions {
+                persist: false,
+                run_id: None,
+                nav_id: None,
+                turn_count: None,
+                arm_label: None,
+            }))
         ));
         assert!(parse_cdp(&json!({"op":"inspect_targets","params":{}})).is_none());
+    }
+
+    #[test]
+    fn zeus_model_cdp_parses_snapshot_tags() {
+        assert!(matches!(
+            parse_cdp(&json!({"op":"runtime_metrics","persist":true,"run_id":"r1",
+                "turn_count":12,"arm_label":"baseline_raw"})),
+            Some(CdpRequest::RuntimeMetrics(CdpSnapshotOptions {
+                persist: true, run_id: Some(run), nav_id: None,
+                turn_count: Some(12), arm_label: Some(arm),
+            })) if run == "r1" && arm == "baseline_raw"
+        ));
+        assert!(matches!(
+            parse_cdp(&json!({"op":"heap_gc_probe","persist":true,"run_id":"r1","nav_id":"n1",
+                "turn_count":20,"arm_label":"baseline_raw"})),
+            Some(CdpRequest::HeapGcProbe(CdpSnapshotOptions {
+                persist: true, run_id: Some(run), nav_id: Some(nav),
+                turn_count: Some(20), arm_label: Some(arm),
+            })) if run == "r1" && nav == "n1" && arm == "baseline_raw"
+        ));
+        assert!(matches!(
+            parse_cdp(&json!({"op":"heap_gc_probe"})),
+            Some(CdpRequest::HeapGcProbe(CdpSnapshotOptions {
+                persist: true,
+                ..
+            }))
+        ));
+        for args in [
+            json!({"op":"runtime_metrics","run_id":"r".repeat(97)}),
+            json!({"op":"runtime_metrics","nav_id":"n".repeat(97)}),
+            json!({"op":"heap_gc_probe","arm_label":"a".repeat(65)}),
+            json!({"op":"heap_gc_probe","turn_count":-1}),
+            json!({"op":"heap_gc_probe","persist":"true"}),
+        ] {
+            assert!(parse_cdp(&args).is_none(), "{args}");
+        }
+    }
+
+    #[test]
+    fn zeus_model_cdp_heap_gc_summary_preserves_counters() {
+        let before = json!({"usedSize":67_108_864_u64,"totalSize":134_217_728_u64});
+        let after = json!({"usedSize":33_554_432.0,"totalSize":67_108_864_u64});
+        let dom_before = json!({"nodes":100,"jsEventListeners":12,"documents":2});
+        let dom_after = json!({"nodes":80,"jsEventListeners":0,"documents":1});
+        let report = heap_gc_probe_summary(
+            123,
+            Some(&before),
+            Some(&after),
+            Some(&dom_before),
+            Some(&dom_after),
+            true,
+        );
+        assert_eq!(
+            report,
+            json!({
+                "ok":true,"op":"heap_gc_probe","epoch_ms":123,"gc_collected":true,
+                "heap_before_bytes":67_108_864,"heap_after_bytes":33_554_432,
+                "gc_reclaimed_bytes":33_554_432,"heap_delta_bytes":-33_554_432,
+                "heap_total_before_bytes":134_217_728,"heap_total_after_bytes":67_108_864,
+                "dom_nodes_before":100,"dom_nodes_after":80,
+                "js_event_listeners_before":12,"js_event_listeners_after":0,
+                "documents_before":2,"documents_after":1,
+            })
+        );
+        let report = heap_gc_probe_summary(123, None, Some(&after), None, None, false);
+        for field in [
+            "heap_before_bytes",
+            "heap_total_before_bytes",
+            "gc_reclaimed_bytes",
+            "heap_delta_bytes",
+            "dom_nodes_before",
+            "dom_nodes_after",
+            "js_event_listeners_before",
+            "js_event_listeners_after",
+            "documents_before",
+            "documents_after",
+        ] {
+            assert_eq!(report.get(field), Some(&Value::Null), "{field}");
+        }
+        assert_eq!(report["gc_collected"], false);
+    }
+
+    #[test]
+    fn zeus_model_cdp_runtime_summary_preserves_numeric_metrics() {
+        let names = [
+            "Nodes",
+            "JSEventListeners",
+            "JSHeapUsedSize",
+            "JSHeapTotalSize",
+            "LayoutCount",
+            "LayoutDuration",
+            "RecalcStyleCount",
+            "RecalcStyleDuration",
+            "ScriptDuration",
+            "TaskDuration",
+        ];
+        let metrics = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| json!({"name":name,"value":index as f64 + 0.25}))
+            .collect::<Vec<_>>();
+        let heap = json!({"usedSize":64,"totalSize":128});
+        let dom = json!({"nodes":8,"jsEventListeners":4,"documents":1});
+        let report =
+            runtime_metrics_summary(123, &json!({"metrics":metrics}), Some(&heap), Some(&dom));
+        assert_eq!(report["epoch_ms"], 123);
+        assert_eq!(report["heap"], heap);
+        assert_eq!(report["dom_counters"], dom);
+        assert_eq!(report["metrics"].as_object().unwrap().len(), names.len());
+        for (index, name) in names.into_iter().enumerate() {
+            assert_eq!(report["metrics"][name], index as f64 + 0.25);
+        }
     }
 
     #[test]
@@ -4700,7 +4969,7 @@ mod tests {
 
         let mut methods = Vec::new();
         let report = cdp_sequence(
-            CdpRequest::RuntimeMetrics,
+            parse_cdp(&json!({"op":"runtime_metrics"})).unwrap(),
             None,
             |CdpCommand { method, .. }| {
                 methods.push(method.clone());
@@ -4709,7 +4978,7 @@ mod tests {
                     "Performance.getMetrics" => {
                         Some(json!({"result":{"metrics":[{"name":"TaskDuration","value":0.25}]}}))
                     }
-                    "Runtime.getHeapUsage" => None,
+                    "Runtime.getHeapUsage" | "Memory.getDOMCounters" => None,
                     _ => panic!("unexpected command"),
                 }))
             },
@@ -4721,11 +4990,14 @@ mod tests {
             [
                 "Performance.enable",
                 "Performance.getMetrics",
-                "Runtime.getHeapUsage"
+                "Runtime.getHeapUsage",
+                "Memory.getDOMCounters",
             ]
         );
         assert_eq!(report["metrics"], json!({"TaskDuration":0.25}));
         assert_eq!(report["heap"], Value::Null);
+        assert_eq!(report["dom_counters"], Value::Null);
+        assert!(report.get("persisted").is_none());
     }
 
     #[test]
