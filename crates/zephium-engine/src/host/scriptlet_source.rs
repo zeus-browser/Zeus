@@ -76,17 +76,29 @@ impl EngineHost {
     }
 }
 
+#[cfg(all(target_os = "windows", feature = "zeus", feature = "zeus-qa-trace"))]
+fn canonical_scriptlet_key(name: &str) -> String {
+    name.chars()
+        .filter(|&ch| !matches!(ch, '-' | '_'))
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
 /// Consume only the generated dispatch table. The blocker emits one
 /// adblock-rust try/catch block per call, with all arguments JS-escaped on its
 /// single call line. Keep the original program if that format ever changes.
 #[cfg(all(target_os = "windows", feature = "zeus", feature = "zeus-qa-trace"))]
-fn trace_filter_dispatch(program: &str) -> Option<String> {
+fn trace_filter_dispatch(program: &str, disabled_names: &[String]) -> Option<String> {
     let (header, dispatch) = program.rsplit_once("\nconst runs = [")?;
     let (runs, tail) = dispatch.split_once("];\nruns[entry]();\n")?;
     if tail != "})();\n})();\n" {
         return None;
     }
     let runs = runs.strip_prefix("function () {\n")?.strip_suffix("\n}")?;
+    let disabled_keys: Vec<_> = disabled_names
+        .iter()
+        .map(|name| canonical_scriptlet_key(name))
+        .collect();
     let mut traced = format!("{header}\nconst runs = [");
     for (index, calls) in runs.split("\n},\nfunction () {\n").enumerate() {
         if index != 0 {
@@ -115,6 +127,14 @@ fn trace_filter_dispatch(program: &str) -> Option<String> {
             }
             if registered.insert(name) {
                 writeln!(traced, "__zt('{name}','registered');").ok()?;
+            }
+            if !disabled_keys.is_empty() && disabled_keys.contains(&canonical_scriptlet_key(name)) {
+                writeln!(
+                    invocations,
+                    "__qaRecord({{ scriptlet: '{name}', phase: 'skipped_by_override', status: 'skipped', reason: 'disabled_scriptlets_override' }});"
+                )
+                .ok()?;
+                continue;
             }
             let watched_key = if name == "zephiumSetConstant" {
                 serde_json::Deserializer::from_str(args)
@@ -323,7 +343,7 @@ const __ztMutation = (scriptlet, target, op, before_preview, after_preview, meta
                 let filter = if filter_scriptlets.is_empty() {
                     String::new()
                 } else {
-                    trace_filter_dispatch(filter_scriptlets).unwrap_or_else(|| {
+                    trace_filter_dispatch(filter_scriptlets, disabled_names).unwrap_or_else(|| {
                         format!(
                             "__qaFilterEntered = true;\n{filter_scriptlets}\n__qaRecord({{scriptlet:'filter_scriptlets', phase:'invoked', status:'unknown', reason:'unrecognized_dispatch'}});"
                         )
@@ -491,6 +511,34 @@ mod tests {
 
     #[cfg(feature = "zeus-qa-trace")]
     #[test]
+    fn individual_filter_scriptlet_override_preserves_other_calls() {
+        let filter = concat!(
+            "(function () {\n(function () {\nconst entry = 0;\n",
+            "const runs = [function () {\n",
+            "try {\nzephiumPlayerMarker()\n} catch ( e ) { }\n",
+            "try {\nzephiumJsonPruneFetchResponse(\"ads\")\n} catch ( e ) { }\n",
+            "try {\nzephiumSetConstant(\"qaFlag\",\"true\")\n} catch ( e ) { }\n",
+            "}];\nruns[entry]();\n})();\n})();\n",
+        );
+
+        for name in [
+            "zephiumPlayerMarker",
+            "zephium-player-marker",
+            "zephium_player_marker",
+        ] {
+            let source = bundle(Some(filter), [], &[name.to_owned()]).unwrap();
+            assert!(!source.contains("zephiumPlayerMarker("), "{name}");
+            assert!(source.contains(
+                "__qaRecord({ scriptlet: 'zephiumPlayerMarker', phase: 'skipped_by_override', status: 'skipped', reason: 'disabled_scriptlets_override' });"
+            ), "{name}");
+            assert!(source.contains(r#"__qaInvoke('zephiumJsonPruneFetchResponse', function __qaInvokeFilter() { return zephiumJsonPruneFetchResponse("ads"); }, null)"#));
+            assert!(source.contains(r#"__qaInvoke('zephiumSetConstant', function __qaInvokeFilter() { return zephiumSetConstant("qaFlag","true"); }, "qaFlag")"#));
+            assert!(source.contains("runs[entry]();"));
+        }
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
     fn generated_source_traces_scriptlet_mutations() {
         let source = bundle(Some(""), [], &[]).unwrap();
         assert!(source.contains("phase: 'mutation', target, op, before_preview, after_preview"));
@@ -511,7 +559,7 @@ mod tests {
         )])
         .unwrap();
         let filter = policy.scriptlet_program().unwrap();
-        assert!(trace_filter_dispatch(filter).is_some());
+        assert!(trace_filter_dispatch(filter, &[]).is_some());
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("generated-scriptlets.js");
         let original = temp.path().join("original-scriptlets.js");
