@@ -12,6 +12,19 @@ use crate::navigation_epoch::{NavigationEpoch, NavigationEpochTracker};
 use super::permits::{navigation_callback_matches, EventPermit};
 use super::{EngineHost, NavigationSnapshot};
 
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+fn sync_youtube_web_message_enabled(view: &super::ObservedView, url: &str) {
+    if let Some(receiver) = &view.youtube_prewarm_receiver {
+        // SAFETY: the view and its registration are live on the owning STA.
+        let _ = unsafe {
+            receiver.core.Settings().and_then(|settings| {
+                settings
+                    .SetIsWebMessageEnabled(super::construction::is_youtube_web_message_origin(url))
+            })
+        };
+    }
+}
+
 pub(super) fn bounded_title(title: &str) -> String {
     zephium_core::item::sanitize_page_title(title)
 }
@@ -384,6 +397,10 @@ impl EngineHost {
             }
             let announce = !view.presentable && view.presentation_announced != Some(epoch);
             if announce {
+                #[cfg(all(target_os = "windows", feature = "zeus"))]
+                if view.navigation.is_current(epoch) {
+                    sync_youtube_web_message_enabled(view, &url);
+                }
                 view.presentation_announced = Some(epoch);
             }
             announce

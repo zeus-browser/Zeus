@@ -16,6 +16,8 @@ use super::profiles::{
 use super::resources::{NativeResourceAdmissionError, NativeResourceClass};
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 use super::Spare;
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+use super::YouTubePrewarmReceiver;
 use super::{EngineHost, ObservedView};
 
 use std::cell::Cell;
@@ -39,6 +41,13 @@ use zephium_core::ports::engine::{EngineEvent, Partition, RunAt, UserScript, Wor
 use objc2::rc::Retained;
 #[cfg(target_os = "windows")]
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Environment;
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+pub(super) fn is_youtube_web_message_origin(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https" && url.host_str() == Some("www.youtube.com") && url.port().is_none()
+    })
+}
 
 #[cfg(all(target_os = "windows", feature = "zeus"))]
 fn parse_youtube_prewarm_intent_message(origin: &str, body: &str) -> Option<String> {
@@ -77,7 +86,7 @@ fn install_youtube_prewarm_receiver(
     permit: EventPermit,
     navigation: NavigationEpochTracker,
     authority: Arc<crate::NativeOpenAuthority>,
-) -> windows::core::Result<()> {
+) -> windows::core::Result<YouTubePrewarmReceiver> {
     use webview2_com::WebMessageReceivedEventHandler;
     use windows::core::PWSTR;
     use wry::WebViewExtWindows;
@@ -136,18 +145,35 @@ fn install_youtube_prewarm_receiver(
         }));
         Ok(())
     }));
-    // SAFETY: the controller is live on its owning STA. Register the dedicated
-    // receiver before enabling web messages, keeping host objects disabled.
+    // SAFETY: the controller is live on its owning STA.
     unsafe {
-        let settings = core.Settings()?;
+        core.Settings()?.SetIsWebMessageEnabled(false)?;
         let mut token = 0;
         core.add_WebMessageReceived(&handler, &mut token)?;
-        if let Err(error) = settings.SetIsWebMessageEnabled(true) {
-            let _ = core.remove_WebMessageReceived(token);
-            return Err(error);
-        }
+        Ok(YouTubePrewarmReceiver { core, token })
     }
-    Ok(())
+}
+
+#[cfg(all(test, target_os = "windows", feature = "zeus"))]
+#[test]
+fn youtube_web_messages_require_the_exact_https_origin() {
+    for url in [
+        "https://www.youtube.com/watch?v=Y_I_NOHVwzI",
+        "https://www.youtube.com/",
+        "https://www.youtube.com:443/",
+    ] {
+        assert!(is_youtube_web_message_origin(url), "{url}");
+    }
+    for url in [
+        "https://example.com",
+        "http://www.youtube.com/",
+        "https://music.youtube.com/",
+        "https://www.youtube.com.evil.com/",
+        "https://www.youtube.com:444/",
+        "not a URL",
+    ] {
+        assert!(!is_youtube_web_message_origin(url), "{url}");
+    }
 }
 
 #[cfg(all(test, target_os = "windows", feature = "zeus"))]
@@ -350,7 +376,13 @@ impl EngineHost {
             }
         }
         #[cfg(any(not(all(unix, not(target_os = "macos"))), test))]
-        if let Some(mut spare) = self.spare.take_if(|s| s.partition == partition) {
+        if let Some(mut spare) = self.spare.take_if(|s| {
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            if s.view.youtube_prewarm.is_some() {
+                return false;
+            }
+            s.partition == partition
+        }) {
             if let Err(error) = spare
                 .view
                 .native_resource
@@ -810,6 +842,9 @@ impl EngineHost {
         purpose: NativeViewPurpose,
     ) -> Option<ObservedView> {
         let report_failure = purpose.reports_failure();
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let install_youtube_receiver = matches!(purpose, NativeViewPurpose::Tab)
+            && !matches!(partition, Partition::Ephemeral(_));
         #[cfg(all(target_os = "windows", feature = "zeus"))]
         let prewarm = match &purpose {
             NativeViewPurpose::YouTubePrewarm(navigation) => Some(navigation.clone()),
@@ -1380,6 +1415,12 @@ impl EngineHost {
         let navigation_app_link = app_link.clone();
         #[cfg(all(target_os = "windows", feature = "zeus"))]
         let prewarm_admission = prewarm.clone();
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let youtube_message_settings = Rc::new(std::cell::OnceCell::<
+            webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings,
+        >::new());
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let navigation_message_settings = youtube_message_settings.clone();
         let mut builder = builder
             .with_bounds(to_wry(bounds))
             // Construction itself may enter a native message loop. On
@@ -1456,6 +1497,20 @@ impl EngineHost {
                 #[cfg(target_os = "windows")]
                 if admitted && top_refused(target.as_str(), false) {
                     return false;
+                }
+                #[cfg(all(target_os = "windows", feature = "zeus"))]
+                if admitted {
+                    if let Some(settings) = navigation_message_settings.get() {
+                        // Settings for the incoming document must be set in
+                        // NavigationStarting, before WebView2 loads it.
+                        if unsafe {
+                            settings.SetIsWebMessageEnabled(is_youtube_web_message_origin(&target))
+                        }
+                        .is_err()
+                        {
+                            return false;
+                        }
+                    }
                 }
                 #[cfg(target_os = "windows")]
                 if admitted {
@@ -2678,16 +2733,25 @@ impl EngineHost {
         )
         .ok();
         #[cfg(all(target_os = "windows", feature = "zeus"))]
-        if !matches!(partition, Partition::Ephemeral(_)) {
-            let _ = install_youtube_prewarm_receiver(
+        let youtube_prewarm_receiver = if install_youtube_receiver {
+            install_youtube_prewarm_receiver(
                 &view,
                 partition.profile(),
                 id.clone(),
                 event_permit.clone(),
                 navigation.clone(),
                 self.native_open_authority.clone(),
-            );
-        }
+            )
+            .and_then(|receiver| {
+                // SAFETY: the controller is live on its owning STA.
+                let settings = unsafe { receiver.core.Settings()? };
+                let _ = youtube_message_settings.set(settings);
+                Ok(receiver)
+            })
+            .ok()
+        } else {
+            None
+        };
         // Private windows never get the Ask panel's reader.
         #[cfg(all(feature = "agentic-browser", target_os = "windows"))]
         if !matches!(partition, Partition::Ephemeral(_)) {
@@ -3066,6 +3130,8 @@ impl EngineHost {
             return None;
         }
         Some(ObservedView {
+            #[cfg(all(target_os = "windows", feature = "zeus"))]
+            youtube_prewarm_receiver,
             #[cfg(all(target_os = "windows", feature = "zeus"))]
             youtube_prewarm: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]

@@ -190,6 +190,8 @@ struct Spare {
 // first. Platform observers never strongly capture this wrapper or WebView.
 struct ObservedView {
     #[cfg(all(target_os = "windows", feature = "zeus"))]
+    youtube_prewarm_receiver: Option<YouTubePrewarmReceiver>,
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
     youtube_prewarm: Option<youtube_prewarm::YouTubePrewarm>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     automatic_pip_sequence: Rc<Cell<u64>>,
@@ -399,6 +401,8 @@ impl Drop for ObservedView {
         // rejected even if the shell reuses the same logical ItemId.
         self.event_permit.revoke();
         self.navigation.revoke();
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        drop(self.youtube_prewarm_receiver.take());
         #[cfg(target_os = "macos")]
         self.file_uploads.cancel();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -441,6 +445,8 @@ impl ObservedView {
         use wry::WebViewExtWindows;
         self.event_permit.revoke();
         self.navigation.revoke();
+        #[cfg(feature = "zeus")]
+        drop(self.youtube_prewarm_receiver.take());
         let policy_cleanup_failed = self
             .content_policy_registration
             .take()
@@ -452,6 +458,20 @@ impl ObservedView {
             .err()
             .map(|debt| OwnedWindowsCleanupDebt::new(debt, self.native_resource.take()));
         (debt, policy_cleanup_failed)
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+pub(super) struct YouTubePrewarmReceiver {
+    core: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2,
+    token: i64,
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
+impl Drop for YouTubePrewarmReceiver {
+    fn drop(&mut self) {
+        // SAFETY: the registration belongs to this core on the owning STA.
+        let _ = unsafe { self.core.remove_WebMessageReceived(self.token) };
     }
 }
 
