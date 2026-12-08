@@ -154,10 +154,30 @@ function zephiumPlayerMarker(markers, hold, excuse, holdMs, premium, blockText, 
                 const app = document.querySelector('ytd-app');
                 if (app && typeof app.dispatchEvent === 'function') {
                     const start = Math.max(0, Math.floor(at));
-                    const url = start > 0
+                    const params = new URLSearchParams(location.search);
+                    let url = start > 0
                         ? `/watch?v=${encodeURIComponent(id)}&t=${start}s`
                         : `/watch?v=${encodeURIComponent(id)}`;
                     const watchEndpoint = start > 0 ? { videoId: id, startTimeSeconds: start } : { videoId: id };
+                    if (params.get('v') === id) {
+                        const list = params.get('list');
+                        const index = params.get('index');
+                        const startRadio = params.get('start_radio');
+                        if (list) {
+                            url += `&list=${encodeURIComponent(list)}`;
+                            watchEndpoint.playlistId = list;
+                        }
+                        if (index) {
+                            url += `&index=${encodeURIComponent(index)}`;
+                            const position = Number(index);
+                            if (index.trim() !== '' && Number.isInteger(position) && position >= 0) {
+                                watchEndpoint.index = position;
+                            }
+                        }
+                        if (startRadio) {
+                            url += `&start_radio=${encodeURIComponent(startRadio)}`;
+                        }
+                    }
                     app.dispatchEvent(new CustomEvent('yt-navigate', {
                         bubbles: true,
                         composed: true,
@@ -357,6 +377,10 @@ function zephiumPlayerMarker(markers, hold, excuse, holdMs, premium, blockText, 
     };
     const watch = () => {
         navigating = undefined;
+        if (!watching()) {
+            stop();
+            return;
+        }
         if (!active) {
             return;
         }
@@ -388,7 +412,8 @@ function zephiumPlayerMarker(markers, hold, excuse, holdMs, premium, blockText, 
         }
     }, true);
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
+        if (document.visibilityState === 'visible' && watching()
+            && !(played && document.getElementById('movie_player')?.querySelector?.('video')?.paused === true)) {
             watch();
         }
     });
