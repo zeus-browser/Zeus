@@ -98,6 +98,12 @@ fn youtube_message_string(raw: windows::core::PWSTR, limit: usize) -> Option<Str
 }
 
 #[cfg(all(target_os = "windows", feature = "zeus"))]
+thread_local! {
+    static YOUTUBE_PREWARM_INTENT_TIMER: RefCell<Option<crate::platform::imp::ContentPolicyTimeout>> =
+        const { RefCell::new(None) };
+}
+
+#[cfg(all(target_os = "windows", feature = "zeus"))]
 pub(super) fn install_youtube_prewarm_receiver(
     view: &wry::WebView,
     profile: zephium_core::ids::ProfileId,
@@ -106,6 +112,8 @@ pub(super) fn install_youtube_prewarm_receiver(
     navigation: NavigationEpochTracker,
     authority: Arc<crate::NativeOpenAuthority>,
 ) -> windows::core::Result<YouTubePrewarmReceiver> {
+    use super::youtube_prewarm::PendingPrewarmIntent;
+    use std::time::Duration;
     use webview2_com::WebMessageReceivedEventHandler;
     use windows::core::PWSTR;
     use wry::WebViewExtWindows;
@@ -147,38 +155,65 @@ pub(super) fn install_youtube_prewarm_receiver(
         let control = crate::lock_retirement_gate(&retirement)
             .youtube_prewarm
             .clone();
-        if matches!(&message, YouTubePrewarmMessage::Intent(_)) && !control.enabled() {
-            return Ok(());
-        }
+        let url = match message {
+            YouTubePrewarmMessage::Adopt(url) => url,
+            YouTubePrewarmMessage::Intent(video_id) => {
+                if !control.queue_intent(PendingPrewarmIntent {
+                    profile,
+                    video_id,
+                    tab,
+                    epoch,
+                    token,
+                    navigation: navigation.clone(),
+                }) {
+                    return Ok(());
+                }
+                let scheduled_control = control.clone();
+                let accepted = (authority.dispatch)(Box::new(move || {
+                    let timer_control = scheduled_control.clone();
+                    // A posted dispatch alone can run inside a COM message pump.
+                    // Defer controller creation to a low-priority WM_TIMER.
+                    let timer = crate::platform::imp::schedule_browser_timeout(
+                        Duration::from_millis(25),
+                        move || {
+                            let drain_control = timer_control.clone();
+                            if !super::dispatch::try_with(move |host| {
+                                host.drain_pending_youtube_prewarm(&drain_control, &retirement);
+                            }) {
+                                let _ = timer_control.take_pending_intent();
+                            }
+                        },
+                    );
+                    if timer.is_none() {
+                        let _ = scheduled_control.take_pending_intent();
+                    }
+                    YOUTUBE_PREWARM_INTENT_TIMER.with(|slot| slot.replace(timer));
+                }));
+                if !accepted {
+                    let _ = control.take_pending_intent();
+                }
+                return Ok(());
+            }
+        };
         let navigation = navigation.clone();
-        // WebView2 creation can pump messages. Leave the COM callback first.
         (authority.dispatch)(Box::new(move || {
             super::best_effort_with(move |host| {
-                let can_load = move || {
-                    navigation.current() == Some(epoch)
-                        && navigation.current_committed() == Some(epoch)
-                        && crate::lock_retirement_gate(&retirement).allows_item_token(tab, &token)
-                };
-                match message {
-                    YouTubePrewarmMessage::Intent(video_id) => {
-                        host.zeus_prewarm_youtube(profile, &video_id, &control, can_load);
-                    }
-                    YouTubePrewarmMessage::Adopt(url) => {
-                        if !can_load() {
-                            return;
-                        }
-                        if host.adopt_youtube_prewarm_into_tab(tab, &url) {
-                            control.record_in_tab_adoption();
-                            return;
-                        }
-                        control.record_adopt_fallback();
-                        if let Some(view) = host.views.get(&tab) {
-                            view.navigation.release_auth_cleanup();
-                            if let Some(epoch) = view.navigation.begin(&url) {
-                                if view.load_url(&url).is_err() {
-                                    view.navigation.fail_synchronous(epoch);
-                                }
-                            }
+                if navigation.current() != Some(epoch)
+                    || navigation.current_committed() != Some(epoch)
+                    || !crate::lock_retirement_gate(&retirement).allows_item_token(tab, &token)
+                {
+                    return;
+                }
+                if host.adopt_youtube_prewarm_into_tab(tab, &url) {
+                    control.record_in_tab_adoption();
+                    return;
+                }
+                control.record_adopt_fallback();
+                if let Some(view) = host.views.get(&tab) {
+                    view.navigation.release_auth_cleanup();
+                    if let Some(epoch) = view.navigation.begin(&url) {
+                        if view.load_url(&url).is_err() {
+                            view.navigation.fail_synchronous(epoch);
                         }
                     }
                 }
@@ -924,6 +959,8 @@ impl EngineHost {
             NativeViewPurpose::YouTubePrewarm(navigation) => Some(navigation.clone()),
             _ => None,
         };
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let is_youtube_prewarm = prewarm.is_some();
         let popup_opener = match purpose {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             NativeViewPurpose::NativeTab(opener) => Some(opener),
@@ -2830,6 +2867,18 @@ impl EngineHost {
             })
             .ok()
         } else {
+            if is_youtube_prewarm {
+                // SAFETY: the controller is live on its owning STA.
+                let settings = unsafe {
+                    wry::WebViewExtWindows::webview(&view)
+                        .Settings()
+                        .and_then(|settings| {
+                            settings.SetIsWebMessageEnabled(false)?;
+                            Ok(settings)
+                        })
+                };
+                let _ = youtube_message_settings.set(settings.ok()?);
+            }
             None
         };
         // Private windows never get the Ask panel's reader.

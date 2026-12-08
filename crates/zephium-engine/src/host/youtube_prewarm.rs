@@ -13,6 +13,8 @@ use zephium_core::geometry::Rect;
 use zephium_core::ids::{ItemId, ProfileId};
 use zephium_core::ports::engine::{MemoryPressure, Partition};
 
+use crate::navigation_epoch::{NavigationEpoch, NavigationEpochTracker};
+
 use super::construction::{
     install_youtube_prewarm_receiver, is_youtube_web_message_origin, to_wry, NativeViewPurpose,
 };
@@ -230,11 +232,22 @@ pub(crate) struct PrewarmControl(Mutex<PrewarmControlState>);
 #[derive(Default)]
 struct PrewarmControlState {
     disabled: bool,
+    pending_intent: Option<PendingPrewarmIntent>,
+    intent_scheduled: bool,
     activity: Weak<PrewarmActivity>,
     last_retarget_at: Option<Instant>,
     adopted_new_tab_count: u64,
     adopted_in_tab_count: u64,
     adopt_fallback_count: u64,
+}
+
+pub(super) struct PendingPrewarmIntent {
+    pub(super) profile: ProfileId,
+    pub(super) video_id: String,
+    pub(super) tab: ItemId,
+    pub(super) epoch: NavigationEpoch,
+    pub(super) token: Arc<AtomicBool>,
+    pub(super) navigation: NavigationEpochTracker,
 }
 
 struct PrewarmActivity {
@@ -266,6 +279,25 @@ impl PrewarmActivity {
 }
 
 impl PrewarmControl {
+    pub(super) fn queue_intent(&self, intent: PendingPrewarmIntent) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        if state.disabled {
+            return false;
+        }
+        state.pending_intent = Some(intent);
+        if state.intent_scheduled {
+            return false;
+        }
+        state.intent_scheduled = true;
+        true
+    }
+
+    pub(super) fn take_pending_intent(&self) -> Option<PendingPrewarmIntent> {
+        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        state.intent_scheduled = false;
+        state.pending_intent.take()
+    }
+
     fn begin_retarget(&self, now: Instant) -> bool {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         if state.disabled
@@ -291,6 +323,7 @@ impl PrewarmControl {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         state.disabled = !enabled;
         if !enabled {
+            state.pending_intent = None;
             if let Some(activity) = state.activity.upgrade() {
                 activity.revoked.store(true, Ordering::Release);
             }
@@ -352,7 +385,7 @@ pub(super) struct YouTubePrewarm {
 
 impl Drop for YouTubePrewarm {
     fn drop(&mut self) {
-        let Some(partition) = self.readiness_partition else {
+        let Some(partition) = self.readiness_partition.take() else {
             return;
         };
         // The shared spare can also be dropped by profile and host lifecycle code.
@@ -395,11 +428,18 @@ fn set_muted(view: &ObservedView, muted: bool) -> Option<()> {
 }
 
 fn navigate_prewarm(view: &ObservedView, navigation: &PrewarmNavigation, url: &str) -> bool {
+    if !is_youtube_web_message_origin(url) {
+        return false;
+    }
+    let Some(settings) = view.youtube_message_settings.get() else {
+        return false;
+    };
     navigation.reset(url);
     let Some(epoch) = view.navigation.begin(url) else {
         return false;
     };
-    if view.load_url(url).is_ok() {
+    // SAFETY: the prewarm controller and settings are live on the owning STA.
+    if unsafe { settings.SetIsWebMessageEnabled(true) }.is_ok() && view.load_url(url).is_ok() {
         return true;
     }
     view.navigation.fail_synchronous(epoch);
@@ -535,6 +575,24 @@ impl EngineHost {
             drop(self.take_spare_clearing_youtube_readiness());
             self.collect_pending_windows_cleanup_debts();
         }
+    }
+
+    pub(super) fn drain_pending_youtube_prewarm(
+        &mut self,
+        control: &PrewarmControl,
+        retirement: &Arc<Mutex<crate::RetirementGate>>,
+    ) {
+        let Some(intent) = control.take_pending_intent() else {
+            return;
+        };
+        let retirement = retirement.clone();
+        let can_load = move || {
+            intent.navigation.current() == Some(intent.epoch)
+                && intent.navigation.current_committed() == Some(intent.epoch)
+                && crate::lock_retirement_gate(&retirement)
+                    .allows_item_token(intent.tab, &intent.token)
+        };
+        self.zeus_prewarm_youtube(intent.profile, &intent.video_id, control, can_load);
     }
 
     pub(crate) fn zeus_prewarm_youtube(
@@ -937,6 +995,39 @@ impl EngineHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalesces_pending_intents_and_rearms_after_take() {
+        let control = PrewarmControl::default();
+        let navigation = NavigationEpochTracker::new();
+        let epoch = navigation.begin("https://www.youtube.com/").unwrap();
+        let profile = ProfileId::generate();
+        let tab = ItemId::generate();
+        let token = Arc::new(AtomicBool::new(true));
+        let intent = |video_id: &str, tab| PendingPrewarmIntent {
+            profile,
+            video_id: video_id.to_owned(),
+            tab,
+            epoch,
+            token: token.clone(),
+            navigation: navigation.clone(),
+        };
+        let latest_tab = ItemId::generate();
+
+        assert!(control.queue_intent(intent("Y_I_NOHVwzI", tab)));
+        assert!(!control.queue_intent(intent("Y_I_NOHVwzI", tab)));
+        assert!(!control.queue_intent(intent("abcdefghijk", latest_tab)));
+        let latest = control.take_pending_intent().unwrap();
+        assert_eq!(latest.video_id, "abcdefghijk");
+        assert_eq!(latest.tab, latest_tab);
+        assert!(control.queue_intent(intent("Y_I_NOHVwzI", tab)));
+
+        control.set_enabled(false);
+        assert!(!control.queue_intent(intent("abcdefghijk", latest_tab)));
+        assert!(control.take_pending_intent().is_none());
+        control.set_enabled(true);
+        assert!(control.queue_intent(intent("Y_I_NOHVwzI", tab)));
+    }
 
     #[test]
     fn status_counts_adoption_outcomes() {
