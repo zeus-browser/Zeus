@@ -1525,14 +1525,14 @@ fn the_built_in_rules_compile_for_webkit_after_the_lists() {
 fn the_built_in_marker_runs_beside_the_quick_fixes_edits() {
     let edits = [
         r#"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.attestationRequest][?.context.client.userAgent*="lactmilli"]+={"params":"8AUB"})"#,
-        r#"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.attestationRequest][?.context.client.userAgent=/adunit|channel|lactmilli|inline|yahi|eafg|yaf4/].playbackContext.contentPlaybackContext.lactMilliseconds="${now}")"#,
+        r#"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.attestationRequest][?.context.client.userAgent=/adunit|channel|lactmilli|inline|yahi|yaf4/].playbackContext.contentPlaybackContext.lactMilliseconds="${now}")"#,
         r#"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.createCommentParams].context.client.userAgent=repl({"regex":"/; (adunit|channel|lactmilli|inline|yahi|eafg|yaf4)\b/"\,"replacement":""}))"#,
     ]
     .join("\n");
     // uBO's quick fixes from 2026-11-17 on: lactmilli gave way to oaeb.
     let edits_now = [
         r#"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.attestationRequest][?.context.client.userAgent*="oaeb"]+={"params":"oAEBogYBLg"})"#,
-        r##"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.attestationRequest][?.context.client.userAgent=/adunit|channel|inline|yahi|oaeb|eafg|yaf4/].playbackContext.contentPlaybackContext.referer=repl({"regex":"(?:#reloadxhr)?$"\,"replacement":"#reloadxhr"}))"##,
+        r##"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.attestationRequest][?.context.client.userAgent=/adunit|channel|inline|yahi|oaeb|yaf4/].playbackContext.contentPlaybackContext.referer=repl({"regex":"(?:#reloadxhr)?$"\,"replacement":"#reloadxhr"}))"##,
         r#"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.createCommentParams].context.client.userAgent=repl({"regex":"/; (adunit|channel|inline|yahi|oaeb|eafg|yaf4)\b/"\,"replacement":""}))"#,
     ]
     .join("\n");
@@ -1574,6 +1574,37 @@ fn the_built_in_marker_runs_beside_the_quick_fixes_edits() {
         let marked = program(true, &edits_now).unwrap();
         assert!(
             marked.contains(r#"zephiumPlayerMarker("oaeb channel yahi inline", "#),
+            "{target:?}"
+        );
+    }
+}
+
+#[test]
+fn the_built_in_marker_prefers_eafg_when_quick_fixes_admit_it() {
+    let edits = [
+        "||ads.example^",
+        r#"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.attestationRequest][?.context.client.userAgent*="oaeb"]+={"params":"oAEBogYBLg"})"#,
+        r#"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.attestationRequest][?.context.client.userAgent*="eafg"]+={"params":"eAFgAQ"})"#,
+        r#"www.youtube.com##+js(trusted-edit-inbound-object, JSON.stringify, 0, [?.createCommentParams].context.client.userAgent=repl({"regex":"/; (oaeb|eafg)\b/"\,"replacement":""}))"#,
+    ]
+    .join("\n");
+    let targets = [
+        #[cfg(feature = "runtime-exact")]
+        CompileTarget::Runtime,
+        #[cfg(feature = "webkit")]
+        CompileTarget::WebKit,
+    ];
+    for target in targets {
+        let quick_fixes =
+            FilterSource::new(id("ublock-quick-fixes"), SourceFormat::Standard, edits.clone())
+                .trusting_scriptlets();
+        let rules = Compiler::default()
+            .compile(target, vec![quick_fixes, crate::builtin::source()])
+            .unwrap();
+        let policy = rules.cosmetic_policy().unwrap();
+        let script = policy.scriptlet_program().unwrap();
+        assert!(
+            script.contains(r#"zephiumPlayerMarker("eafg oaeb", "#),
             "{target:?}"
         );
     }

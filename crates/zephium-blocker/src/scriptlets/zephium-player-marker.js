@@ -137,10 +137,8 @@ function zephiumPlayerMarker(markers, hold, excuse, holdMs, premium, blockText, 
             return false;
         }
     };
-    // A playlist's video is reloaded through the playlist, which keeps the
-    // player's list and place; a mix, which the player holds no list for, and
-    // any player that cannot, reload the video alone.
-    const reload = (player, id, at) => {
+    // Keep the playlist and its position when the player knows them.
+    const reload = (player, id, at, coldUnedited) => {
         try {
             const list = player.getPlaylistId?.();
             const index = player.getPlaylistIndex?.();
@@ -149,6 +147,37 @@ function zephiumPlayerMarker(markers, hold, excuse, holdMs, premium, blockText, 
                 return;
             }
         } catch (e) {}
+        // A cold load can take its player response from the initial HTML.
+        // SPA navigation gives the quick fixes a new watch request to edit.
+        if (coldUnedited) {
+            try {
+                const app = document.querySelector('ytd-app');
+                if (app && typeof app.dispatchEvent === 'function') {
+                    const start = Math.max(0, Math.floor(at));
+                    const url = start > 0
+                        ? `/watch?v=${encodeURIComponent(id)}&t=${start}s`
+                        : `/watch?v=${encodeURIComponent(id)}`;
+                    const watchEndpoint = start > 0 ? { videoId: id, startTimeSeconds: start } : { videoId: id };
+                    app.dispatchEvent(new CustomEvent('yt-navigate', {
+                        bubbles: true,
+                        composed: true,
+                        detail: {
+                            endpoint: {
+                                commandMetadata: {
+                                    webCommandMetadata: {
+                                        url,
+                                        webPageType: 'WEB_PAGE_TYPE_WATCH',
+                                        rootVe: 3832,
+                                    },
+                                },
+                                watchEndpoint,
+                            },
+                        },
+                    }));
+                    return;
+                }
+            } catch (e) {}
+        }
         player.loadVideoById(id, at);
     };
     let timer;
@@ -257,7 +286,8 @@ function zephiumPlayerMarker(markers, hold, excuse, holdMs, premium, blockText, 
             hastened = id;
         }
         heldSince = undefined;
-        if (!refusing && !edited(player)) {
+        const coldUnedited = !edited(player);
+        if (!refusing && coldUnedited) {
             if (retries >= RETRIES) {
                 return;
             }
@@ -276,7 +306,7 @@ function zephiumPlayerMarker(markers, hold, excuse, holdMs, premium, blockText, 
         mark();
         pending = id;
         try {
-            reload(player, id, Math.max(0, Math.floor(base)));
+            reload(player, id, Math.max(0, Math.floor(base)), coldUnedited);
         } catch (e) {
             stop();
         }

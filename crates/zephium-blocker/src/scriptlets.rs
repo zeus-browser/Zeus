@@ -1284,7 +1284,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(program.script.contains(
-            r#"zephiumPlayerMarker("lactmilli oaeb channel yahi inline", "buffer_health_seconds=0.00 s|resolution=0x0", "debug_info^=SSAP, AD|debug_info^=USDAI", "7000","#,
+            r#"zephiumPlayerMarker("eafg lactmilli oaeb channel yahi inline", "buffer_health_seconds=0.00 s|resolution=0x0", "debug_info^=SSAP, AD|debug_info^=USDAI", "7000","#,
         ));
     }
 
