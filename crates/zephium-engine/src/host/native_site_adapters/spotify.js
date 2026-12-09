@@ -11,7 +11,8 @@
   Object.defineProperty(globalThis, "__zeusSpotifyV1", { value: true });
 
   const trace = typeof __ztMutation === "function" ? __ztMutation : null;
-  const adLabels = new Set(["広告", "ad", "advertisement", "광고", "werbung", "publicidad", "annonce", "reclame"]);
+  const adLabel = /(^|[\s:：・\-])(広告|スポンサー|ad|advertisement|sponsored|광고|werbung|publicidad|annonce|reclame)($|[\s:：・\-])/i;
+  const adEndpoint = /^https:\/\/spclient\.[^/]+\.spotify\.com\/(ad-logic\/|ads\/v\d+\/)/i;
   const cosmeticSlots = '#desktop-ad, [data-testid="upgrade-button"]';
   const tracked = new WeakSet();
   const mediaRefs = new Set();
@@ -25,9 +26,8 @@
 
   function isAdWidget() {
     const widget = document.querySelector('[data-testid="now-playing-widget"]');
-    if (!widget) return false;
-    const label = (widget.getAttribute("aria-label") || "").trim().toLowerCase();
-    return adLabels.has(label) || !!widget.querySelector('a[href*="utm_medium=audio_ad"]');
+    const label = widget?.getAttribute("aria-label") || "";
+    return adLabel.test(label) || !!document.querySelector('a[href*="utm_medium=audio_ad"]');
   }
 
   function mediaSource(media) {
@@ -85,6 +85,99 @@
   Document.prototype.createElement = function (...args) {
     const element = Reflect.apply(nativeCreate, this, args);
     return element instanceof HTMLMediaElement ? watch(element) : element;
+  };
+  const nativeCreateNS = Document.prototype.createElementNS;
+  Document.prototype.createElementNS = function (...args) {
+    const element = Reflect.apply(nativeCreateNS, this, args);
+    return element instanceof HTMLMediaElement ? watch(element) : element;
+  };
+  const nativePlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function (...args) {
+    if (this instanceof HTMLMediaElement) watch(this);
+    return Reflect.apply(nativePlay, this, args);
+  };
+
+  function adUrl(input) {
+    try {
+      const url = new URL(input?.url ?? input, location.href);
+      return !url.username && !url.password && adEndpoint.test(url.href) ? url.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const jsonHeaders = { "Content-Type": "application/json" };
+  const nativeFetch = window.fetch;
+  window.fetch = function (input, init) {
+    if (!adUrl(input)) return Reflect.apply(nativeFetch, this, arguments);
+    const signal = init?.signal ?? input?.signal;
+    if (signal?.aborted) return Promise.reject(signal.reason);
+    return Promise.resolve(new Response("{}", { status: 200, statusText: "OK", headers: jsonHeaders }));
+  };
+
+  const xhr = XMLHttpRequest.prototype;
+  const nativeOpen = xhr.open;
+  const nativeSend = xhr.send;
+  const nativeAbort = xhr.abort;
+  const adRequests = new WeakMap();
+  const responseFields = ["readyState", "status", "statusText", "responseURL", "response", "responseText",
+    "getResponseHeader", "getAllResponseHeaders"];
+  xhr.open = function (method, url, async = true) {
+    if (adRequests.delete(this)) {
+      for (const field of responseFields) delete this[field];
+    }
+    const endpoint = adUrl(url);
+    if (endpoint) adRequests.set(this, { endpoint, async });
+    try {
+      return Reflect.apply(nativeOpen, this, arguments);
+    } catch (error) {
+      adRequests.delete(this);
+      throw error;
+    }
+  };
+  xhr.send = function () {
+    const request = adRequests.get(this);
+    if (!request) return Reflect.apply(nativeSend, this, arguments);
+    if (request.sent || this.readyState !== 1) throw new DOMException("Request is not open", "InvalidStateError");
+    request.sent = true;
+    const emit = (type, progress = false) => this.dispatchEvent(progress
+      ? new ProgressEvent(type, { lengthComputable: true, loaded: type === "loadstart" ? 0 : 2, total: 2 })
+      : new Event(type));
+    const complete = () => {
+      if (adRequests.get(this) !== request) return;
+      const define = (field, value) => Object.defineProperty(this, field, { configurable: true, value });
+      const type = this.responseType;
+      const response = type === "json" ? {} : type === "arraybuffer" ? new TextEncoder().encode("{}").buffer
+        : type === "blob" ? new Blob(["{}"], { type: "application/json" }) : type === "document" ? null : "{}";
+      define("status", 200);
+      define("statusText", "OK");
+      define("responseURL", request.endpoint);
+      define("response", response);
+      if (!type || type === "text") define("responseText", "{}");
+      define("getResponseHeader", name => String(name).toLowerCase() === "content-type" ? "application/json" : null);
+      define("getAllResponseHeaders", () => "content-type: application/json\r\n");
+      request.done = true;
+      define("readyState", 4);
+      emit("readystatechange");
+      if (adRequests.get(this) === request) emit("load", true);
+      if (adRequests.get(this) === request) emit("loadend", true);
+    };
+    if (request.async) {
+      emit("loadstart", true);
+      setTimeout(complete, 0);
+    } else complete();
+  };
+  xhr.abort = function () {
+    const request = adRequests.get(this);
+    if (!request) return Reflect.apply(nativeAbort, this, arguments);
+    adRequests.delete(this);
+    for (const field of responseFields) delete this[field];
+    Reflect.apply(nativeAbort, this, arguments);
+    if (request.sent && !request.done) {
+      this.dispatchEvent(new Event("readystatechange"));
+      this.dispatchEvent(new ProgressEvent("abort"));
+      this.dispatchEvent(new ProgressEvent("loadend"));
+    }
   };
   if (typeof Audio === "function") {
     window.Audio = new Proxy(Audio, {
