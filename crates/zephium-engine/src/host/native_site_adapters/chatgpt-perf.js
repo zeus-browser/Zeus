@@ -54,8 +54,9 @@ main article:not([data-zeus-recent="1"]):not(:focus-within) {
       lastArticle = tail;
     }
 
-    for (const node of document.querySelectorAll(`${HIDDEN}, [${INACTIVE}]`)) {
-      if (node.matches(HIDDEN) &&
+    for (const node of document.querySelectorAll(`[hidden], [${INACTIVE}]`)) {
+      if (node.matches('[hidden]') &&
+          node.getAttribute('hidden') !== 'until-found' &&
           !(activeMain && node.contains(activeMain)) &&
           !(activeComposer && node.contains(activeComposer)) &&
           node.querySelector(`article, ${COMPOSER}`)) {
