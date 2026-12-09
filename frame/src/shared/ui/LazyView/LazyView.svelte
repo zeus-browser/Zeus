@@ -25,6 +25,7 @@
   );
   let failed = $state(false);
   let attempt = $state(0);
+  let showLoading = $state(false);
   $effect(() => {
     const load = loader;
     void attempt;
@@ -32,7 +33,11 @@
     const cached = resolved.get(load) as Component<P> | undefined;
     component = cached ?? null;
     failed = false;
+    showLoading = false;
     if (cached) return;
+    const loadingTimer = setTimeout(() => {
+      if (current && !component && !failed) showLoading = true;
+    }, 180);
     void Promise.resolve()
       .then(() => (current ? load() : null))
       .then(
@@ -47,6 +52,7 @@
       );
     return () => {
       current = false;
+      clearTimeout(loadingTimer);
     };
   });
 </script>
@@ -60,7 +66,7 @@
   <RenderBoundary title={failureLabel} {retryLabel}>
     {@render children(component)}
   </RenderBoundary>
-{:else}
+{:else if showLoading}
   <div class="load-state" role="status">{loadingLabel}</div>
 {/if}
 

@@ -213,6 +213,22 @@
     if (!(target instanceof HTMLInputElement)) return;
     failed = false;
     draft = target.value;
+    if (
+      composing ||
+      compact ||
+      !editing ||
+      !draft.trim() ||
+      draft === authoritativeValue ||
+      shortcutPrefix(draft, preferences.searchShortcuts())
+    ) {
+      return;
+    }
+    const tab = tabs.activeTab();
+    if (!tab?.id || surface.currentPage() === "work") return;
+    const handoff = draft;
+    void commands.launcherEdit(tab.id, handoff).then((opened) => {
+      if (opened === true && editing && draft === handoff) input?.blur();
+    });
   }
 
   function beginEditing() {

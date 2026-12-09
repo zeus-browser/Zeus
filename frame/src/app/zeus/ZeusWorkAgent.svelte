@@ -655,7 +655,7 @@
     {:else}
       <div class="agent-thread scrolls" bind:this={threadEl}>
         <div class="agent-column">
-          {#if !anyModelReady}
+          {#if models !== null && !anyModelReady}
             <div class="agent-inline-notice" role="status">
               <span>AI モデルが未接続です（ChatGPT サインインまたは API キー設定）</span>
               <button type="button" class="inline-action" onclick={openModelSettings}>

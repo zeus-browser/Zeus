@@ -203,7 +203,12 @@
           )
             return;
           input.focus();
-          input.select();
+          if (/^https?:\/\//i.test(input.value)) {
+            input.select();
+          } else {
+            const end = input.value.length;
+            input.setSelectionRange(end, end);
+          }
         });
       } else if (bound !== null) {
         bound = null;

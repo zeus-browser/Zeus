@@ -206,11 +206,17 @@
   width: 100%;
   background: transparent;
   box-shadow: none;
-  color: #f3eee2;
+  color: inherit;
 }
 
 /* Solid opaque obsidian dropdown above shortcuts so nothing bleeds through. */
 .zeus-native-home .zeus-native-search .sheet {
+  --color-text: #f2ede2;
+  --color-muted: #b8c0ce;
+  --color-faint: #8e97a8;
+  --color-fill: rgb(255 255 255 / 10%);
+  --color-hover: rgb(255 255 255 / 13%);
+
   z-index: 40;
   border: 1px solid rgb(212 188 142 / 26%);
   border-radius: 16px;
@@ -222,12 +228,18 @@
     0 22px 54px rgb(4 6 12 / 78%);
 }
 
-.zeus-native-home[data-theme="light"] .zeus-native-search .sheet {
+:root:not([data-theme="dark"]) .zeus-native-home .zeus-native-search .sheet {
+  --color-text: #181c24;
+  --color-muted: #4b5563;
+  --color-faint: #6b7280;
+  --color-fill: rgb(24 28 36 / 7%);
+  --color-hover: rgb(24 28 36 / 10%);
+
   border-color: rgb(140 116 72 / 24%);
-  background: #faf8f3;
-  color: #1c212b;
+  background: rgb(252 250 246 / 97%);
+  color: #181c24;
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 90%),
+    inset 0 1px 0 rgb(255 255 255 / 92%),
     0 18px 44px rgb(22 26 34 / 18%);
 }
 
