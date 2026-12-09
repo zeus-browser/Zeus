@@ -146,7 +146,9 @@ pub(super) fn maybe_append_youtube_cold_pp(url: &str, enabled: bool) -> std::bor
         .next()
         .is_some_and(|(_, id)| super::youtube_prewarm::is_valid_youtube_video_id(&id))
         || ids.next().is_some()
-        || parsed.query_pairs().any(|(key, _)| key == "pp")
+        || parsed
+            .query_pairs()
+            .any(|(key, _)| matches!(key.as_ref(), "pp" | "zeus_no_pp"))
     {
         return Cow::Borrowed(url);
     }
@@ -1066,8 +1068,10 @@ mod tests {
             format!("{context}&pp=eAFgAQ#chapter")
         );
         let existing = format!("{watch}&pp=");
+        let bypassed = format!("{context}&zeus_no_pp=1#chapter");
         for url in [
             existing.as_str(),
+            bypassed.as_str(),
             "https://www.youtube.com/shorts/Y_I_NOHVwzI",
             "https://www.youtube.com/watch?v=invalid",
             "https://www.youtube.com:8443/watch?v=Y_I_NOHVwzI",

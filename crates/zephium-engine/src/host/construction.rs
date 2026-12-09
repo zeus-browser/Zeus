@@ -1038,6 +1038,17 @@ impl EngineHost {
         };
         #[cfg(all(target_os = "windows", feature = "zeus"))]
         let is_youtube_prewarm = prewarm.is_some();
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let allow_autoplay = !matches!(partition, Partition::Ephemeral(_))
+            && matches!(
+                purpose,
+                NativeViewPurpose::Tab
+                    | NativeViewPurpose::NativeTab(_)
+                    | NativeViewPurpose::WarmSpare
+                    | NativeViewPurpose::YouTubePrewarm(_)
+            );
+        #[cfg(not(all(target_os = "windows", feature = "zeus")))]
+        let allow_autoplay = false;
         let popup_opener = match purpose {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             NativeViewPurpose::NativeTab(opener) => Some(opener),
@@ -1626,7 +1637,7 @@ impl EngineHost {
             // Pages a person reads can be inspected, as in any browser; the
             // privileged chrome and agent views never can.
             .with_devtools(true)
-            .with_autoplay(false)
+            .with_autoplay(allow_autoplay)
             // A tab a person reads may take the screen for its video, as in
             // any browser; the host observes every transition and the shell
             // exits it whenever the tab stops being the one on screen. Other

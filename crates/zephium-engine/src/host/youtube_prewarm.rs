@@ -83,6 +83,31 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
     };
     for (const type of mediaEvents) document.addEventListener(type, onMedia, true);
 
+    const tryPlay = (video, retried) => {
+        video.play().catch((error) => {
+            if (!retried && error?.name === 'AbortError') {
+                const retry = () => {
+                    clearTimeout(timer);
+                    video.removeEventListener('canplay', retry);
+                    video.removeEventListener('loadeddata', retry);
+                    if (video.isConnected && video.paused) tryPlay(video, true);
+                };
+                const timer = setTimeout(retry, 120);
+                video.addEventListener('canplay', retry);
+                video.addEventListener('loadeddata', retry);
+                return;
+            }
+            if (error?.name === 'NotAllowedError') {
+                try {
+                    document.getElementById('movie_player')?.playVideo?.();
+                } catch {
+                    // Report the original rejection even if the player API throws.
+                }
+            }
+            console.warn('[zeus-prewarm] play rejected', error?.name || String(error));
+        });
+    };
+
     window.__zeusPrewarmPromote = (startSeconds) => {
         prewarmActive = false;
         for (const type of mediaEvents) document.removeEventListener(type, onMedia, true);
@@ -113,7 +138,7 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
         }
         for (const video of heldRefs) {
             if (!video.isConnected) continue;
-            if (video.paused) video.play().catch(() => {});
+            if (video.paused) tryPlay(video, false);
         }
         heldRefs.clear();
     };
@@ -475,7 +500,26 @@ pub(super) fn promote_adopted_youtube_prewarm(view: &mut ObservedView) {
         return;
     };
     let _ = set_muted(view, false);
-    let _ = view.evaluate_script(&promote_script(start_seconds));
+    let script = promote_script(start_seconds);
+    let params = serde_json::json!({
+        "expression": script,
+        "userGesture": true,
+        "awaitPromise": false,
+        "returnByValue": false,
+    });
+    let handler =
+        webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+    // SAFETY: the adopted WebView2 controller is owned by the current STA.
+    let result = unsafe {
+        view.view.webview().CallDevToolsProtocolMethod(
+            &HSTRING::from("Runtime.evaluate"),
+            &HSTRING::from(params.to_string()),
+            &handler,
+        )
+    };
+    if result.is_err() {
+        let _ = view.evaluate_script(&script);
+    }
     view.youtube_prewarm = None;
 }
 
@@ -1288,7 +1332,10 @@ mod tests {
             "__zeusPrewarmPromote = (startSeconds)",
             "Number.isFinite(startSeconds) && startSeconds > 0",
             "video.currentTime = startSeconds",
-            "video.play().catch(() => {})",
+            "tryPlay(video, false)",
+            "AbortError",
+            "playVideo",
+            "[zeus-prewarm] play rejected",
         ] {
             assert!(PREWARM_DOCUMENT_START_SHIM.contains(marker), "{marker}");
         }

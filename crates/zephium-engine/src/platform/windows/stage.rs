@@ -128,15 +128,15 @@ fn placement_delta(
 }
 
 #[cfg(feature = "zeus")]
-fn compat_cover_enabled(value: Option<&str>) -> bool {
-    value != Some("0")
+fn compat_cover_explicitly_requested(value: Option<&str>) -> bool {
+    value == Some("1")
 }
 
-/// Zeus enables the fullscreen transition cover by default, with an environment opt-out.
+/// Zeus enables the fullscreen transition cover only through an environment opt-in.
 fn zeus_fullscreen_compat_cover() -> bool {
     #[cfg(feature = "zeus")]
     {
-        return compat_cover_enabled(
+        return compat_cover_explicitly_requested(
             std::env::var("ZEUS_FULLSCREEN_COMPAT_COVER")
                 .ok()
                 .as_deref(),
@@ -2369,12 +2369,12 @@ mod tests {
 
     #[cfg(feature = "zeus")]
     #[test]
-    fn zeus_enables_fullscreen_cover_unless_explicitly_disabled() {
-        use super::compat_cover_enabled;
-        assert!(compat_cover_enabled(None));
-        assert!(compat_cover_enabled(Some("")));
-        assert!(!compat_cover_enabled(Some("0")));
-        assert!(compat_cover_enabled(Some("1")));
+    fn zeus_enables_fullscreen_cover_only_when_explicitly_requested() {
+        use super::compat_cover_explicitly_requested;
+        assert!(!compat_cover_explicitly_requested(None));
+        assert!(!compat_cover_explicitly_requested(Some("")));
+        assert!(!compat_cover_explicitly_requested(Some("0")));
+        assert!(compat_cover_explicitly_requested(Some("1")));
     }
 
     #[test]
