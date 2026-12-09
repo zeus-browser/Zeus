@@ -47,10 +47,10 @@ struct State {
     page_ready: bool,
 }
 
-const MAX_HOLD: Duration = Duration::from_secs(4);
-const FADE: Duration = Duration::from_millis(180);
-const SAMPLE_INTERVAL: Duration = Duration::from_millis(64);
-const PAGE_SETTLE: Duration = Duration::from_millis(200);
+const MAX_HOLD: Duration = Duration::from_millis(900);
+const FADE: Duration = Duration::from_millis(90);
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(16);
+const PAGE_SETTLE: Duration = Duration::from_millis(48);
 // A visual hint only. No page data is returned and this cannot grant a view
 // permission to display. Native geometry and the stage's admission remain owners.
 const SAMPLE: &str = r#"(() => {
@@ -488,9 +488,10 @@ unsafe extern "system" fn tick(_: HWND, _: u32, timer: usize, _: u32) {
             None => 255,
             Some(_) if !state.animate => 0,
             Some(start) => {
-                let fraction =
-                    (now.duration_since(start).as_secs_f64() / FADE.as_secs_f64()).min(1.0);
-                (255.0 * (1.0 - fraction * fraction * (3.0 - 2.0 * fraction))) as u8
+                let elapsed = now.duration_since(start).as_secs_f64();
+                let t = (elapsed / FADE.as_secs_f64()).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - t) * (1.0 - t);
+                ((1.0 - eased) * 255.0).round() as u8
             }
         };
         if alpha == 0 {

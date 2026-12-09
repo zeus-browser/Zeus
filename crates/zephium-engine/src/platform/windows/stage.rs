@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowLongPtrW, IsChild, IsIconic, IsWindowVisible, KillTimer,
     LoadCursorW, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, GA_ROOT, GWLP_USERDATA, HWND_TOP, IDC_ARROW, MA_NOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, ULW_ALPHA,
+    SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, ULW_ALPHA,
     USER_TIMER_MINIMUM, WM_ERASEBKGND, WM_MOUSEACTIVATE, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -128,16 +128,15 @@ fn placement_delta(
 }
 
 #[cfg(feature = "zeus")]
-fn compat_cover_explicitly_requested(value: Option<&str>) -> bool {
-    value == Some("1")
+fn compat_cover_enabled(value: Option<&str>) -> bool {
+    value != Some("0")
 }
 
-/// The original Zephium fullscreen transition cover is opt-out only in the
-/// explicitly selected Zeus native QA build. Never change upstream binaries.
+/// Zeus enables the fullscreen transition cover by default, with an environment opt-out.
 fn zeus_fullscreen_compat_cover() -> bool {
     #[cfg(feature = "zeus")]
     {
-        return compat_cover_explicitly_requested(
+        return compat_cover_enabled(
             std::env::var("ZEUS_FULLSCREEN_COMPAT_COVER")
                 .ok()
                 .as_deref(),
@@ -1653,20 +1652,29 @@ fn sync(state: &Rc<RefCell<State>>) {
         .as_bool()
         .then_some((parent_screen.x, parent_screen.y));
 
+    let fullscreen_rect = fullscreen.and_then(|_| {
+        let mut client = RECT::default();
+        unsafe { GetClientRect(parent, &mut client) }.ok()?;
+        let width = client.right - client.left;
+        let height = client.bottom - client.top;
+        (width > 0 && height > 0).then_some((0, 0, width, height))
+    });
     let placements = {
         let state = state.borrow();
         dirty
             .into_iter()
             .filter_map(|id| {
                 let view = state.views.get(&id)?;
-                let rect = pane_rects.get(&id).copied();
+                let fullscreen = fullscreen == Some(id);
+                let rect = fullscreen_rect
+                    .filter(|_| fullscreen)
+                    .or_else(|| pane_rects.get(&id).copied());
                 let show = !hidden
                     && ready.contains(&id)
                     && visible.contains(&id)
                     && rect.is_some()
                     && view.presentation_permit.load(Ordering::Acquire);
                 let applied = view.applied.get();
-                let fullscreen = fullscreen == Some(id);
                 let radius = if fullscreen { 0 } else { radius };
                 let mut delta = placement_delta(
                     applied,
@@ -2008,6 +2016,10 @@ fn apply_native_placement(state: &Rc<RefCell<State>>, placement: &NativePlacemen
         return;
     };
     if placement.delta.container_rect {
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+        if placement.fullscreen {
+            flags |= SWP_NOCOPYBITS;
+        }
         if unsafe {
             SetWindowPos(
                 placement.container,
@@ -2016,7 +2028,7 @@ fn apply_native_placement(state: &Rc<RefCell<State>>, placement: &NativePlacemen
                 y,
                 width,
                 height,
-                SWP_NOACTIVATE | SWP_NOZORDER,
+                flags,
             )
         }
         .is_ok()
@@ -2357,12 +2369,12 @@ mod tests {
 
     #[cfg(feature = "zeus")]
     #[test]
-    fn zeus_removes_opaque_black_transition_unless_legacy_cover_is_explicitly_requested() {
-        use super::compat_cover_explicitly_requested;
-        assert!(!compat_cover_explicitly_requested(None));
-        assert!(!compat_cover_explicitly_requested(Some("")));
-        assert!(!compat_cover_explicitly_requested(Some("0")));
-        assert!(compat_cover_explicitly_requested(Some("1")));
+    fn zeus_enables_fullscreen_cover_unless_explicitly_disabled() {
+        use super::compat_cover_enabled;
+        assert!(compat_cover_enabled(None));
+        assert!(compat_cover_enabled(Some("")));
+        assert!(!compat_cover_enabled(Some("0")));
+        assert!(compat_cover_enabled(Some("1")));
     }
 
     #[test]
