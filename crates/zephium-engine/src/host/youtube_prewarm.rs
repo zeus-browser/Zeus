@@ -46,7 +46,6 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
     const held = new WeakSet();
     const heldRefs = new Set();
     const seekingGuard = new WeakSet();
-    const muted = new Set();
     const watched = new Set();
     const watchEvents = ['canplay', 'timeupdate'];
     const mediaEvents = ['loadstart', 'loadeddata', 'play'];
@@ -72,10 +71,6 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
     const onMedia = (event) => {
         const video = event.target;
         if (!prewarmActive || !(video instanceof HTMLVideoElement)) return;
-        if ((event.type === 'loadstart' || event.type === 'play') && !video.muted) {
-            muted.add(video);
-            video.muted = true;
-        }
         if (held.has(video)) {
             if (event.type === 'play' && !video.paused) video.pause();
             return;
@@ -116,17 +111,10 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
                 }, { once: true });
             }
         }
-        for (const video of muted) video.muted = false;
         for (const video of heldRefs) {
             if (!video.isConnected) continue;
-            if (video.paused) video.play().catch((error) => {
-                if (error?.name === 'NotAllowedError') {
-                    video.muted = true;
-                    video.play().catch(() => {});
-                }
-            });
+            if (video.paused) video.play().catch(() => {});
         }
-        muted.clear();
         heldRefs.clear();
     };
 })();
@@ -1300,11 +1288,11 @@ mod tests {
             "__zeusPrewarmPromote = (startSeconds)",
             "Number.isFinite(startSeconds) && startSeconds > 0",
             "video.currentTime = startSeconds",
-            "error?.name === 'NotAllowedError'",
-            "video.muted = true;\n                    video.play().catch(() => {})",
+            "video.play().catch(() => {})",
         ] {
             assert!(PREWARM_DOCUMENT_START_SHIM.contains(marker), "{marker}");
         }
+        assert!(!PREWARM_DOCUMENT_START_SHIM.contains("video.muted"));
         assert_eq!(
             PREWARM_DOCUMENT_START_SHIM
                 .matches("currentTime = 0")

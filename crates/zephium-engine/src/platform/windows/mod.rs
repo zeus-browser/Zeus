@@ -392,8 +392,21 @@ pub(crate) fn apply_password_autosave(
     read_password_autosave(profile)
 }
 
+pub(crate) fn apply_view_password_autosave(
+    webview: &wry::WebView,
+    enabled: bool,
+) -> windows_core::Result<()> {
+    unsafe {
+        let settings4 = webview
+            .webview()
+            .Settings()?
+            .cast::<ICoreWebView2Settings4>()?;
+        settings4.SetIsPasswordAutosaveEnabled(enabled)
+    }
+}
+
 /// Apply the browser-owned autosave preference before human navigation.
-/// General form autofill remains independent and retains its prior setting.
+/// Enable general form autofill independently at both native scopes.
 pub(crate) fn configure_persistent_human_autofill(
     webview: &wry::WebView,
     password_autosave: bool,
@@ -406,6 +419,23 @@ pub(crate) fn configure_persistent_human_autofill(
         profile.IsGeneralAutofillEnabled(&mut general_enabled)?;
     }
     if password_enabled != password_autosave || !general_enabled.as_bool() {
+        return Err(windows_core::Error::from_hresult(
+            windows::Win32::Foundation::E_ACCESSDENIED,
+        ));
+    }
+    let mut settings_password = windows_core::BOOL::default();
+    let mut settings_general = windows_core::BOOL::default();
+    unsafe {
+        let settings4 = webview
+            .webview()
+            .Settings()?
+            .cast::<ICoreWebView2Settings4>()?;
+        settings4.SetIsPasswordAutosaveEnabled(password_autosave)?;
+        settings4.SetIsGeneralAutofillEnabled(true)?;
+        settings4.IsPasswordAutosaveEnabled(&mut settings_password)?;
+        settings4.IsGeneralAutofillEnabled(&mut settings_general)?;
+    }
+    if settings_password.as_bool() != password_autosave || !settings_general.as_bool() {
         return Err(windows_core::Error::from_hresult(
             windows::Win32::Foundation::E_ACCESSDENIED,
         ));

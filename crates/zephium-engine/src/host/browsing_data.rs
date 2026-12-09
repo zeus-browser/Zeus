@@ -170,6 +170,20 @@ impl EngineHost {
             }
             .ok()
         });
+        if let (Some(_), Some(actual)) = (enabled, native) {
+            let mut failed = false;
+            for (id, view) in &self.views {
+                if self.partitions.get(id) == Some(&partition) {
+                    failed |=
+                        crate::platform::windows::apply_view_password_autosave(&view.view, actual)
+                            .is_err();
+                }
+            }
+            if failed {
+                done.finish(EngineDataReply::Failed(EngineDataFailure::Failed));
+                return;
+            }
+        }
         done.finish(EngineDataReply::PasswordAutosave { requested, native });
     }
 }
