@@ -181,6 +181,7 @@ fn bundled_scriptlet_source<'a>(
         const ABEMA: &str = include_str!("native_site_adapters/abema.js");
         const TVER: &str = include_str!("native_site_adapters/tver.js");
         const SPOTIFY: &str = include_str!("native_site_adapters/spotify.js");
+        const CHATGPT_PERF: &str = include_str!("native_site_adapters/chatgpt-perf.js");
         const YOUTUBE_MIDROLL: &str = include_str!("native_site_adapters/youtube-midroll.js");
         const YOUTUBE_PREWARM: &str = include_str!("native_site_adapters/youtube-prewarm.js");
         // WebView2 installs this on every document, including frames. Run the
@@ -192,7 +193,7 @@ const __qaMeasure = (fn) => __qaTrace ? __qaTrace.measure('wrapper', fn) : fn();
 const __qaRecord = (entry) => {
     try { __qaTrace?.record(entry, __qaVersion); } catch {}
 };
-const __qaAdapters = ['prime', 'zeta', 'twitch', 'abema', 'tver', 'spotify', 'youtube-midroll', 'youtube-prewarm'];
+const __qaAdapters = ['prime', 'zeta', 'twitch', 'abema', 'tver', 'spotify', 'youtube-midroll', 'youtube-prewarm', 'chatgpt-perf'];
 const __qaVisited = { __proto__: null };
 let __qaPastPause = false;
 let __qaFilterEntered = false;
@@ -391,6 +392,8 @@ __zt('filter_scriptlets','applied');
   }} else if (host === 'www.youtube.com') {{
     {youtube_midroll}
     {youtube_prewarm}
+  }} else if (host === 'chatgpt.com') {{
+    {chatgpt_perf}
   }}
 }})();
 ",
@@ -402,6 +405,7 @@ __zt('filter_scriptlets','applied');
             spotify = adapter("spotify", SPOTIFY),
             youtube_midroll = adapter("youtube-midroll", YOUTUBE_MIDROLL),
             youtube_prewarm = adapter("youtube-prewarm", YOUTUBE_PREWARM),
+            chatgpt_perf = adapter("chatgpt-perf", CHATGPT_PERF),
         );
         let program = scriptlet_program_with_pauses(&program, paused_sites);
         #[cfg(feature = "zeus-qa-trace")]
@@ -482,6 +486,23 @@ mod tests {
         let route = source.find("host === 'open.spotify.com'").unwrap();
         let adapter = source.find("__run('spotify',").unwrap();
         assert!(pause < route && route < adapter);
+    }
+
+    #[test]
+    fn chatgpt_perf_is_host_scoped_and_shares_the_pause_and_override_gates() {
+        let site = BlockerSite::try_from("chatgpt.com".to_owned()).unwrap();
+        let source = bundle(Some(""), [&site], &[]).unwrap();
+        let pause = source.find(r#"new Set(["chatgpt.com"])"#).unwrap();
+        let route = source.find("host === 'chatgpt.com'").unwrap();
+        let adapter = source.find("__run('chatgpt-perf',").unwrap();
+        assert!(pause < route && route < adapter);
+        assert!(source.contains("zeus-chatgpt-perf-style"));
+
+        let disabled = bundle(Some(""), [], &["chatgpt-perf".into()]).unwrap();
+        assert!(!disabled.contains("__run('chatgpt-perf',"));
+        assert!(!disabled.contains("zeus-chatgpt-perf-style"));
+        #[cfg(feature = "zeus-qa-trace")]
+        assert!(disabled.contains("__zt('chatgpt-perf','skipped','qa_override_disabled')"));
     }
 
     #[test]
