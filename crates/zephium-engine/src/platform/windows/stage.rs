@@ -713,6 +713,9 @@ impl Stage {
                 presentation_permit,
             },
         );
+        if !state.hidden && state.tree.as_ref().is_some_and(|tree| tree.contains(id)) {
+            state.visible.insert(id);
+        }
         state.dirty.insert(id);
         drop(state);
         // A new page window is made over its siblings, the card included.

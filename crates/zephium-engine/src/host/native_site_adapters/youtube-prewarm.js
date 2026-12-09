@@ -141,4 +141,93 @@
         if (!next || next.videoId === id) return;
         nextReported = sendIntent(next);
     }, listenerOptions);
+
+    // WebView2 tabs start hidden until the presentation barrier reveals them,
+    // and prewarmed/SPA watch transitions can also trigger YouTube's muted
+    // autoplay fallback even when the user did not save muted:true.
+    // Reconcile via movie_player.unMute() over a short startup window while
+    // respecting explicit user mute actions and yt-player-volume.
+    const userWantedMuted = () => {
+        try {
+            const raw = localStorage.getItem("yt-player-volume");
+            if (!raw) return false;
+            const outer = JSON.parse(raw);
+            const inner = typeof outer?.data === "string"
+                ? JSON.parse(outer.data)
+                : outer?.data;
+            if (inner && inner.muted === true) return true;
+        } catch {}
+        return false;
+    };
+    let unmuteCancel = null;
+    const armStartupUnmute = () => {
+        if (unmuteCancel) {
+            unmuteCancel();
+            unmuteCancel = null;
+        }
+        if (location.pathname !== "/watch") return;
+        let settled = false;
+        const retryTimers = [];
+        let stopTimer = null;
+        const cleanup = () => {
+            if (settled) return;
+            settled = true;
+            while (retryTimers.length) clearTimeout(retryTimers.pop());
+            if (stopTimer !== null) clearTimeout(stopTimer);
+            document.removeEventListener("visibilitychange", onVisible);
+            document.removeEventListener("playing", tryUnmute, true);
+            document.removeEventListener("volumechange", tryUnmute, true);
+            document.removeEventListener("pointerdown", onUserMutePointer, true);
+            document.removeEventListener("keydown", onUserMuteKey, true);
+            if (unmuteCancel === cleanup) unmuteCancel = null;
+        };
+        const onUserMutePointer = (event) => {
+            if (event.target instanceof Element && event.target.closest(".ytp-mute-button")) {
+                cleanup();
+            }
+        };
+        const onUserMuteKey = (event) => {
+            if (event.key !== "m" && event.key !== "M") return;
+            const target = event.target;
+            if (target instanceof Element && target.closest("input, textarea, [contenteditable='true']")) return;
+            cleanup();
+        };
+        const tryUnmute = () => {
+            if (settled || document.visibilityState !== "visible") return;
+            if (userWantedMuted()) {
+                cleanup();
+                return;
+            }
+            try {
+                const player = document.getElementById("movie_player");
+                if (!player || player.getPlayerState?.() !== 1) return;
+                if (player.classList?.contains("ad-showing") || player.classList?.contains("ad-interrupting")) return;
+                if (stopTimer === null) {
+                    stopTimer = setTimeout(cleanup, 1500);
+                }
+                if (player.isMuted?.()) {
+                    player.unMute?.();
+                }
+            } catch {}
+        };
+        const onVisible = () => {
+            if (settled || document.visibilityState !== "visible") return;
+            document.removeEventListener("visibilitychange", onVisible);
+            tryUnmute();
+            retryTimers.push(setTimeout(tryUnmute, 250));
+            retryTimers.push(setTimeout(tryUnmute, 800));
+        };
+        unmuteCancel = cleanup;
+        document.addEventListener("playing", tryUnmute, true);
+        document.addEventListener("volumechange", tryUnmute, true);
+        document.addEventListener("pointerdown", onUserMutePointer, true);
+        document.addEventListener("keydown", onUserMuteKey, true);
+        if (document.visibilityState === "visible") {
+            onVisible();
+        } else {
+            document.addEventListener("visibilitychange", onVisible);
+        }
+    };
+    armStartupUnmute();
+    document.addEventListener("yt-navigate-finish", armStartupUnmute);
 })();

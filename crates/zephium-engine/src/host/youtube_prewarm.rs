@@ -136,30 +136,26 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
                 }, { once: true });
             }
         }
+        try {
+            const player = document.getElementById('movie_player');
+            let userWantedMuted = false;
+            try {
+                const raw = localStorage.getItem('yt-player-volume');
+                if (raw) {
+                    const outer = JSON.parse(raw);
+                    const inner = typeof outer?.data === 'string' ? JSON.parse(outer.data) : outer?.data;
+                    if (inner && inner.muted === true) {
+                        userWantedMuted = true;
+                    }
+                }
+            } catch {}
+            if (!userWantedMuted && player?.isMuted?.()) {
+                player.unMute?.();
+            }
+        } catch {}
         for (const video of heldRefs) {
             if (!video.isConnected) continue;
-            if (video.paused) {
-                try {
-                    const player = document.getElementById('movie_player');
-                    let userWantedMuted = false;
-                    for (const store of [localStorage, sessionStorage]) {
-                        try {
-                            const raw = store.getItem('yt-player-volume');
-                            if (!raw) continue;
-                            const outer = JSON.parse(raw);
-                            const inner = typeof outer?.data === 'string' ? JSON.parse(outer.data) : outer?.data;
-                            if (inner && inner.muted === true) {
-                                userWantedMuted = true;
-                                break;
-                            }
-                        } catch {}
-                    }
-                    if (!userWantedMuted && player?.isMuted?.()) {
-                        player.unMute?.();
-                    }
-                } catch {}
-                tryPlay(video, false);
-            }
+            if (video.paused) tryPlay(video, false);
         }
         heldRefs.clear();
     };
