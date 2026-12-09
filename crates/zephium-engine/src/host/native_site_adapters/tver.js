@@ -9,6 +9,54 @@ function zeusSite(){try {
 }catch{return false;}}
 function zeusPlaybackRoute(){return zeusSite()&&!/^\/live(?:\/|$)/.test(location.pathname);}
 if(!zeusSite())return;
+const METRICS_HOST="tver-metrics.streaks.jp";
+function isMetricsUrl(input){
+ try{return new URL(input?.url??input,document.baseURI||location.href).hostname===METRICS_HOST;}
+ catch{return false;}
+}
+function installMetricsHooks(){
+ const nativeFetch=window.fetch;
+ if(typeof nativeFetch==="function"){
+  window.fetch=function(input){
+   if(!isMetricsUrl(input))return Reflect.apply(nativeFetch,this,arguments);
+   return Promise.resolve(new Response("{}",{status:200,headers:{"Content-Type":"application/json"}}));
+  };
+ }
+ const proto=window.XMLHttpRequest?.prototype;
+ if(!proto)return;
+ const nativeOpen=proto.open,nativeSend=proto.send;
+ const requests=new WeakMap();
+ const response={status:200,readyState:4,responseText:"{}",response:"{}"};
+ proto.open=function(method,url){
+  const previous=requests.get(this);
+  if(previous?.complete){
+   for(const key of Object.keys(response))delete this[key];
+  }
+  requests.delete(this);
+  const request=isMetricsUrl(url)?{sent:false,complete:false}:null;
+  if(request)requests.set(this,request);
+  try{return Reflect.apply(nativeOpen,this,arguments);}
+  catch(error){if(requests.get(this)===request)requests.delete(this);throw error;}
+ };
+ proto.send=function(){
+  const request=requests.get(this);
+  if(!request)return Reflect.apply(nativeSend,this,arguments);
+  if(request.sent||this.readyState!==1)throw new DOMException("Request is not open for sending","InvalidStateError");
+  request.sent=true;
+  queueMicrotask(()=>{
+   if(requests.get(this)!==request||this.readyState!==1)return;
+   for(const [key,value] of Object.entries(response)){
+    Object.defineProperty(this,key,{value,configurable:true});
+   }
+   request.complete=true;
+   for(const type of ["readystatechange","load","loadend"]){
+    if(requests.get(this)!==request)break;
+    this.dispatchEvent(type==="readystatechange"?new Event(type):new ProgressEvent(type));
+   }
+  });
+ };
+}
+installMetricsHooks();
 function zeusVodRoute(){return /^\/episodes\/[^/]+/.test(location.pathname);}
 const ANTI_FLICKER_STYLE="zeus-tver-antiflicker";
 function ensureAntiFlickerStyle(){
@@ -43,14 +91,14 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite()};
 
  const EVENT="liminal-tver-main";
  const CONTROL="liminal-tver-control";
- const PATCHED_MANAGER=Symbol.for("liminal.tver.v077.manager.start");
- const PATCHED_LOADED=Symbol.for("liminal.tver.v076.loaded.getAdsManager");
+ const PATCHED_LOADER=Symbol.for("liminal.tver.adsLoader.addEventListener");
+ const loadedEvents=new WeakSet();
  const INSTRUMENTED=new WeakSet();
  const CAPTURED=new Set();
  const RESUME_STABLE_MS=180;
  const ALL_ADS_FALLBACK_MS=720;
  const BREAK_MAX_MS=1700;
- const PATCH_WINDOW_MS=15000;
+ const PATCH_WINDOW_MS=5000;
  let active=true,timer=null,patchRoute=null,breakToken=null;
 
  const emit=(event,extra={})=>{
@@ -172,41 +220,87 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite()};
   }
   return manager;
  }
- function patchManager(){
-  const proto=globalThis.google?.ima?.AdsManager?.prototype;
-  if(!proto||proto[PATCHED_MANAGER])return !!proto;
-  const nativeStart=proto.start;if(typeof nativeStart!=="function")return false;
-  try{
-   Object.defineProperty(proto,PATCHED_MANAGER,{value:true});
-   proto.start=function(...args){
-    instrument(this);
-    if(!active||!zeusPlaybackRoute())return Reflect.apply(nativeStart,this,args);
-    const token=acquireBreak(this);emit("tver_pre_mask");
-    if(token?.completed){
-     emit("tver_reentry_suppressed");
-     return undefined;
-    }
-    const out=Reflect.apply(nativeStart,this,args);
-    emit("tver_ima_start");
-    syntheticComplete(this,token);
-    return out;
+ function patchManager(manager){
+  if(!manager||INSTRUMENTED.has(manager))return manager;
+  instrument(manager);
+  const resume=eventType("CONTENT_RESUME_REQUESTED");
+  const completed=eventType("ALL_ADS_COMPLETED");
+  const listeners=new Map([[resume,new Map()],[completed,new Map()]]);
+  const add=manager.addEventListener,remove=manager.removeEventListener;
+  manager.addEventListener=function(type,listener,capture,scope){
+   const result=Reflect.apply(add,this,arguments);
+   if(typeof listener==="function")listeners.get(type)?.set(listener,scope);
+   return result;
+  };
+  if(typeof remove==="function"){
+   manager.removeEventListener=function(type,listener){
+    const result=Reflect.apply(remove,this,arguments);
+    listeners.get(type)?.delete(listener);
+    return result;
    };
-   return true;
-  }catch{return false;}
+  }
+  let scheduled=false,destroyed=false;
+  for(const method of ["init","start","destroy","resize","getCuePoints"]){
+   const native=manager[method];
+   manager[method]=function(){
+    if(method==="destroy")destroyed=true;
+    if(!active||!zeusVodRoute())return native?.apply(this,arguments);
+    if(method==="getCuePoints")return [];
+    if(method==="destroy")return native?.apply(this,arguments);
+    if(method==="resize"||scheduled||destroyed)return;
+    scheduled=true;
+    queueMicrotask(()=>{
+     if(destroyed||!active||!zeusVodRoute())return;
+     for(const [type,registered] of listeners){
+      const event={type,getAd:()=>null,getAdData:()=>({})};
+      for(const [listener,scope] of [...registered]){
+       try{listener.call(scope??manager,event);}catch{}
+      }
+     }
+     emit("tver_synthetic_complete");
+    });
+   };
+  }
+  return manager;
  }
- function patchLoadedEvent(){
-  const proto=globalThis.google?.ima?.AdsManagerLoadedEvent?.prototype;
-  if(!proto||proto[PATCHED_LOADED])return !!proto;
-  const nativeGet=proto.getAdsManager;if(typeof nativeGet!=="function")return false;
-  try{
-   Object.defineProperty(proto,PATCHED_LOADED,{value:true});
-   proto.getAdsManager=function(...args){return instrument(Reflect.apply(nativeGet,this,args));};
-   return true;
-  }catch{return false;}
- }
- function patchAll(){
-  const manager=patchManager(),loaded=patchLoadedEvent();
-  return manager&&loaded;
+ function patchLoader(){
+  const ima=globalThis.google?.ima;
+  const proto=ima?.AdsLoader?.prototype;
+  const add=proto?.addEventListener;
+  if(typeof add!=="function")return false;
+  if(add[PATCHED_LOADER])return true;
+  const remove=proto.removeEventListener;
+  const wrappers=new WeakMap();
+  function isLoaded(type){
+   return type==="adsManagerLoaded"||type===(ima.AdsManagerLoadedEvent?.Type?.ADS_MANAGER_LOADED??"adsManagerLoaded");
+  }
+  function addListener(type,listener,...args){
+   if(!isLoaded(type)||typeof listener!=="function")return Reflect.apply(add,this,arguments);
+   let wrapped=wrappers.get(listener);
+   if(!wrapped){
+    wrapped=function(event){
+     const nativeGet=event?.getAdsManager;
+     if(typeof nativeGet==="function"&&!loadedEvents.has(event)){
+      event.getAdsManager=function(){
+       const manager=Reflect.apply(nativeGet,this,arguments);
+       return active&&zeusVodRoute()?patchManager(manager):manager;
+      };
+      loadedEvents.add(event);
+     }
+     return Reflect.apply(listener,this,arguments);
+    };
+    wrappers.set(listener,wrapped);
+   }
+   return Reflect.apply(add,this,[type,wrapped,...args]);
+  }
+  Object.defineProperty(addListener,PATCHED_LOADER,{value:true});
+  if(typeof remove==="function"){
+   proto.removeEventListener=function(type,listener,...args){
+    return Reflect.apply(remove,this,[type,isLoaded(type)?wrappers.get(listener)??listener:listener,...args]);
+   };
+  }
+  proto.addEventListener=addListener;
+  return true;
  }
  function stopPatching(){
   if(timer!==null)clearInterval(timer);
@@ -217,11 +311,11 @@ const LiminalShared={subscribe:fn=>fn({}),enabled:()=>zeusSite()};
   if(route===patchRoute)return;
   stopPatching();
   patchRoute=route;
-  if(!route||patchAll())return;
+  if(!route||patchLoader())return;
   const deadline=Date.now()+PATCH_WINDOW_MS;
   const handle=setInterval(()=>{
    if(timer!==handle)return;
-   if(Date.now()>=deadline||!active||location.pathname!==route||patchAll())stopPatching();
+   if(Date.now()>=deadline||!active||location.pathname!==route||patchLoader())stopPatching();
   },100);
   timer=handle;
  }
@@ -350,15 +444,28 @@ function nodeText(el){
  return (String(el?.getAttribute?.("aria-label")||"")+" "+String(el?.textContent||"")).trim().replace(/\s+/g," ");
 }
 function ensureGateStyle(){
- try{
-  if(document.getElementById?.(STYLE_ID)||!document.createElement||!document.documentElement?.append)return;
+ const parent=document.head||document.documentElement;
+ if(!parent){
+  const observer=typeof MutationObserver==="function"?new MutationObserver(retry):null;
+  function retry(){
+   if(!document.head&&!document.documentElement)return;
+   observer?.disconnect();
+   document.removeEventListener?.("DOMContentLoaded",retry);
+   ensureGateStyle();
+  }
+  observer?.observe(document,{childList:true});
+  document.addEventListener?.("DOMContentLoaded",retry,{once:true});
+  return false;
+ }
+ if(!document.getElementById(STYLE_ID)){
   const style=document.createElement("style");
   style.id=STYLE_ID;
   style.textContent=
    'html[data-liminal-tver-gate] #'+MASK_ID+'{display:block!important}'+
    'html[data-liminal-tver-gate] video{visibility:hidden!important}';
-  document.documentElement.append(style);
- }catch{}
+  parent.append(style);
+ }
+ return true;
 }
 function playerContainer(video){
  const selector=".video-js,[id*='player' i],[class*='player' i]";
