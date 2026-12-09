@@ -107,6 +107,7 @@ fn trace_filter_dispatch(program: &str, disabled_names: &[String]) -> Option<Str
         traced.push_str("function __qaDispatch() {\n");
         let mut invocations = String::new();
         let mut registered = std::collections::BTreeSet::new();
+        let mut seen_calls = std::collections::BTreeSet::new();
         if !calls.is_empty() {
             traced.push_str("__qaFilterEntered = true;\n");
         }
@@ -124,6 +125,9 @@ fn trace_filter_dispatch(program: &str, disabled_names: &[String]) -> Option<Str
                 || args.contains('\n')
             {
                 return None;
+            }
+            if !seen_calls.insert(call) {
+                continue;
             }
             if registered.insert(name) {
                 writeln!(traced, "__zt('{name}','registered');").ok()?;
@@ -572,6 +576,52 @@ mod tests {
             assert!(source.contains(r#"__qaInvoke('zephiumSetConstant', function __qaInvokeFilter() { return zephiumSetConstant("qaFlag","true"); }, "qaFlag")"#));
             assert!(source.contains("runs[entry]();"));
         }
+    }
+
+    #[cfg(feature = "zeus-qa-trace")]
+    #[test]
+    fn traced_filter_dispatch_emits_each_call_once_per_entry() {
+        let call = "try {\nzephiumSetConstant(\"googletag\",\"undefined\")\n} catch ( e ) { }";
+        let distinct = "try {\nzephiumSetConstant(\"googletag\",\"false\")\n} catch ( e ) { }";
+        let filter = format!(
+            "(function () {{\n(function () {{\nconst entry = 0;\n\
+             const runs = [function () {{\n{call}\n{distinct}\n{call}\n}},\n\
+             function () {{\n{call}\n}}];\nruns[entry]();\n}})();\n}})();\n"
+        );
+
+        let source = trace_filter_dispatch(&filter, &[]).unwrap();
+        let (first, second) = source.split_once("},\nfunction __qaDispatch() {").unwrap();
+        let original_call = r#"return zephiumSetConstant("googletag","undefined");"#;
+        let distinct_call = r#"return zephiumSetConstant("googletag","false");"#;
+        assert_eq!(first.matches(original_call).count(), 1);
+        assert_eq!(first.matches(distinct_call).count(), 1);
+        assert!(first.find(original_call).unwrap() < first.find(distinct_call).unwrap());
+        assert_eq!(second.matches(original_call).count(), 1);
+
+        let output = std::process::Command::new("node")
+            .args([
+                "-e",
+                r#"
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const calls = [];
+vm.runInNewContext(process.argv[1], {
+    __qaFilterEntered: false,
+    __zt() {},
+    __qaInvoke(_name, invoke) { invoke(); },
+    zephiumSetConstant(...args) { calls.push(args); },
+});
+assert.deepEqual(calls, [['googletag', 'undefined'], ['googletag', 'false']]);
+"#,
+                &source,
+            ])
+            .output()
+            .expect("Node is required for the generated scriptlet VM test");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[cfg(feature = "zeus-qa-trace")]

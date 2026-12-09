@@ -840,6 +840,9 @@ pub(crate) fn build(rules: &[ScriptletRule]) -> Result<Option<Program>, crate::C
             .filter(|block| !block.is_empty())
             .collect();
         blocks.sort_unstable();
+        // Resource expansion resolves aliases to the same function and
+        // serializes parsed arguments, so equal blocks are equal calls.
+        blocks.dedup();
         let index = (!blocks.is_empty()).then(|| {
             let next = calls.len();
             *calls.entry(blocks.join("\n")).or_insert(next)
@@ -993,6 +996,28 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn overlapping_filter_lists_emit_one_set_constant_call_per_entry() {
+        let first_list = "zeta-ai.io##+js(set-constant, googletag, undefined)";
+        let second_list = [
+            first_list,
+            "zeta-ai.io##+js(set, googletag, undefined)",
+            "zeta-ai.io##+js(set, anotherFlag, true)",
+        ]
+        .join("\n");
+        let policy = crate::CosmeticPolicy::compile([first_list, &second_list]).unwrap();
+        let program = policy.scriptlet_program().unwrap();
+
+        let dispatch = program.split_once("\nconst runs = [").unwrap().1;
+        assert_eq!(
+            dispatch
+                .matches(r#"zephiumSetConstant("googletag", "undefined")"#)
+                .count(),
+            1
+        );
+        assert_eq!(dispatch.matches("zephiumSetConstant(").count(), 2);
     }
 
     #[test]
