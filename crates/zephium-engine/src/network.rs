@@ -25,6 +25,11 @@ pub(crate) fn current() -> Option<ProxyServer> {
 /// them for as long as its browser process runs.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn browser_arguments() -> String {
+    #[cfg(all(target_os = "windows", feature = "zeus"))]
+    let mut arguments = String::from(
+        "--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=no-user-gesture-required",
+    );
+    #[cfg(not(all(target_os = "windows", feature = "zeus")))]
     let mut arguments = String::from("--disable-features=msWebOOUI,msPdfOOUI");
     if let Some(proxy) = current() {
         arguments.push(' ');
@@ -46,15 +51,18 @@ mod tests {
         let _serial = SERIAL
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        #[cfg(all(target_os = "windows", feature = "zeus"))]
+        let expected =
+            "--disable-features=msWebOOUI,msPdfOOUI --autoplay-policy=no-user-gesture-required";
+        #[cfg(not(all(target_os = "windows", feature = "zeus")))]
+        let expected = "--disable-features=msWebOOUI,msPdfOOUI";
+
         set(None);
-        assert_eq!(
-            browser_arguments(),
-            "--disable-features=msWebOOUI,msPdfOOUI"
-        );
+        assert_eq!(browser_arguments(), expected);
         set(from_settings("socks5", "127.0.0.1:9050"));
         assert_eq!(
             browser_arguments(),
-            "--disable-features=msWebOOUI,msPdfOOUI --proxy-server=socks5://127.0.0.1:9050"
+            format!("{expected} --proxy-server=socks5://127.0.0.1:9050")
         );
         set(None);
         assert_eq!(current(), None);

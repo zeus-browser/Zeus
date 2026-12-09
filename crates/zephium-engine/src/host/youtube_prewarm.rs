@@ -138,7 +138,28 @@ pub(crate) const PREWARM_DOCUMENT_START_SHIM: &str = r#"
         }
         for (const video of heldRefs) {
             if (!video.isConnected) continue;
-            if (video.paused) tryPlay(video, false);
+            if (video.paused) {
+                try {
+                    const player = document.getElementById('movie_player');
+                    let userWantedMuted = false;
+                    for (const store of [localStorage, sessionStorage]) {
+                        try {
+                            const raw = store.getItem('yt-player-volume');
+                            if (!raw) continue;
+                            const outer = JSON.parse(raw);
+                            const inner = typeof outer?.data === 'string' ? JSON.parse(outer.data) : outer?.data;
+                            if (inner && inner.muted === true) {
+                                userWantedMuted = true;
+                                break;
+                            }
+                        } catch {}
+                    }
+                    if (!userWantedMuted && player?.isMuted?.()) {
+                        player.unMute?.();
+                    }
+                } catch {}
+                tryPlay(video, false);
+            }
         }
         heldRefs.clear();
     };
@@ -1333,6 +1354,8 @@ mod tests {
             "Number.isFinite(startSeconds) && startSeconds > 0",
             "video.currentTime = startSeconds",
             "tryPlay(video, false)",
+            "yt-player-volume",
+            "player.unMute?.()",
             "AbortError",
             "playVideo",
             "[zeus-prewarm] play rejected",
