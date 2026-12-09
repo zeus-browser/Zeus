@@ -4,7 +4,7 @@
 //! it on every view of the profile.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -125,6 +125,7 @@ pub(super) struct Scriptlets {
     #[cfg(feature = "zeus-qa-trace")]
     override_expiries: HashMap<ProfileId, crate::platform::imp::ContentPolicyTimeout>,
     waits: HashMap<ProfileId, Wait>,
+    scriptlet_degraded: HashSet<ProfileId>,
 }
 
 #[cfg(any(test, not(feature = "zeus-qa-trace")))]
@@ -226,7 +227,27 @@ impl Scriptlets {
             .map(|cached| &cached.program)
     }
 
+    fn mark_wait_timed_out(&mut self, profile: ProfileId) {
+        if self
+            .waits
+            .get(&profile)
+            .is_some_and(|wait| !wait.adds.is_empty())
+        {
+            self.scriptlet_degraded.insert(profile);
+            eprintln!(
+                "engine: scriptlet registration timed out; profile marked degraded until completion"
+            );
+        }
+    }
+
+    fn finish_sync(&mut self, profile: ProfileId, ready: bool) {
+        if ready {
+            self.scriptlet_degraded.remove(&profile);
+        }
+    }
+
     pub(super) fn forget(&mut self, profile: ProfileId) {
+        self.scriptlet_degraded.remove(&profile);
         #[cfg(any(test, not(feature = "zeus-qa-trace")))]
         self.cached_sources.remove(&profile);
         #[cfg(feature = "zeus-qa-trace")]
@@ -316,7 +337,6 @@ impl RegistrationState {
         !self.pending_removals.is_empty() || !self.retired_adds.is_empty()
     }
 
-    #[cfg(any(test, feature = "zeus-qa-trace"))]
     fn ready(&self, wanted: Option<[u8; 32]>) -> bool {
         !self.cleanup_pending()
             && match self.installed.as_ref() {
@@ -603,6 +623,10 @@ impl EngineHost {
         if self.scriptlet_source(profile).as_deref().map(digest) != wanted {
             return false;
         }
+        self.profile_scriptlets_ready(profile, wanted)
+    }
+
+    fn profile_scriptlets_ready(&self, profile: ProfileId, wanted: Option<[u8; 32]>) -> bool {
         self.partitions
             .iter()
             .filter(|(_, partition)| partition.profile() == profile)
@@ -675,6 +699,7 @@ impl EngineHost {
                     } else {
                         InstallResult::CallbackError
                     };
+                    let registered = script.is_some();
                     state.settle(add, script, generation);
                     state.retry_removals(|id| remove_from_core(&core, id));
                     #[cfg(feature = "zeus-qa-trace")]
@@ -687,7 +712,7 @@ impl EngineHost {
                         });
                     }
                     drop(state);
-                    with_scriptlets(move |host| host.scriptlet_added(profile, add));
+                    with_scriptlets(move |host| host.scriptlet_added(profile, add, registered));
                     Ok(())
                 }
             }));
@@ -708,6 +733,10 @@ impl EngineHost {
             }
         }
         if pending.is_empty() {
+            if self.scriptlets.scriptlet_degraded.contains(&profile) {
+                let ready = self.profile_scriptlets_ready(profile, wanted);
+                self.scriptlets.finish_sync(profile, ready);
+            }
             return false;
         }
         let wait = self.scriptlets.waits.entry(profile).or_default();
@@ -722,6 +751,7 @@ impl EngineHost {
                         eprintln!(
                             "content blocker: the scriptlet program was not on every view in time"
                         );
+                        host.scriptlets.mark_wait_timed_out(profile);
                         host.release_scriptlet_wait(profile);
                     });
                 });
@@ -733,13 +763,18 @@ impl EngineHost {
         true
     }
 
-    fn scriptlet_added(&mut self, profile: ProfileId, add: u64) {
+    fn scriptlet_added(&mut self, profile: ProfileId, add: u64, registered: bool) {
         let done = self.scriptlets.waits.get_mut(&profile).is_some_and(|wait| {
             wait.adds.retain(|pending| *pending != add);
             wait.adds.is_empty()
         });
         if done {
             self.release_scriptlet_wait(profile);
+        }
+        if registered && self.scriptlets.scriptlet_degraded.contains(&profile) {
+            // Refresh compares the installed digest against the current program,
+            // including changes in policy generation since this add started.
+            self.refresh_profile_scriptlets(profile);
         }
     }
 
@@ -802,6 +837,33 @@ impl EngineHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_timeout_degrades_profile_until_registration_completes() {
+        let mut scriptlets = Scriptlets::default();
+        let profile = ProfileId::generate();
+        let other = ProfileId::generate();
+        let digest = [1; 32];
+        let mut registration = RegistrationState {
+            installed: Some(Installed {
+                digest,
+                add: 1,
+                id: None,
+            }),
+            ..RegistrationState::default()
+        };
+        scriptlets.waits.entry(profile).or_default().adds.push(1);
+
+        scriptlets.mark_wait_timed_out(profile);
+        scriptlets.waits.remove(&profile);
+        scriptlets.finish_sync(profile, registration.ready(Some(digest)));
+        assert!(scriptlets.scriptlet_degraded.contains(&profile));
+        assert!(!scriptlets.scriptlet_degraded.contains(&other));
+
+        registration.settle(1, Some("script-id".to_owned()), 1);
+        scriptlets.finish_sync(profile, registration.ready(Some(digest)));
+        assert!(!scriptlets.scriptlet_degraded.contains(&profile));
+    }
 
     #[cfg(feature = "zeus-qa-trace")]
     #[test]

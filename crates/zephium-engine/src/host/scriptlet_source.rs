@@ -381,7 +381,7 @@ __zt('filter_scriptlets','applied');
   if (window.top !== window || location.protocol !== 'https:') return;
   const host = location.hostname.toLowerCase().replace(/\\.$/, '');
   {runner}
-  if (host === 'www.primevideo.com' || host === 'www.amazon.co.jp' || host === 'www.amazon.com') {{
+  if (host === 'www.primevideo.com' || host === 'primevideo.com' || /^www\\.amazon\\.(com|co\\.jp|co\\.uk|de|fr|it|es|ca|com\\.au|in|com\\.br|com\\.mx|nl|se|pl|sg)$/.test(host)) {{
     {prime}
   }} else if (host === 'zeta-ai.io') {{
     {zeta}
@@ -474,12 +474,55 @@ mod tests {
         assert!(source.contains("host.endsWith('.abema.tv')"));
         assert!(source.contains("host === 'tver.jp'"));
         assert!(source.contains("host === 'www.youtube.com'"));
-        assert!(source.contains(
-            "if (host === 'www.primevideo.com' || host === 'www.amazon.co.jp' || host === 'www.amazon.com')"
-        ));
         assert!(source.contains(r#"path==="/gp/video"||path.startsWith("/gp/video/")"#));
         assert!(!source.contains("chrome.runtime"));
         assert!(!source.contains("chrome.storage"));
+    }
+
+    #[test]
+    fn prime_dispatch_and_route_guard_cover_regional_hosts() {
+        let source = bundle(Some(""), [], &[]).unwrap();
+        let path = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(path.path(), source).unwrap();
+        let output = std::process::Command::new("node")
+            .args([
+                "-e",
+                r#"
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const source = fs.readFileSync(process.argv[1], 'utf8');
+
+function probe(hostname, pathname) {
+    const window = {};
+    window.top = window;
+    const context = vm.createContext({ window, location: { hostname, pathname, protocol: 'https:' } });
+    vm.runInContext(source, context);
+    return [
+        vm.runInContext('globalThis.__LiminalPrimeMainV040 === true', context),
+        vm.runInContext(`!("ads" in JSON.parse('{"ads":[1]}'))`, context),
+    ];
+}
+
+for (const host of ['www.amazon.co.uk', 'www.amazon.de', 'www.amazon.co.jp']) {
+    assert.deepEqual(probe(host, '/gp/video'), [true, true], host);
+    assert.deepEqual(probe(host, '/gp/video/detail'), [true, true], host);
+    assert.deepEqual(probe(host, '/gp/videoish'), [true, false], host);
+}
+for (const host of ['www.primevideo.com', 'primevideo.com']) {
+    assert.deepEqual(probe(host, '/detail'), [true, true], host);
+}
+assert.deepEqual(probe('www.amazon.de.example', '/gp/video'), [false, false]);
+"#,
+            ])
+            .arg(path.path())
+            .output()
+            .expect("Node is required for the generated scriptlet VM test");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

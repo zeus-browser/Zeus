@@ -9,8 +9,8 @@ Object.defineProperty(globalThis, "__LiminalPrimeMainV040", { value: true });
 // navigation to leave /gp/video without recreating the document.
 const traceMutation=typeof __ztMutation==="function"?__ztMutation:null;
 const host=location.hostname.toLowerCase().replace(/\.$/,"");
-const IS_PRIME_HOST=host==="www.primevideo.com";
-const IS_AMAZON_HOST=host==="www.amazon.com"||host==="www.amazon.co.jp";
+const IS_PRIME_HOST=host==="www.primevideo.com"||host==="primevideo.com";
+const IS_AMAZON_HOST=/^www\.amazon\.(com|co\.jp|co\.uk|de|fr|it|es|ca|com\.au|in|com\.br|com\.mx|nl|se|pl|sg)$/.test(host);
 function isPrimeRoute(){
  try {
   if(window.top!==window||location.protocol!=="https:")return false;
