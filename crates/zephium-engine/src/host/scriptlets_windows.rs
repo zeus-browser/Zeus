@@ -497,8 +497,9 @@ impl EngineHost {
                 (outcome.clone(), late.clone(), core.clone(), slot.0.clone());
             move |error, id| {
                 let id = error.ok().map(|()| id);
-                // An add that finished after the view moved on without it is
-                // taken back, so the view never runs a program nothing tracks.
+                // Keep a late add tracked while it is still the view's
+                // installed program; settle retires and removes it only if a
+                // newer generation superseded it.
                 if late.get() {
                     let mut state = state.borrow_mut();
                     state.settle(add, id, generation);
@@ -537,7 +538,11 @@ impl EngineHost {
             None => {
                 late.set(true);
                 if started.is_ok() {
-                    slot.0.borrow_mut().retired_adds.push(add);
+                    slot.0.borrow_mut().installed = Some(Installed {
+                        digest,
+                        add,
+                        id: None,
+                    });
                 }
                 #[cfg(feature = "zeus-qa-trace")]
                 trace.record(if started.is_ok() {
