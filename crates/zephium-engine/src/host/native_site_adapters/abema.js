@@ -50,6 +50,9 @@ let longContentSeen=false,pod=null,podExpired=false,contentBaseline=null,boundar
 let activePath=null,adSlotActive=false,rects,videoObserver=null;
 let liveMedia=null,liveCueUntil=0,routeGeneration=0;
 const livePlaylists=new Map();
+const liveDashManifests=new Map();
+const DASH_AD_ID=/(^|[-_/:.,])(?:ad|ads|advert|advertisement|commercial|adbreak|ad-break|break|cm|preroll|midroll)([-_/:.,\d]|$)/i;
+const DASH_AD_PATH=/\/(?:yo\/)?ads?(?=[/._-]|$)|advert|commercial|ad-?break|yospace-ad/i;
 let discoveredRoots=new WeakMap();
 const BOUNDARY_OPTIONS={
  subtree:true,childList:true,attributes:true,attributeOldValue:true,attributeFilter:["src","aria-label","class"]
@@ -60,6 +63,134 @@ function isVod(){return /^\/video\/(?:episode|title)\//.test(location.pathname);
 function isLive(){return location.pathname.startsWith("/now-on-air/");}
 function isPlaylist(url){
  try{return /\.m3u8$/i.test(new URL(url,location.href).pathname);}catch{return false;}
+}
+function isDashManifest(url){
+ try{return /\.mpd$/i.test(new URL(url,location.href).pathname);}catch{return false;}
+}
+function parseIsoDuration(value){
+ const match=/^P(?:(\d+(?:\.\d+)?)W|(?:(\d+(?:\.\d+)?)D)?(?:T(?=\d)(?:(\d+(?:\.\d+)?)H)?(?:(\d+(?:\.\d+)?)M)?(?:(\d+(?:\.\d+)?)S)?)?)$/i.exec(value?.trim()||"");
+ if(!match||!match.slice(1).some(Boolean))return null;
+ const [weeks,days,hours,minutes,seconds]=match.slice(1).map(part=>Number(part||0));
+ const total=weeks*604800+days*86400+hours*3600+minutes*60+seconds;
+ return Number.isFinite(total)?total:null;
+}
+function parseDashXml(text){
+ if(typeof DOMParser==="function"){
+  const root=new DOMParser().parseFromString(text,"application/xml").documentElement;
+  return root?.localName.toLowerCase()==="mpd"?root:null;
+ }
+ // Tokenize quoted attributes and keep element boundaries for headless observers.
+ const stack=[];
+ let root=null;
+ for(const [token,cdata,closing,name,attributes] of text.matchAll(/<!--[\s\S]*?-->|<!\[CDATA\[([\s\S]*?)\]\]>|<\?[\s\S]*?\?>|<(\/?)([\w:.-]+)((?:[^<>"']|"[^"]*"|'[^']*')*)>|[^<]+|</g)){
+  const parent=stack[stack.length-1];
+  if(token.startsWith("<![CDATA[")){
+   if(parent?.localName==="baseurl")parent.textContent+=cdata;
+   continue;
+  }
+  if(!name){
+   if(token.startsWith("<!--")||token.startsWith("<?"))continue;
+   if(token==="<"||(!parent&&token.trim()))return null;
+   if(parent?.localName==="baseurl")parent.textContent+=token;
+   continue;
+  }
+  if(closing){
+   if(parent?.name!==name||attributes.trim())return null;
+   stack.pop();
+   continue;
+  }
+  const attrs=new Map();
+  for(const [,key,,value] of attributes.matchAll(/\s+([\w:.-]+)\s*=\s*(["'])(.*?)\2/gs))attrs.set(key,value);
+  const node={name,localName:name.split(":").pop().toLowerCase(),children:[],textContent:"",
+   getAttribute:key=>attrs.get(key)??null};
+  if(parent)parent.children.push(node);
+  else if(root)return null;
+  else root=node;
+  if(!attributes.endsWith("/"))stack.push(node);
+ }
+ return !stack.length&&root?.localName==="mpd"?root:null;
+}
+function* dashDescendants(node){
+ for(const child of node.children){
+  yield child;
+  yield* dashDescendants(child);
+ }
+}
+function dashNumber(node,name,fallback){
+ const value=node.getAttribute(name)?.trim();
+ if(value==null)return fallback;
+ return /^\d+$/.test(value)&&Number.isFinite(Number(value))?Number(value):NaN;
+}
+function inspectDashManifest(text,url,generation){
+ if(generation!==routeGeneration||!activePath||!isLive()||!/<MPD\b/i.test(text))return;
+ const root=parseDashXml(text);
+ if(!root)return;
+ const manifest=new URL(url,location.href),key=manifest.origin+manifest.pathname;
+ const availabilityStartTimeMs=Date.parse(root.getAttribute("availabilityStartTime"));
+ const presentationDuration=parseIsoDuration(root.getAttribute("mediaPresentationDuration"));
+ const periods=Array.from(root.children).filter(node=>node.localName.toLowerCase()==="period");
+ const starts=periods.map(period=>parseIsoDuration(period.getAttribute("start")));
+ const windows=[];
+ const addWindow=(start,end)=>{
+  if(Number.isFinite(start)&&Number.isFinite(end)&&end>start)windows.push({start,end});
+ };
+ let previousEnd=0;
+ for(const [index,period] of periods.entries()){
+  const start=starts[index]??previousEnd;
+  const duration=parseIsoDuration(period.getAttribute("duration"));
+  const final=index===periods.length-1;
+  const end=duration!==null?start+duration:starts[index+1]??(final?presentationDuration:null);
+  previousEnd=end!==null&&end>=start?end:start;
+  let ad=DASH_AD_ID.test(period.getAttribute("id")||"");
+  for(const node of dashDescendants(period)){
+   switch(node.localName.toLowerCase()){
+    case "baseurl":
+     ad ||= DASH_AD_PATH.test(node.textContent.trim());
+     break;
+    case "segmenttemplate":
+     ad ||= DASH_AD_PATH.test(node.getAttribute("media")||"")||
+      DASH_AD_PATH.test(node.getAttribute("initialization")||"");
+     break;
+    case "eventstream":
+    case "inbandeventstream": {
+     if(!/scte35/i.test(node.getAttribute("schemeIdUri")||""))break;
+     const timescale=dashNumber(node,"timescale",1);
+     if(!(timescale>0))break;
+     for(const event of node.children){
+      if(event.localName.toLowerCase()!=="event")continue;
+      const time=dashNumber(event,"presentationTime",0);
+      const length=dashNumber(event,"duration",15*timescale);
+      addWindow(start+time/timescale,start+(time+length)/timescale);
+     }
+     break;
+    }
+   }
+  }
+  if(ad&&end!==null)addWindow(start,end);
+  else if(ad&&final)addWindow(start,start+30);
+ }
+ if(liveDashManifests.size>=16&&!liveDashManifests.has(key))
+  liveDashManifests.delete(liveDashManifests.keys().next().value);
+ liveDashManifests.set(key,{availabilityStartTimeMs,windows});
+ tick();
+}
+function isDashAdActive(media){
+ const video=media.video,time=video.currentTime;
+ for(const {availabilityStartTimeMs,windows} of liveDashManifests.values()){
+  const livePos=(Date.now()-availabilityStartTimeMs)/1000;
+  for(const {start,end} of windows){
+   if(Number.isFinite(time)&&time>=start-0.5&&time<=end+0.5)return true;
+   if(livePos<start-0.5||livePos>end+1.5||!Number.isFinite(livePos))continue;
+   if(!Number.isFinite(time)||time===0||Math.abs(time-livePos)<=2)return true;
+   // A shifted DVR timeline can still identify playback near the live edge.
+   const ranges=video.seekable;
+   if(ranges?.length){
+    const edge=ranges.end(ranges.length-1);
+    if(Math.abs(edge-livePos)>30&&time>=edge-2&&time<=edge)return true;
+   }
+  }
+ }
+ return false;
 }
 function inspectPlaylist(text,url,generation){
  if(generation!==routeGeneration||!activePath||!isLive()||!text.startsWith("#EXTM3U"))return;
@@ -100,6 +231,8 @@ try{
     const url=response.url||input?.url||input;
     if(generation===routeGeneration&&response.ok&&isPlaylist(url))
      return response.clone().text().then(text=>inspectPlaylist(text,url,generation));
+    if(generation===routeGeneration&&response.ok&&isDashManifest(url))
+     return response.clone().text().then(text=>inspectDashManifest(text,url,generation));
    }).catch(()=>{});
   }
   return result;
@@ -114,12 +247,18 @@ try{
   };
   xhr.send=function(){
    const url=requests.get(this);
-   if(!activePath||!isLive()||!isPlaylist(url))return Reflect.apply(send,this,arguments);
+   if(!activePath||!isLive())return Reflect.apply(send,this,arguments);
+   const dash=isDashManifest(url);
+   if(!dash&&!isPlaylist(url))return Reflect.apply(send,this,arguments);
    const generation=routeGeneration;
    const inspect=()=>{
     try{
-     if(this.status>=200&&this.status<300&&(!this.responseType||this.responseType==="text"))
-      inspectPlaylist(this.responseText,this.responseURL||url,generation);
+     if(this.status>=200&&this.status<300&&(!this.responseType||this.responseType==="text")){
+      if(dash){
+       const text=this.responseText,finalUrl=this.responseURL||url;
+       Promise.resolve().then(()=>inspectDashManifest(text,finalUrl,generation)).catch(()=>{});
+      }else inspectPlaylist(this.responseText,this.responseURL||url,generation);
+     }
     }catch{}
    };
    this.addEventListener("loadend",inspect,{once:true});
@@ -464,7 +603,7 @@ function probeLive(){
  const roots=collectRoots(),rows=allMedia(roots);
  for(const row of rows)row.hidden=mediaHidden(row.video,row.entry);
  const media=adSlotCandidate(rows)||activeMedia(rows);
- if(!media||!(Date.now()<liveCueUntil||adEvidence(roots,media,false))){
+ if(!media||!(Date.now()<liveCueUntil||isDashAdActive(media)||adEvidence(roots,media,false))){
   restoreLive();return;
  }
  if(liveMedia?.video!==media.video){
@@ -837,7 +976,7 @@ function stopObservation(){
 function syncRouteState(){
  const nextPath=isVod()||isLive()?String(location.pathname||""):null;
  if(nextPath!==activePath){
-  restoreLive();livePlaylists.clear();liveCueUntil=0;routeGeneration++;
+  restoreLive();livePlaylists.clear();liveDashManifests.clear();liveCueUntil=0;routeGeneration++;
   restoreOwned(true);pod=null;podExpired=false;contentBaseline=null;longContentSeen=false;skipState=null;boundaryQueued=false;
   activePath=nextPath;
  }
@@ -893,7 +1032,7 @@ try{
 }catch{}
 window.addEventListener("pageshow",event=>{if(event.persisted)syncRouteState();});
 window.addEventListener("pagehide",()=>{
- activePath=null;routeGeneration++;livePlaylists.clear();liveCueUntil=0;
+ activePath=null;routeGeneration++;livePlaylists.clear();liveDashManifests.clear();liveCueUntil=0;
  stopObservation();restoreLive();restoreOwned(true);pod=null;contentBaseline=null;
 });
 })();
