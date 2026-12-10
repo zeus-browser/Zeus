@@ -1,6 +1,5 @@
-//! The launcher has one width and a height that follows its content. It is
-//! not resizable or draggable, so there is no geometry to persist: it opens
-//! at the same place on whichever display the user is working on.
+//! Launcher placement fits the display's work area, and its height follows
+//! its content. Address editing can supply the field's position and width.
 pub const WIDTH: f64 = 680.0;
 /// Room around natively drawn shapes for their shadow. Liquid Glass casts a
 /// wide, soft one; any less and the window's edge cuts it off in a visible
@@ -105,6 +104,31 @@ impl Placement {
         }
     }
 
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub fn anchored(
+        work_width: f64,
+        work_height: f64,
+        anchor_x: f64,
+        anchor_y: f64,
+        anchor_width: f64,
+        inset: f64,
+    ) -> Self {
+        let max_w = (work_width - 16.0).max(1.0);
+        let min_w = (360.0 + 2.0 * inset).min(max_w);
+        let width = (anchor_width + 2.0 * inset).clamp(min_w, max_w);
+        let max_x = (work_width - width - 8.0).max(0.0);
+        let x = (anchor_x - inset).clamp(8.0_f64.min(max_x), max_x);
+        let y = (anchor_y - inset).clamp(0.0, (work_height - RESTING_HEIGHT - 8.0).max(0.0));
+        let max_height =
+            (work_height - y - 16.0).clamp(RESTING_HEIGHT.min(work_height).max(1.0), MAX_HEIGHT);
+        Self {
+            x,
+            y,
+            width,
+            max_height,
+        }
+    }
+
     /// The switcher's window: its plate and the room around it for a shadow,
     /// centred on the work area.
     pub fn switcher(work_width: f64, work_height: f64, inset: f64, count: usize) -> Self {
@@ -124,13 +148,42 @@ impl Placement {
     }
 
     pub fn height(&self, content: f64) -> f64 {
-        content.clamp(RESTING_HEIGHT.min(self.max_height), self.max_height)
+        self.height_with_minimum(content, RESTING_HEIGHT)
+    }
+
+    pub fn height_with_minimum(&self, content: f64, minimum: f64) -> f64 {
+        content.clamp(minimum.min(self.max_height), self.max_height)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchored_placement_aligns_the_field_inside_the_inset() {
+        let inset = SHAPE_INSET;
+        let placement = Placement::anchored(1440.0, 875.0, 240.0, 100.0, 500.0, inset);
+        assert_eq!(placement.x + inset, 240.0);
+        assert_eq!(placement.y + inset, 100.0);
+        assert_eq!(placement.width - 2.0 * inset, 500.0);
+        assert_eq!(placement.height_with_minimum(20.0, 38.0), 38.0);
+    }
+
+    #[test]
+    fn anchored_placement_stays_inside_small_work_areas() {
+        let placement = Placement::anchored(300.0, 120.0, 290.0, 110.0, 500.0, 0.0);
+        assert_eq!(
+            (placement.x, placement.y, placement.width),
+            (8.0, 56.0, 284.0)
+        );
+        assert!(placement.x + placement.width <= 300.0);
+        assert!(placement.y + placement.height(f64::INFINITY) <= 120.0);
+
+        let tiny = Placement::anchored(12.0, 40.0, 11.0, 39.0, 80.0, 0.0);
+        assert!(tiny.x >= 0.0 && tiny.x + tiny.width <= 12.0);
+        assert!(tiny.y >= 0.0 && tiny.y + tiny.height(f64::INFINITY) <= 40.0);
+    }
 
     #[test]
     fn opens_centred_near_the_top_of_an_ordinary_display() {

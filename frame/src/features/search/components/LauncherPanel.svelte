@@ -60,6 +60,7 @@
   // Geometry the native shapes are placed from. Kept as numbers rather than
   // read back from the DOM, so a report never depends on a frame mid-motion.
   const FIELD = 60;
+  const OMNIBOX_FIELD = 38;
   const GAP = 10;
   /** The shapes' width. Native widens the window around it to leave room for
    *  their shadow, so the margin is whatever it left. */
@@ -92,16 +93,22 @@
 
   // Native draws glass or vibrancy as two shapes behind the content. Anything
   // else, including reduced transparency, is one card the page draws itself.
+  let omnibox = $derived(context?.seed_tab != null);
+  let fieldHeight = $derived(omnibox ? OMNIBOX_FIELD : FIELD);
+  let footerHeight = $derived(omnibox ? 0 : FOOTER);
   let detached = $derived(material === "liquid_glass" || material === "vibrancy");
   let inset = $derived(detached ? Math.max(0, (windowWidth - WIDTH) / 2) : 0);
   let gap = $derived(detached ? GAP : 0);
   let nativeClip = $derived(IS_WINDOWS && !detached);
   let ceiling = $derived(Math.max(1, Math.min(WINDOW_MAX, workHeight - 2 * WINDOW_MARGIN)));
   let sheetMax = $derived(
-    Math.max(0, (nativeClip ? windowHeight : ceiling) - 2 * inset - FIELD - gap),
+    Math.max(0, (nativeClip ? windowHeight : ceiling) - 2 * inset - fieldHeight - gap),
   );
   let sheetHeight = $derived(
-    Math.min(sheetMax, Math.max(contentHeight + FOOTER, menu ? menuHeight + FOOTER + 8 : 0)),
+    Math.min(
+      sheetMax,
+      Math.max(contentHeight + footerHeight, menu ? menuHeight + footerHeight + 8 : 0),
+    ),
   );
 
   let home = $derived(!surface.query.trim());
@@ -243,10 +250,10 @@
   $effect(() => {
     const width = windowWidth - 2 * inset;
     if (width <= 0) return;
-    const top = inset + FIELD + gap;
+    const top = inset + fieldHeight + gap;
     const layout = {
       height: Math.ceil(top + sheetHeight + inset),
-      field: { x: inset, y: inset, width, height: FIELD },
+      field: { x: inset, y: inset, width, height: fieldHeight },
       sheet: { x: inset, y: top, width, height: Math.ceil(sheetHeight) },
     };
     const key = JSON.stringify(layout);
@@ -338,6 +345,10 @@
       void surface.copy();
     } else if (event.key === "Escape") {
       event.preventDefault();
+      if (omnibox) {
+        onDismiss();
+        return;
+      }
       // Spotlight's order: the first press clears what was typed, the second
       // puts the launcher away.
       if (surface.query) {
@@ -386,13 +397,14 @@
   }}
   data-layout={detached ? "detached" : "fused"}
   data-native-clip={nativeClip}
+  data-omnibox={omnibox}
   style:--inset={`${inset}px`}
 >
   <div class="capsule" data-shortcut={surface.activeShortcut?.id}>
     <span class="lead" aria-hidden="true"
       >{#if lead.image}<FavIcon image={lead.image} tone={lead.tone} size={16} lit />{:else}<Icon
           icon={lead.icon}
-          size={20}
+          size={omnibox ? 16 : 20}
         />{/if}</span
     ><input
       bind:this={input}
@@ -426,7 +438,7 @@
   <div class="sr-only" role="status">{announcement}</div>
 
   <div class="sheet" style:height={`${sheetHeight}px`} style:margin-top={`${gap}px`}>
-    <div class="scroll" style:max-height={`${Math.max(0, sheetMax - FOOTER)}px`}>
+    <div class="scroll" style:max-height={`${Math.max(0, sheetMax - footerHeight)}px`}>
       <div class="content" bind:this={content}>
         {#if failure()}
           <div class="failure" role="alert">
@@ -449,45 +461,48 @@
       </div>
     </div>
 
-    <footer>
-      <div class="start" aria-live="polite">
-        {#if surface.captured}<span class="status"
-            >{m.launcher_captured({ title: surface.captured })}</span
-          >{:else if surface.notice === "opened"}<span class="status">{m.launcher_opened()}</span
-          >{:else if surface.notice === "copied"}<span class="status">{m.launcher_copied()}</span
-          >{:else if surface.notice === "answer"}<span class="status"
-            >{m.launcher_answer_copied()}</span
-          >{:else if surface.running}<span class="status">{m.panel_opening()}</span>{:else if home}
-          <div class="destinations" role="group" aria-label={m.launcher_destinations()}>
-            {#each destinations as destination (destination.kind)}
-              <button
+    {#if !omnibox}
+      <footer>
+        <div class="start" aria-live="polite">
+          {#if surface.captured}<span class="status"
+              >{m.launcher_captured({ title: surface.captured })}</span
+            >{:else if surface.notice === "opened"}<span class="status">{m.launcher_opened()}</span
+            >{:else if surface.notice === "copied"}<span class="status">{m.launcher_copied()}</span
+            >{:else if surface.notice === "answer"}<span class="status"
+              >{m.launcher_answer_copied()}</span
+            >{:else if surface.running}<span class="status">{m.panel_opening()}</span
+            >{:else if home}
+            <div class="destinations" role="group" aria-label={m.launcher_destinations()}>
+              {#each destinations as destination (destination.kind)}
+                <button
+                  type="button"
+                  class="chip"
+                  aria-keyshortcuts={destination.keys?.join("+")}
+                  onpointerdown={(event) => event.preventDefault()}
+                  onclick={() => onTool(destination.kind)}
+                  ><Icon icon={destination.icon} size={15} /><span>{destination.label}</span
+                  >{#if commandHeld && destination.keys}<kbd>{destination.keys.at(-1)}</kbd
+                    >{/if}</button
+                >
+              {/each}
+            </div>
+          {/if}
+        </div>
+        {#if row}<div class="actions">
+            <span class="primary">{primary}<kbd>↵</kbd></span>
+            {#if actions.length > 1}<span class="rule" aria-hidden="true"></span><button
                 type="button"
-                class="chip"
-                aria-keyshortcuts={destination.keys?.join("+")}
+                class="more"
+                aria-label={m.launcher_actions()}
+                aria-expanded={menu}
+                aria-haspopup="menu"
                 onpointerdown={(event) => event.preventDefault()}
-                onclick={() => onTool(destination.kind)}
-                ><Icon icon={destination.icon} size={15} /><span>{destination.label}</span
-                >{#if commandHeld && destination.keys}<kbd>{destination.keys.at(-1)}</kbd
-                  >{/if}</button
-              >
-            {/each}
-          </div>
-        {/if}
-      </div>
-      {#if row}<div class="actions">
-          <span class="primary">{primary}<kbd>↵</kbd></span>
-          {#if actions.length > 1}<span class="rule" aria-hidden="true"></span><button
-              type="button"
-              class="more"
-              aria-label={m.launcher_actions()}
-              aria-expanded={menu}
-              aria-haspopup="menu"
-              onpointerdown={(event) => event.preventDefault()}
-              onclick={() => (menu = !menu)}
-              >{m.launcher_actions()}<kbd>{MOD}</kbd><kbd>K</kbd></button
-            >{/if}
-        </div>{/if}
-    </footer>
+                onclick={() => (menu = !menu)}
+                >{m.launcher_actions()}<kbd>{MOD}</kbd><kbd>K</kbd></button
+              >{/if}
+          </div>{/if}
+      </footer>
+    {/if}
 
     {#if menu}<LauncherActions
         {actions}
@@ -552,12 +567,23 @@
     color: var(--color-muted);
   }
 
+  .launcher[data-omnibox="true"] .capsule {
+    gap: 8px;
+    height: 38px;
+    padding: 0 12px 0 10px;
+  }
+
   .lead {
     display: grid;
     place-items: center;
     flex: none;
     width: 22px;
     height: 22px;
+  }
+
+  .launcher[data-omnibox="true"] .lead {
+    width: 18px;
+    height: 18px;
   }
 
   input {
@@ -572,6 +598,11 @@
     outline: none;
     caret-color: var(--color-text);
     user-select: text;
+  }
+
+  .launcher[data-omnibox="true"] input {
+    font-size: 13.5px;
+    letter-spacing: normal;
   }
 
   input::placeholder {
@@ -617,6 +648,10 @@
      concentric with the glass around it. */
   .content {
     padding: 6px 6px 0;
+  }
+
+  .launcher[data-omnibox="true"] .content {
+    padding: 4px 6px 6px;
   }
 
   footer {

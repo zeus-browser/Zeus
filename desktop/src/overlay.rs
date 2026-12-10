@@ -59,6 +59,7 @@ struct State {
     content_height: f64,
     layout_revision: u64,
     placement: Option<geometry::Placement>,
+    anchor: Option<zephium_ipc::PanelRect>,
     /// What the window was last placed for: the launcher, or the switcher
     /// with this many cards across.
     placed_for: Option<Option<(usize, usize, bool)>>,
@@ -76,10 +77,27 @@ struct State {
     material_restored: bool,
 }
 impl State {
+    fn clear_anchor(&mut self) {
+        if self.anchor.take().is_some() {
+            self.placed_for = None;
+        }
+    }
+    fn hide(&mut self) {
+        self.clear_anchor();
+        self.model.hide();
+    }
+    fn minimum_height(&self) -> f64 {
+        if self.anchor.is_some() {
+            38.0
+        } else {
+            geometry::RESTING_HEIGHT
+        }
+    }
     /// A new presentation never inherits an action still awaiting settlement.
     /// A disposition that never reaches the launcher, such as one the ledger
     /// drops as a duplicate, would otherwise refuse every later action.
     fn begin(&mut self) {
+        self.clear_anchor();
         self.pending = None;
         if self.model.switcher.is_some() {
             self.content_height = geometry::INITIAL_HEIGHT;
@@ -139,6 +157,7 @@ impl Overlay {
                 content_height: geometry::INITIAL_HEIGHT,
                 layout_revision: 0,
                 placement: None,
+                anchor: None,
                 placed_for: None,
                 switcher_columns: geometry::SWITCHER_COLUMNS,
                 pending_document,
@@ -251,12 +270,12 @@ impl Overlay {
                 }
                 PanelIntent::Search => this.state().begin(),
                 PanelIntent::Dismiss => {
-                    this.state().model.hide();
+                    this.state().hide();
                     #[cfg(target_os = "macos")]
                     crate::panel::return_to_previous();
                 }
                 PanelIntent::Open { tool } => {
-                    this.state().model.hide();
+                    this.state().hide();
                     this.cancel_search(old);
                     this.present();
                     this.raise_browser();
@@ -269,7 +288,7 @@ impl Overlay {
         });
     }
     /// Opens on the current page's address, the way an address bar would.
-    pub fn edit(&self, tab: String, url: String) {
+    pub fn edit(&self, tab: String, url: String, anchor: Option<zephium_ipc::PanelRect>) {
         self.on_main(move |this| {
             crate::tab_switcher::cancel(this.window_app());
             if crate::resource_close::is_closing() {
@@ -279,6 +298,8 @@ impl Overlay {
             {
                 let mut state = this.state();
                 state.pending = None;
+                state.anchor = anchor;
+                state.placed_for = None;
                 if state.model.switcher.is_some() {
                     state.content_height = geometry::INITIAL_HEIGHT;
                 }
@@ -299,6 +320,7 @@ impl Overlay {
             {
                 let mut state = this.state();
                 state.pending = None;
+                state.clear_anchor();
                 state.model.show_switcher(snapshot);
                 state.content_height = f64::INFINITY;
             }
@@ -317,7 +339,7 @@ impl Overlay {
                 .as_ref()
                 .is_some_and(|s| s.session_id == session.to_string())
             {
-                this.state().model.hide();
+                this.state().hide();
                 this.present();
                 if commit {
                     this.raise_browser();
@@ -344,7 +366,7 @@ impl Overlay {
                 state.model.presented && state.model.switcher.is_none()
             };
             if dismissing {
-                this.state().model.hide();
+                this.state().hide();
             } else {
                 this.state().begin();
             }
@@ -366,7 +388,7 @@ impl Overlay {
             }
             let old = this.state().model.session();
             if this.state().model.presented {
-                this.state().model.hide();
+                this.state().hide();
             } else {
                 this.state().begin();
             }
@@ -399,7 +421,7 @@ impl Overlay {
             }
             let height = layout
                 .height
-                .clamp(geometry::RESTING_HEIGHT, geometry::MAX_HEIGHT);
+                .clamp(this.state().minimum_height(), geometry::MAX_HEIGHT);
             let showing = this.snapshot().visible && visible(&this.window);
             #[cfg(target_os = "macos")]
             crate::panel::layout(&layout, showing);
@@ -609,7 +631,7 @@ impl Overlay {
             if pending.background {
                 return;
             }
-            state.model.hide();
+            state.hide();
             drop(state);
             this.cancel_search(old_session);
             this.present();
@@ -724,43 +746,75 @@ impl Overlay {
         );
         self.state().placement = Some(placement);
     }
-    /// Places the launcher on the display under the pointer, where the user is
-    /// looking, at the same height every time.
+    /// Anchors address editing to the main window. Other modes use the
+    /// work area under the pointer.
     #[cfg(not(target_os = "macos"))]
     fn place(&self) {
-        let monitor = self
-            .window
-            .app_handle()
-            .cursor_position()
-            .ok()
-            .and_then(|cursor| {
-                self.window
-                    .available_monitors()
-                    .ok()?
-                    .into_iter()
-                    .find(|monitor| {
-                        let area = monitor.work_area();
-                        cursor.x >= f64::from(area.position.x)
-                            && cursor.y >= f64::from(area.position.y)
-                            && cursor.x < f64::from(area.position.x) + f64::from(area.size.width)
-                            && cursor.y < f64::from(area.position.y) + f64::from(area.size.height)
-                    })
-            })
-            .or_else(|| self.window.current_monitor().ok().flatten())
-            .or_else(|| self.window.primary_monitor().ok().flatten());
-        let Some(monitor) = monitor else {
+        let anchor = {
+            let state = self.state();
+            state.anchor.filter(|_| state.model.switcher.is_none())
+        };
+        let anchored = anchor.and_then(|anchor| {
+            let main = self.window_app().get_webview_window(crate::MAIN_LABEL)?;
+            let monitor = main.current_monitor().ok().flatten()?;
+            let main_pos = main.inner_position().ok()?;
+            let scale = main
+                .scale_factor()
+                .ok()
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .unwrap_or_else(|| monitor.scale_factor());
+            Some((monitor, scale, Some((anchor, main_pos))))
+        });
+        let Some((monitor, scale, anchor)) = anchored.or_else(|| {
+            let monitor = self
+                .window
+                .app_handle()
+                .cursor_position()
+                .ok()
+                .and_then(|cursor| {
+                    self.window
+                        .available_monitors()
+                        .ok()?
+                        .into_iter()
+                        .find(|monitor| {
+                            let area = monitor.work_area();
+                            cursor.x >= f64::from(area.position.x)
+                                && cursor.y >= f64::from(area.position.y)
+                                && cursor.x
+                                    < f64::from(area.position.x) + f64::from(area.size.width)
+                                && cursor.y
+                                    < f64::from(area.position.y) + f64::from(area.size.height)
+                        })
+                })
+                .or_else(|| self.window.current_monitor().ok().flatten())
+                .or_else(|| self.window.primary_monitor().ok().flatten())?;
+            let scale = monitor.scale_factor();
+            Some((monitor, scale, None))
+        }) else {
             return;
         };
-        let scale = monitor.scale_factor();
         if !scale.is_finite() || scale <= 0.0 {
             return;
         }
         let work = monitor.work_area();
-        let placement = self.placement(
-            f64::from(work.size.width) / scale,
-            f64::from(work.size.height) / scale,
-        );
-        let height = placement.height(self.state().content_height);
+        let work_w = f64::from(work.size.width) / scale;
+        let work_h = f64::from(work.size.height) / scale;
+        let placement = if let Some((anchor, main_pos)) = anchor {
+            let anchor_x = (f64::from(main_pos.x) - f64::from(work.position.x)) / scale + anchor.x;
+            let anchor_y = (f64::from(main_pos.y) - f64::from(work.position.y)) / scale + anchor.y;
+            let inset = if animated_shapes() {
+                geometry::SHAPE_INSET
+            } else {
+                0.0
+            };
+            geometry::Placement::anchored(work_w, work_h, anchor_x, anchor_y, anchor.width, inset)
+        } else {
+            self.placement(work_w, work_h)
+        };
+        let height = {
+            let state = self.state();
+            placement.height_with_minimum(state.content_height, state.minimum_height())
+        };
         // Windows rescales a window that lands on a display of another scale,
         // so it moves first and is then sized in that display's own units.
         // Sized in the previous display's units, its viewport and clip were
@@ -799,14 +853,18 @@ impl Overlay {
     }
     #[cfg(target_os = "windows")]
     fn resize_windows(&self) {
-        let (placement, content) = {
+        let (placement, content, minimum) = {
             let state = self.state();
-            (state.placement, state.content_height)
+            (
+                state.placement,
+                state.content_height,
+                state.minimum_height(),
+            )
         };
         let Some(placement) = placement else {
             return;
         };
-        let height = placement.height(content);
+        let height = placement.height_with_minimum(content, minimum);
         let scale = self.window.scale_factor().unwrap_or(1.0);
         if self
             .window
@@ -1163,6 +1221,7 @@ mod action_barrier_tests {
             content_height: geometry::INITIAL_HEIGHT,
             layout_revision: 0,
             placement: None,
+            anchor: None,
             placed_for: None,
             switcher_columns: geometry::SWITCHER_COLUMNS,
             pending_document: None,

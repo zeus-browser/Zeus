@@ -42,6 +42,7 @@
   } = $props();
 
   let input: HTMLInputElement;
+  let fieldEl: HTMLDivElement | undefined = $state();
   let findInput: HTMLInputElement | undefined = $state();
   let finding = $derived(find.isOpen());
   let findCount = $derived.by(() => {
@@ -149,6 +150,12 @@
       : null,
   );
 
+  function fieldAnchor() {
+    const rect = fieldEl?.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+  }
+
   /** The upstream location command edits a page's address in the launcher.
    *  A native focus handoff has a separate intent for Zeus's persistent top
    *  field; the launcher remains the fallback if that handoff fails. */
@@ -158,7 +165,7 @@
     if (!tab || !url || (tab.content ?? "web") !== "web") return false;
     // Work has no page in front, so there the launcher opens empty.
     if (surface.currentPage() === "work") void commands.runCommand("launcher.toggle");
-    else void commands.launcherEdit(tab.id, url);
+    else void commands.launcherEdit(tab.id, url, compact ? null : fieldAnchor());
     return true;
   }
 
@@ -226,7 +233,7 @@
     const tab = tabs.activeTab();
     if (!tab?.id || surface.currentPage() === "work") return;
     const handoff = draft;
-    void commands.launcherEdit(tab.id, handoff).then((opened) => {
+    void commands.launcherEdit(tab.id, handoff, fieldAnchor()).then((opened) => {
       if (opened === true && editing && draft === handoff) input?.blur();
     });
   }
@@ -328,6 +335,7 @@
     appearing under the address bar would push the whole chrome down.
   -->
   <div
+    bind:this={fieldEl}
     data-shortcut={activeShortcut?.id}
     class:sr-only={compact}
     class:flex={!compact}

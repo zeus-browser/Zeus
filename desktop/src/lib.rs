@@ -6347,6 +6347,7 @@ fn launcher_edit(
     app: tauri::AppHandle,
     tab_id: String,
     url: String,
+    anchor: Option<zephium_ipc::PanelRect>,
 ) -> bool {
     if !authorize(&caller, CallerPolicy::Main, "launcher_edit")
         || tab_id.is_empty()
@@ -6360,7 +6361,17 @@ fn launcher_edit(
     {
         return false;
     }
-    overlay::request(&app, move |panel| panel.edit(tab_id, url))
+    let anchor = anchor.filter(|rect| {
+        rect.x.is_finite()
+            && rect.y.is_finite()
+            && rect.width.is_finite()
+            && rect.height.is_finite()
+            && rect.x >= 0.0
+            && rect.y >= 0.0
+            && (80.0..=4096.0).contains(&rect.width)
+            && (16.0..=256.0).contains(&rect.height)
+    });
+    overlay::request(&app, move |panel| panel.edit(tab_id, url, anchor))
 }
 
 #[tauri::command]

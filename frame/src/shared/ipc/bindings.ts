@@ -524,7 +524,12 @@ export const commands = {
 	 *  Opens the launcher on the current page's address. At rail width the field
 	 *  is not drawn, so this is how the page's address is edited there.
 	 */
-	launcherEdit: (tabId: string, url: string) => __TAURI_INVOKE<boolean>("launcher_edit", { tabId, url }),
+	launcherEdit: (tabId: string, url: string, anchor: {
+	x: number | null,
+	y: number | null,
+	width: number | null,
+	height: number | null,
+} | null) => __TAURI_INVOKE<boolean>("launcher_edit", { tabId, url, anchor }),
 	launcherTrigger: () => __TAURI_INVOKE<{
 	shortcut: string,
 	default_shortcut: string,

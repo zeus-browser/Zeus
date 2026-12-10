@@ -10,7 +10,8 @@
 
   function editAddress() {
     const tab = surface.currentPage() === "work" ? null : tabs.activeTab();
-    if (tab?.url && (tab.content ?? "web") === "web") void commands.launcherEdit(tab.id, tab.url);
+    if (tab?.url && (tab.content ?? "web") === "web")
+      void commands.launcherEdit(tab.id, tab.url, null);
     else void commands.runCommand("launcher.toggle");
   }
 </script>
