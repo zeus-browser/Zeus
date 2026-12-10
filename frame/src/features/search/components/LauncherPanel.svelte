@@ -359,7 +359,14 @@
   }
 
   onMount(() => {
-    const refocus = () => input?.focus();
+    const refocus = () => {
+      if (!input) return;
+      input.focus();
+      if (omnibox && !/^https?:\/\//i.test(input.value)) {
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+      }
+    };
     window.addEventListener("focus", refocus);
     const materials = new MutationObserver(() => {
       material = document.documentElement.dataset.material ?? "none";

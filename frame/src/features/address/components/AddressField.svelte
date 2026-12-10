@@ -215,11 +215,7 @@
     }
   }
 
-  function handleInput(event: Event) {
-    const target = event.currentTarget;
-    if (!(target instanceof HTMLInputElement)) return;
-    failed = false;
-    draft = target.value;
+  function handoffToOmnibox() {
     if (
       composing ||
       compact ||
@@ -232,10 +228,18 @@
     }
     const tab = tabs.activeTab();
     if (!tab?.id || surface.currentPage() === "work") return;
-    const handoff = draft;
-    void commands.launcherEdit(tab.id, handoff, fieldAnchor()).then((opened) => {
-      if (opened === true && editing && draft === handoff) input?.blur();
-    });
+    // Keep this input focused until the native panel actually shows and takes
+    // window focus (which fires our window blur listener). Blurring early
+    // drops keystrokes while the lazy panel document loads on first use.
+    void commands.launcherEdit(tab.id, draft, fieldAnchor());
+  }
+
+  function handleInput(event: Event) {
+    const target = event.currentTarget;
+    if (!(target instanceof HTMLInputElement)) return;
+    failed = false;
+    draft = target.value;
+    handoffToOmnibox();
   }
 
   function beginEditing() {
@@ -385,7 +389,13 @@
         {value}
         oninput={handleInput}
         oncompositionstart={() => (composing = true)}
-        oncompositionend={() => (composing = false)}
+        oncompositionend={(event) => {
+          composing = false;
+          if (event.currentTarget instanceof HTMLInputElement) {
+            draft = event.currentTarget.value;
+            handoffToOmnibox();
+          }
+        }}
         onkeydown={(event) => {
           if (
             event.key === "Backspace" &&
