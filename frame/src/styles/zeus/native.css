@@ -488,6 +488,39 @@
   }
 }
 
+.zeus-top-update {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px 0 8px;
+  border: 1px solid color-mix(in srgb, var(--zeus-native-glow) 42%, var(--color-border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--zeus-native-glow) 16%, transparent);
+  color: var(--color-text);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease,
+    border-color 120ms ease;
+}
+
+.zeus-top-update svg {
+  color: var(--zeus-native-glow);
+}
+
+.zeus-top-update:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.zeus-top-update:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--zeus-native-glow) 26%, transparent);
+  border-color: color-mix(in srgb, var(--zeus-native-glow) 64%, var(--color-border));
+}
+
 .zeus-top-download {
   position: relative;
 }
@@ -513,6 +546,7 @@
 @media (prefers-reduced-motion: reduce) {
   .zeus-top-tab,
   .zeus-top-action,
+  .zeus-top-update,
   .zeus-top-address .address-field,
   .zeus-pending-bar::after,
   .zeus-top-download[data-pulse="true"] svg {

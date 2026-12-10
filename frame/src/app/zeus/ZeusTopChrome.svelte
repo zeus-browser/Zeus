@@ -2,6 +2,7 @@
   import {
     ArrowLeft,
     ArrowRight,
+    ArrowUpCircle,
     RotateCw,
     Plus,
     X,
@@ -17,6 +18,7 @@
   import { surface } from "$domain/surface";
   import { preferences } from "$domain/preferences";
   import { DownloadSession } from "$domain/downloads";
+  import { updates } from "$domain/updates";
   import { commands } from "$shared/ipc/bindings";
   import FavIcon from "$shared/ui/FavIcon";
   import { AddressField, SiteDetails, SiteHead } from "$features/address";
@@ -34,6 +36,17 @@
   let all = $derived(tabs.tabs());
   let inWork = $derived(surface.currentPage() === "work");
   let inSettings = $derived(surface.currentPage() === "settings");
+  let updateState = $derived(updates.status());
+  let updateInstalling = $derived(
+    updateState.state === "installing" || updates.pendingRelaunch(),
+  );
+  let updateReadyVersion = $derived(updateState.state === "ready" ? updateState.version : null);
+  let showUpdatePill = $derived(
+    updateState.state === "ready" ||
+      updateState.state === "downloading" ||
+      updateState.state === "installing" ||
+      updates.pendingRelaunch(),
+  );
   let reduced = $derived(
     !zeusNativeAppearance.effectiveMotion || preferences.value("ui.reduce-motion") === "true",
   );
@@ -253,6 +266,26 @@
       </AddressField>
     </div>
     <nav class="zeus-top-utilities" aria-label="Zeusのツールと設定">
+      {#if showUpdatePill}
+        <button
+          class="zeus-top-update"
+          type="button"
+          disabled={updateInstalling || updateState.state === "downloading"}
+          data-ready={updateReadyVersion ? "true" : "false"}
+          aria-label={updateReadyVersion
+            ? `Zeus ${updateReadyVersion} へ再起動して更新`
+            : "Zeus のアップデートを準備中"}
+          title={updateReadyVersion
+            ? `Zeus ${updateReadyVersion} へ再起動して更新`
+            : "Zeus のアップデートを準備中"}
+          onclick={() => {
+            if (updateState.state === "ready") void updates.relaunch();
+          }}
+        >
+          <ArrowUpCircle size={14} />
+          <span>{updateInstalling ? "更新中…" : updateReadyVersion ? "更新" : "準備中"}</span>
+        </button>
+      {/if}
       {#if preferences.enabled("work")}
         <button
           class="zeus-top-action"
