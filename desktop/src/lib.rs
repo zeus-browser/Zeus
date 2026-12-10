@@ -585,6 +585,16 @@ impl UiStartupGate {
                 format_args!("could not show initialized main window: {error}"),
             );
         } else {
+            #[cfg(not(target_os = "linux"))]
+            {
+                let prewarm_app = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    if !shutdown_started(&prewarm_app) && !resource_close::is_closing() {
+                        overlay::prewarm(&prewarm_app);
+                    }
+                });
+            }
             zeus_startup_trace("chrome-window-shown");
             if let Some(started) = APP_STARTED.get() {
                 diagnostic!(

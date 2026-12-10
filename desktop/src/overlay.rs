@@ -1,4 +1,5 @@
-//! A native launcher created on first use and put to sleep while hidden. It hosts search only:
+//! A native launcher prewarmed after main-window reveal on Windows and macOS,
+//! and put to sleep while hidden. It hosts search only:
 //! destinations are handed to the browser, which already has their views
 //! loaded, so nothing heavy is ever instantiated a second time here.
 pub(crate) mod geometry;
@@ -77,6 +78,14 @@ struct State {
     material_restored: bool,
 }
 impl State {
+    #[cfg(not(target_os = "linux"))]
+    fn take_prewarm_document(&mut self) -> Option<tauri::Url> {
+        if self.model.ready || self.model.presented {
+            return None;
+        }
+        self.pending_document.take()
+    }
+
     fn clear_anchor(&mut self) {
         if self.anchor.take().is_some() {
             self.placed_for = None;
@@ -202,6 +211,24 @@ impl Overlay {
     pub fn snapshot(&self) -> PanelState {
         self.state().model.snapshot()
     }
+    #[cfg(not(target_os = "linux"))]
+    pub fn prewarm(&self) {
+        self.on_main(|this| {
+            if crate::resource_close::is_closing() {
+                return;
+            }
+            let document = this.state().take_prewarm_document();
+            if let Some(document) = document {
+                if let Err(error) = this.window.navigate(document.clone()) {
+                    this.state().pending_document = Some(document);
+                    crate::write_diagnostic(format_args!(
+                        "could not prewarm trusted panel document: {error}"
+                    ));
+                }
+            }
+        });
+    }
+
     /// A renderer acknowledgement, after its pending captures have settled.
     pub fn idle(&self, revision: String) {
         self.on_main(move |this| {
@@ -518,8 +545,8 @@ impl Overlay {
             };
             (state.model.ready, document)
         };
-        // First use creates and hardens the native panel at about:blank. Loading an unused second application graph at
-        // startup competes with the main surface and retains renderer state.
+        // First use can load the trusted document if prewarm has not started
+        // navigation or needs a retry.
         // The authoritative model keeps the latest route/owner while loading;
         // panel_ready returns that snapshot before the first native reveal.
         if let Some(document) = document {
@@ -1090,6 +1117,11 @@ impl Factory {
         }))
     }
 }
+#[cfg(not(target_os = "linux"))]
+pub fn prewarm(app: &tauri::AppHandle) {
+    let _ = request(app, |panel| panel.prewarm());
+}
+
 pub fn request(app: &tauri::AppHandle, action: impl FnOnce(&Overlay) + Send + 'static) -> bool {
     let handle = app.clone();
     app.run_on_main_thread(move || {
@@ -1232,6 +1264,24 @@ mod action_barrier_tests {
             #[cfg(target_os = "windows")]
             material_restored: false,
         }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn prewarm_takes_the_document_without_presenting_the_panel() {
+        let mut state = presented();
+        let document = tauri::Url::parse("https://panel.localhost/panel.html").unwrap();
+        state.pending_document = Some(document.clone());
+        assert!(state.take_prewarm_document().is_none());
+
+        state.hide();
+        state.model.ready = true;
+        assert!(state.take_prewarm_document().is_none());
+
+        state.model.ready = false;
+        assert_eq!(state.take_prewarm_document(), Some(document));
+        assert!(!state.model.presented);
+        assert!(!state.model.snapshot().visible);
     }
 
     #[test]
