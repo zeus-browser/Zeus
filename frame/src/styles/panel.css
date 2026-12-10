@@ -65,6 +65,50 @@ button:focus-visible {
   width: 100%;
   overflow: hidden;
 }
+
+/* stylelint-disable declaration-property-value-disallowed-list -- Zeus v2.0
+   Editorial Oil & Quiet Glass tokens for the native omnibox/launcher panel,
+   matching frame/src/styles/zeus/native.css in both Frost Light and Mystic Night. */
+.panel-root[data-zeus-native="v1.5"] {
+  --zeus-native-ink: #1c212b;
+  --zeus-native-glow: #8c5b2b;
+  --wash-launcher: 98%;
+  --color-chrome: #faf8f4;
+  --color-float: #faf8f4;
+  --color-raised: #fdfbf7;
+  --color-tile: #f2efe8;
+  --color-border: rgb(28 33 43 / 11%);
+  --color-border-strong: rgb(140 91 43 / 34%);
+  --color-text: #1c212b;
+  --color-muted: #4b5260;
+  --color-faint: #6f7685;
+  --color-fill: rgb(28 33 43 / 6%);
+  --color-fill-hover: rgb(28 33 43 / 9%);
+  --color-fill-active: rgb(140 91 43 / 14%);
+  --color-fill-pressed: rgb(140 91 43 / 20%);
+  --color-fill-strong: rgb(140 91 43 / 24%);
+}
+
+:root[data-theme="dark"] .panel-root[data-zeus-native="v1.5"] {
+  --zeus-native-ink: #eceef2;
+  --zeus-native-glow: #8fa9bd;
+  --wash-launcher: 98%;
+  --color-chrome: #1c212c;
+  --color-float: #1c212c;
+  --color-raised: #28303e;
+  --color-tile: #242b38;
+  --color-border: rgb(226 232 240 / 11%);
+  --color-border-strong: rgb(143 169 189 / 36%);
+  --color-text: #eceef2;
+  --color-muted: #c2c6cf;
+  --color-faint: #989fa9;
+  --color-fill: rgb(226 232 240 / 7%);
+  --color-fill-hover: rgb(226 232 240 / 11%);
+  --color-fill-active: rgb(143 169 189 / 18%);
+  --color-fill-pressed: rgb(143 169 189 / 24%);
+  --color-fill-strong: rgb(143 169 189 / 28%);
+}
+/* stylelint-enable declaration-property-value-disallowed-list */
 .panel-error {
   padding: 8px 18px;
   font-size: 12px;

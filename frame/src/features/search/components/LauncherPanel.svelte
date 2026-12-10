@@ -567,10 +567,15 @@
     color: var(--color-muted);
   }
 
+  .launcher[data-omnibox="true"] {
+    background: var(--color-chrome);
+  }
+
   .launcher[data-omnibox="true"] .capsule {
     gap: 8px;
     height: 38px;
     padding: 0 12px 0 10px;
+    background: var(--color-raised);
   }
 
   .lead {
@@ -584,6 +589,7 @@
   .launcher[data-omnibox="true"] .lead {
     width: 18px;
     height: 18px;
+    color: var(--zeus-native-glow, var(--color-muted));
   }
 
   input {

@@ -188,6 +188,7 @@
 
 <div
   class="panel-root"
+  data-zeus-native="v1.5"
   style:--panel-radius={`${presentation?.corner_radius ?? 20}px`}
   data-visible={presentation?.visible ?? false}
 >
