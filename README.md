@@ -116,21 +116,35 @@ All figures below come directly from published, third-party-reproducible primary
 - **Repository**: [`Soph1yzzz/zeus-youtube-sabr-study`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study) (`v2.1.3`) · **Methodology**: [`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)
 - **Experimental Scope**: **16 controlled experiments ($N = 110$ trials: 49 logged-in, 61 logged-out)** on `www.youtube.com` (`gl=JP`, `hl=ja`, Windows 11 WebView2, `2026-12-08`).
 - **Falsification Record**: **10 candidate hypotheses explicitly rejected** in the prior phase (`H1–H15`; plus 3 additional SQLite refutations tracked separately without double-counting), with zero manual DevTools HAR exports or hex decoding.
+- **Key result**: Median video content startup time fell from **5,098 ms to 1,272 ms (−75.1%)** under the tested intervention.
+
+<details>
+<summary>Experimental findings and statistical details</summary>
+
 - **Verified Findings (Three-Layer Causal Model)**:
   - **Server-Directed Backoff Parity**: Unmodified `raw_mode` clients receive structurally identical `105B UMP` holds (`4,000`, `8,800`, and `12,000 ms`), scaling with effective required watch time rather than purely total ad duration; `#movie_player` fired `onSnackbarMessage` in `100%` of `baseline` (`adShowing = 0`) vs. `0%` of `raw_mode` (`adShowing = 1`) trials.
   - **Runtime Frequency-Cap Cooldown**: Reversibly demonstrated (Exp 14–15) that static `adPlacements` alone is insufficient when session post-ad cooldown suppresses runtime ad allocation.
   - **Pre-Request `eAFgAQ` Intervention**: Injecting `playerRequest.params = "eAFgAQ"` on `/youtubei/v1/get_watch` yielded `0/30` counterexamples in the non-capped 4-quadrant SPA subset (Exp 4+7, Fisher $p = 6.99 \times 10^{-8}$), reducing monetized SPA `content_start_ms` from **`5,098.0 ms` to `1,272.0 ms`** (`-75.1%`, Mann-Whitney $p = 4.12 \times 10^{-4}$; cluster-paired median `-3,815.75 ms`, Wilcoxon $p = 0.03125$). Exp 16 confirmed same-build logged-in parity (`5,335.0 → 1,032.0 ms`, `-80.7%`, `0/3` `105B UMP`).
   - **Zero Ad-Impression Forgery**: Strictly no fake ad impressions or ad-playback telemetry spoofing.
 
+</details>
+
 ### Case Study 2: ChatGPT Web Input Lag — Root-Cause Isolation
 - **Repository**: [`Soph1yzzz/zeus-chatgpt-web-slowdown-study`](https://github.com/Soph1yzzz/zeus-chatgpt-web-slowdown-study) (`v1.2.0`)
 - **Experimental Scope**: **31 live trials** (pre-registered 6-round baseline-anchored counterbalanced 2×2 factorial + final restore, `liveDom = 3,401–3,403`, `901` `:has()` rules, identical `a` + `Backspace` round-trip cycle) on `chatgpt.com` inside Windows 11 WebView2 (Zeus QA harness).
+- **Key result**: In the diagnostic intervention, median style recalculation time fell from **736.5 ms to 7.5 ms (−99.0%)**, and round-trip input latency from **1,065.0 ms to 248.5 ms (−76.7%)**.
+
+<details>
+<summary>Experimental findings and statistical details</summary>
+
 - **Verified Findings**:
   - **CSS `:has()` vs. ProseMirror `scrollToSelection` Separation**: Omnibus Friedman across all 5 arms ($n = 6$ rounds): `RecalcStyleDuration` $\chi^2 = 20.667, p = 0.000369$; `Cycle Latency` $\chi^2 = 20.267, p = 0.000442$.
   - Disabling the 901 `:has()` rules (`Arm B`) reduced `RecalcStyleDuration` by **`-99.0%`** (`736.5 → 7.5 ms`) and round-trip cycle latency by **`-76.7%`** (`1,065.0 → 248.5 ms`), whereas disabling 901 unrelated CSS rules (`C_ctrl`) left `RecalcStyleDuration` at `530.1 ms`.
   - **2×2 Factorial Decomposition**: CSS `:has()` main effect **`662.2 ms`** Recalc vs. ProseMirror `scrollToSelection` (5 synchronous layout-read APIs suppressed) **`64.7 ms`** Recalc, with a **`+130.9 ms`** super-additive interaction.
   - **Unified SPA Keep-Alive Reversal**: Detaching 9 hidden keep-alive route containers reduced live DOM by `-40.7%` (`5,771 → 3,421`) and round-trip cycle latency by **`-20.3%`** (`888 → 708 ms`), rebounding to `769 ms` on reattachment.
   - *Scope note*: Destructive `:has()` rule removal was a causal diagnostic probe in the QA study and is **not** shipped in the public browser; public Zeus applies only non-destructive rendering optimizations.
+
+</details>
 
 ---
 

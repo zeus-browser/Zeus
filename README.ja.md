@@ -116,21 +116,35 @@ Zeus は **「AI を主たる観測・実験アクターとみなす（AI-First 
 - **リポジトリ**: [`Soph1yzzz/zeus-youtube-sabr-study`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study)（`v2.1.3`） · **手法記録**: [`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)
 - **実験条件・範囲**: **16 実験・110 試行**（ログイン 49 試行＋ログアウト 61 試行）、`www.youtube.com`（`gl=JP`, `hl=ja`, Windows 11 WebView2, `2026-12-08`）。
 - **反証記録**: 先行フェーズ（`H1–H15`）で **10 件の仮説を明示棄却**（別途 SQLite 台帳上の 3 件の反証を二重計上せず独立管理）。手動 HAR 書き出し・手動バイナリ解析ゼロ。
+- **主要結果**: 検証した介入条件下で、動画本編の再生開始時間の中央値が **5,098 ms → 1,272 ms（75.1% 短縮）**。
+
+<details>
+<summary>実験結果・統計検定の詳細</summary>
+
 - **主な実証結果（3 層因果モデル）**:
   - **無改変 `raw_mode` との構造一致**: 広告ブロック無しの `raw_mode` でも同一の `105B UMP` 待機（`4,000 / 8,800 / 12,000 ms`）が返却され、総広告長ではなく実質必須視聴時間に応じて変化することを確認。`#movie_player` の `onSnackbarMessage` は `baseline`（`adShowing = 0`）で `100%` 発火、`raw_mode`（`adShowing = 1`）で `0%`。
   - **実行時フリークエンシーキャップの可逆検証（Exp 14–15）**: 静的 `adPlacements` の存在だけでは遅延は確定せず、広告視聴後のクールダウン中は `105B UMP` が抑制され、時間経過で再発することを同一動画上で可逆検証。
   - **事前リクエスト `eAFgAQ` 介入の定量評価**: `/youtubei/v1/get_watch` への `playerRequest.params = "eAFgAQ"` 付与により、非キャップ 4 象限 SPA 群で `0/30` 反例（Exp 4+7、Fisher $p = 6.99 \times 10^{-8}$）、収益化動画 SPA `content_start_ms` 中央値が **`5,098.0 ms → 1,272.0 ms`**（`-75.1%`, Mann-Whitney $p = 4.12 \times 10^{-4}$、クラスタ対応中央値 `-3,815.75 ms`, Wilcoxon $p = 0.03125$）。Exp 16 で同一ビルド・ログイン状態での再現も確認（`5,335.0 → 1,032.0 ms`, `-80.7%`, `105B UMP` `0/3`）。
   - **広告インプレッション偽装ゼロ**: 偽の広告視聴報告や広告テレメトリ改ざんは一切行いません。
 
+</details>
+
 ### 実証 2: ChatGPT Web 入力遅延の因果分析
 - **リポジトリ**: [`Soph1yzzz/zeus-chatgpt-web-slowdown-study`](https://github.com/Soph1yzzz/zeus-chatgpt-web-slowdown-study)（`v1.2.0`）
 - **実験条件・範囲**: **31 試行**（事前登録 6 ラウンド×5 条件のベースライン基準・順序カウンターバランス 2×2 要因実験＋最終復元、`liveDom = 3,401–3,403`、`:has()` ルール `901` 件、同一 `a` + `Backspace` 往復サイクル）、`chatgpt.com`（Windows 11 WebView2 / Zeus QA ハーネス）。
+- **主要結果**: 原因特定のための介入で、スタイル再計算時間の中央値が **736.5 ms → 7.5 ms（99.0% 削減）**、往復入力レイテンシが **1,065.0 ms → 248.5 ms（76.7% 短縮）**。
+
+<details>
+<summary>実験結果・統計検定の詳細</summary>
+
 - **主な実証結果**:
   - **CSS `:has()` と ProseMirror `scrollToSelection` の因果分離**: 全 5 条件の Friedman 検定（$n = 6$ ラウンド）で `RecalcStyleDuration` $\chi^2 = 20.667, p = 0.000369$、`Cycle Latency` $\chi^2 = 20.267, p = 0.000442$。
   - `901` 件の `:has()` ルールを無効化した介入群（`Arm B`）では `RecalcStyleDuration` が **`-99.0%`**（`736.5 → 7.5 ms`）、往復入力レイテンシが **`-76.7%`**（`1,065.0 → 248.5 ms`）低下。一方、無関係な CSS `901` 件を無効化した対照群（`C_ctrl`）は `530.1 ms` に留まった。
   - **2×2 要因分解**: CSS `:has()` 主効果 **`662.2 ms`** に対し、ProseMirror `scrollToSelection`（同期レイアウト読取 API 5 種を抑制）の主効果は **`64.7 ms`**、超加法的交互作用が **`+130.9 ms`**（いずれも `RecalcStyleDuration`）。
   - **SPA Keep-Alive 蓄積の可逆検証**: 非表示ルートコンテナ 9 個の切り離しで live DOM `-40.7%`（`5,771 → 3,421`）、往復レイテンシ **`-20.3%`**（`888 → 708 ms`）、再接続で `769 ms` へ再悪化。
   - *適用範囲の注記*: `:has()` ルールの破壊的無効化は原因特定のための研究用介入であり、公開版ブラウザには搭載していません（公開版では非破壊の描画最適化のみを適用しています）。
+
+</details>
 
 ---
 
