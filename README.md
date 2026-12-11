@@ -24,16 +24,12 @@
   </p>
 </div>
 
-<!--
-  Once you add your Light/Dark screenshots to .github/assets/zeus-light.png and
-  .github/assets/zeus-dark.png, uncomment the hero block below:
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/zeus-dark.png" />
-    <img src=".github/assets/zeus-light.png" alt="Zeus Browser — Editorial Oil & Quiet Glass UI" width="960" />
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/zeus-dark.jpg" />
+    <img src=".github/assets/zeus-light.jpg" alt="Zeus Browser — Editorial Oil & Quiet Glass UI (Dawn Parchment / Storm Slate)" width="960" />
   </picture>
 </p>
--->
 
 ---
 

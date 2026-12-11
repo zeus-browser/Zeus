@@ -24,16 +24,12 @@
   </p>
 </div>
 
-<!--
-  .github/assets/zeus-light.png と .github/assets/zeus-dark.png を追加したら
-  下のコメントを外すとライト/ダーク自動切替のヒーロー画像が表示されます:
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/zeus-dark.png" />
-    <img src=".github/assets/zeus-light.png" alt="Zeus Browser — Editorial Oil & Quiet Glass UI" width="960" />
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/zeus-dark.jpg" />
+    <img src=".github/assets/zeus-light.jpg" alt="Zeus Browser — Editorial Oil & Quiet Glass UI（ライト／ダーク自動切替）" width="960" />
   </picture>
 </p>
--->
 
 ---
 
