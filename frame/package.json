@@ -43,7 +43,7 @@
     "@tiptap/extension-strike": "3.31.3",
     "@tiptap/extension-text": "3.31.3",
     "@tiptap/pm": "3.31.3",
-    "@xyflow/svelte": "1.6.6",
+    "@xyflow/svelte": "2.0.3",
     "bits-ui": "2.18.1",
     "@lucide/svelte": "1.72.0",
     "motion": "14.12.0",
