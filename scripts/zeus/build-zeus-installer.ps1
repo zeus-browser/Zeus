@@ -16,7 +16,7 @@ $config = $configRaw | ConvertFrom-Json
 if ($config.identifier -ne 'app.zeus' -or
     $config.productName -ne 'Zeus' -or
     $config.bundle.publisher -ne 'Soph1yzzz' -or
-    $config.plugins.updater.endpoints[0] -ne 'https://github.com/Soph1yzzz/Zeus/releases/latest/download/latest.json') {
+    $config.plugins.updater.endpoints[0] -ne 'https://github.com/zeus-browser/Zeus/releases/latest/download/latest.json') {
     throw 'desktop/tauri.zeus-release.conf.json failed Zeus Stable identity validation. Refusing to build.'
 }
 
@@ -93,7 +93,7 @@ try {
         platforms = [ordered]@{
             'windows-x86_64' = [ordered]@{
                 signature = $sigText
-                url       = "https://github.com/Soph1yzzz/Zeus/releases/download/$tag/$($setupExe.Name)"
+                url       = "https://github.com/zeus-browser/Zeus/releases/download/$tag/$($setupExe.Name)"
             }
         }
     }
@@ -108,7 +108,7 @@ try {
     Write-Host "SHA-256   : $sha256"
     Write-Host ''
     Write-Host 'Next (after testing install/uninstall locally):' -ForegroundColor Yellow
-    Write-Host "  gh release create $tag `"$($setupExe.FullName)`" `"$sigFile`" `"$latestPath`" --repo Soph1yzzz/Zeus --title `"Zeus $tag`" --notes `"SHA-256: $sha256`""
+    Write-Host "  gh release create $tag `"$($setupExe.FullName)`" `"$sigFile`" `"$latestPath`" --repo zeus-browser/Zeus --title `"Zeus $tag`" --notes `"SHA-256: $sha256`""
 } finally {
     $plainPass = $null
     $env:TAURI_CONFIG = $oldConfig

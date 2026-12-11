@@ -1,295 +1,228 @@
-> **Zeus project:** This repository is an independent Zeus browser fork
-> based on Zephium. Read [ZEUS.md](ZEUS.md) for the Zeus product direction,
-> Liminal migration plan and current build status. The original upstream
-> README and images below are retained for provenance; the native executable
-> is **not yet rebranded** and this is not an official Zephium release.
-
-> **Zeus canonical design (locked):**
-> [Owner-provided UI reference and design rules](docs/zeus/DESIGN_CANONICAL_V1.md).
-> **Product compatibility target:**
-> [Rust/Zephium + Chromium-family WebView2 + Chrome-like behavior/MV3](docs/zeus/PRODUCT_NORTH_STAR_V1.md).
-> No Chrome engine rewrite or unapproved visual redesign.
-
 <div align="center">
-  <img src=".github/assets/logo.png" width="112" height="112" alt="Zephium" />
-  <h1>Zephium</h1>
+  <img src="desktop/icons/icon.png" width="112" height="112" alt="Zeus Browser" />
+  <h1>Zeus Browser</h1>
 
-  <p><strong>A fast, fully featured browser and work environment,<br />reimagined for you and your agents.</strong></p>
+  <p><strong>Built for humans. Engineered for AI-driven research.</strong></p>
+
+  <p><sub>Research-driven performance. Native content blocking. AI-powered web diagnostics.</sub></p>
 
   <p>
-    <a href="https://github.com/zephium-browser/Zephium/releases"><img src="https://img.shields.io/github/v/release/zephium-browser/Zephium?include_prereleases&label=release&color=blue" alt="Latest release" /></a>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-blue" alt="License: MPL-2.0" /></a>
-    <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey" alt="Platforms: macOS and Windows" />
-    <a href="https://discord.gg/tyveTUyEp7"><img src="https://img.shields.io/badge/Discord-5865F2?logo=discord&logoColor=white" alt="Discord" /></a>
-    <a href="https://www.youtube.com/@crynta"><img src="https://img.shields.io/badge/YouTube-FF0000?logo=youtube&logoColor=white" alt="YouTube" /></a>
-    <a href="https://x.com/CryntaDev"><img src="https://img.shields.io/badge/x.com-000000?logo=x&logoColor=white" alt="X: @CryntaDev" /></a>
+    <a href="https://github.com/zeus-browser/Zeus/releases/latest"><img src="https://img.shields.io/github/v/release/zeus-browser/Zeus?include_prereleases&label=release&color=1c212b" alt="Latest release" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MPL--2.0-8c5b2b" alt="License: MPL-2.0" /></a>
+    <img src="https://img.shields.io/badge/platform-Windows%20x64-4b5260" alt="Platform: Windows x64" />
+    <a href="https://github.com/Soph1yzzz/zeus-youtube-sabr-study"><img src="https://img.shields.io/badge/YouTube%20SABR%20Study-16%20Exp%20%2F%20110%20Trials-0284C7" alt="YouTube SABR Study" /></a>
+    <a href="https://github.com/Soph1yzzz/zeus-chatgpt-web-slowdown-study"><img src="https://img.shields.io/badge/ChatGPT%20Lag%20Study-31%20Live%20Trials-059669" alt="ChatGPT Input Lag Study" /></a>
   </p>
 
   <p>
-    <a href="https://zephium.app">Website</a> ·
-    <a href="https://zephium.app/docs">Docs</a> ·
-    <a href="https://youtu.be/QbSarcWspvw">Launch film</a> ·
-    <a href="https://github.com/zephium-browser/Zephium/releases/latest">Download</a>
+    <a href="./README.ja.md">日本語 README</a> ·
+    <a href="https://github.com/zeus-browser/Zeus/releases/latest">Download (Windows x64)</a> ·
+    <a href="#4-empirical-research-results">Research Studies</a> ·
+    <a href="#7-public-release-vs-internal-research-build">Public vs. Research</a> ·
+    <a href="#building-from-source">Build</a> ·
+    <a href="https://github.com/zeus-browser/Zeus/issues">Issues</a>
   </p>
 </div>
 
-<details align="center">
-  <summary><sub>Read in another language</sub></summary>
-  <sub>
-    <a href="docs/readme/README.zh-CN.md">简体中文</a> ·
-    <a href="docs/readme/README.ja.md">日本語</a> ·
-    <a href="docs/readme/README.ko.md">한국어</a> ·
-    <a href="docs/readme/README.hi.md">हिन्दी</a> ·
-    <a href="docs/readme/README.es.md">Español</a> ·
-    <a href="docs/readme/README.pt-BR.md">Português</a> ·
-    <a href="docs/readme/README.fr.md">Français</a> ·
-    <a href="docs/readme/README.de.md">Deutsch</a> ·
-    <a href="docs/readme/README.pl.md">Polski</a> ·
-    <a href="docs/readme/README.ru.md">Русский</a> ·
-    <a href="docs/readme/README.id.md">Bahasa Indonesia</a>
-  </sub>
-</details>
-
+<!--
+  Once you add your Light/Dark screenshots to .github/assets/zeus-light.png and
+  .github/assets/zeus-dark.png, uncomment the hero block below:
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/browse-dark.webp" />
-    <img src=".github/assets/browse-light.webp" alt="Zephium's new tab: the window opens onto the sky, with the name, the time and date, and the day's figures along its foot" width="960" />
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/zeus-dark.png" />
+    <img src=".github/assets/zeus-light.png" alt="Zeus Browser — Editorial Oil & Quiet Glass UI" width="960" />
   </picture>
 </p>
-
-<p align="center">
-  <strong>Safari's efficiency. Brave's protection. Arc's design.</strong><br />
-  And <strong>Work</strong>, a canvas where your agents do real work in plain sight.
-</p>
-
-<p align="center"><a href="https://youtu.be/QbSarcWspvw">▶&nbsp; Watch the launch film</a></p>
+-->
 
 ---
 
-Zephium is an open-source browser built in Rust on your operating system's own
-web engine: WebKit on macOS, the engine Safari uses, and WebView2 on Windows. It
-is not a fork of Chromium or Firefox. It blocks ads and trackers natively, runs
-Chrome extensions, and puts tasks, notes and your time on the web one click
-away. The download is about 30 MB.
+**Zeus** is an open-source Windows desktop browser built on **Rust + Tauri v2 + Microsoft Edge WebView2 (Evergreen Chromium)**, forked from [Zephium](https://github.com/zephium-browser/Zephium).
 
-One switch away is **Work**. Your work already happens in the browser, where
-your tabs, logins and history are. Work brings agents there instead of asking
-you to move somewhere else, and lets you watch them do it.
+It is engineered around two tightly coupled goals:
 
-## Work
+1. **For everyday browsing**: a quiet, fast native Windows browser with built-in ad and tracker blocking, a compact 76px top-bar UI (*Editorial Oil & Quiet Glass*), and signed in-app auto-updates.
+2. **For AI-driven web systems research**: an instrumented browser research platform where AI agents directly observe live browser internals, run controlled A/B interventions, falsify hypotheses, and persist reproducible evidence — feeding verified findings back into browser engineering.
 
-Describe an outcome in your own words: plan a trip, compare vendors, design a
-system, fix a bug. Work takes it from there on a canvas, and you see every
-step.
+---
 
-<p align="center">
-  <img src=".github/assets/work.webp" alt="A whole Work run in Zephium: helpers reading Uptime Kuma, Gatus and OpenStatus on their own sites, a local helper checking the endpoints, then the answer, a comparison table and charts, a diagram, the config and four tasks" width="960" />
-</p>
-<p align="center"><sub>Asked for a status page, Work reads three monitors on their own sites, checks your endpoints from your machine, builds the pick, and leaves the comparison, the config and the tasks on the canvas.</sub></p>
+## 1. Design Philosophy & Purpose
 
-- **It starts from what you already have.** Work recalls what it knows about
-  you, searches your history when it helps, and loads the right skill for the
-  job. Each step appears on the canvas as it happens.
-- **Helpers work in parallel, in the open.** For a trip, one helper looks for
-  flats while another checks visas and a third compares flights. They browse
-  live pages you can watch, and any source opens in a pane beside the canvas.
-- **Results stay on the canvas.** Comparisons, tables, charts, diagrams, plans,
-  code and documents are laid out where you can read them. They are not lost in
-  a chat scroll.
-- **A plan becomes your day.** One click turns each step of a plan into a task
-  linked back to the Work. Anything worth keeping can be saved as a note.
-- **It reaches past the browser.** Work reads and edits the folders you grant,
-  runs commands, and hands larger coding jobs to Claude Code or Codex. It
-  connects to MCP servers such as Linear, Notion, Sentry, Stripe and Figma, and
-  to command-line tools such as `gh`.
-- **You stay in charge.** Anything that posts, merges or changes something
-  waits for your OK.
-- **Bring any model.** Use your own keys for Anthropic, OpenAI, Google Gemini,
-  xAI, Mistral, DeepSeek, Groq, Cerebras or OpenRouter, or run a model locally
-  through Ollama, LM Studio or any OpenAI-compatible server. Keys live in your
-  system keychain. Or sign in to Zephium AI and skip the keys: it picks the
-  right model for each step, and you start with free credits
-  ([pricing](https://zephium.app/pricing)).
+Conventional browsers are built solely for human consumption and manual DevTools inspection. Investigating complex production web protocols or renderer bottlenecks usually requires stitching together ad-hoc scripts, MITM proxies, manual HAR exports, and external notebooks.
 
-Work ships with 25 skills, including trip planning, research, compare and
-choose, plan my day, fix a bug and weekly status. You can write your own.
+Zeus is engineered around an **AI-first observability & anti-over-harnessing philosophy**:
 
-## Ask Zephium
+- **Direct, structured observability over brittle heuristics**: Expose raw, faithful browser telemetry (distinguishing zero, absent, and unobserved/failed states) rather than opinionated wrapper summaries.
+- **Evidence before optimization**: Treat performance regressions and ad-blocker breakage as falsifiable empirical questions. Measure first, refute weak hypotheses explicitly, and ship only non-destructive fixes backed by causal evidence.
+- **Scoped, honest claims**: Zeus does not claim to be "world-first" or universally superior to other browsers or human researchers. Its differentiation rests on integrating native browser control, CDP instrumentation, and persistent research ledgers into one working system — demonstrated through public, reproducible studies.
 
-An assistant in the sidebar, on `⌘ E` (`Ctrl E` on Windows). It reads the page
-you are on and answers about it, points at what is worth your time, and opens
-what you choose in new tabs. Ask it to take a few steps on the page, or to
-restyle a site you visit every day, and it does it in place. When a job
-outgrows a chat, **Continue in Work** carries it to the canvas, with the page
-along.
+---
 
-<p align="center">
-  <img src=".github/assets/ask.webp" alt="Ask Zephium beside Hacker News: three stories picked, opened in new tabs, and the front page re-set as calm cards" width="960" />
-</p>
-<p align="center"><sub>Asked what is worth reading, it picks three stories, opens them, and re-sets the front page as calm cards.</sub></p>
+## 2. AI Native QA Bridge & MCP Architecture
 
-## Browse
-
-### Fast and light
-
-- Native WebKit on macOS and WebView2 on Windows, so pages run on the engine
-  your system already keeps up to date.
-- Inactive tabs go to sleep and wake when you return, so memory stays low with
-  many tabs open.
-- A native ad and tracker blocker, on by default, built on Brave's
-  [adblock-rust](https://github.com/brave/adblock-rust) with EasyList,
-  EasyPrivacy and uBlock Origin's filters. Requests are stopped before a page
-  can make them, and you can
-  hide anything else on a page with a click.
-
-### Designed to live in
-
-- A new tab that opens onto the sky, by day or by night with your theme, with
-  your time, your focus and the day's tasks along its foot.
-- Vertical tabs in a quiet sidebar, with spaces, profiles, pinned tabs, folders
-  and split view.
-- Liquid Glass on macOS 26 and Mica on Windows 11.
-- A launcher on `⌘ ⇧ Space` (`Ctrl Shift Space` on Windows) reaches tabs,
-  history, notes and commands from anywhere on your desktop. Anything you type
-  there can become a task.
-- Every keyboard shortcut can be changed.
-
-### Extensions
-
-Install extensions straight from the Chrome Web Store. Twenty popular ones are
-verified to work well in Zephium and are a click away in the extension manager,
-including 1Password, Bitwarden, Grammarly, DeepL, Dark Reader, Vimium,
-SponsorBlock, Raindrop.io, Notion Web Clipper and Refined GitHub.
-
-### Bring everything with you
-
-The welcome flow imports from Chrome, Safari, Arc, Zen, Firefox, Brave and
-Edge.
-
-## Built in
-
-<table>
-  <tr>
-    <td width="33%" align="center"><img src=".github/assets/tasks.webp" alt="Tasks: today, tomorrow and upcoming, with a task linked to the page it came from" /></td>
-    <td width="33%" align="center"><img src=".github/assets/time.webp" alt="Time: 3 hours 24 minutes on the web today, a 25-minute focus round and time per site" /></td>
-    <td width="33%" align="center"><img src=".github/assets/notes.webp" alt="Notes: a Markdown release checklist with code, beside the page" /></td>
-  </tr>
-  <tr>
-    <td valign="top"><strong>Tasks</strong><br /><sub>Write them the way you would say them, like "call Anna tomorrow at 3". Lists, priorities, deadlines, subtasks, and the page you were on stays linked.</sub></td>
-    <td valign="top"><strong>Time</strong><br /><sub>See where your time on the web goes, counted on this device only. Start a focus round and the sites you choose stay shut until the break.</sub></td>
-    <td valign="top"><strong>Notes</strong><br /><sub>Notes beside the page, each a Markdown file you own. Edits from other apps show up in Zephium.</sub></td>
-  </tr>
-</table>
-
-## Private by default
-
-- **No Zephium telemetry.** Zephium has no first-party browsing telemetry.
-  On Windows, Microsoft Edge WebView2 sends required diagnostic data to
-  Microsoft; optional diagnostics follow Windows settings. Microsoft Defender
-  SmartScreen is on by default and can send website addresses and download
-  information to Microsoft for reputation checks. Settings → Privacy offers
-  a SmartScreen switch (effective after restarting Zephium) and a link to
-  Windows diagnostic settings. If Windows cannot apply OFF, the switch is
-  shown as managed and the browser continues to start. An unavailable startup
-  preference read keeps SmartScreen on and shows that launch fallback in Settings.
-  Turning either optional diagnostics or SmartScreen off does not disable required
-  WebView2 diagnostics. See
-  [Microsoft's WebView2 data and privacy documentation](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/data-privacy).
-- **No account needed.** History, tasks, notes, memory and time live on your
-  device. An account is only needed for Zephium AI. Update checks, protection
-  lists and extension services can contact their servers without signing in.
-- **Zephium AI keeps no content.** Requests pass through to the model that
-  answers them. We count usage for your plan, never store prompts, answers or
-  pages, and never see your card.
-- **Private windows keep nothing** once they close.
-
-## Download
-
-| Platform | Architecture | Installer | Requires |
-| -------- | ------------ | --------- | -------- |
-| macOS | Apple Silicon | [`Zephium-macOS-arm64.dmg`](https://github.com/zephium-browser/Zephium/releases/latest/download/Zephium-macOS-arm64.dmg) | macOS Sonoma 14 or later |
-| Windows | x64 | [`Zephium-Windows-x64-setup.exe`](https://github.com/zephium-browser/Zephium/releases/latest/download/Zephium-Windows-x64-setup.exe) | Windows 10 or 11 |
-
-Windows builds are not code-signed yet, so SmartScreen may show "Windows
-protected your PC". Choose **More info**, then **Run anyway**. Signing is on
-the way.
-
-Zephium downloads updates in the background and installs them when you choose
-**Relaunch to update**. All releases are on the
-[releases page](https://github.com/zephium-browser/Zephium/releases).
-
-## What's next
-
-- Linux and Intel Macs.
-- Code-signed Windows builds.
-- More extensions verified to work, and native extensions built into Zephium.
-- And much more.
-
-## Build from source
-
-Prerequisites:
-
-- [Rust](https://rustup.rs) through `rustup`. The toolchain pinned in
-  [`rust-toolchain.toml`](rust-toolchain.toml) installs itself on first use.
-- Node.js, at the version in [`.node-version`](.node-version).
-- pnpm, through Corepack: `corepack enable`.
-- The [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your
-  platform: Xcode Command Line Tools on macOS, or the Microsoft C++ Build Tools
-  and WebView2 on Windows.
-
-```sh
-git clone https://github.com/zephium-browser/Zephium.git
-cd Zephium
-pnpm install --frozen-lockfile
-pnpm dev
+```text
+┌─────────────────────────────────────────────────────────────────────────┐
+│  AI Agents / Research Orchestrators (e.g., GPT, Neon / Claude, Codex)   │
+└──────────────────┬───────────────────────────────────┬──────────────────┘
+                   │ External MCP (Work)               │ Local Owner QA MCP Bridge
+                   │ (Public & Research)               │ (Internal Research Build ONLY)
+┌──────────────────▼───────────────────────────────────▼──────────────────┐
+│  Zeus Rust Core (zephium-core / zephium-app / zephium-engine / desktop) │
+│  - Authoritative tab, profile & navigation state                        │
+│  - Native adblock-rust engine + site adapters (per-trial toggleable)    │
+│  - Scoped CDP capture (binary UMP, JSON, SelectorStats, Heap/GC, LoAF)  │
+│  - Interleaved A/B runner + SQLite research ledger (qa-research.db)     │
+└──────────────────────────────────┬──────────────────────────────────────┘
+                                   │ Native Win32 / COM
+┌──────────────────────────────────▼──────────────────────────────────────┐
+│  Microsoft Edge WebView2 (Evergreen Chromium / Blink / V8)              │
+│  - Isolated per-profile browsing, standard DRM & A/V playback           │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-Development builds use their own `app.zephium.dev` profile, so they do not
-touch the data of an installed Zephium. Linux is not supported yet. See
-[CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+In Zeus's internal research build (`zeus-native-qa`), the **Native QA Bridge** exposes seven integrated capabilities over a local MCP boundary (detailed in [`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)):
 
-## Architecture
+1. **Raw Binary & Renderer State Capture**: Native CDP capture of binary media responses (`application/vnd.yt-ump`), JSON API payloads, `Performance.getMetrics`, `Memory.getDOMCounters`, `HeapProfiler.collectGarbage`, Long Animation Frames (LoAF), and `SelectorStats` / `StyleRecalcInvalidationTracking`.
+2. **Per-Trial Native Blocker Layer Ablation**: Single-call toggling of internal Rust/C++ network filtering, document-start scriptlets, and cosmetic rules (`baseline_default`, `no_network_block`, `no_scriptlets`, `raw_mode`) without profile contamination or external proxy wiring.
+3. **Deterministic Interleaved Intervention Runners**: Controlled A/B and counterbalanced multi-arm execution with automatic cleanup of temporary hooks and rules.
+4. **Built-In Confound Auditing**: Automatic recording of `visibility_confounded`, `clock_skew_ms`, explicit `timed_out` states, and build/filter provenance (`build_id`, `filter_set_version`).
+5. **Persistent SQLite Research Ledger**: Relational tables (`v_runs`, `v_events`, `v_blobs`, `v_hypotheses`, `v_evidence`) storing both supported findings and explicitly rejected hypotheses.
+6. **Cross-Model State Handoff**: Structured handoff across distinct AI models (e.g., `GPT → Neon → GPT peer review`) via persistent SQLite records and sanitized summaries.
+7. **Third-Party Reproducible Exports**: Anonymized per-trial datasets, sanitized binary captures, standalone verification scripts, and SHA-256 manifests verifiable without running Zeus.
 
-- Untrusted pages run in raw native WebViews, apart from the privileged Svelte
-  interface that draws the browser.
-- A Rust core owns tabs, storage, the blocker, extensions and agents.
-- Each profile has its own isolated website data and Zephium-owned history,
-  session and favicon data.
-- The network blocker is native and built on Brave's
-  [adblock-rust](https://github.com/brave/adblock-rust).
-- Narrow in-tree adapters for Tauri and Wry handle storage policy, WebView
-  construction, callbacks and teardown.
+---
 
-Read more in [docs/architecture.md](docs/architecture.md) and
-[docs/security-model.md](docs/security-model.md).
+## 3. Closed-Loop AI Research Workflow
 
-## Contributing
+```text
+  ┌──────────────┐     ┌──────────────┐     ┌──────────────────┐
+  │ 1. Observe   │────▶│ 2. Hypothesize│───▶│ 3. Intervene     │
+  │ Live CDP,    │     │ Form testable│     │ Toggle native    │
+  │ DOM, binary  │     │ causal claims│     │ layers / hooks   │
+  └──────▲───────┘     └──────────────┘     └────────┬─────────┘
+         │                                           │
+  ┌──────┴───────┐                          ┌────────▼─────────┐
+  │ 5. Persist   │◀─────────────────────────│ 4. Verify/Falsify│
+  │ SQLite ledger│                          │ Interleaved A/B, │
+  │ + SHA-256    │                          │ reject failed H  │
+  └──────────────┘                          └──────────────────┘
+```
 
-Zephium is maintained by one person with a clear product direction, so please
-discuss larger changes before writing them. [CONTRIBUTING.md](CONTRIBUTING.md)
-explains what gets merged and how. Questions and ideas are welcome on
-[Discord](https://discord.gg/tyveTUyEp7).
+Under lightweight human research direction, AI agents execute the full loop inside a live browser — eliminating manual HAR exports, manual hex decoding, and manual spreadsheet transcription while keeping every rejected hypothesis auditable.
 
-## Security
+---
 
-Please report vulnerabilities privately, not in a public issue. See
-[SECURITY.md](SECURITY.md).
+## 4. Empirical Research Results
 
-## License
+All figures below come directly from published, third-party-reproducible primary repositories. **Experimental intervention results reflect controlled test conditions and are NOT performance guarantees for the public browser distribution.**
 
-Zephium is licensed under the [Mozilla Public License 2.0](LICENSE).
+### Case Study 1: YouTube SABR/USDAI Startup Delay — Causal Dissection
+- **Repository**: [`Soph1yzzz/zeus-youtube-sabr-study`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study) (`v2.1.3`) · **Methodology**: [`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)
+- **Experimental Scope**: **16 controlled experiments ($N = 110$ trials: 49 logged-in, 61 logged-out)** on `www.youtube.com` (`gl=JP`, `hl=ja`, Windows 11 WebView2, `2026-12-08`).
+- **Falsification Record**: **10 candidate hypotheses explicitly rejected** in the prior phase (`H1–H15`; plus 3 additional SQLite refutations tracked separately without double-counting), with zero manual DevTools HAR exports or hex decoding.
+- **Verified Findings (Three-Layer Causal Model)**:
+  - **Server-Directed Backoff Parity**: Unmodified `raw_mode` clients receive structurally identical `105B UMP` holds (`4,000`, `8,800`, and `12,000 ms`), scaling with effective required watch time rather than purely total ad duration; `#movie_player` fired `onSnackbarMessage` in `100%` of `baseline` (`adShowing = 0`) vs. `0%` of `raw_mode` (`adShowing = 1`) trials.
+  - **Runtime Frequency-Cap Cooldown**: Reversibly demonstrated (Exp 14–15) that static `adPlacements` alone is insufficient when session post-ad cooldown suppresses runtime ad allocation.
+  - **Pre-Request `eAFgAQ` Intervention**: Injecting `playerRequest.params = "eAFgAQ"` on `/youtubei/v1/get_watch` yielded `0/30` counterexamples in the non-capped 4-quadrant SPA subset (Exp 4+7, Fisher $p = 6.99 \times 10^{-8}$), reducing monetized SPA `content_start_ms` from **`5,098.0 ms` to `1,272.0 ms`** (`-75.1%`, Mann-Whitney $p = 4.12 \times 10^{-4}$; cluster-paired median `-3,815.75 ms`, Wilcoxon $p = 0.03125$). Exp 16 confirmed same-build logged-in parity (`5,335.0 → 1,032.0 ms`, `-80.7%`, `0/3` `105B UMP`).
+  - **Zero Ad-Impression Forgery**: Strictly no fake ad impressions or ad-playback telemetry spoofing.
 
-The bundled EasyList and EasyPrivacy filter lists are used under
-[CC BY-SA 3.0](assets/blocker-seed/v1/LICENSE-CC-BY-SA-3.0.txt), and uBlock
-Origin's filters and quick fixes, unmodified, under
-[GPL-3.0](assets/blocker-seed/v1/LICENSE-GPL-3.0.txt); see
-[the notice](assets/blocker-seed/v1/NOTICE) for attribution.
+### Case Study 2: ChatGPT Web Input Lag — Root-Cause Isolation
+- **Repository**: [`Soph1yzzz/zeus-chatgpt-web-slowdown-study`](https://github.com/Soph1yzzz/zeus-chatgpt-web-slowdown-study) (`v1.2.0`)
+- **Experimental Scope**: **31 live trials** (pre-registered 6-round baseline-anchored counterbalanced 2×2 factorial + final restore, `liveDom = 3,401–3,403`, `901` `:has()` rules, identical `a` + `Backspace` round-trip cycle) on `chatgpt.com` inside Windows 11 WebView2 (Zeus QA harness).
+- **Verified Findings**:
+  - **CSS `:has()` vs. ProseMirror `scrollToSelection` Separation**: Omnibus Friedman across all 5 arms ($n = 6$ rounds): `RecalcStyleDuration` $\chi^2 = 20.667, p = 0.000369$; `Cycle Latency` $\chi^2 = 20.267, p = 0.000442$.
+  - Disabling the 901 `:has()` rules (`Arm B`) reduced `RecalcStyleDuration` by **`-99.0%`** (`736.5 → 7.5 ms`) and round-trip cycle latency by **`-76.7%`** (`1,065.0 → 248.5 ms`), whereas disabling 901 unrelated CSS rules (`C_ctrl`) left `RecalcStyleDuration` at `530.1 ms`.
+  - **2×2 Factorial Decomposition**: CSS `:has()` main effect **`662.2 ms`** Recalc vs. ProseMirror `scrollToSelection` (5 synchronous layout-read APIs suppressed) **`64.7 ms`** Recalc, with a **`+130.9 ms`** super-additive interaction.
+  - **Unified SPA Keep-Alive Reversal**: Detaching 9 hidden keep-alive route containers reduced live DOM by `-40.7%` (`5,771 → 3,421`) and round-trip cycle latency by **`-20.3%`** (`888 → 708 ms`), rebounding to `769 ms` on reattachment.
+  - *Scope note*: Destructive `:has()` rule removal was a causal diagnostic probe in the QA study and is **not** shipped in the public browser; public Zeus applies only non-destructive rendering optimizations.
 
-The Zephium name and logo are not licensed under the MPL.
+---
 
-## Acknowledgements
+## 5. Everyday Browser Experience
 
-Zephium stands on [Tauri](https://tauri.app), [Wry](https://github.com/tauri-apps/wry),
-Brave's [adblock-rust](https://github.com/brave/adblock-rust),
-[EasyList](https://easylist.to) and uBlock Origin's
-[uAssets](https://github.com/uBlockOrigin/uAssets).
+For daily Windows browsing, Zeus pairs its research-backed engineering with a calm, native interface:
+
+- **Rust Native Core**: Tab lifecycle, profile isolation, authoritative address projection, and content blocking run natively in Rust.
+- **Built-In Ad & Tracker Blocking**: Native `adblock-rust` filtering plus site-specific adapters for YouTube, Twitch, ABEMA (VOD & live HLS/MPEG-DASH), TVer, Prime Video (16 regional Amazon TLDs), and Spotify, with one-click per-site pause.
+- **Editorial Oil & Quiet Glass UI**: Permanently visible 76px top bar (tabs + omnibox + navigation), Light (*Dawn Parchment*) and Dark (*Storm Slate*) themes, anchored Chrome-style omnibox predictions, and smooth native fullscreen transitions.
+- **Work & Standard MCP Connections**: Built-in Work workspace supporting standard external MCP server connections.
+- **Signed In-App Auto-Updates**: Automatic background checks against GitHub Releases (`latest.json` + `minisign` verification) with a one-click **Update** button in the top bar.
+
+---
+
+## 6. Permissions, Security & Privacy
+
+- **Strict Identity & Profile Isolation**: Zeus Stable (`app.zeus`), Zeus Native QA (`app.zeus.native-qa`), and upstream Zephium (`app.zephium`) use completely separate app IDs, data directories, WebView2 profiles, and OS registrations.
+- **Hard Security & Privacy Invariants**: Cookies, passwords, authentication tokens, and payment/purchase flows remain strictly protected. Diagnostic and Work modes enforce explicit user consent, document/tab scoping, and immediately revocable leases.
+- **Signed Update Provenance**: Every release artifact is cryptographically verified with Zeus's dedicated `minisign` public key before installation.
+- **No Anti-Security Bypasses**: Zeus preserves upstream WebView2 Evergreen security updates, DRM/A-V pipelines, and does not spoof user-agents to bypass OAuth or site security boundaries.
+
+---
+
+## 7. Public Release vs. Internal Research Build
+
+To keep everyday users safe and lean, internal QA/research instrumentation is compile-time gated (`zeus-native-qa`) and **excluded** from the public Windows installer (`zeus-native-product`):
+
+| Capability | Public Installer (`app.zeus`) | Internal Research Build (`app.zeus.native-qa`) |
+| :--- | :---: | :---: |
+| Everyday browsing, Editorial UI, top-bar tabs & omnibox | Included | Included |
+| Native ad & tracker blocker + site adapters | Included | Included |
+| Signed GitHub Releases auto-updater + top-bar Update button | Included | Disabled (isolated QA) |
+| Work workspace & standard external MCP server connections | Included | Included |
+| **Owner Native QA MCP Bridge** (local CDP/telemetry server) | **Excluded** | Included |
+| **Raw CDP binary capture, per-trial blocker ablation, SQLite ledger** | **Excluded** | Included |
+| **Destructive causal probes** (e.g., CSS `:has()` stripping, `eval_js`) | **Excluded** | Explicit opt-in QA only |
+
+---
+
+## Installation (Windows 10 / 11 x64)
+
+### 1. Download & Run the Installer
+1. Open the [**Releases**](https://github.com/zeus-browser/Zeus/releases/latest) page.
+2. Download **`Zeus_1.0.0_x64-setup.exe`** (per-user NSIS installer — no administrator privileges required).
+3. Double-click the `.exe` to install. Zeus registers cleanly in the Start menu and Installed Apps list, and uninstalls cleanly without touching Chrome, Edge, or other browsers.
+
+> **Prerequisite**: Microsoft Edge WebView2 Runtime (Evergreen), pre-installed on Windows 11 and most Windows 10 systems.
+
+### 2. About the Windows SmartScreen Prompt
+Because Zeus v1.0 is an independent developer release without a paid commercial Authenticode certificate, Windows Defender SmartScreen will display *"Windows protected your PC"* on first run:
+
+1. Click **More info** (`詳細情報`).
+2. Click **Run anyway** (`実行`).
+
+### 3. Verify Installer Integrity (SHA-256)
+Every release publishes the installer's SHA-256 checksum in the release notes. Verify your download in PowerShell:
+
+```powershell
+Get-FileHash -Path "$env:USERPROFILE\Downloads\Zeus_1.0.0_x64-setup.exe" -Algorithm SHA256
+```
+
+---
+
+## Building from Source (Windows x64)
+
+Prerequisites: Rust toolchain (`rust-toolchain.toml`), Node.js (`.node-version`), pnpm, and Visual Studio 2022 Build Tools (x64 MSVC).
+
+```powershell
+# Install frontend dependencies
+pnpm install --frozen-lockfile
+
+# Build isolated QA / Research binary (app.zeus.native-qa)
+powershell -ExecutionPolicy Bypass -File .\scripts\zeus\build-native-adblock-qa.ps1 -Optimized
+
+# Build signed Stable NSIS installer (app.zeus, requires your own minisign key)
+powershell -ExecutionPolicy Bypass -File .\scripts\zeus\build-zeus-installer.ps1
+```
+
+---
+
+## Known Limitations (v1.0)
+- **Windows x64 only** for the v1.0 distribution.
+- **Google / YouTube WebView2 OAuth**: Some Google sign-in flows inside embedded WebView2 runtimes are restricted by Google's OAuth policy; Zeus does not spoof user-agents or bypass security boundaries.
+
+## Feedback & Bug Reports
+Please open an issue in [**Issues**](https://github.com/zeus-browser/Zeus/issues) with your Zeus version (**Settings → About**), Windows version, target URL, and reproduction steps.
+
+## Credits & License
+- Author / Publisher: **Soph1yzzz**
+- Forked from [Zephium](https://github.com/zephium-browser/Zephium) under [MPL-2.0](LICENSE). Third-party licenses and filter list notices are bundled with every installation.

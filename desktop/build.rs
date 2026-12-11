@@ -437,7 +437,7 @@ fn validate_zeus_stable_config(config: &Value) -> Result<(), Box<dyn Error>> {
         || config.pointer("/bundle/targets") != Some(&serde_json::json!(["nsis"]))
         || config.pointer("/bundle/publisher").and_then(Value::as_str) != Some("Soph1yzzz")
         || config.pointer("/bundle/homepage").and_then(Value::as_str)
-            != Some("https://github.com/Soph1yzzz/Zeus")
+            != Some("https://github.com/zeus-browser/Zeus")
         || config.pointer("/bundle/windows/nsis/headerImage").is_some()
         || config
             .pointer("/bundle/windows/nsis/sidebarImage")
@@ -452,7 +452,7 @@ fn validate_zeus_stable_config(config: &Value) -> Result<(), Box<dyn Error>> {
             != Some("windows/zeus-stable-installer-hooks.nsh")
         || config.pointer("/plugins/updater/endpoints")
             != Some(&serde_json::json!([
-                "https://github.com/Soph1yzzz/Zeus/releases/latest/download/latest.json"
+                "https://github.com/zeus-browser/Zeus/releases/latest/download/latest.json"
             ]))
         || config
             .pointer("/plugins/updater/pubkey")
