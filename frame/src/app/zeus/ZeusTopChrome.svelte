@@ -9,6 +9,7 @@
     BriefcaseBusiness,
     History,
     Download,
+    Puzzle,
     Settings,
     Ellipsis,
     UserRound,
@@ -19,6 +20,7 @@
   import { preferences } from "$domain/preferences";
   import { DownloadSession } from "$domain/downloads";
   import { updates } from "$domain/updates";
+  import { webext } from "$domain/webext";
   import { commands } from "$shared/ipc/bindings";
   import FavIcon from "$shared/ui/FavIcon";
   import { AddressField, SiteDetails, SiteHead } from "$features/address";
@@ -36,6 +38,7 @@
   let all = $derived(tabs.tabs());
   let inWork = $derived(surface.currentPage() === "work");
   let inSettings = $derived(surface.currentPage() === "settings");
+  let inExtensions = $derived(surface.currentPage() === "extensions");
   let updateState = $derived(updates.status());
   let updateInstalling = $derived(
     updateState.state === "installing" || updates.pendingRelaunch(),
@@ -314,6 +317,18 @@
         title="ダウンロード"
         onclick={() => void surface.open("downloads")}><Download size={17} /></button
       >
+      {#if webext.isAvailable()}
+        <button
+          class="zeus-top-action"
+          type="button"
+          aria-label={inExtensions ? "拡張機能を閉じる" : "拡張機能"}
+          title={inExtensions ? "拡張機能を閉じる" : "拡張機能"}
+          aria-pressed={inExtensions}
+          onclick={() => void surface.open(inExtensions ? null : "extensions")}
+        >
+          <Puzzle size={16} />
+        </button>
+      {/if}
       <button
         class="zeus-top-action"
         type="button"
