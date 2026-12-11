@@ -127,6 +127,24 @@ export function createSearchSurface(options: {
   // and New Tab, which offers places rather than answers, never asks.
   const calculation = $derived(anchored ? null : calculate(query));
 
+  const orderedResults = $derived.by(() => {
+    const filtered = results.filter(
+      (result) =>
+        !(result.action.type === "ActivateTab" && result.action.id === context?.seed_tab),
+    );
+    // On New Tab and the address-bar omnibox, match Chrome: Enter opens or
+    // searches in the current tab rather than hijacking focus to an existing
+    // tab. Keep open-tab matches below so the user can still arrow down to them.
+    if (!anchored && context?.seed_tab == null) return filtered;
+    const navigate: SearchResult[] = [];
+    const openTabs: SearchResult[] = [];
+    for (const result of filtered) {
+      if (result.action.type === "ActivateTab") openTabs.push(result);
+      else navigate.push(result);
+    }
+    return [...navigate, ...openTabs];
+  });
+
   const rows = $derived<SurfaceRow[]>([
     // A sum typed into the field is a question; its answer is what Enter
     // should act on, ahead of searching the sum itself.
@@ -144,12 +162,7 @@ export function createSearchSurface(options: {
         ]
       : []),
     // Editing a page's address, that page is no destination of its own.
-    ...results
-      .filter(
-        (result) =>
-          !(result.action.type === "ActivateTab" && result.action.id === context?.seed_tab),
-      )
-      .map((result) => ({
+    ...orderedResults.map((result) => ({
         id: resultIdentity(result),
         // The row searching for what was typed reads the field as it is, so
         // it never lags a key behind while the next answer is on its way. A
