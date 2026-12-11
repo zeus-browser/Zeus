@@ -6293,9 +6293,16 @@ fn onboarding_url(app: &tauri::App) -> tauri::Result<tauri::Url> {
     privileged_app_url(app, &tauri::WebviewUrl::App(ONBOARDING_PAGE.into()))
 }
 
-/// Whether this launch opens onboarding. `ZEPHIUM_ONBOARDING=1 pnpm dev`
+/// Zeus Stable and QA launch directly into the browser.
+/// On other builds, `ZEPHIUM_ONBOARDING=1 pnpm dev`
 /// opens it on an existing profile without recording anything until it is
 /// finished.
+#[cfg(any(feature = "zeus-native-product", feature = "zeus-native-qa"))]
+fn onboarding_first(_store: &SqliteStore) -> bool {
+    false
+}
+
+#[cfg(not(any(feature = "zeus-native-product", feature = "zeus-native-qa")))]
 fn onboarding_first(store: &SqliteStore) -> bool {
     // A fresh benchmark session has no one to finish onboarding.
     #[cfg(feature = "adblock-qa")]
