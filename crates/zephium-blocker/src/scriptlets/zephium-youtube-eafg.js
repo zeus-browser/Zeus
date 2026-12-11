@@ -3,12 +3,26 @@ function zephiumYoutubeEafg() {
         return;
     }
 
-    const isPremium = () => {
+    const withEafgParams = existing => {
+        if (!existing || typeof existing !== 'string') return 'eAFgAQ';
+        if (existing === 'eAFgAQ') return existing;
+
+        const base64 = existing.replace(/-/g, '+').replace(/_/g, '/');
+        let decoded;
         try {
-            return globalThis.ytInitialData?.topbar?.desktopTopbarRenderer?.logo?.topbarLogoRenderer?.iconImage?.iconType === 'YOUTUBE_PREMIUM_LOGO';
+            decoded = atob(base64.padEnd(Math.ceil(base64.length / 4) * 4, '='));
         } catch {
-            return false;
+            return 'eAFgAQ';
         }
+
+        const bytes = Uint8Array.from(decoded, char => char.charCodeAt(0));
+        const flags = [0x78, 0x01, 0x60, 0x01];
+        const offset = bytes.length - flags.length;
+        if (offset >= 0 && flags.every((byte, index) => bytes[offset + index] === byte)) {
+            return existing;
+        }
+        return btoa(decoded + String.fromCharCode(...flags))
+            .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     };
     const bypassedVideos = new Set();
     const bypassKey = videoId => '__zeus_eafg_bypass_' + videoId;
@@ -31,9 +45,9 @@ function zephiumYoutubeEafg() {
 
     if (!origStringify[wrapped]) {
         const stringify = function (value, ...args) {
-            if (isObject(value) && isObject(value.playerRequest) &&
-                !value.playerRequest.params && !isPremium() && shouldInject(value)) {
-                value = { ...value, playerRequest: { ...value.playerRequest, params: 'eAFgAQ' } };
+            if (isObject(value) && isObject(value.playerRequest) && shouldInject(value)) {
+                const params = withEafgParams(value.playerRequest.params);
+                value = { ...value, playerRequest: { ...value.playerRequest, params } };
             }
             return Reflect.apply(origStringify, this, [value, ...args]);
         };
@@ -48,11 +62,10 @@ function zephiumYoutubeEafg() {
                 const url = typeof input === 'string' ? input : input?.url ?? input?.href;
                 const method = init?.method ?? input?.method;
                 if (url?.includes('/youtubei/v1/get_watch') && !url.includes('/youtubei/v1/player') &&
-                    method?.toUpperCase() === 'POST' && !isPremium() && typeof init?.body === 'string') {
+                    method?.toUpperCase() === 'POST' && typeof init?.body === 'string') {
                     const parsed = JSON.parse(init.body);
-                    if (isObject(parsed) && isObject(parsed.playerRequest) &&
-                        !parsed.playerRequest.params && shouldInject(parsed)) {
-                        parsed.playerRequest.params = 'eAFgAQ';
+                    if (isObject(parsed) && isObject(parsed.playerRequest) && shouldInject(parsed)) {
+                        parsed.playerRequest.params = withEafgParams(parsed.playerRequest.params);
                         args[1] = { ...init, body: origStringify(parsed) };
                     }
                 }
