@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["work-product", "macos-page-permission-prompts"]
-# Windows-only source qualification. This identity cannot launch or bundle.
+# Windows-only Zeus Stable product identity (app.zeus / NSIS + signed updater).
 zeus-native-product = [
     "tauri/custom-protocol",
     "zephium-core/zeus",

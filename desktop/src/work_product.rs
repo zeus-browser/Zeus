@@ -398,6 +398,7 @@ pub(crate) fn install(
         developer_ab_experiments: Default::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         developer_runs: Default::default(),
+        #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         developer_probes: Default::default(),
         #[cfg(all(target_os = "windows", feature = "zeus-native-qa"))]
         native_control_generation: Default::default(),
