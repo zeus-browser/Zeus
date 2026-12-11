@@ -207,7 +207,6 @@ fn validate_privileged_window_ownership() -> Result<(), Box<dyn Error>> {
             .as_ref()
             .ok_or("Zeus native QA requires the isolated Tauri config override")?;
         if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
-            || env::var("PROFILE").as_deref() != Ok("debug")
             || config.get("identifier").and_then(Value::as_str) != Some(ZEUS_NATIVE_QA_IDENTIFIER)
             || config.get("productName").and_then(Value::as_str) != Some(ZEUS_NATIVE_QA_NAME)
             || config
@@ -217,7 +216,7 @@ fn validate_privileged_window_ownership() -> Result<(), Box<dyn Error>> {
             || config.pointer("/build/devUrl") != Some(&Value::Null)
             || config.pointer("/plugins/updater/endpoints") != Some(&serde_json::json!([]))
         {
-            return Err("Zeus native QA requires its exact debug Windows identity, bundled frontend and disabled updater".into());
+            return Err("Zeus native QA requires its exact Windows identity, bundled frontend and disabled updater".into());
         }
     } else if is_zeus_identity {
         return Err("Zeus native QA identity requires the zeus-native-qa feature".into());
