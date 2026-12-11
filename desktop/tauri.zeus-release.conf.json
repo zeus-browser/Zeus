@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "identifier": "app.zeus",
   "mainBinaryName": "zeus",
-  "build": { "devUrl": null, "beforeDevCommand": null },
+  "build": { "devUrl": null, "beforeDevCommand": null, "beforeBuildCommand": null },
   "app": {
     "windows": [
       {
