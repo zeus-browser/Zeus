@@ -16,7 +16,7 @@
 
   <p>
     <a href="./README.ja.md">日本語 README</a> ·
-    <a href="https://github.com/zeus-browser/Zeus/releases/latest">Download for Windows (x64)</a> ·
+    <a href="https://github.com/zeus-browser/Zeus/releases/latest">Download (Windows x64)</a> ·
     <a href="#4-empirical-research-results">Research Studies</a> ·
     <a href="#7-public-release-vs-internal-research-build">Public vs. Research</a> ·
     <a href="#building-from-source">Build</a> ·
