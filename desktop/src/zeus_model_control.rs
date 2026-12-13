@@ -971,6 +971,41 @@ fn navigation_receipt(
     }
 }
 
+fn uses_shell_navigation(open: Option<bool>, name: &str) -> bool {
+    open.is_some() || name == "navigate"
+}
+
+fn navigation_changed(
+    before: Option<ZeusNativeDocumentWitness>,
+    baseline_url: Option<u64>,
+    identity: ZeusNativeDocumentWitness,
+    row: &zephium_app::ZeusBrowseTab,
+) -> bool {
+    Some(identity) != before || (baseline_url.is_some() && row.url_revision != baseline_url)
+}
+
+fn reconcile_navigation(
+    name: &str,
+    tab: ItemId,
+    before: Option<ZeusNativeDocumentWitness>,
+    baseline_url: Option<u64>,
+    post: Option<(ZeusNativeDocumentWitness, &zephium_app::ZeusBrowseTab)>,
+    timed_out: bool,
+    failure: PageValue,
+) -> PageValue {
+    let mut out = if post.is_some_and(|(id, row)| navigation_changed(before, baseline_url, id, row))
+    {
+        json!({"ok":true,"action":name})
+    } else if timed_out || failure["timed_out"] == true {
+        json!({"ok":false,"action":name,"error_kind":"navigation_timeout","timed_out":true,
+            "error":"Navigation did not commit before the deadline."})
+    } else {
+        failure
+    };
+    navigation_receipt(&mut out, tab, post);
+    out
+}
+
 fn pending_open_receipt(tab: ItemId, background: bool) -> PageValue {
     let mut out = json!({"ok":true,"action":"open_tab","background":background,"loading":true});
     navigation_receipt(&mut out, tab, None);
@@ -1144,7 +1179,7 @@ pub(super) async fn dispatch_page_operation(
     if let Some(error) = page_scope_error_if_changed(work, shell, call, target, scope).await {
         return error;
     }
-    let shell_navigation = open.is_some() || (name == "navigate" && before.is_none());
+    let shell_navigation = uses_shell_navigation(open, &name);
     let deadline = if shell_navigation {
         Instant::now() + APPLY_TIMEOUT
     } else {
@@ -1298,7 +1333,7 @@ pub(super) async fn dispatch_page_operation(
             .unwrap_or(out);
     }
     if lifecycle && result.as_ref().is_none_or(|out| out["ok"] != true) {
-        let mut out = result.unwrap_or_else(failure);
+        let out = result.unwrap_or_else(failure);
         if name != "open_tab" {
             let post = committed_page(shell, engine, delivery_target, delivery_scope).await;
             if let Some(error) =
@@ -1307,7 +1342,15 @@ pub(super) async fn dispatch_page_operation(
             {
                 return error;
             }
-            navigation_receipt(&mut out, tab, post.as_ref().map(|(id, row)| (*id, row)));
+            return reconcile_navigation(
+                &name,
+                tab,
+                before,
+                baseline_url,
+                post.as_ref().map(|(id, row)| (*id, row)),
+                timed_out || Instant::now() >= deadline,
+                out,
+            );
         }
         return out;
     }
@@ -1323,9 +1366,7 @@ pub(super) async fn dispatch_page_operation(
         }
         let post = committed_page(shell, engine, delivery_target, delivery_scope).await;
         if let Some((identity, row)) = post.as_ref() {
-            if Some(*identity) != before
-                || (baseline_url.is_some() && row.url_revision != baseline_url)
-            {
+            if navigation_changed(before, baseline_url, *identity, row) {
                 if let Some(error) =
                     page_scope_error_if_changed(work, shell, call, delivery_target, delivery_scope)
                         .await
@@ -1380,6 +1421,16 @@ pub(super) async fn dispatch_page_operation(
                 // The shell admitted the open. The native document is still
                 // awaiting readiness and can be targeted by tab ID.
                 pending_open_receipt(tab, background)
+            } else if lifecycle {
+                reconcile_navigation(
+                    &name,
+                    tab,
+                    before,
+                    baseline_url,
+                    post.as_ref().map(|(id, row)| (*id, row)),
+                    true,
+                    PageValue::Null,
+                )
             } else {
                 let mut out = page_failure(
                     "readiness_timeout",
@@ -1424,7 +1475,38 @@ async fn focus_tab_with_gate_held(
     .await
     .ok()
     .flatten()?;
-    Some(json!({"ok":true,"action":"focus_tab","tab_id":tab,"selected":true}))
+    let until = deadline.min(Instant::now() + Duration::from_millis(500));
+    let mut actual_tab = None;
+    while call.current() && Instant::now() < until {
+        let Ok(selected) = tokio::time::timeout_at(
+            until.into(),
+            BrowseTarget::Selected {
+                require_foreground: false,
+            }
+            .query_tab_scope(shell),
+        )
+        .await
+        else {
+            break;
+        };
+        if !call.current() {
+            return None;
+        }
+        actual_tab = selected
+            .filter(|scope| scope.profile == profile)
+            .map(|scope| scope.tab);
+        if actual_tab == Some(tab) {
+            return Some(json!({"ok":true,"action":"focus_tab","tab_id":tab,
+                "selected":true,"verified":true}));
+        }
+        tokio::time::sleep_until(until.min(Instant::now() + Duration::from_millis(25)).into())
+            .await;
+    }
+    call.current().then(|| {
+        json!({"ok":false,"action":"focus_tab","tab_id":tab,
+        "selected":false,"actual_selected_tab_id":actual_tab,"error_kind":"focus_not_confirmed",
+        "error":"Tab focus was admitted but browser selection did not switch to the target tab."})
+    })
 }
 
 fn live_control_allowed(work: &super::work_product::WorkProductState) -> bool {
@@ -1865,6 +1947,68 @@ mod tests {
         call.arm_tab_close().unwrap();
         owner.set_enabled(false);
         assert!(!call.current());
+    }
+
+    #[test]
+    fn shell_navigation_includes_existing_tabs() {
+        assert!(uses_shell_navigation(None, "navigate"));
+        assert!(uses_shell_navigation(Some(false), "open_tab"));
+        assert!(uses_shell_navigation(Some(true), "open_tab"));
+        assert!(!uses_shell_navigation(None, "reload"));
+    }
+
+    #[test]
+    fn navigation_timeout_reports_current_document_or_recovers_commit() {
+        let tab = ItemId::generate();
+        let id = ZeusNativeDocumentWitness {
+            profile: ProfileId::from(1),
+            tab,
+            committed_epoch: 5,
+            committed_generation: 5,
+        };
+        let row = zephium_app::ZeusBrowseTab {
+            tab_id: tab,
+            title: String::new(),
+            url_origin_path: Some("https://example.test/".into()),
+            query_redacted: false,
+            url_revision: Some(2),
+            selected: true,
+            webview_ready: true,
+            committed: true,
+        };
+        let reconcile = |before, revision, timeout| {
+            reconcile_navigation(
+                "navigate",
+                tab,
+                Some(before),
+                Some(revision),
+                Some((id, &row)),
+                timeout,
+                json!({"ok":false,"error_kind":"action_failed"}),
+            )
+        };
+        let out = reconcile(id, 2, true);
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["error_kind"], "navigation_timeout");
+        assert_eq!(out["timed_out"], true);
+        assert_eq!(out["committed"], true);
+        assert_eq!(out["final_url"], "https://example.test/");
+        assert_eq!(reconcile(id, 2, false)["error_kind"], "action_failed");
+        for out in [
+            reconcile(id, 1, true),
+            reconcile(
+                ZeusNativeDocumentWitness {
+                    committed_epoch: 4,
+                    ..id
+                },
+                2,
+                false,
+            ),
+        ] {
+            assert_eq!(out["ok"], true);
+            assert_eq!(out["document_id"], document_id(id));
+            assert!(out.get("error_kind").is_none());
+        }
     }
 
     #[test]

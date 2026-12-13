@@ -1527,14 +1527,18 @@ if (a.ref !== undefined && window.__zeusQaRefUrl === location.href) {
 if ((a.selector !== undefined || a.ref !== undefined) &&
     (!el?.isConnected || el.ownerDocument !== document)) return 'element_not_found';
 
+const blocked = (reason, node) => ({
+    __zeus_screenshot_error: 'sensitive_control_blocked',
+    diagnostic_reason: reason, diagnostic_tag: node?.localName?.toLowerCase() ?? null
+});
 // Pixels cannot be scrubbed by JSON redaction. Check overlap against the
 // actual clip, including the portions outside the viewport.
 if (/(?:^|\.)(?:accounts|login|auth|checkout|payments?)\./i.test(location.hostname) ||
-    /(?:^|[/_-])(?:login|log-in|signin|sign-in|checkout|payment|oauth|password|2fa)(?:$|[/_-])/i.test(location.pathname)) return 'sensitive_control_blocked';
+    /(?:^|[/_-])(?:login|log-in|signin|sign-in|checkout|payment|oauth|password|2fa)(?:$|[/_-])/i.test(location.pathname)) return blocked('sensitive_url');
 const privatePixels = sensitive + ',[autocomplete^="cc-" i],[autocomplete~="webauthn" i],' +
     'input[type=email i],input[type=tel i],textarea,[contenteditable],iframe,frame,embed,object,' +
     'input[name*="token" i],input[name*="password" i],input[name*="otp" i]';
-if (el && (credential(el) || el.closest(privatePixels))) return 'sensitive_control_blocked';
+if (el && (credential(el) || el.closest(privatePixels))) return blocked('target_sensitive', el);
 if (el && getComputedStyle(el).visibility !== 'visible') return 'zero_size';
 const r = el ? el.getBoundingClientRect() : a.rect ?
     {left:a.rect.x-scrollX, top:a.rect.y-scrollY,
@@ -1559,9 +1563,9 @@ let checked = 0;
 const roots = [document];
 for (let i = 0; i < roots.length; i++) {
     for (const node of roots[i].querySelectorAll(privatePixels + ',label')) {
-        if (++checked > 500) return 'sensitive_control_blocked';
+        if (++checked > 500) return blocked('scan_limit_exceeded');
         if ((node.localName !== 'label' || node.control?.matches(privatePixels)) &&
-            overlaps(node)) return 'sensitive_control_blocked';
+            overlaps(node)) return blocked('overlap_sensitive', node);
     }
     for (const node of roots[i].querySelectorAll('*')) {
         if (node.shadowRoot) roots.push(node.shadowRoot);
@@ -1572,7 +1576,25 @@ return {x:left + scrollX, y:top + scrollY, width, height, scale:1};
 
 type ScreenshotArchive = Rc<crate::ZeusScreenshotArchive>;
 
-fn screenshot_failure(kind: &str, beyond: bool) -> Value {
+fn screenshot_region_stable(before: &Value, after: &Value) -> bool {
+    [before, after]
+        .iter()
+        .all(|area| area.is_object() && area.get("__zeus_screenshot_error").is_none())
+        && ["x", "y", "width", "height", "scale"].iter().all(|&key| {
+            let (Some(a), Some(b)) = (before[key].as_f64(), after[key].as_f64()) else {
+                return false;
+            };
+            a.is_finite()
+                && b.is_finite()
+                && if key == "scale" {
+                    a == b
+                } else {
+                    (a - b).abs() <= 2.0
+                }
+        })
+}
+
+fn screenshot_failure_with_detail(kind: &str, beyond: bool, detail: Option<&str>) -> Value {
     let error = match kind {
         "sensitive_control_blocked" => {
             "Screenshot region overlaps sensitive controls or an unchecked embedded document."
@@ -1582,8 +1604,46 @@ fn screenshot_failure(kind: &str, beyond: bool) -> Value {
         "size_limit_exceeded" => "Screenshot exceeds the allowed pixel or image byte limit.",
         _ => "Screenshot capture could not be confirmed.",
     };
-    json!({"ok":false,"action":"screenshot","screenshot_error_kind":kind,
-        "capture_beyond_viewport":beyond,"error":error})
+    let mut out = json!({"ok":false,"action":"screenshot","screenshot_error_kind":kind,
+        "capture_beyond_viewport":beyond,"error":error});
+    if let Some(detail) = detail {
+        let key = if kind == "sensitive_control_blocked" {
+            "diagnostic_reason"
+        } else {
+            "diagnostic_stage"
+        };
+        out[key] = json!(detail);
+    }
+    out
+}
+
+fn screenshot_area_failure(area: Option<&Value>, beyond: bool, stage: &str) -> Value {
+    if let Some(area) = area.filter(|a| a["__zeus_screenshot_error"] == "sensitive_control_blocked")
+    {
+        let reason = area["diagnostic_reason"].as_str().filter(|s| {
+            matches!(
+                *s,
+                "sensitive_url" | "target_sensitive" | "overlap_sensitive" | "scan_limit_exceeded"
+            )
+        });
+        let mut out = screenshot_failure_with_detail("sensitive_control_blocked", beyond, reason);
+        out["diagnostic_tag"] = json!(area["diagnostic_tag"].as_str().filter(|tag| !tag
+            .is_empty()
+            && tag.len() <= 64
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')));
+        return out;
+    }
+    match area.and_then(Value::as_str) {
+        Some(
+            kind @ ("element_not_found"
+            | "zero_size"
+            | "size_limit_exceeded"
+            | "sensitive_control_blocked"),
+        ) => screenshot_failure_with_detail(kind, beyond, None),
+        _ => screenshot_failure_with_detail("capture_failed", beyond, Some(stage)),
+    }
 }
 
 fn screenshot_params(format: &str, quality: u8, clip: Option<&Value>, beyond: bool) -> Value {
@@ -1633,48 +1693,63 @@ fn screenshot(
     }
     let expression = script(SCREENSHOT_AREA, args);
     let capture = target.clone();
-    let fail = move |kind: &str| Some(screenshot_failure(kind, beyond));
+    let fail = move |stage: &str| {
+        Some(screenshot_failure_with_detail(
+            "capture_failed",
+            beyond,
+            Some(stage),
+        ))
+    };
     target.with_world(context, move |context| {
         let Some(context) = context else {
-            done(fail("capture_failed"));
+            done(fail("world_unavailable"));
             return;
         };
         let next = capture.clone();
         capture.evaluate(context, expression.clone(), false, move |area| {
-            let area = match area {
-                Some(area) if area.is_object() => area,
-                Some(kind) if kind.is_string() => {
-                    done(fail(kind.as_str().expect("string classification")));
-                    return;
-                }
-                _ => {
-                    done(fail("capture_failed"));
-                    return;
-                }
-            };
+            if !area
+                .as_ref()
+                .is_some_and(|area| screenshot_region_stable(area, area))
+            {
+                done(Some(screenshot_area_failure(
+                    area.as_ref(),
+                    beyond,
+                    "area_eval_failed",
+                )));
+                return;
+            }
+            let area = area.expect("validated screenshot region");
             let params =
                 screenshot_params(format, quality, (clip || beyond).then_some(&area), beyond);
             let current = next.clone();
             next.command("Page.captureScreenshot", params, move |reply| {
                 let Some(mut reply) = reply.filter(|_| current.active()) else {
-                    done(fail("capture_failed"));
+                    done(fail("cdp_capture_failed"));
                     return;
                 };
                 if reply["oversized"] == true {
-                    done(fail("size_limit_exceeded"));
+                    done(Some(screenshot_failure_with_detail(
+                        "size_limit_exceeded",
+                        beyond,
+                        None,
+                    )));
                     return;
                 }
                 let encoded = reply["data"].take();
                 let Some(data) = encoded.as_str().filter(|data| !data.is_empty()) else {
-                    done(fail("capture_failed"));
+                    done(fail("cdp_empty_data"));
                     return;
                 };
                 let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) else {
-                    done(fail("capture_failed"));
+                    done(fail("base64_decode_failed"));
                     return;
                 };
                 if bytes.len() > MAX_SCREENSHOT_BYTES {
-                    done(fail("size_limit_exceeded"));
+                    done(Some(screenshot_failure_with_detail(
+                        "size_limit_exceeded",
+                        beyond,
+                        None,
+                    )));
                     return;
                 }
                 let mime = if format == "png" {
@@ -1686,12 +1761,21 @@ fn screenshot(
                 // Check the same region again before making captured pixels durable.
                 let finish = current.clone();
                 current.evaluate(context, expression, false, move |checked| {
-                    if checked.as_ref() != Some(&area) || !finish.active() {
-                        let kind = checked
-                            .as_ref()
-                            .and_then(Value::as_str)
-                            .unwrap_or("capture_failed");
-                        done(fail(kind));
+                    if !checked
+                        .as_ref()
+                        .is_some_and(|after| screenshot_region_stable(&area, after))
+                        || !finish.active()
+                    {
+                        let stage = if checked.is_none() {
+                            "area_eval_failed"
+                        } else {
+                            "post_capture_region_changed"
+                        };
+                        done(Some(screenshot_area_failure(
+                            checked.as_ref(),
+                            beyond,
+                            stage,
+                        )));
                         return;
                     }
                     let mut result = json!({"ok":true,"action":"screenshot","mime":mime,
@@ -1700,7 +1784,7 @@ fn screenshot(
                     if let Some(archive) = archive {
                         archive(&mut result, &bytes, spill);
                     } else if spill {
-                        done(fail("capture_failed"));
+                        done(fail("archive_required_for_spill"));
                         return;
                     }
                     if !spill {
@@ -5649,10 +5733,51 @@ mod tests {
             "capture_failed",
         ] {
             assert_eq!(
-                screenshot_failure(kind, true)["screenshot_error_kind"],
+                screenshot_failure_with_detail(kind, true, None)["screenshot_error_kind"],
                 kind
             );
         }
+    }
+
+    #[test]
+    fn screenshot_region_allows_only_bounded_drift() {
+        let area = json!({"x":10,"y":20,"width":30,"height":40,"scale":1});
+        for key in ["x", "y", "width", "height"] {
+            let mut after = area.clone();
+            for drift in [0.01, -2.0, 2.0, 2.01] {
+                after[key] = json!(area[key].as_f64().unwrap() + drift);
+                assert_eq!(screenshot_region_stable(&area, &after), drift <= 2.0);
+            }
+        }
+        let mut changed = area.clone();
+        changed["scale"] = json!(1.01);
+        assert!(!screenshot_region_stable(&area, &changed));
+        for kind in [
+            "sensitive_control_blocked",
+            "element_not_found",
+            "zero_size",
+        ] {
+            assert!(!screenshot_region_stable(&area, &json!(kind)));
+            let mut blocked = area.clone();
+            blocked["__zeus_screenshot_error"] = json!(kind);
+            assert!(!screenshot_region_stable(&area, &blocked));
+        }
+        assert!(!screenshot_region_stable(&area, &Value::Null));
+        assert!(!screenshot_region_stable(&area, &json!({})));
+    }
+
+    #[test]
+    fn screenshot_diagnostics_preserve_failure_kinds() {
+        let out = screenshot_failure_with_detail("capture_failed", false, Some("cdp_empty_data"));
+        assert_eq!(out["screenshot_error_kind"], "capture_failed");
+        assert_eq!(out["diagnostic_stage"], "cdp_empty_data");
+        let blocked = json!({"__zeus_screenshot_error":"sensitive_control_blocked",
+            "diagnostic_reason":"overlap_sensitive","diagnostic_tag":"input","value":"private"});
+        let out = screenshot_area_failure(Some(&blocked), true, "post_capture_region_changed");
+        assert_eq!(out["screenshot_error_kind"], "sensitive_control_blocked");
+        assert_eq!(out["diagnostic_reason"], "overlap_sensitive");
+        assert_eq!(out["diagnostic_tag"], "input");
+        assert!(out.get("value").is_none());
     }
 
     #[test]
