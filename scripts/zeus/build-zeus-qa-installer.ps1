@@ -22,7 +22,7 @@ if (-not (Test-Path -LiteralPath $vs -PathType Leaf)) {
     throw "MSVC Build Tools not found at: $vs"
 }
 
-$target = Join-Path $env:TEMP 'zeus-cargo-ascii-target'
+$target = Join-Path $repo 'target\zeus-qa'
 $oldConfig = $env:TAURI_CONFIG
 $oldTarget = $env:CARGO_TARGET_DIR
 
