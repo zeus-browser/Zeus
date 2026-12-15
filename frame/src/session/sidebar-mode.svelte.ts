@@ -29,7 +29,7 @@ let desiredMode: SidebarMode = "default";
 // Zeus owns all normal browsing navigation in the always-present top bar.
 // Settings/Work/tool panels still need their existing contextual column,
 // but the redundant 56px rail must not occupy everyday browsing space.
-let zeusPersistentRail = false;
+let zeusPersistentRail = $state(false);
 let zeusSettingsExpanded = false;
 export const zeusTopOnly = () => zeusPersistentRail;
 export function enableZeusPersistentRail() {

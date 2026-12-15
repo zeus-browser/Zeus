@@ -17,6 +17,7 @@
   import { tabs } from "$domain/tabs";
   import { favicons } from "$domain/favicons";
   import { surface } from "$domain/surface";
+  import * as toolHost from "$session/tools.svelte";
   import { preferences } from "$domain/preferences";
   import { DownloadSession } from "$domain/downloads";
   import { updates } from "$domain/updates";
@@ -39,6 +40,8 @@
   let inWork = $derived(surface.currentPage() === "work");
   let inSettings = $derived(surface.currentPage() === "settings");
   let inExtensions = $derived(surface.currentPage() === "extensions");
+  let inDownloadsPage = $derived(surface.currentPage() === "downloads");
+  let downloadsPanelOpen = $derived(toolHost.activeTool() === "downloads");
   let updateState = $derived(updates.status());
   let updateInstalling = $derived(
     updateState.state === "installing" || updates.pendingRelaunch(),
@@ -314,8 +317,13 @@
         data-downloading={downloading ? "true" : "false"}
         data-pulse={downloadPulse ? "true" : "false"}
         aria-label="ダウンロード"
-        title="ダウンロード"
-        onclick={() => void surface.open("downloads")}><Download size={17} /></button
+        title={downloadsPanelOpen ? "ダウンロードを閉じる" : "ダウンロード"}
+        aria-pressed={downloadsPanelOpen || inDownloadsPage}
+        onclick={() => {
+          if (downloadsPanelOpen) toolHost.close();
+          else if (inDownloadsPage) void surface.open(null);
+          else toolHost.open("downloads");
+        }}><Download size={17} /></button
       >
       {#if webext.isAvailable()}
         <button

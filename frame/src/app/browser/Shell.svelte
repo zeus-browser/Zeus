@@ -40,6 +40,7 @@
     expanded as sidebarWidth,
     enableZeusPersistentRail,
     setZeusSettingsExpanded,
+    zeusTopOnly,
   } from "$session/sidebar-mode.svelte";
   import { uiCommands as ui } from "$domain/ui-commands";
   import { setContext, untrack, type Component } from "svelte";
@@ -424,7 +425,7 @@
             <PrivateReturn />
             {@render player(false)}
           {/if}
-          {#if !inWork}<SidebarPagePermission />{/if}
+          {#if !inWork && !zeusTopOnly()}<SidebarPagePermission />{/if}
         </div>{/key}
     {/snippet}{#snippet dock(
       compact,
