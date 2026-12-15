@@ -42,7 +42,7 @@ try {
     [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
 }
 
-$target = Join-Path $env:TEMP 'zeus-cargo-ascii-target'
+$target = Join-Path $repo 'target\zeus-release'
 $oldConfig = $env:TAURI_CONFIG
 $oldTarget = $env:CARGO_TARGET_DIR
 $oldKey = $env:TAURI_SIGNING_PRIVATE_KEY

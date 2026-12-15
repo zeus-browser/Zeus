@@ -2,7 +2,9 @@
 # (app.zeus.native-qa, includes Owner QA MCP Bridge, updater disabled).
 # NEVER distribute or publish this QA installer publicly.
 [CmdletBinding()]
-param()
+param(
+    [switch]$Install
+)
 
 $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..')).Path
@@ -59,6 +61,10 @@ try {
     Write-Host ''
     Write-Host '=== Local Zeus Native QA Installer Complete (DO NOT DISTRIBUTE PUBLICLY) ===' -ForegroundColor Green
     Write-Host "QA Installer : $($setupExe.FullName)"
+    if ($Install) {
+        Write-Host 'Launching QA installer...' -ForegroundColor Cyan
+        Start-Process -FilePath $setupExe.FullName
+    }
 } finally {
     $env:TAURI_CONFIG = $oldConfig
     $env:CARGO_TARGET_DIR = $oldTarget
