@@ -168,7 +168,10 @@ fn message(err: impl std::fmt::Display) -> String {
 }
 
 fn web_url(url: &str) -> bool {
-    !url.contains('\0') && (url.starts_with("https://") || url.starts_with("http://"))
+    !url.contains('\0')
+        && (url.starts_with("https://")
+            || url.starts_with("http://")
+            || url.starts_with("file:///"))
 }
 
 impl EngineHost {

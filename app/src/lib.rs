@@ -244,6 +244,94 @@ impl Browser {
         }
     }
 }
+fn cli_startup_url(arg: &str) -> Option<String> {
+    if let Ok(u) = web_url(arg) {
+        return Some(u);
+    }
+    let path = std::path::Path::new(arg);
+    if path.is_file() {
+        let abs = path.canonicalize().ok()?;
+        let url = url::Url::from_file_path(abs).ok()?;
+        return Some(url.into());
+    }
+    if arg.starts_with("file:///")
+        && let Ok(u) = url::Url::parse(arg)
+        && u.scheme() == "file"
+    {
+        return Some(u.into());
+    }
+    None
+}
+
+fn single_instance_pipe_name() -> &'static str {
+    #[cfg(feature = "qa-bridge")]
+    {
+        r"\\.\pipe\ZeusBrowser-qa-single-instance"
+    }
+    #[cfg(not(feature = "qa-bridge"))]
+    {
+        r"\\.\pipe\ZeusBrowser-public-single-instance"
+    }
+}
+
+fn try_forward_to_running_instance(url: Option<&str>) -> bool {
+    use std::io::Write;
+    let Ok(mut pipe) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(single_instance_pipe_name())
+    else {
+        return false;
+    };
+    let payload = url.unwrap_or("__FOCUS__");
+    pipe.write_all(payload.as_bytes()).is_ok()
+        && pipe.write_all(b"\n").is_ok()
+        && pipe.flush().is_ok()
+}
+
+fn start_single_instance_server(app: AppHandle) {
+    use tokio::io::AsyncBufReadExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+    let pipe_name = single_instance_pipe_name();
+    tauri::async_runtime::spawn(async move {
+        let mut first = true;
+        loop {
+            let server = match ServerOptions::new()
+                .first_pipe_instance(first)
+                .create(pipe_name)
+            {
+                Ok(s) => {
+                    first = false;
+                    s
+                }
+                Err(_) => break,
+            };
+            if server.connect().await.is_err() {
+                continue;
+            }
+            let mut reader = tokio::io::BufReader::new(server);
+            let mut line = String::new();
+            if reader.read_line(&mut line).await.is_ok() {
+                let msg = line.trim().to_owned();
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = dispatch(handle, move |b| {
+                        if msg != "__FOCUS__"
+                            && let Some(url) = cli_startup_url(&msg)
+                        {
+                            let _ = b.create(Some(url), true);
+                        }
+                        let _ = b.main.unminimize();
+                        let _ = b.main.show();
+                        let _ = b.main.set_focus();
+                        Ok(())
+                    })
+                    .await;
+                });
+            }
+        }
+    });
+}
+
 fn web_url(input: &str) -> R<String> {
     let u = url::Url::parse(input).map_err(err)?;
     if !matches!(u.scheme(), "http" | "https") || !u.username().is_empty() || u.password().is_some()
@@ -370,7 +458,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let search_engine = db
         .setting("search.engine")?
         .unwrap_or_else(|| "google".into());
-    let startup_url = std::env::args().skip(1).find_map(|arg| web_url(&arg).ok());
+    let startup_url = std::env::args().skip(1).find_map(|arg| cli_startup_url(&arg));
     let mut browser = Browser {
         webext: zeus_webext::ExtensionManager::open(dir.join("extensions"))?,
         main,
@@ -392,6 +480,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         browser.sync()?;
     }
     HOST.with(|cell| cell.replace(Some(browser)));
+    if !is_private {
+        start_single_instance_server(app.handle().clone());
+    }
     let agent = tauri::async_runtime::block_on(agent::AgentState::new(&dir, initial_permission))?;
     app.manage(agent.clone());
     agent::start_mcp_server(app.handle().clone(), agent);
@@ -416,6 +507,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 pub fn run() {
+    let is_private = std::env::args().any(|a| a == "--private");
+    if !is_private {
+        let startup_url = std::env::args().skip(1).find_map(|arg| cli_startup_url(&arg));
+        if try_forward_to_running_instance(startup_url.as_deref()) {
+            return;
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(setup)
