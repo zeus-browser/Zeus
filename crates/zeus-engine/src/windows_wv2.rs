@@ -79,6 +79,9 @@ struct Tab {
     bounds: Cell<Option<TabBounds>>,
     failed: Cell<bool>,
     cdp: Rc<RefCell<CdpTabBuffers>>,
+    cdp_receivers_wired: Cell<bool>,
+    cdp_capture_active: Cell<bool>,
+    auto_capture_bodies: Rc<Cell<bool>>,
 }
 
 impl Drop for Tab {
@@ -121,6 +124,9 @@ impl Tab {
             bounds: Cell::new(None),
             failed: Cell::new(false),
             cdp: Rc::new(RefCell::new(CdpTabBuffers::default())),
+            cdp_receivers_wired: Cell::new(false),
+            cdp_capture_active: Cell::new(false),
+            auto_capture_bodies: Rc::new(Cell::new(false)),
         })
     }
 
@@ -293,7 +299,6 @@ impl EngineHost {
                         filter_requests(&view, env, blocker.clone())?;
                         observe(&view, &key, &emit, blocker)?;
                         listen_downloads(&view, downloads, directory, emit.clone())?;
-                        attach_cdp_events(&view, tab.cdp.clone())?;
                         view.Navigate(&HSTRING::from(tab.target.borrow().as_str()))?;
                         tab.controller
                             .set(c.clone())
@@ -414,7 +419,53 @@ impl EngineHost {
         Ok(())
     }
 
+    pub fn ensure_cdp_receivers(&self, id: &str) -> Result<(), String> {
+        let tab = self.tab(id)?;
+        if tab.cdp_receivers_wired.get() {
+            return Ok(());
+        }
+        let view = tab.view()?;
+        attach_cdp_events(&view, tab.cdp.clone(), tab.auto_capture_bodies.clone())
+            .map_err(message)?;
+        tab.cdp_receivers_wired.set(true);
+        Ok(())
+    }
+    pub fn enable_cdp_capture(&self, id: &str, capture_bodies: bool) -> Result<(), String> {
+        self.ensure_cdp_receivers(id)?;
+        let tab = self.tab(id)?;
+        tab.auto_capture_bodies.set(capture_bodies);
+        if !tab.cdp_capture_active.get() {
+            let view = tab.view()?;
+            fire_cdp(&view, "Runtime.enable", &json!({}));
+            fire_cdp(
+                &view,
+                "Network.enable",
+                &json!({
+                    "maxTotalBufferSize": 10_485_760,
+                    "maxResourceBufferSize": 5_242_880
+                }),
+            );
+            tab.cdp_capture_active.set(true);
+        }
+        Ok(())
+    }
+    pub fn disable_cdp_capture(&self, id: &str) -> Result<(), String> {
+        let tab = self.tab(id)?;
+        tab.auto_capture_bodies.set(false);
+        if tab.cdp_capture_active.replace(false)
+            && let Ok(view) = tab.view()
+        {
+            fire_cdp(&view, "Runtime.disable", &json!({}));
+            fire_cdp(&view, "Network.disable", &json!({}));
+        }
+        Ok(())
+    }
+    pub fn cdp_capture_state(&self, id: &str) -> Result<(bool, bool), String> {
+        let tab = self.tab(id)?;
+        Ok((tab.cdp_capture_active.get(), tab.auto_capture_bodies.get()))
+    }
     pub fn reset_trace(&self, id: &str) -> Result<(), String> {
+        self.ensure_cdp_receivers(id)?;
         self.tab(id)?.cdp.borrow_mut().reset_trace();
         Ok(())
     }
@@ -425,6 +476,7 @@ impl EngineHost {
         Ok(self.tab(id)?.cdp.borrow().is_trace_complete())
     }
     pub fn set_fetch_rule(&self, id: &str, rule: FetchRule) -> Result<(), String> {
+        self.ensure_cdp_receivers(id)?;
         self.tab(id)?.cdp.borrow_mut().set_fetch_rule(rule);
         Ok(())
     }
@@ -936,7 +988,11 @@ fn subscribe_cdp_event(
     }
 }
 
-fn attach_cdp_events(view: &ICoreWebView2, buffers: Rc<RefCell<CdpTabBuffers>>) -> WinResult<()> {
+fn attach_cdp_events(
+    view: &ICoreWebView2,
+    buffers: Rc<RefCell<CdpTabBuffers>>,
+    auto_capture_bodies: Rc<Cell<bool>>,
+) -> WinResult<()> {
     // 1. Tracing.dataCollected + Tracing.tracingComplete
     {
         let buf = buffers.clone();
@@ -1110,6 +1166,9 @@ fn attach_cdp_events(view: &ICoreWebView2, buffers: Rc<RefCell<CdpTabBuffers>>) 
     {
         let buf = buffers.clone();
         subscribe_cdp_event(view, w!("Network.loadingFinished"), move |sender, payload| {
+            if !auto_capture_bodies.get() {
+                return;
+            }
             let Some(request_id) = payload.get("requestId").and_then(Value::as_str) else {
                 return;
             };
@@ -1139,16 +1198,6 @@ fn attach_cdp_events(view: &ICoreWebView2, buffers: Rc<RefCell<CdpTabBuffers>>) 
         })?;
     }
 
-    // Enable Runtime & Network continuously from tab creation
-    fire_cdp(view, "Runtime.enable", &json!({}));
-    fire_cdp(
-        view,
-        "Network.enable",
-        &json!({
-            "maxTotalBufferSize": 10_485_760,
-            "maxResourceBufferSize": 5_242_880
-        }),
-    );
     Ok(())
 }
 

@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 use std::collections::VecDeque;
 use zeus_core::{DownloadItem, TabInfo, WorkMode};
 
+pub mod telemetry;
+
 #[cfg(windows)]
 mod windows_wv2;
 #[cfg(windows)]

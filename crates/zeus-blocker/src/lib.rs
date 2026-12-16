@@ -39,6 +39,8 @@ pub struct BlockerEngine {
     engine: RwLock<Engine>,
     full_seed_loaded: AtomicBool,
     enabled: AtomicBool,
+    network_enabled: AtomicBool,
+    scriptlets_enabled: AtomicBool,
     blocked_count: AtomicU64,
     disabled_hosts: RwLock<HashSet<String>>,
 }
@@ -56,6 +58,8 @@ impl BlockerEngine {
             engine: RwLock::new(Engine::new_with_list_text(rules)),
             full_seed_loaded: AtomicBool::new(false),
             enabled: AtomicBool::new(true),
+            network_enabled: AtomicBool::new(true),
+            scriptlets_enabled: AtomicBool::new(true),
             blocked_count: AtomicU64::new(0),
             disabled_hosts: RwLock::default(),
         }
@@ -97,6 +101,44 @@ impl BlockerEngine {
 
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Relaxed);
+        if enabled {
+            self.network_enabled.store(true, Ordering::Relaxed);
+            self.scriptlets_enabled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn ablation_mode(&self) -> &'static str {
+        if !self.is_enabled() {
+            return "raw_mode";
+        }
+        match (
+            self.network_enabled.load(Ordering::Relaxed),
+            self.scriptlets_enabled.load(Ordering::Relaxed),
+        ) {
+            (true, true) => "baseline_default",
+            (false, true) => "no_network_block",
+            (true, false) => "no_scriptlets",
+            (false, false) => "raw_mode",
+        }
+    }
+
+    pub fn set_ablation_mode(&self, mode: &str) -> Result<&'static str, String> {
+        let (en, net, scr, label) = match mode {
+            "baseline_default" => (true, true, true, "baseline_default"),
+            "no_network_block" => (true, false, true, "no_network_block"),
+            "no_scriptlets" => (true, true, false, "no_scriptlets"),
+            "raw_mode" => (false, false, false, "raw_mode"),
+            _ => {
+                return Err(
+                    "invalid ablation mode (expected baseline_default, no_network_block, no_scriptlets, or raw_mode)"
+                        .into(),
+                )
+            }
+        };
+        self.enabled.store(en, Ordering::Relaxed);
+        self.network_enabled.store(net, Ordering::Relaxed);
+        self.scriptlets_enabled.store(scr, Ordering::Relaxed);
+        Ok(label)
     }
 
     fn host_key(host: &str) -> String {
@@ -126,6 +168,7 @@ impl BlockerEngine {
 
     pub fn should_block(&self, url: &str, source_url: &str, resource_type: &str) -> bool {
         if !self.is_enabled()
+            || !self.network_enabled.load(Ordering::Relaxed)
             || !Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
             || Url::parse(source_url)
                 .is_ok_and(|u| u.host_str().is_some_and(|h| self.is_host_disabled(h)))
@@ -151,7 +194,10 @@ impl BlockerEngine {
     pub fn document_start_script(&self, page_url: &str) -> Option<String> {
         let page = Url::parse(page_url).ok()?;
         let host = page.host_str()?;
-        if !self.is_enabled() || self.is_host_disabled(host) {
+        if !self.is_enabled()
+            || !self.scriptlets_enabled.load(Ordering::Relaxed)
+            || self.is_host_disabled(host)
+        {
             return None;
         }
         let youtube = matches!(host, "www.youtube.com" | "m.youtube.com" | "music.youtube.com");
@@ -272,5 +318,37 @@ mod tests {
         assert!(script.contains("zephiumYoutubeEafg();"));
         assert!(script.contains("data-zeus-cosmetic"));
         assert!(script.contains("#player-ads"));
+    }
+
+    #[test]
+    fn ablation_modes_isolate_network_and_scriptlet_layers() {
+        let engine = BlockerEngine::new();
+        assert_eq!(engine.ablation_mode(), "baseline_default");
+        assert!(engine.should_block(AD, PAGE, "script"));
+        assert!(engine.document_start_script(PAGE).is_some());
+
+        assert_eq!(
+            engine.set_ablation_mode("no_network_block").unwrap(),
+            "no_network_block"
+        );
+        assert!(!engine.should_block(AD, PAGE, "script"));
+        assert!(engine.document_start_script(PAGE).is_some());
+
+        assert_eq!(
+            engine.set_ablation_mode("no_scriptlets").unwrap(),
+            "no_scriptlets"
+        );
+        assert!(engine.should_block(AD, PAGE, "script"));
+        assert!(engine.document_start_script(PAGE).is_none());
+
+        assert_eq!(engine.set_ablation_mode("raw_mode").unwrap(), "raw_mode");
+        assert!(!engine.should_block(AD, PAGE, "script"));
+        assert!(engine.document_start_script(PAGE).is_none());
+
+        assert!(engine.set_ablation_mode("invalid_mode").is_err());
+        assert_eq!(
+            engine.set_ablation_mode("baseline_default").unwrap(),
+            "baseline_default"
+        );
     }
 }

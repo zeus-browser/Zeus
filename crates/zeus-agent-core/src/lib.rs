@@ -1,8 +1,12 @@
+pub mod ab_experiment;
+pub mod async_trace;
 pub mod cdp_commands;
 pub mod evidence_db;
 pub mod process_metrics;
 pub mod security;
 
+pub use ab_experiment::*;
+pub use async_trace::*;
 pub use cdp_commands::*;
 pub use evidence_db::EvidenceDb;
 pub use process_metrics::WindowsProcessTreeSource;
