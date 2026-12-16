@@ -370,6 +370,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let search_engine = db
         .setting("search.engine")?
         .unwrap_or_else(|| "google".into());
+    let startup_url = std::env::args().skip(1).find_map(|arg| web_url(&arg).ok());
     let mut browser = Browser {
         webext: zeus_webext::ExtensionManager::open(dir.join("extensions"))?,
         main,
@@ -383,6 +384,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         search_engine,
     };
     browser.sync_extensions()?;
+    if let Some(url) = startup_url {
+        let id = browser.state.active_tab_id.clone();
+        browser.engine.create(id.clone(), url.clone())?;
+        browser.state.tabs[0].url = Some(url);
+        browser.state.tabs[0].loading = true;
+        browser.sync()?;
+    }
     HOST.with(|cell| cell.replace(Some(browser)));
     let agent = tauri::async_runtime::block_on(agent::AgentState::new(&dir, initial_permission))?;
     app.manage(agent.clone());

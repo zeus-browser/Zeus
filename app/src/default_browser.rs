@@ -9,8 +9,24 @@ use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
+#[cfg(feature = "qa-bridge")]
+const CLIENT: &str = "ZeusNativeQA";
+#[cfg(feature = "qa-bridge")]
+const APP_NAME: &str = "Zeus Native QA";
+#[cfg(feature = "qa-bridge")]
+const APP_DESC: &str = "Zeus Native QA Web Browser";
+#[cfg(feature = "qa-bridge")]
+const PROG_ID: &str = "ZeusNativeQAURL";
+
+#[cfg(not(feature = "qa-bridge"))]
 const CLIENT: &str = "Zeus";
+#[cfg(not(feature = "qa-bridge"))]
+const APP_NAME: &str = "Zeus";
+#[cfg(not(feature = "qa-bridge"))]
+const APP_DESC: &str = "Zeus Web Browser";
+#[cfg(not(feature = "qa-bridge"))]
 const PROG_ID: &str = "ZeusURL";
+
 const SCHEMES: [&str; 2] = ["http", "https"];
 
 fn read_string(subkey: &str, value: &str) -> Option<String> {
@@ -103,9 +119,9 @@ pub fn register_and_open_settings() -> bool {
     let icon = format!("\"{exe_str}\",0");
     let client_key = format!(r"Software\Clients\StartMenuInternet\{CLIENT}");
     let caps = format!(r"{client_key}\Capabilities");
-    let ok = write_string(&client_key, None, CLIENT)
-        && write_string(&caps, Some("ApplicationName"), CLIENT)
-        && write_string(&caps, Some("ApplicationDescription"), "Zeus Web Browser")
+    let ok = write_string(&client_key, None, APP_NAME)
+        && write_string(&caps, Some("ApplicationName"), APP_NAME)
+        && write_string(&caps, Some("ApplicationDescription"), APP_DESC)
         && write_string(&caps, Some("ApplicationIcon"), &icon)
         && write_string(
             &format!(r"{caps}\URLAssociations"),
@@ -118,12 +134,26 @@ pub fn register_and_open_settings() -> bool {
             PROG_ID,
         )
         && write_string(
+            &format!(r"{caps}\FileAssociations"),
+            Some(".htm"),
+            PROG_ID,
+        )
+        && write_string(
+            &format!(r"{caps}\FileAssociations"),
+            Some(".html"),
+            PROG_ID,
+        )
+        && write_string(
             &format!(r"{client_key}\shell\open\command"),
             None,
             &format!("\"{exe_str}\""),
         )
         && write_string(r"Software\RegisteredApplications", Some(CLIENT), &caps)
-        && write_string(&format!(r"Software\Classes\{PROG_ID}"), None, "Zeus Web Page")
+        && write_string(
+            &format!(r"Software\Classes\{PROG_ID}"),
+            None,
+            &format!("{APP_NAME} Web Page"),
+        )
         && write_string(
             &format!(r"Software\Classes\{PROG_ID}\DefaultIcon"),
             None,
