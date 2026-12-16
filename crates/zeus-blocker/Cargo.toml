@@ -1,0 +1,10 @@
+[package]
+name = "zeus-blocker"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+adblock = { version = "=0.13.2", default-features = false, features = ["full-regex-handling", "css-validation", "embedded-domain-resolver"] }
+flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
+url = "2"
+serde = { version = "1", features = ["derive"] }

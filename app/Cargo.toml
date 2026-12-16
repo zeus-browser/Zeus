@@ -1,0 +1,27 @@
+[package]
+name = "zeus-v2"
+version = "2.0.0"
+edition = "2024"
+
+[features]
+default = ["qa-bridge"]
+qa-bridge = []
+
+[dependencies]
+zeus-agent-core = { path = "../crates/zeus-agent-core" }
+zeus-blocker = { path = "../crates/zeus-blocker" }
+zeus-core = { path = "../crates/zeus-core" }
+zeus-engine = { path = "../crates/zeus-engine" }
+zeus-webext = { path = "../crates/zeus-webext" }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["sync", "net", "io-util", "time"] }
+reqwest = { version = "=0.13.4", default-features = false, features = ["json", "rustls", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ulid = "1"
+url = "2"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+

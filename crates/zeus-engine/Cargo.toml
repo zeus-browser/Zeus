@@ -1,0 +1,15 @@
+[package]
+name = "zeus-engine"
+version = "2.0.0"
+edition = "2024"
+
+[dependencies]
+zeus-blocker = { path = "../zeus-blocker" }
+zeus-core = { path = "../zeus-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ulid = "1"
+
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.38"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

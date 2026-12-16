@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="desktop/icons/icon.png" width="112" height="112" alt="Zeus Browser" />
+  <img src="app/icons/icon.png" width="112" height="112" alt="Zeus Browser" />
   <h1>Zeus Browser</h1>
 
   <p><strong>人間のためのブラウザ。AI による研究のための基盤。</strong></p>
@@ -33,11 +33,11 @@
 
 ---
 
-**Zeus** は、**Rust + Tauri v2 + Microsoft Edge WebView2（Evergreen Chromium）** を基盤に [Zephium](https://github.com/zephium-browser/Zephium) からフォーク・再設計したオープンソースの Windows 向けデスクトップブラウザです。
+**Zeus（v2.0）** は、**Rust + Tauri v2 + Microsoft Edge WebView2（Evergreen Chromium）** と Svelte 5 で一から独立設計した、オープンソースの Windows 向けデスクトップブラウザです。
 
 Zeus は 2 つの目的を一体で設計しています：
 
-1. **日常のブラウザとして**: ネイティブ広告・トラッカーブロック、常設 76px トップバーの静謐な UI（*Editorial Oil & Quiet Glass*）、署名付きアプリ内自動アップデートを備えた高速な Windows ブラウザ。
+1. **日常のブラウザとして**: ネイティブ広告・トラッカーブロック、MV2/MV3 拡張機能対応、常設 76px トップバーの静謐な UI（*Editorial Oil & Quiet Glass*）、リアルタイム検索予測を備えた軽快な Windows ブラウザ。
 2. **AI 駆動型 Web 研究基盤として**: AI エージェント自身が実ブラウザの内部状態を直接観測し、仮説生成・制御介入・対照実験・反証・証拠保存を反復できる実験環境。そこで得た実証知見をブラウザ本体の改善へ還元します。
 
 ---
@@ -60,14 +60,16 @@ Zeus は **「AI を主たる観測・実験アクターとみなす（AI-First 
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  AI エージェント / 研究オーケストレーター (GPT, Neon / Claude, Codex 等)  │
 └──────────────────┬───────────────────────────────────┬──────────────────┘
-                   │ 外部 MCP 接続 (Work)               │ ローカル Owner QA MCP Bridge
-                   │ (公開版・研究版で利用可)           │ (内部研究ビルド専用)
+                   │ 内蔵 Work AI（マルチプロバイダ）   │ ローカル Owner QA MCP Bridge
+                   │ (公開版・研究版で利用可)           │ (qa-bridge フィーチャー専用)
 ┌──────────────────▼───────────────────────────────────▼──────────────────┐
-│  Zeus Rust コア (zephium-core / zephium-app / zephium-engine / desktop) │
-│  - タブ・プロファイル・ナビゲーションの権威状態管理                       │
-│  - 内蔵 adblock-rust エンジン＋サイト別アダプタ（試行単位で切替可能）      │
-│  - スコープ限定 CDP 取得 (UMP バイナリ, JSON, SelectorStats, GC, LoAF)   │
-│  - 交互 A/B 実験ランナー＋SQLite 研究台帳 (qa-research.db)               │
+│  Zeus V2 独立 Rust コア（6 クレート構成）                                │
+│  - zeus-core:       タブ・SQLite 履歴/ブックマーク/DL/設定              │
+│  - zeus-engine:     Win32/COM WebView2 ホスト・非同期 CDP イベント購読  │
+│  - zeus-blocker:    adblock-rust + EasyList/uBlock + YouTube eAFgAQ     │
+│  - zeus-webext:     MV2/MV3 拡張機能（展開済み / ZIP / CRX3）           │
+│  - zeus-agent-core: セキュリティ境界・Tracing/Fetch/GC・OSツリー・DB    │
+│  - app (zeus-v2):   Tauri v2 シェル・IPC・Work LLM・Owner MCP Bridge    │
 └──────────────────────────────────┬──────────────────────────────────────┘
                                    │ Native Win32 / COM
 ┌──────────────────────────────────▼──────────────────────────────────────┐
@@ -76,7 +78,7 @@ Zeus は **「AI を主たる観測・実験アクターとみなす（AI-First 
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-内部研究ビルド（`zeus-native-qa`）に搭載された **Native QA Bridge** は、ローカル MCP 経由で以下の 7 つの研究機能を統合提供します（詳細：[`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)）：
+内部研究ビルド（`--features qa-bridge`）に搭載された **Native QA Bridge** は、ローカル Bearer 認証付き HTTP / JSON-RPC MCP 経由で 29 個のツール（V1 互換エイリアス含む）を提供します（手法詳細：[`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)）：
 
 1. **生バイナリ＆レンダラ内部状態の直接観測**: `application/vnd.yt-ump` バイナリ応答、API JSON ペイロード、`Performance.getMetrics`、`Memory.getDOMCounters`、`HeapProfiler.collectGarbage`、LoAF、`SelectorStats` / `StyleRecalcInvalidationTracking` のネイティブ CDP 取得。
 2. **試行単位のネイティブ広告ブロック層アブレーション**: プロファイル汚染や外部プロキシなしで、ブラウザ内部の Rust/C++ ネットワーク遮断・document-start スクリプトレット・コスメティックフィルタを 1 呼び出しで切替（`baseline_default` / `no_network_block` / `no_scriptlets` / `raw_mode`）。
@@ -162,26 +164,25 @@ Zeus は **「AI を主たる観測・実験アクターとみなす（AI-First 
 
 ## 6. 権限管理・セキュリティ・プライバシー
 
-- **厳格な ID・プロファイル分離**: 公開版（`app.zeus`）・内部 QA 研究版（`app.zeus.native-qa`）・上流 Zephium（`app.zephium`）はアプリ ID・データ保存先・WebView2 プロファイル・OS 登録が完全に分離されています。
-- **ハードなセキュリティ境界**: Cookie・パスワード・認証トークン・決済操作は保護対象として遮断。診断／Work 機能では明示的なユーザー同意、タブ／ドキュメント単位のスコープ固定、即時失効可能なリース管理を強制します。
-- **更新パッケージの暗号署名検証**: すべてのアップデートは Zeus 専用の `minisign` 公開鍵で検証されたもののみ適用されます。
+- **厳格な ID・プロファイル分離**: 公開版（`app.zeus`）と内部 QA 研究版（`app.zeus.native-qa`）はアプリ ID・データ保存先・WebView2 プロファイル・OS 登録が完全に分離されています。
+- **ハードなセキュリティ境界**: Cookie・パスワード・認証トークン・決済操作は保護対象として遮断。ネットワークログでは `Authorization` / `Cookie` / `Set-Cookie` およびトークン・セッション系ヘッダーを自動除外し、診断／Work 機能では明示的なユーザー同意、タブ単位のスコープ固定、即時 `Stop` 停止を強制します。
 - **セキュリティ機構の迂回なし**: Microsoft WebView2 Evergreen のセキュリティ更新および DRM / 映像再生パイプラインを維持し、OAuth 迂回のための UA 偽装などは行いません。
 
 ---
 
 ## 7. 公開版と内部研究版の機能境界
 
-一般ユーザー環境の安全性と軽量性を守るため、研究用の低レベル計測・介入機能はコンパイル時フィーチャー（`zeus-native-qa`）で厳格に分離されており、**公開インストーラー（`zeus-native-product`）には含まれません**：
+一般ユーザー環境の安全性と軽量性を守るため、ローカル Owner QA MCP Bridge はコンパイル時フィーチャー（`qa-bridge`）で厳格に分離されており、**公開インストーラー（`--no-default-features`）には含まれません**：
 
 | 機能 | 公開インストーラー版 (`app.zeus`) | 内部研究ビルド (`app.zeus.native-qa`) |
 | :--- | :---: | :---: |
-| 日常ブラウジング・Editorial UI・トップバー＆アドレス欄候補 | 搭載 | 搭載 |
-| 内蔵広告・トラッカーブロッカー＋サイト別アダプタ | 搭載 | 搭載 |
-| GitHub Releases 署名付き自動アップデート＋トップバー更新ボタン | 搭載 | 無効（隔離 QA） |
-| Work ワークスペース＆標準外部 MCP サーバー接続 | 搭載 | 搭載 |
-| **Owner Native QA MCP Bridge**（ローカル CDP 計測サーバー） | **非搭載** | 搭載 |
-| **生バイナリ CDP 取得・試行単位アブレーション・SQLite 研究台帳** | **非搭載** | 搭載 |
-| **破壊的な因果診断プローブ**（`:has()` 剥離・`eval_js` 等） | **非搭載** | 明示許可の QA のみ |
+| 日常ブラウジング・Editorial UI・トップバー＆リアルタイム予測候補 | 搭載 | 搭載 |
+| 内蔵広告・トラッカーブロッカー（`adblock-rust` + EasyList/uBlock + YT） | 搭載 | 搭載 |
+| MV2 / MV3 ブラウザ拡張機能（展開済み / ZIP / CRX3） | 搭載 | 搭載 |
+| 内蔵 Work AI パネル（マルチプロバイダ LLM / ChatGPT OAuth） | 搭載 | 搭載 |
+| **Owner Native QA MCP Bridge**（ローカル HTTP / JSON-RPC サーバー） | **非搭載** | 搭載 |
+| **CDP Tracing・Fetch 介入・OS プロセスツリー・SQLite 研究台帳** | **非搭載** | 搭載 |
+| **INP 合成タイピング計測・`eval_js` 診断** | **非搭載** | 明示許可（`full`）時のみ |
 
 ---
 
@@ -189,13 +190,13 @@ Zeus は **「AI を主たる観測・実験アクターとみなす（AI-First 
 
 ### 1. インストーラーのダウンロードと実行
 1. [**Releases**](https://github.com/zeus-browser/Zeus/releases/latest) ページを開きます。
-2. **`Zeus_1.0.0_x64-setup.exe`** をダウンロードします（ユーザー単位の NSIS インストーラーのため、管理者権限は不要です）。
+2. **`Zeus_2.0.0_x64-setup.exe`** をダウンロードします（ユーザー単位の NSIS インストーラーのため、管理者権限は不要です）。
 3. `.exe` をダブルクリックしてインストールします。スタートメニューおよび「インストールされているアプリ」に登録され、Chrome や Edge など他ブラウザの設定を汚さず通常通りアンインストールできます。
 
 > **動作要件**: Microsoft Edge WebView2 Runtime（Evergreen）。Windows 11 および多くの Windows 10 環境には標準搭載されています。
 
 ### 2. 初回起動時の Windows SmartScreen 警告について
-Zeus v1.0 は個人開発のリリースであり、有償の商用コード署名証明書を付与していないため、初回実行時に **「Windows によって PC が保護されました」** という警告が表示されます。
+Zeus v2.0 は個人開発のリリースであり、有償の商用コード署名証明書を付与していないため、初回実行時に **「Windows によって PC が保護されました」** という警告が表示されます。
 
 1. **「詳細情報」** をクリック
 2. **「実行」** をクリック
@@ -204,35 +205,39 @@ Zeus v1.0 は個人開発のリリースであり、有償の商用コード署�
 各リリースのリリースノートにインストーラーの SHA-256 ハッシュを記載しています。PowerShell で以下を実行して一致を確認できます：
 
 ```powershell
-Get-FileHash -Path "$env:USERPROFILE\Downloads\Zeus_1.0.0_x64-setup.exe" -Algorithm SHA256
+Get-FileHash -Path "$env:USERPROFILE\Downloads\Zeus_2.0.0_x64-setup.exe" -Algorithm SHA256
 ```
 
 ---
 
 ## ソースからのビルド（Windows x64）
 
-必要環境: Rust ツールチェーン（`rust-toolchain.toml`）、Node.js（`.node-version`）、pnpm、Visual Studio 2022 Build Tools（x64 MSVC）。
+必要環境: Rust ツールチェーン（`rust-toolchain.toml`）、Node.js（`.node-version`）、Visual Studio 2022 Build Tools（x64 MSVC）。
 
 ```powershell
 # フロントエンド依存関係のインストール
-pnpm install --frozen-lockfile
+npm --prefix ui install
 
-# 内部 QA / 研究ビルド（app.zeus.native-qa）
-powershell -ExecutionPolicy Bypass -File .\scripts\zeus\build-native-adblock-qa.ps1 -Optimized
+# Rust ワークスペーステスト＆Clippy
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 
-# 署名付き Stable NSIS インストーラー（app.zeus、各自の minisign 鍵が必要）
-powershell -ExecutionPolicy Bypass -File .\scripts\zeus\build-zeus-installer.ps1
+# 公開版 NSIS インストーラー（app.zeus、qa-bridge 除外）
+powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+
+# 内部 QA / 研究版 NSIS インストーラー（app.zeus.native-qa、qa-bridge 搭載）
+powershell -ExecutionPolicy Bypass -File .\scripts\build-qa-installer.ps1
 ```
 
 ---
 
-## 現時点の制限事項（v1.0）
+## 現時点の制限事項（v2.0）
 - **Windows x64 専用**です。
 - **Google / YouTube の WebView2 ログイン**: Google 側の OAuth ポリシーにより、一部のログインフローが制限される場合があります（セキュリティ境界を迂回する UA 偽装等は行いません）。
 
 ## 不具合報告・フィードバック
-不具合やサイト互換性の問題を見つけた場合は、[**Issues**](https://github.com/zeus-browser/Zeus/issues) から Zeus のバージョン（**設定 → このアプリについて**）、Windows バージョン、対象 URL、再現手順をお知らせください。
+不具合やサイト互換性の問題を見つけた場合は、[**Issues**](https://github.com/zeus-browser/Zeus/issues) から Zeus のバージョン（**設定 → Zeus について**）、Windows バージョン、対象 URL、再現手順をお知らせください。
 
 ## クレジット・ライセンス
 - 制作・発行: **Soph1yzzz**
-- [Zephium](https://github.com/zephium-browser/Zephium) をベースに [MPL-2.0](LICENSE) の下で開発しています。サードパーティライセンスおよびフィルタリストの著作権表示はインストールパッケージに同梱されています。
+- [MPL-2.0](LICENSE) の下で公開しています。Zeus v2.0 は独立した 6 クレートの Rust + Tauri v2 + WebView2 コードベースです（v1.0 は [Zephium](https://github.com/zephium-browser/Zephium) に着想を得て開発し、タグ `v1.0.2` に保存しています）。サードパーティライセンスおよび EasyList / EasyPrivacy / uBlock の著作権表示は `crates/zeus-blocker/assets/seed/` に同梱されています。

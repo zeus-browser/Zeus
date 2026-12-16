@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="desktop/icons/icon.png" width="112" height="112" alt="Zeus Browser" />
+  <img src="app/icons/icon.png" width="112" height="112" alt="Zeus Browser" />
   <h1>Zeus Browser</h1>
 
   <p><strong>Built for humans. Engineered for AI-driven research.</strong></p>
@@ -33,11 +33,11 @@
 
 ---
 
-**Zeus** is an open-source Windows desktop browser built on **Rust + Tauri v2 + Microsoft Edge WebView2 (Evergreen Chromium)**, forked from [Zephium](https://github.com/zephium-browser/Zephium).
+**Zeus (v2.0)** is an open-source, independent Windows desktop browser built from the ground up on **Rust + Tauri v2 + Microsoft Edge WebView2 (Evergreen Chromium)** and Svelte 5.
 
 It is engineered around two tightly coupled goals:
 
-1. **For everyday browsing**: a quiet, fast native Windows browser with built-in ad and tracker blocking, a compact 76px top-bar UI (*Editorial Oil & Quiet Glass*), and signed in-app auto-updates.
+1. **For everyday browsing**: a quiet, fast native Windows browser with built-in ad and tracker blocking, MV2/MV3 browser extension support, a compact 76px top-bar UI (*Editorial Oil & Quiet Glass*), and real-time search suggestions.
 2. **For AI-driven web systems research**: an instrumented browser research platform where AI agents directly observe live browser internals, run controlled A/B interventions, falsify hypotheses, and persist reproducible evidence — feeding verified findings back into browser engineering.
 
 ---
@@ -60,14 +60,16 @@ Zeus is engineered around an **AI-first observability & anti-over-harnessing phi
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  AI Agents / Research Orchestrators (e.g., GPT, Neon / Claude, Codex)   │
 └──────────────────┬───────────────────────────────────┬──────────────────┘
-                   │ External MCP (Work)               │ Local Owner QA MCP Bridge
-                   │ (Public & Research)               │ (Internal Research Build ONLY)
+                   │ Built-in Work AI / Multi-Provider │ Local Owner QA MCP Bridge
+                   │ (Public & Research)               │ (qa-bridge Feature ONLY)
 ┌──────────────────▼───────────────────────────────────▼──────────────────┐
-│  Zeus Rust Core (zephium-core / zephium-app / zephium-engine / desktop) │
-│  - Authoritative tab, profile & navigation state                        │
-│  - Native adblock-rust engine + site adapters (per-trial toggleable)    │
-│  - Scoped CDP capture (binary UMP, JSON, SelectorStats, Heap/GC, LoAF)  │
-│  - Interleaved A/B runner + SQLite research ledger (qa-research.db)     │
+│  Zeus V2 Independent Rust Core (6-Crate Workspace)                      │
+│  - zeus-core:       tabs, SQLite history/bookmarks/downloads/settings   │
+│  - zeus-engine:     Win32/COM WebView2 host & async CDP event receivers │
+│  - zeus-blocker:    native adblock-rust + EasyList/uBlock + YT eAFgAQ   │
+│  - zeus-webext:     MV2/MV3 unpacked, ZIP & CRX3 extension loader       │
+│  - zeus-agent-core: security guards, Tracing/Fetch/GC, OS tree, SQLite  │
+│  - app (zeus-v2):   Tauri v2 shell, IPC, Work LLM & Owner MCP Bridge    │
 └──────────────────────────────────┬──────────────────────────────────────┘
                                    │ Native Win32 / COM
 ┌──────────────────────────────────▼──────────────────────────────────────┐
@@ -76,7 +78,7 @@ Zeus is engineered around an **AI-first observability & anti-over-harnessing phi
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-In Zeus's internal research build (`zeus-native-qa`), the **Native QA Bridge** exposes seven integrated capabilities over a local MCP boundary (detailed in [`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)):
+In Zeus's internal research build (`--features qa-bridge`), the **Native QA Bridge** exposes 29 MCP tools (including V1-compatible aliases) over a localhost Bearer-authenticated HTTP/JSON-RPC boundary (methodology detailed in [`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)):
 
 1. **Raw Binary & Renderer State Capture**: Native CDP capture of binary media responses (`application/vnd.yt-ump`), JSON API payloads, `Performance.getMetrics`, `Memory.getDOMCounters`, `HeapProfiler.collectGarbage`, Long Animation Frames (LoAF), and `SelectorStats` / `StyleRecalcInvalidationTracking`.
 2. **Per-Trial Native Blocker Layer Ablation**: Single-call toggling of internal Rust/C++ network filtering, document-start scriptlets, and cosmetic rules (`baseline_default`, `no_network_block`, `no_scriptlets`, `raw_mode`) without profile contamination or external proxy wiring.
@@ -162,26 +164,25 @@ For daily Windows browsing, Zeus pairs its research-backed engineering with a ca
 
 ## 6. Permissions, Security & Privacy
 
-- **Strict Identity & Profile Isolation**: Zeus Stable (`app.zeus`), Zeus Native QA (`app.zeus.native-qa`), and upstream Zephium (`app.zephium`) use completely separate app IDs, data directories, WebView2 profiles, and OS registrations.
-- **Hard Security & Privacy Invariants**: Cookies, passwords, authentication tokens, and payment/purchase flows remain strictly protected. Diagnostic and Work modes enforce explicit user consent, document/tab scoping, and immediately revocable leases.
-- **Signed Update Provenance**: Every release artifact is cryptographically verified with Zeus's dedicated `minisign` public key before installation.
+- **Strict Identity & Profile Isolation**: Zeus Public (`app.zeus`) and Zeus Native QA (`app.zeus.native-qa`) use completely separate app IDs, data directories, WebView2 profiles, and OS registrations.
+- **Hard Security & Privacy Invariants**: Cookies, passwords, authentication tokens, and payment/purchase flows remain strictly protected. Network logs redact `Authorization`, `Cookie`, `Set-Cookie`, and token/session/auth headers automatically. Diagnostic and Work modes enforce explicit user consent, document/tab scoping, and an immediate `Stop` kill switch.
 - **No Anti-Security Bypasses**: Zeus preserves upstream WebView2 Evergreen security updates, DRM/A-V pipelines, and does not spoof user-agents to bypass OAuth or site security boundaries.
 
 ---
 
 ## 7. Public Release vs. Internal Research Build
 
-To keep everyday users safe and lean, internal QA/research instrumentation is compile-time gated (`zeus-native-qa`) and **excluded** from the public Windows installer (`zeus-native-product`):
+To keep everyday users safe and lean, the localhost Owner QA MCP Bridge is compile-time gated (`qa-bridge`) and **excluded** from the public Windows installer (`--no-default-features`):
 
 | Capability | Public Installer (`app.zeus`) | Internal Research Build (`app.zeus.native-qa`) |
 | :--- | :---: | :---: |
-| Everyday browsing, Editorial UI, top-bar tabs & omnibox | Included | Included |
-| Native ad & tracker blocker + site adapters | Included | Included |
-| Signed GitHub Releases auto-updater + top-bar Update button | Included | Disabled (isolated QA) |
-| Work workspace & standard external MCP server connections | Included | Included |
-| **Owner Native QA MCP Bridge** (local CDP/telemetry server) | **Excluded** | Included |
-| **Raw CDP binary capture, per-trial blocker ablation, SQLite ledger** | **Excluded** | Included |
-| **Destructive causal probes** (e.g., CSS `:has()` stripping, `eval_js`) | **Excluded** | Explicit opt-in QA only |
+| Everyday browsing, Editorial UI, top-bar tabs & search suggestions | Included | Included |
+| Native ad & tracker blocker (`adblock-rust` + EasyList/uBlock + YT) | Included | Included |
+| MV2/MV3 browser extensions (unpacked / ZIP / CRX3) | Included | Included |
+| Built-in Work AI panel (multi-provider LLM + ChatGPT OAuth) | Included | Included |
+| **Owner Native QA MCP Bridge** (localhost HTTP / JSON-RPC server) | **Excluded** | Included |
+| **CDP Tracing, Fetch intervention, OS process tree, SQLite ledger** | **Excluded** | Included |
+| **Synthetic INP probe & `eval_js` diagnostics** | **Excluded** | Explicit `full` permission only |
 
 ---
 
@@ -189,13 +190,13 @@ To keep everyday users safe and lean, internal QA/research instrumentation is co
 
 ### 1. Download & Run the Installer
 1. Open the [**Releases**](https://github.com/zeus-browser/Zeus/releases/latest) page.
-2. Download **`Zeus_1.0.0_x64-setup.exe`** (per-user NSIS installer — no administrator privileges required).
+2. Download **`Zeus_2.0.0_x64-setup.exe`** (per-user NSIS installer — no administrator privileges required).
 3. Double-click the `.exe` to install. Zeus registers cleanly in the Start menu and Installed Apps list, and uninstalls cleanly without touching Chrome, Edge, or other browsers.
 
 > **Prerequisite**: Microsoft Edge WebView2 Runtime (Evergreen), pre-installed on Windows 11 and most Windows 10 systems.
 
 ### 2. About the Windows SmartScreen Prompt
-Because Zeus v1.0 is an independent developer release without a paid commercial Authenticode certificate, Windows Defender SmartScreen will display *"Windows protected your PC"* on first run:
+Because Zeus v2.0 is an independent developer release without a paid commercial Authenticode certificate, Windows Defender SmartScreen will display *"Windows protected your PC"* on first run:
 
 1. Click **More info** (`詳細情報`).
 2. Click **Run anyway** (`実行`).
@@ -204,30 +205,34 @@ Because Zeus v1.0 is an independent developer release without a paid commercial 
 Every release publishes the installer's SHA-256 checksum in the release notes. Verify your download in PowerShell:
 
 ```powershell
-Get-FileHash -Path "$env:USERPROFILE\Downloads\Zeus_1.0.0_x64-setup.exe" -Algorithm SHA256
+Get-FileHash -Path "$env:USERPROFILE\Downloads\Zeus_2.0.0_x64-setup.exe" -Algorithm SHA256
 ```
 
 ---
 
 ## Building from Source (Windows x64)
 
-Prerequisites: Rust toolchain (`rust-toolchain.toml`), Node.js (`.node-version`), pnpm, and Visual Studio 2022 Build Tools (x64 MSVC).
+Prerequisites: Rust toolchain (`rust-toolchain.toml`), Node.js (`.node-version`), and Visual Studio 2022 Build Tools (x64 MSVC).
 
 ```powershell
 # Install frontend dependencies
-pnpm install --frozen-lockfile
+npm --prefix ui install
 
-# Build isolated QA / Research binary (app.zeus.native-qa)
-powershell -ExecutionPolicy Bypass -File .\scripts\zeus\build-native-adblock-qa.ps1 -Optimized
+# Run Rust workspace tests & Clippy
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 
-# Build signed Stable NSIS installer (app.zeus, requires your own minisign key)
-powershell -ExecutionPolicy Bypass -File .\scripts\zeus\build-zeus-installer.ps1
+# Build Public NSIS installer (app.zeus, excludes qa-bridge)
+powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
+
+# Build local-only QA / Research NSIS installer (app.zeus.native-qa, includes qa-bridge)
+powershell -ExecutionPolicy Bypass -File .\scripts\build-qa-installer.ps1
 ```
 
 ---
 
-## Known Limitations (v1.0)
-- **Windows x64 only** for the v1.0 distribution.
+## Known Limitations (v2.0)
+- **Windows x64 only** for the v2.0 distribution.
 - **Google / YouTube WebView2 OAuth**: Some Google sign-in flows inside embedded WebView2 runtimes are restricted by Google's OAuth policy; Zeus does not spoof user-agents or bypass security boundaries.
 
 ## Feedback & Bug Reports
@@ -235,4 +240,4 @@ Please open an issue in [**Issues**](https://github.com/zeus-browser/Zeus/issues
 
 ## Credits & License
 - Author / Publisher: **Soph1yzzz**
-- Forked from [Zephium](https://github.com/zephium-browser/Zephium) under [MPL-2.0](LICENSE). Third-party licenses and filter list notices are bundled with every installation.
+- Licensed under [MPL-2.0](LICENSE). Zeus v2.0 is a clean, independent 6-crate Rust + Tauri v2 + WebView2 codebase (v1.0 was originally inspired by and forked from [Zephium](https://github.com/zephium-browser/Zephium), archived at tag `v1.0.2`). Third-party licenses and EasyList / EasyPrivacy / uBlock filter list notices are bundled in `crates/zeus-blocker/assets/seed/`.
