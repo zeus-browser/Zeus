@@ -37,6 +37,7 @@
     type BrowserSnapshot,
     type ExtensionInfo,
     type HistoryEntry,
+    type UpdateInfo,
   } from "./ipc";
 
   let snap = $state<BrowserSnapshot>({
@@ -68,6 +69,8 @@
   let dlJustFinished = $state(false);
   let seenDownloadIds = new Set<string>();
   let dlPulseTimer: ReturnType<typeof setTimeout> | null = null;
+  let availableUpdate = $state<UpdateInfo | null>(null);
+  let updating = $state(false);
   let now = $state(new Date());
 
   let activeTab = $derived(
@@ -126,6 +129,16 @@
       bookmarkedUrls = new Set(items.map((b) => b.url));
     });
     const timer = window.setInterval(() => (now = new Date()), 30_000);
+    const checkUpdate = () => {
+      void ipc
+        .updaterCheck()
+        .then((u) => {
+          if (u) availableUpdate = u;
+        })
+        .catch(() => {});
+    };
+    const initialUpdateTimer = window.setTimeout(checkUpdate, 4000);
+    const updatePollTimer = window.setInterval(checkUpdate, 4 * 60 * 60 * 1000);
     const unsubs: Array<() => void> = [];
     void events.onStateChanged((s) => (snap = s)).then((u) => unsubs.push(u));
     void events.onDownloadsChanged((items) => {
@@ -224,6 +237,8 @@
 
     return () => {
       window.clearInterval(timer);
+      window.clearTimeout(initialUpdateTimer);
+      window.clearInterval(updatePollTimer);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerdown", onPointerDown, true);
       cancelCloseOverlay();
@@ -460,6 +475,24 @@
         </form>
 
         <nav class="utilities" aria-label="ツール">
+          {#if availableUpdate}
+            <button
+              class="update-pill"
+              disabled={updating}
+              title={`Zeus v${availableUpdate.version} に更新して再起動`}
+              onclick={async () => {
+                updating = true;
+                try {
+                  await ipc.updaterInstall();
+                } catch {
+                  updating = false;
+                }
+              }}
+            >
+              <Download size={13} />
+              <span>{updating ? "更新中..." : "更新"}</span>
+            </button>
+          {/if}
           <button
             class="icon-btn"
             title={`広告ブロッカー (${snap.blocker_enabled ? "ON" : "OFF"} / 累計 ${snap.blocked_count} 件遮断)`}
@@ -952,6 +985,33 @@
     display: flex;
     align-items: center;
     gap: 2px;
+  }
+
+  .update-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 10px;
+    margin-right: 4px;
+    border-radius: 999px;
+    border: 1px solid var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .update-pill:hover:not(:disabled) {
+    background: var(--accent);
+    color: #fff;
+  }
+
+  .update-pill:disabled {
+    opacity: 0.65;
+    cursor: wait;
   }
 
   .dl-btn {

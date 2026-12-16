@@ -8,5 +8,13 @@
       { "label": "main", "title": "Zeus Native QA", "width": 1280, "height": 820, "decorations": false },
       { "label": "overlay", "parent": "main", "url": "overlay.html", "title": "Zeus Overlay", "visible": false, "focus": false, "transparent": true, "decorations": false, "resizable": false, "skipTaskbar": true }
     ]
+  },
+  "bundle": {
+    "createUpdaterArtifacts": false
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": []
+    }
   }
 }

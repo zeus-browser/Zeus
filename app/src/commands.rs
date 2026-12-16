@@ -700,3 +700,40 @@ pub async fn window_toggle_maximize(app: AppHandle) -> R {
 pub async fn window_close(app: AppHandle) -> R {
     dispatch(app, |b| b.main.close().map_err(err)).await
 }
+
+#[derive(serde::Serialize)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub notes: Option<String>,
+    pub pub_date: Option<String>,
+}
+
+#[tauri::command]
+pub async fn updater_check(app: AppHandle) -> R<Option<UpdateInfo>> {
+    use tauri_plugin_updater::UpdaterExt;
+    let Ok(updater) = app.updater() else {
+        return Ok(None);
+    };
+    let Some(update) = updater.check().await.map_err(err)? else {
+        return Ok(None);
+    };
+    Ok(Some(UpdateInfo {
+        version: update.version,
+        notes: update.body,
+        pub_date: update.date.map(|d| d.to_string()),
+    }))
+}
+
+#[tauri::command]
+pub async fn updater_install(app: AppHandle) -> R {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(err)?;
+    let Some(update) = updater.check().await.map_err(err)? else {
+        return Err("no update available".into());
+    };
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(err)?;
+    app.restart();
+}

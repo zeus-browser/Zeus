@@ -409,6 +409,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 }
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(setup)
         .invoke_handler(tauri::generate_handler![
             agent_status,
@@ -460,7 +461,9 @@ pub fn run() {
             setting_set,
             window_minimize,
             window_toggle_maximize,
-            window_close
+            window_close,
+            updater_check,
+            updater_install
         ])
         .run(tauri::generate_context!())
         .expect("Zeus V2 startup failed");

@@ -107,6 +107,12 @@ export interface BrowserSnapshot {
   blocked_count: number;
 }
 
+export interface UpdateInfo {
+  version: string;
+  notes: string | null;
+  pub_date: string | null;
+}
+
 export interface OverlayState {
   visible: boolean;
   kind: string;
@@ -185,6 +191,8 @@ export const ipc = {
   windowMinimize: () => invoke<void>("window_minimize"),
   windowToggleMaximize: () => invoke<void>("window_toggle_maximize"),
   windowClose: () => invoke<void>("window_close"),
+  updaterCheck: () => invoke<UpdateInfo | null>("updater_check"),
+  updaterInstall: () => invoke<void>("updater_install"),
 };
 
 export const events = {

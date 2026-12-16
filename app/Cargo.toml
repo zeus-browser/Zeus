@@ -14,6 +14,7 @@ zeus-core = { path = "../crates/zeus-core" }
 zeus-engine = { path = "../crates/zeus-engine" }
 zeus-webext = { path = "../crates/zeus-webext" }
 tauri = { version = "2", features = [] }
+tauri-plugin-updater = { version = "=2.10.1", default-features = false, features = ["rustls-tls", "zip"] }
 tokio = { version = "1", features = ["sync", "net", "io-util", "time"] }
 reqwest = { version = "=0.13.4", default-features = false, features = ["json", "rustls", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
