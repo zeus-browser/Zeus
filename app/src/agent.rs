@@ -40,12 +40,50 @@ impl Drop for AgentState {
 }
 
 #[cfg(feature = "qa-bridge")]
-fn write_v1_discovery(port: u16, token: &str, pid: u32) -> Option<std::path::PathBuf> {
+fn is_pid_alive(pid: u32) -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, STILL_ACTIVE},
+        System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(handle);
+        ok
+    }
+}
+
+#[cfg(feature = "qa-bridge")]
+fn discovery_path() -> Option<std::path::PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
-    let dir = std::path::PathBuf::from(local).join("Zeus");
-    std::fs::create_dir_all(&dir).ok()?;
-    let path = dir.join("owner-mcp-bridge.json");
-    let tmp = path.with_extension("json.tmp");
+    Some(
+        std::path::PathBuf::from(local)
+            .join("Zeus")
+            .join("owner-mcp-bridge.json"),
+    )
+}
+
+#[cfg(feature = "qa-bridge")]
+fn write_v1_discovery(port: u16, token: &str, pid: u32) -> Option<std::path::PathBuf> {
+    let path = discovery_path()?;
+    if let Ok(raw) = std::fs::read_to_string(&path)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && let Some(existing_pid) = parsed.get("pid").and_then(Value::as_u64).map(|p| p as u32)
+        && existing_pid != pid
+        && is_pid_alive(existing_pid)
+    {
+        return Some(path);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    let tmp = path.with_extension(format!("json.{pid}.tmp"));
     let payload = json!({
         "port": port,
         "token": token,
@@ -1660,6 +1698,22 @@ async fn serve(
 }
 #[cfg(feature = "qa-bridge")]
 pub fn start_mcp_server(app: AppHandle, state: Arc<AgentState>) {
+    let heartbeat_state = state.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(port) = heartbeat_state
+            .listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+        else {
+            return;
+        };
+        let mut interval = tokio::time::interval(Duration::from_secs(3));
+        loop {
+            interval.tick().await;
+            let _ = write_v1_discovery(port, &heartbeat_state.mcp_token, heartbeat_state.pid);
+        }
+    });
     tauri::async_runtime::spawn(async move {
         let Some(listener) = state.listener.as_ref() else {
             return;
