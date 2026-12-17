@@ -474,6 +474,71 @@ async fn run_ab_experiment_loop(app: AppHandle, state: Arc<AgentState>, exp_id: 
     .await;
 }
 
+const PAGE_ACTIONS: &[&str] = &[
+    "list_tabs",
+    "open_tab",
+    "close_tab",
+    "focus_tab",
+    "navigate",
+    "reload",
+    "back",
+    "forward",
+    "click",
+    "type",
+    "press_key",
+    "scroll",
+    "wait",
+    "wait_for_selector",
+    "wait_for_condition",
+    "ax_snapshot",
+    "query_dom",
+    "eval_js",
+    "screenshot",
+    "runtime_config",
+    "adblock_log",
+    "batch",
+];
+
+fn key_event_spec(key: &str) -> (String, String, u32, Option<String>) {
+    match key {
+        "Enter" => ("Enter".into(), "Enter".into(), 13, Some("\r".into())),
+        "Escape" | "Esc" => ("Escape".into(), "Escape".into(), 27, None),
+        "Tab" => ("Tab".into(), "Tab".into(), 9, None),
+        "Backspace" => ("Backspace".into(), "Backspace".into(), 8, None),
+        "Delete" => ("Delete".into(), "Delete".into(), 46, None),
+        "ArrowUp" => ("ArrowUp".into(), "ArrowUp".into(), 38, None),
+        "ArrowDown" => ("ArrowDown".into(), "ArrowDown".into(), 40, None),
+        "ArrowLeft" => ("ArrowLeft".into(), "ArrowLeft".into(), 37, None),
+        "ArrowRight" => ("ArrowRight".into(), "ArrowRight".into(), 39, None),
+        "Space" | " " => (" ".into(), "Space".into(), 32, Some(" ".into())),
+        other => {
+            let vk = other
+                .chars()
+                .next()
+                .map(|c| c.to_ascii_uppercase() as u32)
+                .unwrap_or(0);
+            let text = (other.chars().count() == 1).then(|| other.to_owned());
+            (other.to_owned(), other.to_owned(), vk, text)
+        }
+    }
+}
+
+async fn resolve_target_tab(app: &AppHandle, args: &Value) -> R<String> {
+    if let Some(tid) = args.get("tab_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Ok(tid.to_owned());
+    }
+    dispatch(app.clone(), |b| {
+        b.state
+            .tabs
+            .iter()
+            .find(|t| t.id == b.state.active_tab_id && t.url.is_some())
+            .or_else(|| b.state.tabs.iter().rev().find(|t| t.url.is_some()))
+            .map(|t| t.id.clone())
+            .ok_or_else(|| "Webページを開いているタブがありません".to_owned())
+    })
+    .await
+}
+
 fn required<'a>(args: &'a Value, key: &str) -> R<&'a str> {
     args[key]
         .as_str()
@@ -941,23 +1006,269 @@ pub async fn execute_tool(
                 "wait" => {
                     let ms = args["duration_ms"].as_u64().unwrap_or(500).min(10_000);
                     tokio::time::sleep(Duration::from_millis(ms)).await;
-                    return Ok(json!({"ok":true,"waited_ms":ms}));
+                    return Ok(json!({"ok":true,"action":"wait","waited_ms":ms}));
+                }
+                "runtime_config" => {
+                    let tier = *state.permission.lock().map_err(err)?;
+                    return dispatch(app, move |b| {
+                        Ok(json!({
+                            "ok": true,
+                            "action": "runtime_config",
+                            "version": env!("CARGO_PKG_VERSION"),
+                            "permission_tier": permission_label(tier),
+                            "blocker_enabled": b.blocker.is_enabled(),
+                            "blocker_mode": b.blocker.ablation_mode(),
+                            "full_seed_loaded": b.blocker.full_seed_loaded(),
+                            "blocked_count": b.blocker.blocked_count(),
+                            "active_tab_id": b.state.active_tab_id,
+                            "tab_count": b.state.tabs.len(),
+                        }))
+                    })
+                    .await;
+                }
+                "adblock_log" => {
+                    let tab_id = resolve_target_tab(&app, &args).await.ok();
+                    let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+                    return dispatch(app, move |b| {
+                        let recent_blocked: Vec<Value> = tab_id
+                            .as_deref()
+                            .and_then(|tid| b.engine.network_logs(tid, false).ok())
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|e| e.failed || e.status == Some(403))
+                            .rev()
+                            .take(limit)
+                            .map(|e| {
+                                json!({
+                                    "epoch_ms": e.epoch_ms,
+                                    "url": e.url,
+                                    "resource_type": e.resource_type,
+                                    "status": e.status,
+                                    "error_text": e.error_text,
+                                })
+                            })
+                            .collect();
+                        Ok(json!({
+                            "ok": true,
+                            "action": "adblock_log",
+                            "blocker_enabled": b.blocker.is_enabled(),
+                            "blocker_mode": b.blocker.ablation_mode(),
+                            "full_seed_loaded": b.blocker.full_seed_loaded(),
+                            "blocked_count": b.blocker.blocked_count(),
+                            "recent_blocked_count": recent_blocked.len(),
+                            "recent_blocked": recent_blocked,
+                        }))
+                    })
+                    .await;
+                }
+                "batch" => {
+                    let steps = args["steps"]
+                        .as_array()
+                        .ok_or("expected steps array for batch")?;
+                    if steps.is_empty() || steps.len() > 12 {
+                        return Err("batch steps must contain 1..=12 items".into());
+                    }
+                    let shared_tab = args.get("tab_id").cloned();
+                    let mut results = Vec::with_capacity(steps.len());
+                    let mut all_ok = true;
+                    for step in steps {
+                        state.running()?;
+                        let mut step_args = step.clone();
+                        if step_args.get("tab_id").is_none()
+                            && let Some(tid) = &shared_tab
+                            && let Some(obj) = step_args.as_object_mut()
+                        {
+                            obj.insert("tab_id".into(), tid.clone());
+                        }
+                        match Box::pin(execute_tool(
+                            app.clone(),
+                            state.clone(),
+                            "zeus_page_action".into(),
+                            step_args,
+                        ))
+                        .await
+                        {
+                            Ok(res) => results.push(json!({"ok": true, "result": res})),
+                            Err(e) => {
+                                all_ok = false;
+                                results.push(json!({"ok": false, "error": e}));
+                                break;
+                            }
+                        }
+                    }
+                    return Ok(json!({
+                        "ok": all_ok,
+                        "action": "batch",
+                        "total": steps.len(),
+                        "completed": results.len(),
+                        "results": results,
+                    }));
+                }
+                "press_key" => {
+                    let key = required(&args, "key")?;
+                    let tab_id = resolve_target_tab(&app, &args).await?;
+                    let t = Target { app, state, id: tab_id };
+                    let (k, code, vk, text) = key_event_spec(key);
+                    let mut down = json!({
+                        "type": "keyDown",
+                        "key": k,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                    });
+                    if let Some(txt) = text {
+                        down["text"] = json!(txt);
+                    }
+                    t.cdp_with_options("Input.dispatchKeyEvent", down, false).await?;
+                    t.cdp_with_options(
+                        "Input.dispatchKeyEvent",
+                        json!({"type": "keyUp", "key": k, "code": code, "windowsVirtualKeyCode": vk}),
+                        false,
+                    )
+                    .await?;
+                    return Ok(json!({"ok": true, "action": "press_key", "key": key}));
+                }
+                "ax_snapshot" => {
+                    let limit = args["limit"].as_u64().unwrap_or(80).clamp(1, 150);
+                    let tab_id = resolve_target_tab(&app, &args).await?;
+                    let t = Target { app, state, id: tab_id };
+                    let expr = format!(
+                        r#"(() => {{
+                            const limit = {limit};
+                            const refs = Object.create(null);
+                            const nodes = [];
+                            const selector = 'a,button,input,textarea,select,[role],[tabindex],h1,h2,h3,main,nav,form,video';
+                            const all = document.querySelectorAll(selector);
+                            let n = 0;
+                            for (const el of all) {{
+                                if (nodes.length >= limit) break;
+                                if (el instanceof HTMLInputElement && el.type === 'password') continue;
+                                const rect = el.getBoundingClientRect();
+                                const visible = rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+                                if (!visible) continue;
+                                const ref = 'e' + (++n);
+                                refs[ref] = el;
+                                const tag = el.tagName.toLowerCase();
+                                const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag === 'textarea' ? 'textbox' : tag);
+                                const name = (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.innerText || el.textContent || '').trim().slice(0, 120);
+                                nodes.push({{
+                                    ref, tag, role, name,
+                                    id: el.id || null,
+                                    disabled: !!el.disabled,
+                                    rect: {{x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height)}}
+                                }});
+                            }}
+                            window.__zeusRefs = refs;
+                            return {{ok: true, action: 'ax_snapshot', url: location.origin + location.pathname, title: document.title, count: nodes.length, truncated: all.length > nodes.length, nodes}};
+                        }})()"#
+                    );
+                    return eval_probe(&t, expr, false).await;
+                }
+                "query_dom" => {
+                    let selector = required(&args, "selector")?;
+                    let limit = args["limit"].as_u64().unwrap_or(40).clamp(1, 100);
+                    let tab_id = resolve_target_tab(&app, &args).await?;
+                    let t = Target { app, state, id: tab_id };
+                    let sel_json = serde_json::to_string(selector).map_err(err)?;
+                    let expr = format!(
+                        r#"(() => {{
+                            const all = document.querySelectorAll({sel_json});
+                            const limit = {limit};
+                            const items = [];
+                            for (const el of all) {{
+                                if (items.length >= limit) break;
+                                const isSecret = el instanceof HTMLInputElement && el.type === 'password';
+                                const rect = el.getBoundingClientRect();
+                                const visible = rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+                                items.push({{
+                                    tag: el.tagName.toLowerCase(),
+                                    id: el.id || null,
+                                    className: typeof el.className === 'string' ? el.className.slice(0, 160) : null,
+                                    role: el.getAttribute('role'),
+                                    text: isSecret ? '[redacted]' : (el.innerText || el.textContent || '').trim().slice(0, 200),
+                                    visible,
+                                    rect: {{x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height)}}
+                                }});
+                            }}
+                            return {{ok: true, action: 'query_dom', selector: {sel_json}, total_matched: all.length, count: items.length, truncated: all.length > items.length, items}};
+                        }})()"#
+                    );
+                    return eval_probe(&t, expr, false).await;
+                }
+                "wait_for_selector" => {
+                    let selector = required(&args, "selector")?;
+                    let visible = args["visible"].as_bool().unwrap_or(true);
+                    let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(5000).clamp(200, 15_000);
+                    let interval_ms = args["interval_ms"].as_u64().unwrap_or(200).clamp(50, 2000);
+                    let tab_id = resolve_target_tab(&app, &args).await?;
+                    let t = Target { app, state: state.clone(), id: tab_id };
+                    let sel_json = serde_json::to_string(selector).map_err(err)?;
+                    let started = std::time::Instant::now();
+                    loop {
+                        state.running()?;
+                        let expr = format!(
+                            r#"(() => {{
+                                const el = document.querySelector({sel_json});
+                                if (!el) return false;
+                                if (!{visible}) return true;
+                                const r = el.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== 'hidden';
+                            }})()"#
+                        );
+                        if eval_probe(&t, expr, false).await? == true {
+                            return Ok(json!({
+                                "ok": true,
+                                "action": "wait_for_selector",
+                                "selector": selector,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }));
+                        }
+                        if started.elapsed() >= Duration::from_millis(timeout_ms) {
+                            return Ok(json!({
+                                "ok": false,
+                                "action": "wait_for_selector",
+                                "selector": selector,
+                                "timed_out": true,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }));
+                        }
+                        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                    }
+                }
+                "wait_for_condition" => {
+                    let script = required(&args, "script")?;
+                    let timeout_ms = args["timeout_ms"].as_u64().unwrap_or(5000).clamp(100, 30_000);
+                    let interval_ms = args["interval_ms"].as_u64().unwrap_or(200).clamp(50, 5000);
+                    let tab_id = resolve_target_tab(&app, &args).await?;
+                    let t = Target { app, state: state.clone(), id: tab_id };
+                    let started = std::time::Instant::now();
+                    loop {
+                        state.running()?;
+                        let res = t
+                            .cdp((
+                                "Runtime.evaluate",
+                                json!({"expression": format!("Boolean({script})"), "returnByValue": true}),
+                            ))
+                            .await?;
+                        if res["result"]["value"] == true {
+                            return Ok(json!({
+                                "ok": true,
+                                "action": "wait_for_condition",
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }));
+                        }
+                        if started.elapsed() >= Duration::from_millis(timeout_ms) {
+                            return Ok(json!({
+                                "ok": false,
+                                "action": "wait_for_condition",
+                                "timed_out": true,
+                                "elapsed_ms": started.elapsed().as_millis() as u64,
+                            }));
+                        }
+                        tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                    }
                 }
                 "reload" | "back" | "forward" => {
-                    let tab_id = if let Some(tid) = args.get("tab_id").and_then(Value::as_str) {
-                        tid.to_owned()
-                    } else {
-                        dispatch(app.clone(), |b| {
-                            b.state
-                                .tabs
-                                .iter()
-                                .find(|t| t.id == b.state.active_tab_id && t.url.is_some())
-                                .or_else(|| b.state.tabs.iter().rev().find(|t| t.url.is_some()))
-                                .map(|t| t.id.clone())
-                                .ok_or_else(|| "Webページを開いているタブがありません".to_owned())
-                        })
-                        .await?
-                    };
+                    let tab_id = resolve_target_tab(&app, &args).await?;
                     let act = action.to_owned();
                     dispatch(app, move |b| {
                         match act.as_str() {
@@ -1556,23 +1867,32 @@ pub async fn execute_tool(
                 .await;
         }
         "click_element" => {
-            let selector = serde_json::to_string(required(&args, "selector")?).map_err(err)?;
-            let expr = format!(
-                "(() => {{ const el = document.querySelector({selector}); if (!el) return {{ok:false,error:'not_found'}}; el.scrollIntoView({{block:'center'}}); el.click(); return {{ok:true,tag:el.tagName.toLowerCase()}}; }})()"
-            );
-            return t
-                .cdp(("Runtime.evaluate", json!({"expression":expr,"returnByValue":true})))
-                .await;
+            let expr = if let Some(r) = args.get("ref").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let ref_json = serde_json::to_string(r).map_err(err)?;
+                format!(
+                    "(() => {{ const el = window.__zeusRefs?.[{ref_json}]; if (!el || !el.isConnected) return {{ok:false,error:'ref_not_found'}}; el.scrollIntoView({{block:'center'}}); el.click(); return {{ok:true,tag:el.tagName.toLowerCase()}}; }})()"
+                )
+            } else {
+                let selector = serde_json::to_string(required(&args, "selector")?).map_err(err)?;
+                format!(
+                    "(() => {{ const el = document.querySelector({selector}); if (!el) return {{ok:false,error:'not_found'}}; el.scrollIntoView({{block:'center'}}); el.click(); return {{ok:true,tag:el.tagName.toLowerCase()}}; }})()"
+                )
+            };
+            return eval_probe(&t, expr, false).await;
         }
         "type_text" => {
-            let selector = serde_json::to_string(required(&args, "selector")?).map_err(err)?;
             let text = serde_json::to_string(required(&args, "text")?).map_err(err)?;
+            let lookup = if let Some(r) = args.get("ref").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                let ref_json = serde_json::to_string(r).map_err(err)?;
+                format!("window.__zeusRefs?.[{ref_json}]")
+            } else {
+                let selector = serde_json::to_string(required(&args, "selector")?).map_err(err)?;
+                format!("document.querySelector({selector})")
+            };
             let expr = format!(
-                "(() => {{ const el = document.querySelector({selector}); if (!el) return {{ok:false,error:'not_found'}}; if (el.type === 'password') return {{ok:false,error:'sensitive_control_blocked'}}; el.focus(); if ('value' in el) {{ el.value = {text}; }} else if (el.isContentEditable) {{ el.textContent = {text}; }} el.dispatchEvent(new Event('input', {{bubbles:true}})); return {{ok:true}}; }})()"
+                "(() => {{ const el = {lookup}; if (!el || !el.isConnected) return {{ok:false,error:'not_found'}}; if (el.type === 'password') return {{ok:false,error:'sensitive_control_blocked'}}; el.focus(); if ('value' in el) {{ el.value = {text}; }} else if (el.isContentEditable) {{ el.textContent = {text}; }} el.dispatchEvent(new Event('input', {{bubbles:true}})); return {{ok:true}}; }})()"
             );
-            return t
-                .cdp(("Runtime.evaluate", json!({"expression":expr,"returnByValue":true})))
-                .await;
+            return eval_probe(&t, expr, false).await;
         }
         "scroll_page" => {
             let dx = args["x"].as_f64().unwrap_or(0.0);
@@ -1795,13 +2115,20 @@ fn tools() -> Vec<Value> {
     add(
         "zeus_page_action",
         json!({
-            "action": string,
+            "action": {"enum": PAGE_ACTIONS},
             "tab_id": string,
             "url": string,
             "selector": string,
+            "ref": string,
+            "key": string,
             "text": string,
             "script": string,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+            "visible": {"type": "boolean"},
             "duration_ms": {"type": "integer"},
+            "timeout_ms": {"type": "integer"},
+            "interval_ms": {"type": "integer"},
+            "steps": {"type": "array"},
             "x": {"type": "number"},
             "y": {"type": "number"},
             "activate": {"type": "boolean"}
@@ -2244,6 +2571,32 @@ mod tests {
         let hash = catalog_hash(&list);
         assert_eq!(hash.len(), 16);
         assert_ne!(hash, "[]");
+
+        // Verify zeus_page_action schema enum matches every implemented V1 action.
+        let pa = list.iter().find(|v| v["name"] == "zeus_page_action").unwrap();
+        let enum_vals: Vec<&str> = pa["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for required_act in [
+            "ax_snapshot",
+            "query_dom",
+            "batch",
+            "wait_for_selector",
+            "wait_for_condition",
+            "press_key",
+            "runtime_config",
+            "adblock_log",
+        ] {
+            assert!(
+                enum_vals.contains(&required_act),
+                "missing zeus_page_action enum entry: {required_act}"
+            );
+        }
+        assert_eq!(key_event_spec("Enter").2, 13);
+        assert_eq!(key_event_spec("Escape").2, 27);
     }
 
     #[test]
