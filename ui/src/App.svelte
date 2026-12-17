@@ -69,6 +69,56 @@
   let dlJustFinished = $state(false);
   let seenDownloadIds = new Set<string>();
   let dlPulseTimer: ReturnType<typeof setTimeout> | null = null;
+  interface QuickLink {
+    id: string;
+    title: string;
+    url: string;
+    icon?: string;
+  }
+
+  const DEFAULT_QUICK_LINKS: QuickLink[] = [
+    { id: "yt", title: "YouTube", url: "https://www.youtube.com/", icon: "/marks/youtube.png" },
+    { id: "gh", title: "GitHub", url: "https://github.com/", icon: "/marks/github.png" },
+    { id: "wp", title: "Wikipedia", url: "https://ja.wikipedia.org/", icon: "/marks/wikipedia.png" },
+  ];
+
+  let quickLinks = $state<QuickLink[]>(DEFAULT_QUICK_LINKS);
+  let addingQuickLink = $state(false);
+  let newQuickTitle = $state("");
+  let newQuickUrl = $state("");
+
+  function persistQuickLinks(next: QuickLink[]) {
+    quickLinks = next;
+    void ipc.settingSet("home.quick_links", JSON.stringify(next));
+  }
+
+  function addQuickLink(e: Event) {
+    e.preventDefault();
+    let raw = newQuickUrl.trim();
+    if (!raw) return;
+    if (!/^https?:\/\//i.test(raw)) raw = `https://${raw}`;
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return;
+    }
+    const title = newQuickTitle.trim() || parsed.hostname.replace(/^www\./, "");
+    const favicon = `${parsed.origin}/favicon.ico`;
+    const next: QuickLink[] = [
+      ...quickLinks,
+      { id: `ql-${Date.now()}`, title, url: parsed.toString(), icon: favicon },
+    ];
+    persistQuickLinks(next);
+    newQuickTitle = "";
+    newQuickUrl = "";
+    addingQuickLink = false;
+  }
+
+  function removeQuickLink(id: string) {
+    persistQuickLinks(quickLinks.filter((q) => q.id !== id));
+  }
+
   let availableUpdate = $state<UpdateInfo | null>(null);
   let updating = $state(false);
   let now = $state(new Date());
@@ -127,6 +177,18 @@
     void ipc.getSnapshot().then((s) => (snap = s));
     void ipc.bookmarksList().then((items) => {
       bookmarkedUrls = new Set(items.map((b) => b.url));
+    });
+    void ipc.settingGet("home.quick_links").then((raw) => {
+      if (!raw) return;
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          quickLinks = parsed.filter(
+            (x): x is QuickLink =>
+              x && typeof x.id === "string" && typeof x.title === "string" && typeof x.url === "string",
+          );
+        }
+      } catch {}
     });
     const timer = window.setInterval(() => (now = new Date()), 30_000);
     const checkUpdate = () => {
@@ -754,19 +816,66 @@
             </button>
           </div>
           <div class="quick-links">
-            <button onclick={() => submitAddress("https://www.youtube.com/")}>
-              <img src="/marks/youtube.png" alt="" width="15" height="15" /> YouTube
-            </button>
-            <button onclick={() => submitAddress("https://github.com/")}>
-              <img src="/marks/github.png" alt="" width="15" height="15" /> GitHub
-            </button>
-            <button onclick={() => submitAddress("https://ja.wikipedia.org/")}>
-              <img src="/marks/wikipedia.png" alt="" width="15" height="15" /> Wikipedia
+            {#each quickLinks as item (item.id)}
+              <div class="ql-item">
+                <button class="ql-open" onclick={() => submitAddress(item.url)} title={item.url}>
+                  {#if item.icon}
+                    <img
+                      src={item.icon}
+                      alt=""
+                      width="15"
+                      height="15"
+                      onerror={(e) => {
+                        (e.currentTarget as HTMLImageElement).style.display = "none";
+                      }}
+                    />
+                  {/if}
+                  <span>{item.title}</span>
+                </button>
+                <button
+                  class="ql-del"
+                  title="削除"
+                  aria-label={`${item.title}を削除`}
+                  onclick={() => removeQuickLink(item.id)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            {/each}
+            <button onclick={() => (addingQuickLink = !addingQuickLink)} title="クイックリンクを追加">
+              <Plus size={14} /> 追加
             </button>
             <button onclick={() => void ipc.setPageView("history")}>
               <History size={14} /> 履歴
             </button>
           </div>
+          {#if addingQuickLink}
+            <form class="ql-form" onsubmit={addQuickLink}>
+              <input
+                type="text"
+                placeholder="名前（省略可）"
+                bind:value={newQuickTitle}
+              />
+              <input
+                type="text"
+                placeholder="URL（例: https://x.com）"
+                bind:value={newQuickUrl}
+                required
+              />
+              <button type="submit" class="ql-save">追加</button>
+              <button
+                type="button"
+                class="ql-cancel"
+                onclick={() => {
+                  addingQuickLink = false;
+                  newQuickTitle = "";
+                  newQuickUrl = "";
+                }}
+              >
+                キャンセル
+              </button>
+            </form>
+          {/if}
         </div>
 
         <div class="home-clock">
@@ -822,8 +931,10 @@
     position: relative;
     display: flex;
     align-items: center;
-    max-width: 215px;
-    min-width: 96px;
+    flex: 0 1 190px;
+    width: 190px;
+    max-width: 190px;
+    min-width: 72px;
     height: 28px;
     padding: 0 6px 0 10px;
     border-radius: 8px;
@@ -1237,7 +1348,46 @@
 
   .quick-links {
     display: flex;
-    gap: 14px;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    max-width: 680px;
+  }
+
+  .ql-item {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .ql-item .ql-del {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    width: 16px;
+    height: 16px;
+    padding: 0;
+    border-radius: 50%;
+    background: var(--bg-surface-solid);
+    border: 1px solid var(--border-strong);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease;
+  }
+
+  .ql-item:hover .ql-del,
+  .ql-item:focus-within .ql-del {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .ql-item .ql-del:hover {
+    color: var(--danger);
+    background: var(--bg-surface-solid);
   }
 
   .quick-links button {
@@ -1255,6 +1405,56 @@
 
   .quick-links button:hover {
     background: var(--bg-hover);
+  }
+
+  .ql-form {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    backdrop-filter: blur(16px);
+  }
+
+  .ql-form input {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--bg-active);
+    color: var(--text);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .ql-form input:focus {
+    border-color: var(--accent);
+  }
+
+  .ql-save,
+  .ql-cancel {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .ql-save {
+    border: 0;
+    background: var(--accent);
+    color: #fff;
+  }
+
+  .ql-cancel {
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-muted);
   }
 
   .home-clock {
