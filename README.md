@@ -78,15 +78,14 @@ Zeus is engineered around an **AI-first observability & anti-over-harnessing phi
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-In Zeus's internal research build (`--features qa-bridge`), the **Native QA Bridge** exposes 29 MCP tools (including V1-compatible aliases) over a localhost Bearer-authenticated HTTP/JSON-RPC boundary (methodology detailed in [`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)):
+In Zeus's internal research build (`--features qa-bridge`), the **Native QA Bridge** exposes **34 MCP tools** (including V1-compatible aliases with all 22 `zeus_page_action` operations) over a localhost Bearer-authenticated HTTP/JSON-RPC boundary (methodology detailed in [`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)):
 
-1. **Raw Binary & Renderer State Capture**: Native CDP capture of binary media responses (`application/vnd.yt-ump`), JSON API payloads, `Performance.getMetrics`, `Memory.getDOMCounters`, `HeapProfiler.collectGarbage`, Long Animation Frames (LoAF), and `SelectorStats` / `StyleRecalcInvalidationTracking`.
-2. **Per-Trial Native Blocker Layer Ablation**: Single-call toggling of internal Rust/C++ network filtering, document-start scriptlets, and cosmetic rules (`baseline_default`, `no_network_block`, `no_scriptlets`, `raw_mode`) without profile contamination or external proxy wiring.
-3. **Deterministic Interleaved Intervention Runners**: Controlled A/B and counterbalanced multi-arm execution with automatic cleanup of temporary hooks and rules.
-4. **Built-In Confound Auditing**: Automatic recording of `visibility_confounded`, `clock_skew_ms`, explicit `timed_out` states, and build/filter provenance (`build_id`, `filter_set_version`).
-5. **Persistent SQLite Research Ledger**: Relational tables (`v_runs`, `v_events`, `v_blobs`, `v_hypotheses`, `v_evidence`) storing both supported findings and explicitly rejected hypotheses.
-6. **Cross-Model State Handoff**: Structured handoff across distinct AI models (e.g., `GPT → Neon → GPT peer review`) via persistent SQLite records and sanitized summaries.
-7. **Third-Party Reproducible Exports**: Anonymized per-trial datasets, sanitized binary captures, standalone verification scripts, and SHA-256 manifests verifiable without running Zeus.
+1. **On-Demand, Zero-Idle-Overhead CDP Capture**: `Runtime` / `Network` / response-body capture attaches strictly on demand (`enable_page_capture` / `disable_page_capture`) so idle browsing and Public builds incur zero CDP observer overhead. Captures `Performance.getMetrics`, `Memory.getDOMCounters`, `HeapProfiler.collectGarbage`, `Tracing.dataCollected`, `Fetch.requestPaused`, and OS subprocess trees (`browser` / `webview2-browser` / `renderer` / `gpu-process` / `utility`).
+2. **Observer-Effect & Loss-Taxonomy Rigor**: Verifies observer ON/OFF behavioral equivalence via a 38-test Node suite (`zeus_developer_telemetry.test.cjs`), builds async causal graphs separating `confirmed` vs. `unknown` edges (`analyze_async_causality`), and classifies missing evidence explicitly (`cdp_boundary_limit`, `impl_loss`, `depth_cap_hit`, `dropped_segments`).
+3. **Per-Trial Native Blocker Layer Ablation**: Single-call toggling (`set_blocker_ablation`) across `baseline_default`, `no_network_block`, `no_scriptlets`, and `raw_mode` without profile contamination or external proxy wiring.
+4. **Seeded A/B & Cartesian Experiment Planner (`zeus_ab_experiment`)**: Interleaved, sequential, or SplitMix64-seeded randomized trials, Cartesian `sweep_params` (up to 4 dimensions / 16 arms), adaptive early stopping (`consecutive_failures`), pause/resume/stop, and automatic cleanup.
+5. **Built-In Confound & Provenance Auditing**: Automatic recording of `visibility_confounded`, `clock_skew_ms`, `blocker_mode`, `cdp_attached`, `visibility_state`, and `build_version` on observation snapshots.
+6. **Persistent SQLite Research Ledger (`qa-research.db`)**: Stores `runs`, `telemetry_snapshots`, `trace_events`, `process_samples`, and `intervention_trials` for reproducible cross-model handoff and third-party verification.
 
 ---
 
@@ -154,11 +153,11 @@ All figures below come directly from published, third-party-reproducible primary
 
 For daily Windows browsing, Zeus pairs its research-backed engineering with a calm, native interface:
 
-- **Rust Native Core**: Tab lifecycle, profile isolation, authoritative address projection, and content blocking run natively in Rust.
-- **Built-In Ad & Tracker Blocking**: Native `adblock-rust` filtering plus site-specific adapters for YouTube, Twitch, ABEMA (VOD & live HLS/MPEG-DASH), TVer, Prime Video (16 regional Amazon TLDs), and Spotify, with one-click per-site pause.
-- **Editorial Oil & Quiet Glass UI**: Permanently visible 76px top bar (tabs + omnibox + navigation), Light (*Dawn Parchment*) and Dark (*Storm Slate*) themes, anchored Chrome-style omnibox predictions, and smooth native fullscreen transitions.
-- **Work & Standard MCP Connections**: Built-in Work workspace supporting standard external MCP server connections.
-- **Signed In-App Auto-Updates**: Automatic background checks against GitHub Releases (`latest.json` + `minisign` verification) with a one-click **Update** button in the top bar.
+- **Rust Native Core**: Tab lifecycle, profile isolation, single-instance tab forwarding for external links and local HTML files, and content blocking run natively in Rust.
+- **Built-In Ad & Tracker Blocking**: Native `adblock-rust` engine with bundled EasyList / EasyPrivacy / uBlock lists and YouTube `eAFgAQ` mitigation, plus one-click per-site pause.
+- **Editorial Oil & Quiet Glass UI**: Permanently visible 76px top bar with uniform fixed-width tabs, Light (*Dawn Parchment*) and Dark (*Storm Slate*) themes, real-time search suggestions in both omnibox and New Tab, customizable Home quick links, Chrome-style download progress ring, and smooth native fullscreen transitions.
+- **Built-In Work AI Panel**: Multi-provider LLM support (OpenAI / ChatGPT OAuth, Anthropic, Google Gemini, DeepSeek, xAI, Groq, OpenRouter, etc.) with model and effort pickers.
+- **Signed In-App Auto-Updates**: Automatic background checks against GitHub Releases (`latest.json` + `minisign` verification) with a one-click **Update** button in the top bar (Public Release).
 
 ---
 
@@ -176,12 +175,13 @@ To keep everyday users safe and lean, the localhost Owner QA MCP Bridge is compi
 
 | Capability | Public Installer (`app.zeus`) | Internal Research Build (`app.zeus.native-qa`) |
 | :--- | :---: | :---: |
-| Everyday browsing, Editorial UI, top-bar tabs & search suggestions | Included | Included |
+| Everyday browsing, Editorial UI, fixed-width tabs, search suggestions & custom quick links | Included | Included |
 | Native ad & tracker blocker (`adblock-rust` + EasyList/uBlock + YT) | Included | Included |
 | MV2/MV3 browser extensions (unpacked / ZIP / CRX3) | Included | Included |
+| Signed GitHub Releases auto-updater + top-bar Update button | Included | Disabled (isolated QA) |
 | Built-in Work AI panel (multi-provider LLM + ChatGPT OAuth) | Included | Included |
-| **Owner Native QA MCP Bridge** (localhost HTTP / JSON-RPC server) | **Excluded** | Included |
-| **CDP Tracing, Fetch intervention, OS process tree, SQLite ledger** | **Excluded** | Included |
+| **Owner Native QA MCP Bridge** (34 tools, localhost HTTP / JSON-RPC server) | **Excluded** | Included |
+| **On-demand CDP capture, Tracing, Fetch intervention, A/B planner, async causal graph** | **Excluded** | Included |
 | **Synthetic INP probe & `eval_js` diagnostics** | **Excluded** | Explicit `full` permission only |
 
 ---
@@ -218,9 +218,10 @@ Prerequisites: Rust toolchain (`rust-toolchain.toml`), Node.js (`.node-version`)
 # Install frontend dependencies
 npm --prefix ui install
 
-# Run Rust workspace tests & Clippy
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+# Run Rust workspace tests, Clippy & observer ON/OFF equivalence tests
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+node --test crates/zeus-engine/src/telemetry/zeus_developer_telemetry.test.cjs
 
 # Build Public NSIS installer (app.zeus, excludes qa-bridge)
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1

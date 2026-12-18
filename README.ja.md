@@ -78,15 +78,14 @@ Zeus は **「AI を主たる観測・実験アクターとみなす（AI-First 
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
-内部研究ビルド（`--features qa-bridge`）に搭載された **Native QA Bridge** は、ローカル Bearer 認証付き HTTP / JSON-RPC MCP 経由で 29 個のツール（V1 互換エイリアス含む）を提供します（手法詳細：[`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)）：
+内部研究ビルド（`--features qa-bridge`）に搭載された **Native QA Bridge** は、ローカル Bearer 認証付き HTTP / JSON-RPC MCP 経由で **34 個のツール**（`zeus_page_action` 全 22 操作を含む V1 互換エイリアス完備）を提供します（手法詳細：[`ZEUS_QA_METHODOLOGY.md`](https://github.com/Soph1yzzz/zeus-youtube-sabr-study/blob/main/ZEUS_QA_METHODOLOGY.md)）：
 
-1. **生バイナリ＆レンダラ内部状態の直接観測**: `application/vnd.yt-ump` バイナリ応答、API JSON ペイロード、`Performance.getMetrics`、`Memory.getDOMCounters`、`HeapProfiler.collectGarbage`、LoAF、`SelectorStats` / `StyleRecalcInvalidationTracking` のネイティブ CDP 取得。
-2. **試行単位のネイティブ広告ブロック層アブレーション**: プロファイル汚染や外部プロキシなしで、ブラウザ内部の Rust/C++ ネットワーク遮断・document-start スクリプトレット・コスメティックフィルタを 1 呼び出しで切替（`baseline_default` / `no_network_block` / `no_scriptlets` / `raw_mode`）。
-3. **決定論的な交互 A/B・多群介入ランナー**: 一時フック・遮断ルールの確実なクリーンアップを伴う対照実験実行。
-4. **交絡要因の自動監査**: `visibility_confounded`、`clock_skew_ms`、`timed_out` 状態、および `build_id` / `filter_set_version` の自動記録。
-5. **永続 SQLite 研究台帳**: `v_runs` / `v_events` / `v_blobs` / `v_hypotheses` / `v_evidence` により、支持された仮説だけでなく棄却した仮説も追跡保存。
-6. **異種モデル間の状態ハンドオフ**: SQLite 台帳とサニタイズ済み引き継ぎログを介したマルチモデル協業（例：`GPT → Neon → GPT 査読`）。
-7. **第三者再現パッケージ出力**: 匿名化試行データ・サニタイズ済みバイナリ・独立検証スクリプト・SHA-256 マニフェストを出力し、Zeus なしで全統計を再計算可能。
+1. **オンデマンド・非観測時ゼロ負荷の CDP 取得**: `Runtime` / `Network` / レスポンスボディ取得を明示的なオンデマンド有効化（`enable_page_capture` / `disable_page_capture`）に分離し、通常閲覧時および公開版での CDP 観測負荷をゼロに維持。`Performance.getMetrics`・`Memory.getDOMCounters`・`HeapProfiler.collectGarbage`・`Tracing.dataCollected`・`Fetch.requestPaused`・OS サブプロセス分類（`browser` / `webview2-browser` / `renderer` / `gpu-process` / `utility`）をネイティブ取得。
+2. **観測者効果の検証と欠損分類**: 観測 ON/OFF でページ挙動（順序・戻り値・例外・Proxy/Promise）が変わらないことを検証する 38 件の同等性テスト（`zeus_developer_telemetry.test.cjs`）を内蔵。さらに非同期因果グラフ（`analyze_async_causality`）で `confirmed` / `unknown` を分離し、未取得理由を `cdp_boundary_limit` / `impl_loss` / `depth_cap_hit` / `dropped_segments` として明示記録。
+3. **試行単位のネイティブ広告ブロック層アブレーション**: `set_blocker_ablation` により、プロファイル汚染なしで `baseline_default` / `no_network_block` / `no_scriptlets` / `raw_mode` を 1 呼び出しで切替。
+4. **シード付き A/B・直積実験計画エンジン (`zeus_ab_experiment`)**: 交互・逐次・SplitMix64 シード付きランダム化、`sweep_params` 直積探索（最大 4 次元 16 群）、適応的早期停止（`consecutive_failures`）、一時停止・再開・自動クリーンアップを実装。
+5. **交絡要因・来歴メタデータの自動監査**: `visibility_confounded`・`clock_skew_ms`・`blocker_mode`・`cdp_attached`・`visibility_state`・`build_version` を各観測スナップショットに自動記録。
+6. **永続 SQLite 研究台帳 (`qa-research.db`)**: `runs` / `telemetry_snapshots` / `trace_events` / `process_samples` / `intervention_trials` を永続保存し、モデル間ハンドオフと第三者再現を支援。
 
 ---
 
@@ -154,11 +153,11 @@ Zeus は **「AI を主たる観測・実験アクターとみなす（AI-First 
 
 研究基盤としての裏付けを、日常使いの軽快なブラウザ体験へ落とし込んでいます：
 
-- **Rust ネイティブコア**: タブ管理・プロファイル分離・アドレス権威投影・広告ブロックを Rust で直接処理。
-- **広告・トラッカーブロック内蔵**: `adblock-rust` に加え、YouTube / Twitch / ABEMA（VOD・ライブ HLS / MPEG-DASH）/ TVer / Prime Video（Amazon 16 地域 TLD 対応）/ Spotify 向けサイト別アダプタを内蔵。サイト単位の一時停止もワンクリック。
-- **Editorial Oil & Quiet Glass UI**: 常設 76px トップバー（タブ＋アドレス欄＋ナビゲーション）、ライト（*Dawn Parchment*）／ダーク（*Storm Slate*）テーマ、アドレス欄直結の予測ドロップダウン、滑らかなフルスクリーン遷移。
-- **Work ワークスペース＆標準 MCP 接続**: 外部 MCP サーバーと連携できる Work 機能を内蔵。
-- **署名付きアプリ内自動アップデート**: GitHub Releases（`latest.json`＋`minisign` 署名検証）を自動チェックし、トップバーの **「更新」** ボタンからワンクリックで再起動更新。
+- **Rust ネイティブコア**: タブ管理・プロファイル分離・外部リンク＆ローカル HTML の既存ウィンドウへのタブ転送（シングルインスタンス）・広告ブロックを Rust で直接処理。
+- **広告・トラッカーブロック内蔵**: `adblock-rust` に EasyList / EasyPrivacy / uBlock フィルタ群と YouTube `eAFgAQ` 緩和を同梱。サイト単位の一時停止もワンクリック。
+- **Editorial Oil & Quiet Glass UI**: 固定幅タブを備えた常設 76px トップバー、ライト（*Dawn Parchment*）／ダーク（*Storm Slate*）テーマ、アドレス欄＆ホーム検索バー双方のリアルタイム予測候補、任意追加できるホームクイックリンク、円形プログレスリング付きダウンロード UI、滑らかなフルスクリーン遷移。
+- **内蔵 Work AI パネル**: OpenAI / ChatGPT OAuth・Anthropic・Google Gemini・DeepSeek・xAI・Groq・OpenRouter 等に対応し、モデルとエフォートを直接切替可能。
+- **署名付きアプリ内自動アップデート**: GitHub Releases（`latest.json`＋`minisign` 署名検証）を自動チェックし、トップバーの **「更新」** ボタンからワンクリックで再起動更新（公開版）。
 
 ---
 
@@ -176,12 +175,13 @@ Zeus は **「AI を主たる観測・実験アクターとみなす（AI-First 
 
 | 機能 | 公開インストーラー版 (`app.zeus`) | 内部研究ビルド (`app.zeus.native-qa`) |
 | :--- | :---: | :---: |
-| 日常ブラウジング・Editorial UI・トップバー＆リアルタイム予測候補 | 搭載 | 搭載 |
+| 日常ブラウジング・Editorial UI・固定幅タブ・リアルタイム予測＆カスタムクイックリンク | 搭載 | 搭載 |
 | 内蔵広告・トラッカーブロッカー（`adblock-rust` + EasyList/uBlock + YT） | 搭載 | 搭載 |
 | MV2 / MV3 ブラウザ拡張機能（展開済み / ZIP / CRX3） | 搭載 | 搭載 |
+| GitHub Releases 署名付き自動アップデート＋トップバー「更新」ボタン | 搭載 | 無効（隔離 QA） |
 | 内蔵 Work AI パネル（マルチプロバイダ LLM / ChatGPT OAuth） | 搭載 | 搭載 |
-| **Owner Native QA MCP Bridge**（ローカル HTTP / JSON-RPC サーバー） | **非搭載** | 搭載 |
-| **CDP Tracing・Fetch 介入・OS プロセスツリー・SQLite 研究台帳** | **非搭載** | 搭載 |
+| **Owner Native QA MCP Bridge**（34 ツール・ローカル HTTP / JSON-RPC サーバー） | **非搭載** | 搭載 |
+| **オンデマンド CDP・Tracing・Fetch 介入・A/B 実験計画・非同期因果グラフ** | **非搭載** | 搭載 |
 | **INP 合成タイピング計測・`eval_js` 診断** | **非搭載** | 明示許可（`full`）時のみ |
 
 ---
@@ -218,9 +218,10 @@ Get-FileHash -Path "$env:USERPROFILE\Downloads\Zeus_2.0.0_x64-setup.exe" -Algori
 # フロントエンド依存関係のインストール
 npm --prefix ui install
 
-# Rust ワークスペーステスト＆Clippy
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+# Rust ワークスペーステスト・Clippy・観測 ON/OFF 同等性テスト
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+node --test crates/zeus-engine/src/telemetry/zeus_developer_telemetry.test.cjs
 
 # 公開版 NSIS インストーラー（app.zeus、qa-bridge 除外）
 powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
